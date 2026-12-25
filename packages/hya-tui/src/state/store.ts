@@ -711,6 +711,289 @@ export const lastReplyText = (views: readonly MessageView[]) => { for (let i = v
 export const speakerLabel = (v: MessageView) => v.role !== "assistant" ? v.role : v.model ? `${v.agent || "assistant"} · ${v.model}` : v.agent || "assistant"
 /** Whether `next` continues `view`'s run: both model output with the same `agent · model` label. */
 export const sameRun = (view: MessageView, next: MessageView) => { const out = (r: Role) => r !== "user" && r !== "system" && r !== "divider"; return out(view.role) && out(next.role) && speakerLabel(view) === speakerLabel(next) }
+const dividerViewCache = new WeakMap<object, { id: string; text: string; view: MessageView }>()
+const cachedDividerView = (d: { id: string; text: string }): MessageView => {
+  const cached = dividerViewCache.get(d)
+  if (cached && cached.id === d.id && cached.text === d.text) return cached.view
+  const view = dividerView(d)
+  dividerViewCache.set(d, { id: d.id, text: d.text, view })
+  return view
+}
+const historyDividerCache = new WeakMap<MessageView, { id: string; text: string; view: MessageView }>()
+const cachedHistoryDividerView = (v: MessageView, id: string, text: string): MessageView => {
+  const cached = historyDividerCache.get(v)
+  if (cached && cached.id === id && cached.text === text) return cached.view
+  const view = dividerView({ id, text })
+  historyDividerCache.set(v, { id, text, view })
+  return view
+}
+const isShellMarkerMessage = (m: MessageInfo | undefined): boolean => {
+  if (!m || roleMap[m.role] !== "user") return false
+  const parts = m.parts
+  if (!parts || parts.length === 0) return false
+  if (parts.length === 1) return parts[0]!.text?.text === shellMarker
+  let text = ""
+  for (let i = 0; i < parts.length; i++) text += parts[i]!.text?.text ?? ""
+  return text === shellMarker
+}
+const hasOffScreenHistoryMarker = (m: MessageInfo): boolean => {
+  if (m.role !== "ROLE_SYSTEM" || !m.parts?.length) return false
+  for (let i = 0; i < m.parts.length; i++) {
+    const t = m.parts[i]!.text?.text
+    if (t && t.startsWith(compactedMarker)) return true
+  }
+  return false
+}
+export interface TranscriptEntry {
+  readonly id: string
+  readonly view: MessageView
+  readonly gap: boolean
+  readonly footer: boolean
+}
+export interface TranscriptWindow {
+  readonly entries: readonly TranscriptEntry[]
+  readonly total: number
+  readonly hidden: number
+}
+export function transcriptWindow(state: AppState, windowSize: number, prev?: readonly TranscriptEntry[]): TranscriptWindow {
+  const session = state.selected
+  const messages = state.mergedTranscript
+  const totalMessages = messages.length
+  const cap = Math.max(0, Math.floor(windowSize))
+
+  let queued: QueuedPrompt[] | undefined
+  for (let i = 0; i < state.queued.length; i++) {
+    const q = state.queued[i]!
+    if (q.state === "queued") (queued ??= []).push(q)
+  }
+  const queuedCount = queued ? queued.length : 0
+  const hasRevert = Boolean(session?.revert)
+  const trailingFixed = (hasRevert ? 1 : 0) + queuedCount
+
+  const needFromResult = Math.max(0, cap - trailingFixed)
+  const msgStart = Math.max(0, totalMessages - needFromResult)
+  const contextStart = Math.max(0, msgStart - 1)
+
+  const stateDividers = state.dividers
+  let anchored: ReadonlySet<string> = emptySet
+  if (stateDividers.length > 0) {
+    let set: Set<string> | undefined
+    for (let i = 0; i < stateDividers.length; i++) {
+      const bm = stateDividers[i]!.beforeMessageId
+      if (bm) (set ??= new Set()).add(bm)
+    }
+    if (set) anchored = set
+  }
+
+  let offScreenHistoryCount = 0
+  for (let i = 0; i < msgStart; i++) {
+    const m = messages[i]!
+    if (hasOffScreenHistoryMarker(m) && !anchored.has(m.id)) offScreenHistoryCount++
+  }
+
+  let prevById: Map<string, TranscriptEntry> | undefined
+  const findPrev = (id: string, index: number): TranscriptEntry | undefined => {
+    if (!prev || prev.length === 0) return undefined
+    const direct = prev[index]
+    if (direct && direct.id === id) return direct
+    if (!prevById) {
+      prevById = new Map()
+      for (let i = 0; i < prev.length; i++) prevById.set(prev[i]!.id, prev[i]!)
+    }
+    return prevById.get(id)
+  }
+
+  let windowHistoryCount = 0
+  let windowViews: MessageView[]
+
+  if (needFromResult === 0) {
+    windowViews = []
+  } else {
+    const fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
+    const pendingShell = state.pendingShell?.session === session?.id ? state.pendingShell?.text : undefined
+    const hasShell = state.shellCommands.size > 0 || pendingShell !== undefined
+    const hasCmdDisplay = state.commandDisplay.size > 0
+
+    let pendingUser = -1
+    let pendingReplyId: string | undefined
+    if (pendingShell !== undefined) {
+      let last = -1
+      for (let i = totalMessages - 1; i >= contextStart; i--) {
+        if (roleMap[messages[i]!.role] === "user") { last = i; break }
+      }
+      if (last >= 0) {
+        const reply = messages[last + 1]
+        if (isShellMarkerMessage(messages[last]) && !(reply && state.shellCommands.has(reply.id))) {
+          pendingUser = last
+          if (reply) pendingReplyId = reply.id
+        }
+      }
+    }
+
+    const windowLen = totalMessages - msgStart
+    const views = new Array<MessageView>(windowLen)
+    let hasHistoryMarker = false, hasUser = false, hasWindowShellMarker = false
+    for (let j = 0; j < windowLen; j++) {
+      const i = msgStart + j
+      const m = messages[i]!
+      const cmd = hasShell ? (m.id === pendingReplyId ? pendingShell : state.shellCommands.get(m.id)) : undefined
+      const isShellTurn = cmd !== undefined || isShellMarkerMessage(messages[i - 1])
+      const v = messageView(m, fallback, cmd, isShellTurn)
+      views[j] = v
+      if (v.role === "user") {
+        hasUser = true
+        if (!hasWindowShellMarker && m.parts?.[0]?.text?.text === shellMarker) hasWindowShellMarker = true
+      } else if (v.compaction || v.handoffGeneration !== undefined) {
+        hasHistoryMarker = true
+      }
+    }
+
+    const shown = hasUser && (hasShell || hasCmdDisplay || hasWindowShellMarker) ? views.map((v, j) => {
+      if (v.role !== "user") return v
+      const i = msgStart + j
+      const inv = state.commandDisplay.get(v.id)
+      const next = messages[i + 1]
+      const known = i === pendingUser ? pendingShell : next ? (next.id === pendingReplyId ? pendingShell : state.shellCommands.get(next.id)) : undefined
+      const text = v.blocks.length === 1 && v.blocks[0]!.kind === "text" ? v.blocks[0]!.text : undefined
+      const nextView = views[j + 1]
+      const nextTool = nextView?.role === "assistant" ? nextView.blocks.find((b) => b.kind === "tool") : undefined
+      const replace = inv ?? ((known ?? (text === shellMarker && nextTool?.kind === "tool" ? nextTool.card.command : undefined)) !== undefined ? `!${known ?? (nextTool as Extract<Block, { kind: "tool" }>).card.command}` : undefined)
+      if (replace === undefined) return v
+      const c = userWrapCache.get(v)
+      if (c?.key === replace) return c.view
+      const r = { ...v, blocks: [{ kind: "text" as const, id: v.blocks[0]?.id ?? v.id, text: replace }] }
+      userWrapCache.set(v, { key: replace, view: r })
+      return r
+    }) : views
+
+    if (!hasHistoryMarker && stateDividers.length === 0) {
+      windowViews = shown
+    } else {
+      const result = [...shown]
+      if (hasHistoryMarker) {
+        for (let j = 0; j < shown.length; j++) {
+          const v = shown[j]!
+          if ((v.compaction || v.handoffGeneration !== undefined) && !anchored.has(v.id)) {
+            windowHistoryCount++
+            const id = `${v.compaction ? "compaction" : "handoff"}-${v.id}`
+            const text = v.handoffGeneration !== undefined ? `resumed from handoff (generation ${v.handoffGeneration})` : historyCompactionText
+            const dv = cachedHistoryDividerView(v, id, text)
+            const before = result.findIndex((c) => c.id === v.id)
+            if (before >= 0) result.splice(before, 0, dv)
+          }
+        }
+      }
+
+      if (stateDividers.length > 0) {
+        const windowIds = new Set<string>()
+        for (let i = msgStart; i < totalMessages; i++) windowIds.add(messages[i]!.id)
+
+        let offScreenIds: Set<string> | undefined
+        if (msgStart > 0) {
+          let unresolved: Set<string> | undefined
+          for (let i = 0; i < stateDividers.length; i++) {
+            const d = stateDividers[i]!
+            if (d.beforeMessageId && !windowIds.has(d.beforeMessageId)) (unresolved ??= new Set()).add(d.beforeMessageId)
+            if (d.afterMessageId && !windowIds.has(d.afterMessageId)) (unresolved ??= new Set()).add(d.afterMessageId)
+          }
+          if (unresolved && unresolved.size > 0) {
+            offScreenIds = new Set<string>()
+            let remaining = unresolved.size
+            for (let i = 0; i < msgStart && remaining > 0; i++) {
+              const id = messages[i]!.id
+              if (unresolved.has(id)) {
+                offScreenIds.add(id)
+                unresolved.delete(id)
+                remaining--
+              }
+            }
+          }
+        }
+
+        const after = new Map<unknown, string>()
+        let leading = 0
+        for (let i = 0; i < stateDividers.length; i++) {
+          const d = stateDividers[i]!
+          if (d.beforeMessageId) {
+            if (offScreenIds?.has(d.beforeMessageId)) continue
+            const before = result.findIndex((c) => c.id === d.beforeMessageId)
+            if (before >= 0) { result.splice(before, 0, cachedDividerView(d)); continue }
+          }
+          if (d.afterMessageId === "") {
+            if (msgStart === 0) result.splice(leading++, 0, cachedDividerView(d))
+            continue
+          }
+          if (d.afterMessageId) {
+            if (offScreenIds?.has(d.afterMessageId)) continue
+            let at = result.findIndex((c) => c.id === d.afterMessageId)
+            if (at >= 0) {
+              const dv = cachedDividerView(d)
+              while (after.get(result[at + 1]) === d.afterMessageId) at++
+              after.set(dv, d.afterMessageId)
+              result.splice(at + 1, 0, dv)
+              continue
+            }
+          }
+          result.push(cachedDividerView(d))
+        }
+      }
+      windowViews = result
+    }
+  }
+
+  if (hasRevert || queuedCount > 0) {
+    const tail: MessageView[] = windowViews.length ? [...windowViews] : []
+    if (hasRevert) {
+      const text = revertIndicator(session!.revert!)
+      const prevRevert = findPrev(revertIndicatorId, -1)?.view
+      const rv = prevRevert && prevRevert.tone === "warning" && prevRevert.blocks[0]?.kind === "text" && prevRevert.blocks[0].text === text
+        ? prevRevert
+        : { ...dividerView({ id: revertIndicatorId, text }), tone: "warning" as const }
+      tail.push(rv)
+    }
+    if (queued) {
+      for (let i = 0; i < queued.length; i++) tail.push(queuedView(queued[i]!))
+    }
+    windowViews = tail
+  }
+
+  const sliced = windowViews.length <= cap ? windowViews : windowViews.slice(windowViews.length - cap)
+
+  let steeredIds: Set<string> | undefined
+  if (state.steers.length > 0 && session?.id) {
+    for (let i = 0; i < state.steers.length; i++) {
+      const r = state.steers[i]!
+      if (r.phase === "applied" && r.messageId && r.session === session.id) (steeredIds ??= new Set()).add(r.messageId)
+    }
+  }
+  const finalViews = steeredIds ? sliced.map((v) => {
+    if (v.role !== "user" || !steeredIds!.has(v.id)) return v
+    let sv = steeredViews.get(v)
+    if (!sv) steeredViews.set(v, (sv = { ...v, steered: true }))
+    return sv
+  }) : sliced
+
+  const len = finalViews.length
+  const entries = new Array<TranscriptEntry>(len)
+  let allReused = prev !== undefined && prev.length === len
+  for (let i = 0; i < len; i++) {
+    const view = finalViews[i]!
+    const gap = i > 0 && !sameRun(finalViews[i - 1]!, view)
+    const footer = i === len - 1 || !sameRun(view, finalViews[i + 1]!)
+    const prevEntry = findPrev(view.id, i)
+    if (prevEntry && prevEntry.view === view && prevEntry.gap === gap && prevEntry.footer === footer) {
+      entries[i] = prevEntry
+    } else {
+      entries[i] = { id: view.id, view, gap, footer }
+      allReused = false
+    }
+  }
+
+  const total = totalMessages + offScreenHistoryCount + windowHistoryCount + stateDividers.length + trailingFixed
+  const hidden = Math.max(0, total - len)
+  return { entries: allReused ? prev! : entries, total, hidden }
+}
+
 export function transcriptViews(state: AppState): MessageView[] {
   const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
   const messages = state.mergedTranscript
