@@ -8,7 +8,9 @@ import unittest
 
 
 prepare = runpy.run_path("scripts/prepare-bus-sdk.py")["prepare"]
-validate_mount_point = runpy.run_path("scripts/check-bus.py")["validate_mount_point"]
+check_bus = runpy.run_path("scripts/check-bus.py")
+validate_mount_point = check_bus["validate_mount_point"]
+check_mounts = check_bus["check_mounts"]
 check_runs = runpy.run_path("scripts/test-bus-drivers.py")["check_runs"]
 
 
@@ -21,6 +23,55 @@ class MountGate(unittest.TestCase):
             validate_mount_point("test", f"hya.{kind}/target")
         with self.assertRaises(ValueError):
             validate_mount_point("test", "hya.unknown/target")
+
+    def test_rejects_protected_tool_aliases_and_incomplete_explicit_mounts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "tools").mkdir()
+            (root / "tools/custom.json").write_text(json.dumps({
+                "name": "custom",
+                "description": "Custom tool",
+                "aliases": [{"name": "read", "visibility": "hidden"}],
+            }))
+            bad_desc_alias = {
+                "identity": {"id": "acme/bad-desc"},
+                "resources": {"tools": [{"id": "custom", "path": "tools/custom.json"}]},
+                "mounts": {"exports": [{"point": "hya.tool/custom", "topology": "exclusive", "mode": "scoped"}]},
+            }
+            with self.assertRaisesRegex(ValueError, "protected tool `read`"):
+                check_mounts("acme/bad-desc", bad_desc_alias, {}, root=root)
+
+            bad_manifest_alias = {
+                "identity": {"id": "acme/bad-manifest"},
+                "resources": {"tools": [{"id": "custom", "path": "tools/ok.json", "aliases": ["read"]}]},
+                "mounts": {"exports": [{"point": "hya.tool/custom", "topology": "exclusive", "mode": "scoped"}]},
+            }
+            with self.assertRaisesRegex(ValueError, "protected tool `read`"):
+                check_mounts("acme/bad-manifest", bad_manifest_alias, {}, root=root)
+
+            incomplete = {
+                "identity": {"id": "acme/incomplete"},
+                "resources": {
+                    "tools": [{"id": "custom", "path": "tools/ok.json"}],
+                    "skills": [{"id": "guide", "path": "skills/guide/SKILL.md"}],
+                },
+                "mounts": {"exports": [{"point": "hya.tool/custom", "topology": "exclusive", "mode": "scoped"}]},
+            }
+            with self.assertRaisesRegex(ValueError, "hya.skill/guide"):
+                check_mounts("acme/incomplete", incomplete, {}, root=root)
+
+            complete = {
+                "identity": {"id": "acme/complete"},
+                "resources": {
+                    "tools": [{"id": "custom", "path": "tools/ok.json", "aliases": ["fetch"]}],
+                    "skills": [{"id": "guide", "path": "skills/guide/SKILL.md"}],
+                },
+                "mounts": {"exports": [
+                    {"point": "hya.tool/custom", "topology": "exclusive", "mode": "scoped"},
+                    {"point": "hya.skill/guide", "topology": "exclusive", "mode": "pure"},
+                ]},
+            }
+            check_mounts("acme/complete", complete, {}, root=root)
 
 
 class SdkGate(unittest.TestCase):
