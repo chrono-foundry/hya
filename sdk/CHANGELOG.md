@@ -1,3 +1,18 @@
+# 4.0.2 (patch)
+
+Updates host `hya-bus` runtime behavior and documentation. No Rust declaration,
+protocol message, hook payload, manifest field, or stored event format changes.
+
+Impact: host-side `hya-bus` behavior and documentation updates only; no Rust
+SDK, Native ABI v3, or TUI SDK declarations change.
+
+Migration: none. Bundles built with SDK 4.0.0 or 4.0.1 need no rebuild.
+
+- Native-to-native `hya-bus` streams now keep discarding replies written by a
+  native provider after reading input EOF (`STATUS_CLOSED`) during half-close
+  and the 2-second drain window, until the provider closes its send conduit or
+  the stream lifetime ends.
+
 # 4.0.1 (patch)
 
 Corrects how the host treats bundles that answer approvals. No Rust declaration,
