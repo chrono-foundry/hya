@@ -55,7 +55,7 @@ Press **`Shift+Tab`** anytime to cycle modes inline, or run **`/permissions`** (
 
 Fresh local headless runs can execute commands and edit files without prompting. When no mode, `allow` or `ask` rule applies, they start in `bypass` while enforcing explicit denies. Set `default_mode = "dont_ask"` to decline actions that require approval. This leaves checkout trust unchanged. See [Headless checkout trust and permissions](../advanced/automation.md#headless-checkout-trust-and-permissions).
 
-Session modes and `permissions.toml` also accept these aliases: `manual` for `default`; `acceptEdits` and `auto_edits` for `accept_edits`; `dontAsk` for `dont_ask`; and `yolo`, `danger`, and `bypassPermissions` for `bypass`. Hya reports the canonical name and rejects any other mode. Bundles can add modes with IDs of the form `<bundle-id>/<mode-id>`.
+Session modes and `permissions.toml` also accept these aliases: `manual` for `default`; `acceptEdits` and `auto_edits` for `accept_edits`; `dontAsk` for `dont_ask`; and `yolo`, `danger`, and `bypassPermissions` for `bypass`. Hya reports the canonical name and rejects any other mode. Bundles can add modes with IDs of the form `<bundle-id>/<mode-id>`. In such a mode the bundle answers what would otherwise ask you, even when `default_mode` is `bypass` or `dont_ask`. Your rules still apply first. What the bundle leaves open goes to you, and an unattended run declines it.
 
 ## Answering grouped approvals & writing `permissions.toml` rules
 

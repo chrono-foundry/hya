@@ -13,8 +13,6 @@ work. The rest of this file states what a change must satisfy.
   A change that fits in one commit does not need one.
 - A task is done only after its verification step has run and its evidence is
   recorded.
-- The Featured section of `.forum/` holds Knowledge, which is what the project
-  has settled, and Sessions, which are the iterations in progress.
 
 ## Design invariants
 

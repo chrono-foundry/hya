@@ -49,12 +49,15 @@ use pb::{
     respond_interaction_request::Response as R, stream_event::Payload as P,
 };
 
+mod recovery;
+
 type Editor = ConnectionTo<Client>;
 type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, SdkError>>;
 type SdkRes<T> = std::result::Result<T, SdkError>;
 const TUI_COMMANDS: [&str; 4] = ["help", "model", "clear", "sessions"];
 const TURN_POLL: Duration = Duration::from_millis(350);
 const BUSY_MS: [u64; 10] = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000];
+const BUSY_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 const GROUP_ALLOW: [(&str, &str, ASc); 4] = [
     ("allow_step", "Allow for this step", ASc::Step),
     ("allow_turn", "Allow for this turn", ASc::Turn),
@@ -637,7 +640,8 @@ enum SteerTarget {
 struct ActivePrompt {
     cancel: CancellationToken,
     stopping: AtomicBool,
-    steerable: bool,
+    waiting: AtomicBool,
+    steerable: AtomicBool,
     target: tokio::sync::watch::Sender<SteerTarget>,
 }
 impl ActivePrompt {
@@ -646,11 +650,13 @@ impl ActivePrompt {
         Arc::new(Self {
             cancel,
             stopping: AtomicBool::default(),
-            steerable,
+            waiting: AtomicBool::default(),
+            steerable: AtomicBool::new(steerable),
             target,
         })
     }
     fn bind(&self, turn: &str) {
+        self.waiting.store(false, Relaxed);
         if !turn.is_empty() {
             self.target
                 .send_replace(SteerTarget::Bound(turn.to_owned()));
@@ -704,6 +710,9 @@ struct Session {
     workdir: PathBuf,
     observed: Mutex<(SessionMirror, Updates)>,
     active: Mutex<Option<Arc<ActivePrompt>>>,
+    /// The turn that this open editor admitted and lost with the daemon. The
+    /// next prompt looks for its restore before anything is admitted.
+    interrupted: Mutex<Option<Interrupted>>,
     /// Written and read under `active`: set once a handler has removed this
     /// session from `Agent::sessions`. No prompt starts on it afterwards.
     closed: AtomicBool,
@@ -716,6 +725,8 @@ struct Session {
     peers: Option<Peers>,
     config: Mutex<Config>,
     commands: Vec<String>,
+    /// Offered after cancelling a wait, scoped to this open ACP session.
+    stop_target: Mutex<Option<String>>,
     _watch: DropGuard,
 }
 impl Session {
@@ -937,7 +948,7 @@ impl Session {
         if matches!(s.reason.as_str(), "upgrade" | "handoff") {
             return Ok(());
         }
-        if (w & 4) != 0 && !self.stopping.swap(true, Relaxed) {
+        if !self.stopping.swap(true, Relaxed) && (w & 4) != 0 {
             let n = Notice::new(NoticeSeverity::Warning, "The hya daemon is stopping")
                 .description(&*s.reason);
             self.send(c, SessionUpdate::Notice(n))?;
@@ -1132,7 +1143,8 @@ impl Agent {
                 self.ready().map_or(0, wants_of),
                 self.shutdown.child_token(),
             );
-            let steerable = matches!(kind, pb::create_turn_request::Kind::Prompt(_));
+            let steerable = lock(&s.interrupted).is_none()
+                && matches!(kind, pb::create_turn_request::Kind::Prompt(_));
             let prompt = ActivePrompt::new(cancel.clone(), steerable);
             if !s.install(&prompt)? {
                 return Err(Error::new(-32010, "Session is busy"));
@@ -1148,6 +1160,11 @@ impl Agent {
         self.work.spawn(async move {
             let rc = rp.cancellation();
             let run = async {
+                if let pb::create_turn_request::Kind::Command(cmd) = &kind
+                    && cmd.command == recovery::COMMAND
+                {
+                    return recovery::stop(&s, &c, &cmd.arguments, &cancel).await;
+                }
                 // Reattaching editor MCP servers waits for the daemon to start them.
                 tokio::select! {
                     biased;
@@ -1160,6 +1177,14 @@ impl Agent {
             let r = tokio::select! { r = &mut run => r, () = rc.cancelled() => { cancel.cancel(); run.await } };
             if r.as_ref().is_err_and(is_auth_required) {
                 agent.refresh_auth(&c).await;
+            }
+            if prompt.waiting.load(Relaxed)
+                && prompt.stopping.load(Relaxed)
+                && r.is_ok()
+                && !agent.shutdown.is_cancelled()
+                && !s.is_closed()
+            {
+                recovery::cancelled_wait(&s, &c, wants).await;
             }
             let mut a = lock(&s.active);
             let _ = rp.respond_with_result(r);
@@ -1390,7 +1415,9 @@ impl Agent {
             .await?;
             let (mut cmds, mut names) = (Vec::new(), Vec::new());
             for c in raw {
-                if c.scope == "builtin" && TUI_COMMANDS.contains(&c.name.as_str()) {
+                if c.name == recovery::COMMAND
+                    || c.scope == "builtin" && TUI_COMMANDS.contains(&c.name.as_str())
+                {
                     continue;
                 }
                 let i = ne(&c.argument_hint)
@@ -1402,6 +1429,8 @@ impl Agent {
                 names.push("compact".into());
                 cmds.push(AvailableCommand::new("compact", "Compact the context"));
             }
+            names.push(recovery::COMMAND.into());
+            cmds.push(recovery::command());
             let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
             let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
@@ -1508,6 +1537,7 @@ impl Agent {
                 sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
                 active: Mutex::default(),
+                interrupted: Mutex::default(),
                 closed: AtomicBool::default(),
                 steer_order: Mutex::default(),
                 steer_wake: Notify::new(),
@@ -1517,6 +1547,7 @@ impl Agent {
                 stopping: AtomicBool::default(),
                 peers,
                 commands: names,
+                stop_target: Mutex::default(),
                 config: Mutex::new(cfg),
                 _watch: stop.clone().drop_guard(),
             });
@@ -2179,7 +2210,7 @@ async fn steer_request(
             if p.stopped() {
                 return Ok(steer_stopped(input.prompt_required, expected));
             }
-            if !p.steerable {
+            if !p.steerable.load(Relaxed) {
                 // The target is compared first: only a steer for this prompt's turn is notSteerable.
                 let named = match (&input.expected_turn_id, &*p.target.borrow()) {
                     (None, _) => true,
@@ -2327,6 +2358,148 @@ fn previous_tool_progress(update: SessionUpdate) -> Option<SessionUpdate> {
     }
 }
 
+/// A turn whose daemon went away while its prompt was open.
+#[derive(Clone)]
+struct Interrupted {
+    /// The admitted turn and the user messages that belong to its prompt
+    /// (steers and wake-up turns).
+    turns: HashSet<String>,
+    /// Event position before the turn; its restore comes later.
+    since: u64,
+}
+
+/// The latest restore of an interrupted turn.
+struct Restored {
+    turn: String,
+    /// Whether it started at or before the session's stream position.
+    streamed: bool,
+    /// Usage of its assistant messages up to the session's stream position.
+    usage: Option<Usage>,
+}
+
+/// Whether `result` means that the daemon went away with the turn, so a restart
+/// may restore it. A live daemon that fails a request keeps its own error.
+fn lost_turn(result: &Result<StopReason>, stopping: bool, unreachable: bool) -> bool {
+    match result {
+        Ok(reason) => *reason == StopReason::Cancelled && stopping,
+        Err(e) => e.code == Error::internal_error().code && (stopping || unreachable),
+    }
+}
+
+fn turn_interrupted() -> Error {
+    failed_turn(
+        "turn_interrupted".into(),
+        "Connection to the turn was interrupted. Hya may restore it. If the restored turn is still running, the next prompt here reconnects to it and is not submitted.".into(),
+    )
+}
+
+/// Follow only the restart links from our admitted turn, through every restart
+/// since. Another user turn, even one with identical text, is not ours.
+async fn restored_turn(
+    sdk: &Sdk,
+    sid: &str,
+    interrupted: &Interrupted,
+    streamed: u64,
+) -> Result<Option<Restored>> {
+    let mut since = interrupted.since;
+    let mut turns = interrupted.turns.clone();
+    let mut found: Option<Restored> = None;
+    // Whether the events being read answer the latest restore.
+    let mut own = false;
+    let mut assistants = HashSet::new();
+    while let Some((next, events)) = ok(read_during_turn(|| next_events(sdk, sid, since)).await)? {
+        for ev in events {
+            match ev.payload {
+                Some(P::ExtensionEvent(x)) if x.bundle == "hya.restart" && x.kind == "restored" => {
+                    let link =
+                        serde_json::to_value(x.payload).map_err(Error::into_internal_error)?;
+                    if link["interruptedTurnId"]
+                        .as_str()
+                        .is_some_and(|id| turns.contains(id))
+                        && let Some(turn) = link["turnId"].as_str()
+                    {
+                        turns.insert(turn.to_owned());
+                        found = Some(Restored {
+                            turn: turn.to_owned(),
+                            streamed: false,
+                            usage: None,
+                        });
+                    }
+                }
+                Some(P::ExtensionEvent(x)) => {
+                    if let Some(r) = &found
+                        && let Some(message) = steer_applied_message(&x, &r.turn)
+                    {
+                        turns.insert(message);
+                    }
+                }
+                Some(P::MessageStarted(m)) if m.role == Role::User as i32 => {
+                    own = found.is_some() && turns.contains(&m.message);
+                    if let Some(r) = found.as_mut().filter(|r| r.turn == m.message) {
+                        r.streamed = ev.seq <= streamed;
+                    }
+                }
+                Some(P::MessageStarted(m)) if own && m.role == Role::Assistant as i32 => {
+                    assistants.insert(m.message);
+                }
+                Some(P::TokensRecorded(t))
+                    if ev.seq <= streamed && assistants.contains(&t.message) =>
+                {
+                    if let Some(r) = &mut found {
+                        record_turn_usage(&mut r.usage, &t.message, &t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        since = next;
+    }
+    Ok(found)
+}
+
+/// Follow a restored turn that is still running, for a prompt that is not submitted.
+async fn reattach(
+    session: &Session,
+    client: Editor,
+    wants: u8,
+    cancel: &CancellationToken,
+    prompt: &ActivePrompt,
+    wm: u64,
+    restored: Restored,
+) -> Result<PromptResponse> {
+    let Restored {
+        turn,
+        streamed,
+        usage,
+    } = restored;
+    let (sdk, sid) = (session.sdk(), &session.id);
+    prompt.bind(&turn);
+    let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let mut out = Output::new(session, client, turn, wm, wants);
+    if streamed {
+        out.3 = Phase::Active;
+    }
+    out.10 = usage;
+    out.18 = true;
+    session.send(&out.1, SessionUpdate::AgentMessageChunk(ContentChunk::new(
+        "Reconnected to the restored turn. This prompt was not submitted. Use Stop to cancel the restored turn.\n".into(),
+    )))?;
+    // The stream carries no history: read what the turn did before it opened.
+    let result = async {
+        out.replay().await?;
+        out.drive(live, cancel).await
+    }
+    .await;
+    // The restored turn is not cancelled on an error, so the next prompt can
+    // reattach to it, or to its own restore after another restart.
+    let user_stop = cancel.is_cancelled() && result.is_ok();
+    if !user_stop && lost_turn(&result, session.stopping.load(Relaxed), true) {
+        return Err(turn_interrupted());
+    }
+    lock(&session.interrupted).take();
+    result.map(|reason| PromptResponse::new(reason).usage(out.10))
+}
+
 async fn run_turn(
     session: &Session,
     client: Editor,
@@ -2336,28 +2509,67 @@ async fn run_turn(
     prompt: &ActivePrompt,
 ) -> Result<PromptResponse> {
     let cancelled = || Ok(PromptResponse::new(StopReason::Cancelled));
+    let sdk = session.sdk();
+    let (sid, wm) = (&session.id, session.wm());
+    // The daemon answered the rebind, so a stop notice belongs to its predecessor.
+    session.stopping.store(false, Relaxed);
+    let interrupted = lock(&session.interrupted).clone();
+    if let Some(interrupted) = interrupted {
+        let recovered = tokio::select! {
+            () = cancel.cancelled() => return cancelled(),
+            result = restored_turn(&sdk, sid, &interrupted, wm) => result?,
+        };
+        let Some(recovered) = recovered else {
+            lock(&session.interrupted).take();
+            return Err(failed_turn("restore_unavailable".into(),
+                "No matching restored turn was found. This prompt was not submitted. Check the session in Hya before sending new work.".into()));
+        };
+        let turn = &recovered.turn;
+        let state =
+            ok(read_during_turn(|| sdk.wait_turn(sid, turn, Duration::from_millis(1))).await)?
+                .state();
+        if !matches!(
+            state,
+            TurnState::Finished | TurnState::Cancelled | TurnState::Failed
+        ) {
+            return reattach(session, client, wants, cancel, prompt, wm, recovered).await;
+        }
+        // Nothing is left to reconnect to: this prompt runs as usual, after the
+        // rest of the restored turn's output.
+        lock(&session.interrupted).take();
+        let steerable = matches!(kind, pb::create_turn_request::Kind::Prompt(_));
+        prompt.steerable.store(steerable, Relaxed);
+    }
     if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
         return run_compact(session, client, wants, cancel).await;
     }
-    let sdk = session.sdk();
-    let (sid, wm) = (&session.id, session.wm());
     let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
     let mut waited = false;
     let mut needs_replay = true;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
+    let deadline = tokio::time::Instant::now() + BUSY_ADMISSION_TIMEOUT;
+    let timeout = busy_admission_timeout(session, &sdk, deadline);
+    tokio::pin!(timeout);
     let turn = 'admit: loop {
         for delay in backoff.iter().map(Some).chain([None]) {
             if cancel.is_cancelled() {
                 return cancelled();
             }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout.await);
+            }
+            // Never race a sent create against cancellation or the deadline.
+            // If admitted, bind and drive that turn even when its reply is late.
             match create_turn(session, &sdk, kind.clone(), None).await {
                 Ok(t) => break 'admit t,
                 Err(SdkError::Api { code, .. }) if code == "session_busy" => {
+                    prompt.waiting.store(true, Relaxed);
                     // Only the admitted prompt drives interactions. Check on each
                     // retry since the running turn can ask after we start waiting.
                     let pending = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return cancelled(),
+                        error = &mut timeout => return Err(error),
                         r = read_during_turn(|| sdk.has_pending_interactions(sid)) => ok(r)?,
                     };
                     if pending {
@@ -2377,6 +2589,7 @@ async fn run_turn(
                             let page = tokio::select! {
                                 biased;
                                 () = cancel.cancelled() => return cancelled(),
+                                error = &mut timeout => return Err(error),
                                 r = read_during_turn(|| next_events(&sdk, sid, seen)) => ok(r)?,
                             };
                             let Some((next, events)) = page else { break };
@@ -2391,7 +2604,7 @@ async fn run_turn(
                     // at the short retries too, without adding a wait or resetting
                     // the backoff. The poll loop below handles longer waits.
                     if delay.is_some() {
-                        while !cancel.is_cancelled() {
+                        while !cancel.is_cancelled() && tokio::time::Instant::now() < deadline {
                             let Some(frame) = live.next().now_or_never() else {
                                 break;
                             };
@@ -2412,18 +2625,37 @@ async fn run_turn(
                 Err(e) => return Err(api(e)),
             }
             let Some(&ms) = delay else { break };
-            tokio::select! { () = cancel.cancelled() => return cancelled(), () = tokio::time::sleep(Duration::from_millis(ms)) => {} }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return cancelled(),
+                error = &mut timeout => return Err(error),
+                () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+            }
         }
         backoff = &[];
         let poll = tokio::time::sleep(Duration::from_secs(1));
         tokio::pin!(poll);
         loop {
-            let fr = tokio::select! { () = cancel.cancelled() => return cancelled(), () = &mut poll => break, f = live.next() => f };
+            let fr = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return cancelled(),
+                error = &mut timeout => return Err(error),
+                () = &mut poll => break,
+                f = live.next() => f,
+            };
             let Some(ev) = (match fr {
                 Some(Ok(f)) => ev_of(f),
                 _ => {
-                    live = ok(read_during_turn(|| sdk.stream_session(sid, seen)).await)?;
-                    tokio::select! { () = cancel.cancelled() => return cancelled(), () = &mut poll => {} }
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return cancelled(),
+                        error = &mut timeout => return Err(error),
+                        result = async {
+                            let stream = ok(read_during_turn(|| sdk.stream_session(sid, seen)).await)?;
+                            (&mut poll).await;
+                            Ok::<_, Error>(stream)
+                        } => live = result?,
+                    }
                     None
                 }
             }) else {
@@ -2466,6 +2698,7 @@ async fn run_turn(
     .await;
     // Withdraw before any further RPC on the error path, too.
     out.8.clear();
+    let mut unreachable = false;
     if let Err(error) = &res {
         let (status, detail) = if cancel.is_cancelled() {
             (CompactionStatus::Cancelled, None)
@@ -2473,7 +2706,22 @@ async fn run_turn(
             (CompactionStatus::Failed, Some(error.message.to_string()))
         };
         let _ = out.finish_compaction(status, detail);
-        let _ = sdk.cancel_matching_turn(sid, &turn.id).await;
+        // A user cancel would replace the shutdown cause that a restart restores.
+        if cancel.is_cancelled() || !session.stopping.load(Relaxed) {
+            unreachable = matches!(
+                read_during_turn(|| sdk.cancel_matching_turn(sid, &turn.id)).await,
+                Err(SdkError::Http(_))
+            );
+        }
+    }
+    if !cancel.is_cancelled()
+        && !turn.id.is_empty()
+        && lost_turn(&res, session.stopping.load(Relaxed), unreachable)
+    {
+        let mut turns = std::mem::take(&mut out.17);
+        turns.insert(turn.id);
+        *lock(&session.interrupted) = Some(Interrupted { turns, since: wm });
+        return Err(turn_interrupted());
     }
     res.map(|reason| PromptResponse::new(reason).usage(out.10))
 }
@@ -2508,6 +2756,45 @@ async fn create_turn(
         client_message_id,
     })
     .await
+}
+
+// The mirror retains the last user message, which may be a steer. WaitTurn
+// resolves it to the original turn. Zero would wait for completion, and a
+// projected Admitted state alone does not prove that the turn is running.
+async fn busy_turn_id(session: &Session, sdk: &Sdk) -> Option<String> {
+    let user = lock(&session.observed)
+        .0
+        .messages()
+        .into_iter()
+        .find(|m| m.role == Role::User as i32)?
+        .id
+        .clone();
+    let turn = sdk
+        .wait_turn(&session.id, &user, Duration::from_millis(1))
+        .await
+        .ok()?;
+    (turn.session == session.id && turn.state() == TurnState::Running && !turn.id.is_empty())
+        .then_some(turn.id)
+}
+
+async fn busy_admission_timeout(
+    session: &Session,
+    sdk: &Sdk,
+    deadline: tokio::time::Instant,
+) -> Error {
+    // Look up the optional ID during the final backoff, within the same budget.
+    tokio::time::sleep_until(deadline - Duration::from_millis(100)).await;
+    let mut data = json!({"timeoutMs": BUSY_ADMISSION_TIMEOUT.as_millis()});
+    if let Ok(Some(id)) = tokio::time::timeout_at(deadline, busy_turn_id(session, sdk)).await {
+        data["turnId"] = json!(id);
+    }
+    tokio::time::sleep_until(deadline).await;
+    let message = format!(
+        "Session is still busy after {} seconds. This prompt did not start. \
+         Check the running turn in the original client or Hya TUI, then retry when it finishes.",
+        BUSY_ADMISSION_TIMEOUT.as_secs(),
+    );
+    Error::new(-32010, message).data(data)
 }
 
 async fn run_compact(
@@ -2678,7 +2965,8 @@ struct Output<'a>(
     Option<UsageUpdate>,  // Latest context usage sent this turn; refreshed with cost at the end.
     HashSet<String>,      // Assistant messages of this turn, wake-up turns included.
     bool,                 // The turn awaits background work: wake-up turns belong to this prompt.
-    HashSet<String>,      // Steered user message IDs (`hya.steer` applied) inside this turn.
+    HashSet<String>, // User messages inside this turn: steers (`hya.steer` applied) and wake-ups.
+    bool,            // Reattached to a restore already streamed by the idle watcher.
 );
 impl<'a> Output<'a> {
     fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
@@ -2701,6 +2989,7 @@ impl<'a> Output<'a> {
             HashSet::new(),
             false,
             HashSet::new(),
+            false,
         )
     }
 
@@ -2833,10 +3122,25 @@ impl<'a> Output<'a> {
                 self.replay().await?;
             }
             if self.3 == Phase::Active && !cancelling {
+                let mut pending = Vec::new();
                 for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
                     if self.9.belongs(&sdk, &a.session).await {
-                        self.ask(a);
+                        pending.push(a);
                     }
+                }
+                // A later turn could have started between WaitTurn and the list.
+                // Validate a restored turn *after* taking the snapshot before asking.
+                if self.18 && !pending.is_empty() {
+                    let state = ok(read_during_turn(|| {
+                        sdk.wait_turn(&sid, &turn, Duration::from_millis(1))
+                    })
+                    .await)?;
+                    if state.state() != TurnState::Running {
+                        continue;
+                    }
+                }
+                for a in pending {
+                    self.ask(a);
                 }
             }
         }
@@ -2910,6 +3214,16 @@ impl<'a> Output<'a> {
                 }
             }
             Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = Phase::Active,
+            // Keep the wake-up turns of this prompt: a restart can interrupt one.
+            Some(P::MessageStarted(m))
+                if own
+                    && !manual
+                    && self.3 == Phase::Active
+                    && self.16
+                    && m.role == Role::User as i32 =>
+            {
+                self.17.insert(m.message.clone());
+            }
             // A later user message starts another turn unless it is a steer
             // already attributed to this turn by `hya.steer` applied, or a
             // wake-up turn under `await_background_work` (a job notice or
@@ -2931,12 +3245,12 @@ impl<'a> Output<'a> {
                 self.11 = Some(m.message.clone());
                 self.15.insert(m.message.clone());
             }
-            Some(P::PermissionRequested(p)) if self.3 == Phase::Active => {
+            Some(P::PermissionRequested(p)) if self.3 == Phase::Active && !self.18 => {
                 if let Some(a) = &p.interaction {
                     self.ask(a.clone());
                 }
             }
-            Some(P::QuestionRequested(q)) if self.3 == Phase::Active => {
+            Some(P::QuestionRequested(q)) if self.3 == Phase::Active && !self.18 => {
                 if let Some(a) = &q.interaction {
                     self.ask(a.clone());
                 }
@@ -2965,14 +3279,16 @@ impl<'a> Output<'a> {
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
         }
-        if manual {
-            // Compaction needs its own summary mirror, but does not own the running turn.
-            self.0.observe(&self.1, ev.clone())?;
-        } else if self.3 != Phase::Active {
+        if !manual && self.3 != Phase::Active {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
             return self
                 .0
                 .observe_event(&self.1, 0, ev, self.3 == Phase::Waiting);
+        }
+        if manual || self.18 {
+            // The session mirror renders the messages: compaction does not own the
+            // running turn, and the idle watcher already streamed part of a restored one.
+            self.0.observe(&self.1, ev.clone())?;
         } else {
             self.0.publish(&self.1, &ev)?;
         }
@@ -2980,7 +3296,8 @@ impl<'a> Output<'a> {
             && own
             && !t.message.is_empty()
         {
-            if self.15.contains(&t.message) {
+            // The first message of a restored turn may have started before the reattach.
+            if self.18 || self.15.contains(&t.message) {
                 record_turn_usage(&mut self.10, &t.message, t);
             }
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
@@ -3015,7 +3332,7 @@ impl<'a> Output<'a> {
                 completed_compaction(id, self.4.message(&c.message)),
             )?;
         }
-        if manual {
+        if manual || self.18 {
             return Ok(());
         }
         if let Some(msg) = updated_message(&self.4, ev)
@@ -4441,6 +4758,7 @@ mod tests {
                     Updates("/w".into(), HashMap::new(), HashMap::new()),
                 )),
                 active: Mutex::new(Some(ActivePrompt::new(cancel.clone(), true))),
+                interrupted: Mutex::default(),
                 closed: AtomicBool::default(),
                 steer_order: Mutex::default(),
                 steer_wake: Notify::new(),
@@ -4451,6 +4769,7 @@ mod tests {
                 peers: None,
                 config: Mutex::default(),
                 commands: Vec::new(),
+                stop_target: Mutex::default(),
                 _watch: CancellationToken::new().drop_guard(),
             }),
         );
@@ -4820,6 +5139,7 @@ mod tests {
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
             active: Mutex::new(active),
+            interrupted: Mutex::default(),
             closed: AtomicBool::default(),
             steer_order: Mutex::default(),
             steer_wake: Notify::new(),
@@ -4830,6 +5150,7 @@ mod tests {
             peers: None,
             config: Mutex::default(),
             commands: Vec::new(),
+            stop_target: Mutex::default(),
             _watch: CancellationToken::new().drop_guard(),
         })
     }
@@ -4874,6 +5195,239 @@ mod tests {
             "prompt": [{"type":"text","text":text}],
             "_meta": meta,
         })
+    }
+
+    #[derive(Default)]
+    struct BusyAdmission {
+        attempts: AtomicU64,
+        checked: Notify,
+        admitting: Notify,
+        release: Notify,
+        cancellations: Mutex<Vec<(String, Value)>>,
+    }
+
+    // Drive session/prompt over ACP. The daemon can hold the successful retry's
+    // HTTP response after admission until cancellation or the retry deadline.
+    async fn busy_prompt(
+        busy_attempts: u64,
+        pending: bool,
+    ) -> (Channel, Arc<Session>, Arc<BusyAdmission>) {
+        busy_prompt_with_replay(busy_attempts, pending, None).await
+    }
+
+    async fn busy_prompt_with_replay(
+        busy_attempts: u64,
+        pending: bool,
+        stalled: Option<Arc<Notify>>,
+    ) -> (Channel, Arc<Session>, Arc<BusyAdmission>) {
+        use axum::{
+            Json, Router,
+            extract::{Path as RoutePath, State},
+            http::StatusCode,
+            routing::{get, post},
+        };
+        let mock = Arc::new(BusyAdmission::default());
+        let app = Router::new()
+            .route("/v2/sessions/S/events/stream", get(|| async { "" }))
+            .route(
+                "/v2/sessions/S/events",
+                get(|| async move {
+                    if let Some(started) = stalled {
+                        started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Json(json!({}))
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns",
+                post(move |State(m): State<Arc<BusyAdmission>>| async move {
+                    if m.attempts.fetch_add(1, Relaxed) < busy_attempts {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({"error":{"code":"session_busy","message":"busy"}})),
+                        ));
+                    }
+                    m.admitting.notify_one();
+                    m.release.notified().await;
+                    Ok(Json(json!({"turn":{"session":"S","id":"new"}})))
+                }),
+            )
+            .route(
+                "/v2/interactions",
+                get(move |State(m): State<Arc<BusyAdmission>>| async move {
+                    m.checked.notify_one();
+                    Json(if pending {
+                        json!({"interactions":[{"session":"S"}]})
+                    } else {
+                        json!({})
+                    })
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/steer/wait",
+                post(|uri: axum::http::Uri| async move {
+                    assert_eq!(uri.query(), Some("timeoutMs=1"));
+                    Json(json!({"session":"S","id":"owner","state":"TURN_STATE_RUNNING"}))
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/new/wait",
+                post(|| async {
+                    Json(json!({"session":"S","id":"new","state":"TURN_STATE_FINISHED"}))
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/{turn}/cancel",
+                post(
+                    |State(m): State<Arc<BusyAdmission>>,
+                     RoutePath(id): RoutePath<String>,
+                     body: Option<Json<Value>>| async move {
+                        lock(&m.cancellations).push((id, body.map_or(Value::Null, |b| b.0)));
+                        Json(json!({"state":"TURN_STATE_CANCELLED"}))
+                    },
+                ),
+            )
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = steering_session(&agent, "S", None);
+        lock(&session.observed).0 = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "steer".into(),
+                role: Role::User as i32,
+                ..Default::default()
+            }],
+            0,
+        );
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, _task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/prompt",
+            json!({"sessionId":"S","prompt":[{"type":"text","text":"next"}]}),
+        );
+        tokio::time::timeout(Duration::from_secs(3), mock.checked.notified())
+            .await
+            .unwrap();
+        (editor, session, mock)
+    }
+
+    #[tokio::test]
+    async fn busy_admission_deadline_includes_stalled_replay() {
+        let started = Arc::new(Notify::new());
+        let (mut editor, _session, mock) =
+            busy_prompt_with_replay(u64::MAX, false, Some(started.clone())).await;
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32010, "{wire}");
+        assert_eq!(wire["error"]["data"]["timeoutMs"], 10000);
+        assert_eq!(mock.attempts.load(Relaxed), 1);
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_has_one_deadline_and_reports_the_confirmed_turn() {
+        let (mut editor, _session, mock) = busy_prompt(u64::MAX, false).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        let wire = rpc_recv(&mut editor, 2).await;
+        let error = &wire["error"];
+        assert_eq!(error["code"], -32010, "{wire}");
+        assert_eq!(error["data"], json!({"turnId":"owner","timeoutMs":10000}));
+        assert!(error["message"].as_str().unwrap().contains("retry"));
+        assert!(mock.attempts.load(Relaxed) > 1);
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_omits_a_finished_turn_from_the_error() {
+        let (mut editor, session, mock) = busy_prompt(u64::MAX, false).await;
+        lock(&session.observed).0 = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "new".into(),
+                role: Role::User as i32,
+                ..Default::default()
+            }],
+            0,
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32010, "{wire}");
+        assert_eq!(wire["error"]["data"], json!({"timeoutMs":10000}));
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_pending_interaction_fails_before_retry() {
+        let (mut editor, _session, mock) = busy_prompt(u64::MAX, true).await;
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32010, "{wire}");
+        assert!(
+            wire["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("pending permission or question")
+        );
+        assert_eq!(mock.attempts.load(Relaxed), 1);
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_cancel_leaves_the_running_turn_alone() {
+        let (mut editor, _session, mock) = busy_prompt(u64::MAX, false).await;
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["stopReason"], "cancelled", "{wire}");
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_drives_a_successful_retry_even_after_the_deadline() {
+        let (mut editor, _session, mock) = busy_prompt(1, false).await;
+        tokio::time::timeout(Duration::from_secs(3), mock.admitting.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        mock.release.notify_one();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["stopReason"], "end_turn", "{wire}");
+        assert_eq!(mock.attempts.load(Relaxed), 2);
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_cancel_during_create_targets_only_the_new_turn() {
+        let (mut editor, session, mock) = busy_prompt(1, false).await;
+        tokio::time::timeout(Duration::from_secs(3), mock.admitting.notified())
+            .await
+            .unwrap();
+        let prompt = session.active_prompt().unwrap();
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        tokio::time::timeout(Duration::from_secs(3), prompt.cancel.cancelled())
+            .await
+            .unwrap();
+        mock.release.notify_one();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["stopReason"], "cancelled", "{wire}");
+        assert_eq!(
+            *lock(&mock.cancellations),
+            [("new".to_owned(), json!({"onlyIfCurrent":true}))]
+        );
     }
 
     #[tokio::test]
@@ -5936,6 +6490,7 @@ mod tests {
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
             active: Mutex::default(),
+            interrupted: Mutex::default(),
             closed: AtomicBool::default(),
             steer_order: Mutex::default(),
             steer_wake: Notify::new(),
@@ -5946,6 +6501,7 @@ mod tests {
             peers: None,
             config: Mutex::default(),
             commands: Vec::new(),
+            stop_target: Mutex::default(),
             _watch: CancellationToken::new().drop_guard(),
         };
         let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
@@ -6002,6 +6558,114 @@ mod tests {
             "an unrelated user message still ends the segment"
         );
         drop(peer);
+    }
+
+    #[test]
+    fn only_a_daemon_that_went_away_loses_the_turn() {
+        let internal = || Err(Error::internal_error());
+        assert!(lost_turn(&internal(), true, false));
+        assert!(lost_turn(&internal(), false, true));
+        assert!(!lost_turn(&internal(), false, false));
+        assert!(lost_turn(&Ok(StopReason::Cancelled), true, false));
+        assert!(!lost_turn(&Ok(StopReason::Cancelled), false, false));
+        assert!(!lost_turn(&Ok(StopReason::EndTurn), true, false));
+        let failed = Err(failed_turn("provider_error".into(), String::new()));
+        assert!(!lost_turn(&failed, true, true));
+    }
+
+    #[tokio::test]
+    async fn a_reattached_turn_completes_its_compaction() {
+        let (client, mut peer) = Channel::duplex();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _agent = tokio::spawn(async move {
+            agent_client_protocol::Agent
+                .v1()
+                .name("capture-editor")
+                .on_receive_request(
+                    async move |_: InitializeRequest, rp, cx| {
+                        let _ = tx.send(cx.clone());
+                        rp.respond(InitializeResponse::new(ProtocolVersion::V1))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(client)
+                .await
+        });
+        rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
+        let editor: Editor = rx.recv().await.unwrap();
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new("http://127.0.0.1:1".into()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon("http://127.0.0.1:1", "").unwrap());
+        let session = Session {
+            backend,
+            sdk: Mutex::new(("http://127.0.0.1:1".into(), sdk)),
+            id: "S".into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: None,
+            config: Mutex::default(),
+            commands: Vec::new(),
+            stop_target: Mutex::default(),
+            _watch: CancellationToken::new().drop_guard(),
+        };
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 2);
+        (out.3, out.18) = (Phase::Active, true);
+        let progress = |active| {
+            P::CompactionProgress(pb::CompactionProgress {
+                active,
+                ..Default::default()
+            })
+        };
+        let applied = P::CompactionApplied(pb::CompactionApplied {
+            message: "C".into(),
+            ..Default::default()
+        });
+        let next = P::MessageStarted(pb::MessageStarted {
+            message: "A2".into(),
+            role: Role::Assistant as i32,
+            ..Default::default()
+        });
+        for (seq, payload) in [
+            (0, progress(true)),
+            (5, applied),
+            (0, progress(false)),
+            (6, next),
+        ] {
+            let ev = pb::StreamEvent {
+                seq,
+                session: "S".into(),
+                payload: Some(payload),
+                ..Default::default()
+            };
+            out.event(ev).await.unwrap();
+        }
+        let mut statuses = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
+        {
+            let wire = format!("{message:?}");
+            for status in ["in_progress", "completed", "cancelled"] {
+                if wire.contains("compaction_update") && wire.contains(status) {
+                    statuses.push(status);
+                }
+            }
+        }
+        assert_eq!(statuses, ["in_progress", "completed"]);
     }
 }
 

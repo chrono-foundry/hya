@@ -55,15 +55,17 @@ pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
 }
 
 /// The built-in model a session runs on. A bundle mode keeps the process
-/// model, except that `bypass` drops to `default` so actions that need
-/// approval still reach the bundle approver.
+/// model, except that `bypass` and `dont_ask`, which answer every ask
+/// themselves, drop to `default` so those asks reach the bundle approver.
 pub fn effective_model(
     process: PermissionModel,
     mode: Option<&SessionPermissionMode>,
 ) -> PermissionModel {
     match mode {
         Some(SessionPermissionMode::Builtin(m)) => *m,
-        Some(SessionPermissionMode::Bundle { .. }) if process == PermissionModel::Bypass => {
+        Some(SessionPermissionMode::Bundle { .. })
+            if matches!(process, PermissionModel::Bypass | PermissionModel::DontAsk) =>
+        {
             PermissionModel::Default
         }
         Some(SessionPermissionMode::Bundle { .. }) | None => process,
@@ -196,15 +198,20 @@ mod tests {
         }
         let bundle = SessionPermissionMode::parse("acme/approver/careful")
             .unwrap_or_else(|| unreachable!("valid bundle mode"));
-        assert_eq!(
-            derive_plane(&bypass, &bundle, None).invocation_model(),
-            PermissionModel::Default
-        );
-        let plan = base.with_invocation_model(PermissionModel::Plan);
-        assert_eq!(
-            derive_plane(&plan, &bundle, None).invocation_model(),
-            PermissionModel::Plan
-        );
+        for (process, expected) in [
+            (PermissionModel::Default, PermissionModel::Default),
+            (PermissionModel::AcceptEdits, PermissionModel::AcceptEdits),
+            (PermissionModel::Plan, PermissionModel::Plan),
+            (PermissionModel::DontAsk, PermissionModel::Default),
+            (PermissionModel::Bypass, PermissionModel::Default),
+        ] {
+            let p = base.with_invocation_model(process);
+            assert_eq!(
+                derive_plane(&p, &bundle, None).invocation_model(),
+                expected,
+                "{process:?}"
+            );
+        }
         for (ignore_deny, expected_rm) in [(false, Mode::Deny), (true, Mode::Allow)] {
             let policy = PermissionPolicy::compile(PermissionRuleSpec {
                 bypass_ignores_deny: ignore_deny,

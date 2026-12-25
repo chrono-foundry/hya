@@ -958,10 +958,12 @@ pub(crate) async fn cmd_serve(
                             let st = st.clone();
                             let tx = tx.clone();
                             tokio::spawn(async move {
-                                let (req, _): (ControlRequest, _) = match recv_json_with_fds(&mut stream, 0).await {
-                                    Ok(v) => v,
-                                    Err(_) => return,
-                                };
+                                // Bound the opening frame only. A committed handoff can
+                                // keep this socket for the lifetime of a pinned session.
+                                let Ok(Ok((req, _))) = tokio::time::timeout(
+                                    Duration::from_secs(30),
+                                    recv_json_with_fds::<ControlRequest>(&mut stream, 0),
+                                ).await else { return };
                                 match req {
                                     ControlRequest::Status => {
                                         let pinned = st.pinned_session_count();
@@ -1123,7 +1125,7 @@ pub(crate) async fn cmd_serve(
 
         let brk = tokio::select! {
             biased;
-            _ = signals.recv_sig() => {
+            signal = signals.recv_sig() => {
                 ctl_stop.cancel();
                 let reason = stop_path
                     .as_ref()
@@ -1136,6 +1138,13 @@ pub(crate) async fn cmd_serve(
                         ShutdownReason::parse(v["reason"].as_str()?)
                     })
                     .unwrap_or(ShutdownReason::Signal);
+                let name = match signal {
+                    libc::SIGINT => "SIGINT",
+                    libc::SIGTERM => "SIGTERM",
+                    libc::SIGHUP => "SIGHUP",
+                    _ => "unknown",
+                };
+                eprintln!("hya: daemon shutdown reason={} signal={name} ({signal})", reason.as_str());
                 draining_peers.shutdown().await;
                 rt.drain(reason, || stopping.cancel()).await;
                 LoopBreak::Signal
@@ -1468,6 +1477,41 @@ pub(crate) async fn cmd_serve(
     rt.finish_shutdown().await.context("shutdown runtime")
 }
 
+// Control status can help diagnose a stalled HTTP listener, but cannot establish
+// readiness for ACP. Only probe a discovered server matching the lock holder.
+async fn report_unresponsive(busy: &crate::discovery::Busy) {
+    let pid = pid_text(busy.holder_pid);
+    let db = &busy.db;
+    let Some(discovery) = &busy.discovery else {
+        eprintln!("hya server pid {pid} holds {db} but does not answer (starting or stopping)");
+        return;
+    };
+    eprintln!("hya server pid {pid} holds {db} but does not answer HTTP health checks");
+    match send_control_request(
+        &busy.paths.control_socket,
+        &ControlRequest::Status,
+        Duration::from_secs(1),
+    )
+    .await
+    {
+        Ok(ControlResponse::Status {
+            pid,
+            generation,
+            draining,
+            ..
+        }) if pid == discovery.pid => {
+            eprintln!(
+                "control socket answered for pid {pid} (generation {generation}, draining {draining})"
+            );
+        }
+        Ok(ControlResponse::Status { pid, .. }) => {
+            eprintln!("control socket answered for a different pid {pid}")
+        }
+        Ok(_) => eprintln!("unexpected control socket response"),
+        Err(err) => eprintln!("control socket status failed: {err:#}"),
+    }
+}
+
 pub(crate) async fn cmd_server_action(
     action: ServerCommand,
     db: String,
@@ -1680,10 +1724,7 @@ pub(crate) async fn cmd_server_action(
         ServerCommand::Status(jf) => {
             let Some(f) = running(&db).await else {
                 match holder(&db)? {
-                    Some(b) => eprintln!(
-                        "hya server pid {} holds {db} but does not answer (starting or stopping)",
-                        pid_text(b.holder_pid)
-                    ),
+                    Some(b) => report_unresponsive(&b).await,
                     None => eprintln!("no hya server is running on {db}"),
                 }
                 std::process::exit(1);

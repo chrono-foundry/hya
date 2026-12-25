@@ -16,4 +16,4 @@ List the commands or actions that show the result works. Record runs of checks b
 
 ## Handoff
 
-Link the forum session thread. Note what carries over to the next iteration.
+Give the last verified commit, the checks run with their results, and what remains. Note what carries over to the next iteration.

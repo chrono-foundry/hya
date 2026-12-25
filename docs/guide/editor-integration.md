@@ -77,8 +77,8 @@ While you wait, `tool_call_update` reports status changes under the
 `toolCallId` from the replay. A `tool_call` first seen during the wait is
 labelled **Previous turn tool**. These updates omit tool inputs and results.
 Hya keeps the earlier reply, reasoning, permission requests and questions
-out of your new prompt. When the session becomes available, the prompt
-starts automatically.
+out of your new prompt. If the session becomes available within the
+[10-second retry window](#busy-session-admission), the prompt starts automatically.
 
 ### Context compaction
 
@@ -166,9 +166,9 @@ resolved when the usage was recorded, not a provider invoice. See
 
 - **Streaming and replay.** Each assistant text or thought block has a stable `messageId` across streaming and `session/load`. Append chunks with the same ID to that block and display new blocks in arrival order so progress reports stay beside the relevant tool calls. User input and its attachments share one `messageId`.
 - **Unused chats leave zero clutter:** Opening the Agent panel without sending a message creates a temporary placeholder that disappears automatically when closed.
-- **Closing a tab is safe:** Closing an editor tab cancels any active turn and stops session-scoped stdio MCP servers, while leaving your background server and saved conversation intact.
+- **Closing a tab.** A clean close cancels the turn that editor started and stops its session-scoped stdio MCP servers. If the editor process dies abruptly, the daemon can keep running the turn. See [Stopping a turn after reconnecting](#stopping-a-turn-after-reconnecting).
 - **Concurrent prompts wait cleanly:** If you send a message from Zed while the same session is finishing a turn in your terminal, `hya acp` waits a moment and runs your prompt next in line.
-- **Survives `hya update` and `hya server restart`:** Both replace the background daemon with one on a new port. A running `hya acp` follows it on the next request (or starts a daemon, as at launch, if none is running), open sessions keep receiving updates, and the next prompt reattaches the session's editor MCP servers—no editor or orchestrator restart needed. A prompt that was running when the daemon stopped ends with an error; send the next one to continue. The `hya acp` process itself keeps the version it started with until the editor relaunches it.
+- **Survives `hya update` and `hya server restart`:** Both replace the background daemon with one on a new port. A running `hya acp` follows it on the next request (or starts a daemon, as at launch, if none is running), open sessions keep receiving updates, and the next prompt reattaches the session's editor MCP servers—no editor or orchestrator restart needed. A prompt that was running when the daemon stopped ends with the error `turn_interrupted`, and the new daemon restores its turn. If that turn is still running, the next prompt in the same chat reconnects to it: Hya shows the turn's output and pending approvals, including those of its subagents, but does not submit that prompt. If the restored turn has already ended, the prompt runs as usual. If there is no restored turn, the prompt fails with `restore_unavailable`, also without being submitted; the one after it starts new work. The `hya acp` process itself keeps the version it started with until the editor relaunches it.
 
 ## ACP capabilities for client authors
 
@@ -256,6 +256,30 @@ reports counts for that turn, not the whole conversation: `inputTokens`,
 `totalTokens` is `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
 Unstable ACP interfaces may change upstream.
 
+### Stopping a turn after reconnecting
+
+If your editor exits abruptly during a long tool call, reopen the session with
+`session/load` and check the replayed work. If a new message is waiting for
+that turn, **Stop** (`session/cancel`) cancels only your wait. The prompt
+returns `stopReason: "cancelled"`. Hya has not submitted your message and
+will not resend it automatically.
+
+Before returning, Hya sends a `notice` to clients that support notices, or an
+`agent_message_chunk` otherwise. When the daemon confirms a running turn from
+the transcript, the update includes its ID and a command. Another client may
+still be using that turn. If you want to stop it, send the exact command as a
+new text-only `session/prompt` in the same editor session, for example
+`/hya-stop-turn U1`. This requests the same cancellation as Stop in the
+original editor, including the finite jobs and subagent work the turn awaits.
+Resend your message to continue after the command replies.
+
+The command accepts only the latest ID offered in this open session, once.
+Missing, mismatched or reused IDs return `-32602`. If the turn ends before
+the command arrives, the daemon leaves any later turn alone. The command
+itself never starts a model turn. If Hya cannot verify a target, for example
+after `session/resume` without replay, reload the transcript with `session/load`
+and check the session again.
+
 ### Provider errors and retries
 
 When the model provider rejects a request (for example HTTP 400 for
@@ -268,13 +292,22 @@ severity `warning`, a title such as `Model request failed; retrying in 10s
 (attempt 2 of 8)`, and the provider error as its description. Cancel the prompt
 to stop retrying.
 
-### Background work and the end of a prompt
+### Busy session admission
 
-If a turn is already running when you submit a prompt, ACP retries while it
-runs. If that turn is waiting for a permission or question, ACP returns
-`-32010` (session busy) without submitting your prompt. This can happen after
-reconnecting or when a service wakes the session. Answer the request in the
-original client or open the same session in the Hya TUI, then retry your prompt.
+After `session/load` or a service wake-up, the daemon may still be running a
+turn in the same session. ACP retries `session/prompt` for up to 10 seconds.
+If the session becomes free, the prompt starts normally. If the running turn
+needs a permission or an answer, ACP returns `-32010` right away. Resolve the
+request in the original client or the Hya TUI, then retry your prompt.
+
+If the session stays busy, ACP returns `-32010` with `data.timeoutMs` set to
+`10000` and `data.turnId` when the daemon confirms the running turn. Wait for
+that turn to finish, then resend your prompt. Neither the timeout nor
+`session/cancel` while waiting stops the other turn. The deadline limits
+retries. ACP still handles the response to a request already sent to the
+daemon, so a newly accepted turn remains under the editor's control.
+
+### Background work and the end of a prompt
 
 A turn can leave work running after the model's last reply: a finite
 [background job](../reference/tools-and-bundles.md#background-jobs) (`bash` with
@@ -300,8 +333,8 @@ all done:
   prompt stays open for about half a second after the last turn or message in
   the session's subagent tree when it created or ran subagents. A wake-up
   turn that starts later than that is not part of the prompt.
-- `session/cancel` ends the prompt with `cancelled`, even if the model has
-  already replied and only background work remains. It stops the session's
+- Once this editor's prompt has started, `session/cancel` ends it with
+  `cancelled`, even if only background work remains. It stops the session's
   finite jobs, which then send no completion notice, stops subagent turns, and
   cancels session service work such as title generation.
 - As in the TUI, the next prompt resumes the subagent work a cancel stopped.
