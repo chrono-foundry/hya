@@ -844,11 +844,14 @@ impl Session {
             }
         }
     }
-    // Idle streaming and pre-prompt catch-up continue the same load replay.
+    // Idle streaming, waiting and pre-prompt catch-up continue the same load replay.
     fn observe(&self, c: &Editor, ev: pb::StreamEvent) -> Result<()> {
         self.observe_with_wants(c, 0, ev)
     }
     fn observe_with_wants(&self, c: &Editor, w: u8, ev: pb::StreamEvent) -> Result<()> {
+        self.observe_event(c, w, ev, false)
+    }
+    fn observe_event(&self, c: &Editor, w: u8, ev: pb::StreamEvent, waiting: bool) -> Result<()> {
         if ev.seq != 0 && ev.seq <= self.wm() {
             return Ok(());
         }
@@ -878,8 +881,15 @@ impl Session {
                 return Ok(());
             };
             if let Some(msg) = updated_message(mirror, ev) {
+                // Consume even hidden chunks so the idle watcher cannot emit them again.
                 for update in updates.message(msg) {
-                    self.send(c, update)?;
+                    if waiting {
+                        if let Some(progress) = previous_tool_progress(update) {
+                            self.send(c, progress)?;
+                        }
+                    } else {
+                        self.send(c, update)?;
+                    }
                 }
             }
             return self.publish(c, ev);
@@ -2321,6 +2331,33 @@ async fn steer_request(
     }
 }
 
+fn waiting_for_turn(wants: u8) -> SessionUpdate {
+    let title = "Waiting for the previous turn to finish";
+    let detail = "Your prompt has not started yet.";
+    if wants & 4 != 0 {
+        SessionUpdate::Notice(Notice::new(NoticeSeverity::Info, title).description(detail))
+    } else {
+        SessionUpdate::AgentThoughtChunk(ContentChunk::new(format!("{title}. {detail}\n").into()))
+    }
+}
+
+// Keep the ID from load, but never present another turn's inputs, outputs or
+// assistant text as part of the pending prompt. Label tools first seen here.
+fn previous_tool_progress(update: SessionUpdate) -> Option<SessionUpdate> {
+    match update {
+        SessionUpdate::ToolCall(call) => Some(SessionUpdate::ToolCall(
+            ToolCall::new(call.tool_call_id, "Previous turn tool").status(call.status),
+        )),
+        SessionUpdate::ToolCallUpdate(call) => {
+            Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                call.tool_call_id,
+                ToolCallUpdateFields::new().status(call.fields.status),
+            )))
+        }
+        _ => None,
+    }
+}
+
 /// A turn whose daemon went away while its prompt was open.
 #[derive(Clone)]
 struct Interrupted {
@@ -2439,7 +2476,11 @@ async fn reattach(
     prompt.bind(&turn);
     let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
     let mut out = Output::new(session, client, turn, wm, wants);
-    (out.3, out.10, out.18) = (streamed, usage, true);
+    if streamed {
+        out.3 = Phase::Active;
+    }
+    out.10 = usage;
+    out.18 = true;
     session.send(&out.1, SessionUpdate::AgentMessageChunk(ContentChunk::new(
         "Reconnected to the restored turn. This prompt was not submitted. Use Stop to cancel the restored turn.\n".into(),
     )))?;
@@ -2503,6 +2544,8 @@ async fn run_turn(
         return run_compact(session, client, wants, cancel).await;
     }
     let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let mut waited = false;
+    let mut needs_replay = true;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
     let deadline = tokio::time::Instant::now() + BUSY_ADMISSION_TIMEOUT;
     let timeout = busy_admission_timeout(session, &sdk, deadline);
@@ -2534,6 +2577,49 @@ async fn run_turn(
                             -32010,
                             "Session is busy. Resolve the pending permission or question in Hya, then retry this prompt.",
                         ));
+                    }
+                    if !waited {
+                        session.send(&client, waiting_for_turn(wants))?;
+                        waited = true;
+                    }
+                    // Subscribe first, then fill the gap before a newer live event
+                    // can advance the watermark past a missed tool completion.
+                    if needs_replay {
+                        loop {
+                            let page = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return cancelled(),
+                                error = &mut timeout => return Err(error),
+                                r = read_during_turn(|| next_events(&sdk, sid, seen)) => ok(r)?,
+                            };
+                            let Some((next, events)) = page else { break };
+                            for ev in events {
+                                session.observe_event(&client, 0, ev, true)?;
+                            }
+                            seen = next;
+                        }
+                        needs_replay = false;
+                    }
+                    // The idle watcher pauses for this prompt. Drain queued updates
+                    // at the short retries too, without adding a wait or resetting
+                    // the backoff. The poll loop below handles longer waits.
+                    if delay.is_some() {
+                        while !cancel.is_cancelled() && tokio::time::Instant::now() < deadline {
+                            let Some(frame) = live.next().now_or_never() else {
+                                break;
+                            };
+                            let Some(Ok(frame)) = frame else {
+                                // Leave reconnects to the regular poll/drive paths.
+                                live = futures::stream::empty().boxed();
+                                break;
+                            };
+                            let Some(ev) = ev_of(frame) else {
+                                needs_replay = true;
+                                break;
+                            };
+                            seen = seen.max(ev.seq);
+                            session.observe_event(&client, 0, ev, true)?;
+                        }
                     }
                 }
                 Err(e) => return Err(api(e)),
@@ -2573,26 +2659,35 @@ async fn run_turn(
                     None
                 }
             }) else {
+                needs_replay = true;
                 break;
             };
             seen = seen.max(ev.seq);
-            match ev.payload {
+            let finished = match &ev.payload {
                 Some(P::MessageStarted(m)) if m.role != Role::Assistant as i32 => {
-                    not_ans.insert(m.message);
+                    not_ans.insert(m.message.clone());
+                    false
                 }
-                Some(P::SessionReverted(_)) => break,
+                Some(P::SessionReverted(_)) => true,
                 Some(P::MessageFinished(m))
                     if m.finish != FinishReason::ToolCalls as i32
                         && !not_ans.contains(&m.message) =>
                 {
-                    break;
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            session.observe_event(&client, 0, ev, true)?;
+            if finished {
+                break;
             }
         }
     };
     prompt.bind(&turn.id);
-    let mut out = Output::new(session, client, turn.id.clone(), wm, wants);
+    let mut out = Output::new(session, client, turn.id.clone(), seen, wants);
+    if waited {
+        out.3 = Phase::Waiting;
+    }
     out.16 = !session.backend.no_follow.load(Relaxed);
     let res = async {
         // Backfill only pre-turn events here; applying this turn's durable
@@ -2843,11 +2938,20 @@ fn steer_applied_message(x: &pb::ExtensionEvent, turn: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+// The stream and durable catch-up can still contain earlier events after
+// CreateTurn succeeds. Only our user message ends the wait on both paths.
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Waiting,
+    Active,
+    Other,
+}
+
 struct Output<'a>(
     &'a Session,
     Editor,
     String,
-    bool,
+    Phase,
     SessionMirror,
     Updates,
     u8,
@@ -2870,7 +2974,7 @@ impl<'a> Output<'a> {
             session,
             client,
             turn,
-            false,
+            Phase::Other,
             SessionMirror::from_messages(Vec::new(), wm),
             Updates(session.workdir.clone(), HashMap::new(), HashMap::new()),
             wants,
@@ -3017,7 +3121,7 @@ impl<'a> Output<'a> {
                 live = ok(read_during_turn(|| sdk.stream_session(&sid, self.4.last_seq)).await)?;
                 self.replay().await?;
             }
-            if self.3 && !cancelling {
+            if self.3 == Phase::Active && !cancelling {
                 let mut pending = Vec::new();
                 for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
                     if self.9.belongs(&sdk, &a.session).await {
@@ -3086,7 +3190,10 @@ impl<'a> Output<'a> {
         }
         match &ev.payload {
             Some(P::CompactionProgress(progress))
-                if own && (manual || self.3) && self.6 & 2 != 0 && progress.manual == manual =>
+                if own
+                    && (manual || self.3 == Phase::Active)
+                    && self.6 & 2 != 0
+                    && progress.manual == manual =>
             {
                 if progress.active {
                     if self.12.is_none() {
@@ -3106,10 +3213,14 @@ impl<'a> Output<'a> {
                     self.13 = manual || self.12.is_some();
                 }
             }
-            Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = true,
+            Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = Phase::Active,
             // Keep the wake-up turns of this prompt: a restart can interrupt one.
             Some(P::MessageStarted(m))
-                if own && !manual && self.3 && self.16 && m.role == Role::User as i32 =>
+                if own
+                    && !manual
+                    && self.3 == Phase::Active
+                    && self.16
+                    && m.role == Role::User as i32 =>
             {
                 self.17.insert(m.message.clone());
             }
@@ -3119,25 +3230,27 @@ impl<'a> Output<'a> {
             // subagent mail), whose output also belongs to this prompt.
             Some(P::MessageStarted(m))
                 if own
-                    && !manual
+                    && self.3 == Phase::Active
                     && !self.16
                     && !self.17.contains(&m.message)
                     && m.role == Role::User as i32 =>
             {
-                self.3 = false
+                self.3 = Phase::Other
             }
             // Turn IDs identify user messages; usage belongs to the assistant messages
             // that follow. The kernel reuses one across a turn's tool-call rounds.
-            Some(P::MessageStarted(m)) if own && self.3 && m.role == Role::Assistant as i32 => {
+            Some(P::MessageStarted(m))
+                if own && self.3 == Phase::Active && m.role == Role::Assistant as i32 =>
+            {
                 self.11 = Some(m.message.clone());
                 self.15.insert(m.message.clone());
             }
-            Some(P::PermissionRequested(p)) if self.3 && !self.18 => {
+            Some(P::PermissionRequested(p)) if self.3 == Phase::Active && !self.18 => {
                 if let Some(a) = &p.interaction {
                     self.ask(a.clone());
                 }
             }
-            Some(P::QuestionRequested(q)) if self.3 && !self.18 => {
+            Some(P::QuestionRequested(q)) if self.3 == Phase::Active && !self.18 => {
                 if let Some(a) = &q.interaction {
                     self.ask(a.clone());
                 }
@@ -3154,7 +3267,7 @@ impl<'a> Output<'a> {
                 if let Some(mid) = steer_applied_message(x, &self.2) {
                     self.17.insert(mid);
                 }
-                if self.3
+                if self.3 == Phase::Active
                     && self.6 & 4 != 0
                     && let Some(n) = retry_notice(x).or_else(|| effort_fallback_notice(x))
                 {
@@ -3166,9 +3279,11 @@ impl<'a> Output<'a> {
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
         }
-        if !manual && !self.3 {
+        if !manual && self.3 != Phase::Active {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
-            return self.0.observe(&self.1, ev);
+            return self
+                .0
+                .observe_event(&self.1, 0, ev, self.3 == Phase::Waiting);
         }
         if manual || self.18 {
             // The session mirror renders the messages: compaction does not own the
@@ -5097,6 +5212,14 @@ mod tests {
         busy_attempts: u64,
         pending: bool,
     ) -> (Channel, Arc<Session>, Arc<BusyAdmission>) {
+        busy_prompt_with_replay(busy_attempts, pending, None).await
+    }
+
+    async fn busy_prompt_with_replay(
+        busy_attempts: u64,
+        pending: bool,
+        stalled: Option<Arc<Notify>>,
+    ) -> (Channel, Arc<Session>, Arc<BusyAdmission>) {
         use axum::{
             Json, Router,
             extract::{Path as RoutePath, State},
@@ -5106,7 +5229,16 @@ mod tests {
         let mock = Arc::new(BusyAdmission::default());
         let app = Router::new()
             .route("/v2/sessions/S/events/stream", get(|| async { "" }))
-            .route("/v2/sessions/S/events", get(|| async { Json(json!({})) }))
+            .route(
+                "/v2/sessions/S/events",
+                get(|| async move {
+                    if let Some(started) = stalled {
+                        started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Json(json!({}))
+                }),
+            )
             .route(
                 "/v2/sessions/S/turns",
                 post(move |State(m): State<Arc<BusyAdmission>>| async move {
@@ -5183,6 +5315,24 @@ mod tests {
             .await
             .unwrap();
         (editor, session, mock)
+    }
+
+    #[tokio::test]
+    async fn busy_admission_deadline_includes_stalled_replay() {
+        let started = Arc::new(Notify::new());
+        let (mut editor, _session, mock) =
+            busy_prompt_with_replay(u64::MAX, false, Some(started.clone())).await;
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32010, "{wire}");
+        assert_eq!(wire["error"]["data"]["timeoutMs"], 10000);
+        assert_eq!(mock.attempts.load(Relaxed), 1);
+        assert!(lock(&mock.cancellations).is_empty());
     }
 
     #[tokio::test]
@@ -6228,8 +6378,7 @@ mod tests {
         assert_eq!(steer_applied_message(&other, "U1"), None);
     }
 
-    #[tokio::test]
-    async fn steered_user_message_stays_inside_the_prompt_segment() {
+    async fn capture_editor() -> (Editor, Channel) {
         let (client, peer) = Channel::duplex();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let _agent = tokio::spawn(async move {
@@ -6247,7 +6396,84 @@ mod tests {
                 .await
         });
         rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
-        let editor: Editor = rx.recv().await.unwrap();
+        (rx.recv().await.unwrap(), peer)
+    }
+
+    #[tokio::test]
+    async fn waiting_replays_tool_completion_before_later_live_events() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+
+        // The tool finished between load and subscribe. Only the later title
+        // change reaches the live stream, and also marks the end of the test.
+        let title = json!({"seq":"5","session":"S","sessionUpdated":{"title":"later"}});
+        let stream = format!("data: {}\n\n", json!({"event":title}));
+        let completion = json!({"seq":"4","session":"S","toolStateChanged":{
+            "message":"A","part":"P","state":"TOOL_EXECUTION_STATE_OK",
+            "outputJson":r#"{"output":"private"}"#
+        }});
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S/events/stream",
+                get(|| async move { stream }),
+            )
+            .route(
+                "/v2/sessions/S/turns",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        Json(json!({"error":{"code":"session_busy","message":"busy"}})),
+                    )
+                }),
+            )
+            .route("/v2/interactions", get(|| async { Json(json!({})) }))
+            .route(
+                "/v2/sessions/S/events",
+                get(|| async move { Json(json!({"nextSeq":"4","events":[completion]})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = steering_session(&agent, "S", None);
+        let (editor, mut peer) = capture_editor().await;
+        for event in [
+            json!({"seq":"1","messageStarted":{"message":"A","role":"ROLE_ASSISTANT"}}),
+            json!({"seq":"2","partStarted":{"message":"A","part":"P","kind":"tool_call","callId":"C","tool":"bash"}}),
+            json!({"seq":"3","toolStateChanged":{"message":"A","part":"P","state":"TOOL_EXECUTION_STATE_RUNNING"}}),
+        ] {
+            session
+                .observe(&editor, serde_json::from_value(event).unwrap())
+                .unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let prompt = ActivePrompt::new(cancel.clone(), true);
+        let kind = pb::create_turn_request::Kind::Prompt(Default::default());
+        let mut completed = 0;
+        tokio::select! {
+            result = run_turn(&session, editor, kind, 4, &cancel, &prompt) => panic!("{result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing title update"),
+            () = async {
+                while let Some(TransportFrame::Single(frame)) = peer.rx.next().await {
+                    let wire = serde_json::to_value(frame).unwrap();
+                    let update = &wire["params"]["update"];
+                    if update["title"] == "later" { break; }
+                    if update["status"] == "completed" {
+                        assert_eq!(update["sessionUpdate"], "tool_call_update");
+                        assert_eq!(update["toolCallId"], "C");
+                        assert!(!update.to_string().contains("private"));
+                        completed += 1;
+                    }
+                }
+            } => {}
+        }
+        assert_eq!(completed, 1);
+    }
+
+    #[tokio::test]
+    async fn steered_user_message_stays_inside_the_prompt_segment() {
+        let (editor, peer) = capture_editor().await;
         let backend = Arc::new(Backend {
             spec: None,
             url: Mutex::new("http://127.0.0.1:1".into()),
@@ -6297,7 +6523,7 @@ mod tests {
         out.event(ev(2, started("A1", Role::Assistant)))
             .await
             .unwrap();
-        assert!(out.3 && out.15.contains("A1"));
+        assert!(out.3 == Phase::Active && out.15.contains("A1"));
         out.event(ev(
             3,
             P::ExtensionEvent(pb::ExtensionEvent {
@@ -6316,7 +6542,10 @@ mod tests {
         .await
         .unwrap();
         out.event(ev(4, started("U2", Role::User))).await.unwrap();
-        assert!(out.3, "a steered user message must not end the prompt");
+        assert!(
+            out.3 == Phase::Active,
+            "a steered user message must not end the prompt"
+        );
         assert!(out.17.contains("U2"));
         out.event(ev(5, started("A2", Role::Assistant)))
             .await
@@ -6324,7 +6553,10 @@ mod tests {
         assert!(out.15.contains("A1") && out.15.contains("A2"));
         assert_eq!(out.11.as_deref(), Some("A2"));
         out.event(ev(6, started("U3", Role::User))).await.unwrap();
-        assert!(!out.3, "an unrelated user message still ends the segment");
+        assert!(
+            out.3 == Phase::Other,
+            "an unrelated user message still ends the segment"
+        );
         drop(peer);
     }
 
@@ -6392,7 +6624,7 @@ mod tests {
             _watch: CancellationToken::new().drop_guard(),
         };
         let mut out = Output::new(&session, editor, "U1".into(), 0, 2);
-        (out.3, out.18) = (true, true);
+        (out.3, out.18) = (Phase::Active, true);
         let progress = |active| {
             P::CompactionProgress(pb::CompactionProgress {
                 active,
