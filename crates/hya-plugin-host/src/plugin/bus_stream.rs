@@ -528,7 +528,8 @@ impl BusStreamReceiver {
         let frame_threshold = (self.frame_window / 2).max(1);
         let byte_threshold = self.byte_window.map(|w| (w / 4).max(1));
         let should_replenish = self.unacked_frames >= frame_threshold
-            || (self.unacked_frames > 0 && byte_threshold.is_some_and(|t| self.unacked_bytes >= t));
+            || (self.unacked_frames > 0 && byte_threshold.is_some_and(|t| self.unacked_bytes >= t))
+            || (self.byte_window.is_some() && self.unacked_bytes > 0 && self.rx.is_empty());
         if should_replenish {
             let mut params = json!({
                 "stream_id": self.stream_id,

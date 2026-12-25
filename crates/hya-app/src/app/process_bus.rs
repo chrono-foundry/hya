@@ -1722,6 +1722,12 @@ impl ProcessBusReverseHandler {
             .stream_id
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("bus-stream:{}", next_stream_id()));
+        if client.has_bus_stream(&stream_id) {
+            return Err(rpc_error(
+                STATUS_INVALID_ARGUMENT,
+                format!("duplicate bus stream_id `{stream_id}`"),
+            ));
+        }
         let exact = req
             .exact
             .map(spec_from_wire)

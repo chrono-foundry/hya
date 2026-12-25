@@ -179,7 +179,7 @@ pub(crate) async fn run_process_caller(
                             &side,
                             &caller_sent_end,
                         ),
-                        forward_native_to_process(&side, &caller_tx),
+                        forward_native_to_process(&side, &caller_tx, &caller_sent_end),
                     )
                 } => None,
             };
@@ -255,8 +255,13 @@ async fn forward_process_to_native(
 }
 
 #[cfg(all(unix, feature = "native-v3"))]
-async fn forward_native_to_process(provider: &NativeSide, caller_tx: &BusStreamSender) {
+async fn forward_native_to_process(
+    provider: &NativeSide,
+    caller_tx: &BusStreamSender,
+    caller_sent_end: &AtomicBool,
+) {
     let mut last = 0u64;
+    let mut caller_closed = false;
     let finished = loop {
         let Ok(item) = next(&provider.from_bundle).await else {
             break provider.from_bundle.is_finished();
@@ -277,7 +282,10 @@ async fn forward_native_to_process(provider: &NativeSide, caller_tx: &BusStreamS
         };
         match caller_tx.send(&frame).await {
             Ok(()) => {}
-            Err(PluginError::Closed) => break false,
+            Err(PluginError::Closed) => {
+                caller_closed = true;
+                break false;
+            }
             Err(err) => {
                 fail(caller_tx, &err.to_string());
                 break false;
@@ -286,6 +294,17 @@ async fn forward_native_to_process(provider: &NativeSide, caller_tx: &BusStreamS
     };
     if finished {
         let _ = caller_tx.end(last.saturating_add(1)).await;
+    } else if caller_closed && caller_sent_end.load(Ordering::Acquire) {
+        let replies = &provider.from_bundle;
+        let discard = async {
+            while replies.wait_readable(0).await.is_ok() && replies.drain_batch(0, 64).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            () = provider.to_bundle.wait_closed() => {}
+            () = discard => {}
+        }
     }
     provider.from_bundle.close();
 }

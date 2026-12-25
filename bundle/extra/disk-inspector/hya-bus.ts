@@ -666,6 +666,13 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
           if (this.closeError) return Promise.reject(this.closeError);
           return Promise.resolve({ value: undefined, done: true });
         }
+        if (this.initialByteCredit !== null && this.consumedBytesSinceReplenish > 0) {
+          const grantFrames = this.consumedSinceReplenish;
+          const grantBytes = this.consumedBytesSinceReplenish;
+          this.consumedSinceReplenish = 0;
+          this.consumedBytesSinceReplenish = 0;
+          this.grantCredit(grantFrames, grantBytes);
+        }
         return new Promise((resolve, reject) => {
           this.inboundWaiters.push({ resolve, reject });
         });

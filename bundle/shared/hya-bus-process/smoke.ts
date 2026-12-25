@@ -530,6 +530,38 @@ async function exerciseContextInvokeAndDualCredit(): Promise<void> {
   assert.equal(thirdDone, true);
   assert.equal(sent.splice(0).length, 1);
 
+  // 4) Variable-size byte-credit deadlock regression: on a 4096-byte window,
+  //    consuming a 900-byte frame (< 4096/4 = 1024) and parking on an empty
+  //    inbound queue must flush pending byte credit so a 3500-byte Frame 2
+  //    never deadlocks waiting for credit.
+  const varOpenP = bus.openStream({ mount_point: "test/var-byte", initial_credit: 64, initial_byte_credit: 4096 });
+  const varOpenReq = sent.shift()!;
+  const varSid = varOpenReq.params.stream_id as string;
+  bus.dispatchBusFrame({
+    jsonrpc: "2.0",
+    id: varOpenReq.id,
+    result: { stream_id: varSid, initial_credit: 64, initial_byte_credit: 4096 },
+  });
+  const varStream = await varOpenP;
+  const iter = varStream[Symbol.asyncIterator]();
+  const f1 = Buffer.alloc(900, 0x41).toString("base64");
+  bus.dispatchBusFrame(streamFrame(varSid, 1, undefined, { payload_base64: f1 }));
+  const got1 = await iter.next();
+  assert.equal(got1.done, false);
+  // Queue is now empty, 900 < 1024 so nothing flushed on consume alone.
+  assert.equal(sent.length, 0);
+  // Calling next() while queue is empty parks the receiver and MUST flush credit for the 900 bytes.
+  const next2P = iter.next();
+  const flushed = sent.splice(0);
+  assert.deepEqual(flushed, [streamCredit(varSid, 1, 900)]);
+  const f2 = Buffer.alloc(3500, 0x42).toString("base64");
+  bus.dispatchBusFrame(streamFrame(varSid, 2, undefined, { payload_base64: f2 }));
+  const got2 = await next2P;
+  assert.equal(got2.done, false);
+  assert.equal(Buffer.from(got2.value.payload_base64 ?? "", "base64").length, 3500);
+  // Replenished 1 frame / 3500 bytes (> 1024 threshold) immediately on consume.
+  assert.deepEqual(sent.splice(0), [streamCredit(varSid, 1, 3500)]);
+
   bus.close();
   console.log("ProcessBus v2 ALS/invoke/error/dual-credit PASS");
 }

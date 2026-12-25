@@ -950,6 +950,17 @@ impl PluginClient {
         Ok(handle)
     }
 
+    /// Check whether a bus stream with `stream_id` is already active on this client.
+    pub fn has_bus_stream(&self, stream_id: &str) -> bool {
+        let guard = self
+            .bus_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .is_some_and(|map| map.contains_key(stream_id))
+    }
+
     /// Register a caller-initiated `bus/stream_open` stream on this JS child
     /// before replying with `BusStreamOpenResult`.
     pub fn accept_incoming_bus_stream(
@@ -2891,6 +2902,100 @@ for line in sys.stdin:
             .await
             .unwrap()
             .unwrap();
+        assert!(client.has_bus_stream("dual"));
+        stream.close(0, None);
+        assert!(!client.has_bus_stream("dual"));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bus_stream_flushes_sub_threshold_byte_credit_before_parking_on_empty_queue() {
+        use crate::plugin::bus_stream::{BUS_STREAM_CREDIT_WINDOW, BusStreamEvent};
+        use hya_plugin_wire::messages::BusStreamOpenParams;
+        use serde_json::Value;
+
+        let (client_io, server_io) = duplex(256 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        let (peer_read, mut peer) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(peer_read).lines();
+
+        let params = BusStreamOpenParams {
+            stream_id: Some("var-byte".into()),
+            mount_point: Some("demo.eval/verify".parse().unwrap()),
+            exact: None,
+            preferred_provider: None,
+            initial_credit: BUS_STREAM_CREDIT_WINDOW,
+            initial_byte_credit: Some(4096),
+            metadata: Value::Null,
+            session: None,
+            host_capability: None,
+        };
+        let (stream, ()) = tokio::join!(
+            client.open_bus_stream_scoped(params, None, 4096, Some(4096), Duration::from_secs(5)),
+            async {
+                let open: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": open["id"],
+                    "result": {
+                        "stream_id": "var-byte",
+                        "initial_credit": 64,
+                        "initial_byte_credit": 4096
+                    }
+                });
+                peer.write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer.flush().await.unwrap();
+            }
+        );
+        let mut stream = stream.unwrap();
+
+        // Send a 900-byte Frame 1 (< 4096 / 4 = 1024 threshold).
+        let b1 = "A".repeat(1200); // 1200 base64 chars == 900 raw bytes.
+        let note1 = json!({
+            "jsonrpc": "2.0",
+            "method": "bus/stream_frame",
+            "params": { "stream_id": "var-byte", "seq": 1, "payload_base64": b1 }
+        });
+        peer.write_all(format!("{note1}\n").as_bytes())
+            .await
+            .unwrap();
+        peer.flush().await.unwrap();
+
+        let ev1 = stream.recv().await.unwrap();
+        assert!(matches!(ev1, BusStreamEvent::Data(ref f) if f.payload.len() == 900));
+
+        // Now recv() for Frame 2 while the inbound queue is empty: it MUST flush
+        // credit for the 900 consumed bytes so Frame 2 (3500 bytes <= 4096) can be sent.
+        let (ev2, ()) = tokio::join!(stream.recv(), async {
+            let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("receiver must flush pending byte credit before parking")
+                .unwrap()
+                .unwrap();
+            let credit: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(credit["method"], "bus/stream_credit");
+            assert_eq!(credit["params"]["stream_id"], "var-byte");
+            assert_eq!(credit["params"]["credit"], 1);
+            assert_eq!(credit["params"]["byte_credit"], 900);
+
+            // 3500 bytes (1166 * 3 + 2 -> 4667 base64 chars + 1 '=' pad = 4668).
+            let b2 = format!("{}=", "Q".repeat(4667));
+            let note2 = json!({
+                "jsonrpc": "2.0",
+                "method": "bus/stream_frame",
+                "params": { "stream_id": "var-byte", "seq": 2, "payload_base64": b2 }
+            });
+            peer.write_all(format!("{note2}\n").as_bytes())
+                .await
+                .unwrap();
+            peer.flush().await.unwrap();
+        });
+        assert!(matches!(ev2, Some(BusStreamEvent::Data(ref f)) if f.payload.len() == 3500));
+
         stream.close(0, None);
         client.shutdown().await;
     }
