@@ -1,6 +1,6 @@
 pub use hya_runtime_catalog::{
-    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog, hooks,
-    permission_mode, runtime_registry,
+    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog, hooks, hya_bus,
+    mount_table, permission_mode, runtime_registry,
 };
 pub mod attachments;
 pub mod bundle_apis;
@@ -41,7 +41,7 @@ pub use {
         CatalogScopeCacheConfig, DepthAdmissionMetrics, DrivenTurnEnd, FencedSidecars, ForkAt,
         ForkError, ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome, RevertTarget,
         RuntimeCatalogRefresh, ServiceLease, SessionEngine, SessionGrantChange,
-        SessionGrantChangeKind, SideCallOptions, StepApprovalBatch, StoreHostAdapter,
+        SessionGrantChangeKind, SideCallOptions, SteerOutcome, StepApprovalBatch, StoreHostAdapter,
         StreamGovernorPolicy, TurnLease, TurnOutcome, TurnOutcomeWatch, fork_cut,
         session_state::{CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES},
         shell::{ClaimedUserTool, ShellTurnOutcome},

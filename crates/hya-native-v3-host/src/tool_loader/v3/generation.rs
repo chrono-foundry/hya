@@ -294,8 +294,36 @@ struct ClientBindings {
     generation: u64,
     encodings: Box<[u32]>,
     services: Box<[u64]>,
+    // Only explicit Driver exports in a generation granted the directory.
+    unary_drivers: Option<Box<[u64]>>,
     managed_services: Mutex<Option<HashSet<u64>>>,
     tools: Arc<CompletionHub>,
+}
+
+fn unary_drivers(
+    declared: &[wire::handshake::Export],
+    neg: &wire::handshake::NegotiateRequest,
+) -> Option<Box<[u64]>> {
+    let (name, id, revision) = super::BUS_INTERFACE;
+    if !neg
+        .granted
+        .iter()
+        .any(|g| g.interface == name && g.interface_id == id && g.revision >= revision)
+    {
+        return None;
+    }
+    let mut drivers: Vec<_> = declared
+        .iter()
+        .filter(|e| {
+            e.interface == "hya.native.v3.bundle.Driver"
+                && (e.interface_id == 0 || e.interface_id == dispatch::bundle::driver::ID)
+                && e.revision >= dispatch::bundle::driver::REVISION
+                && e.handle != 0
+        })
+        .map(|e| e.handle)
+        .collect();
+    drivers.sort_unstable();
+    Some(drivers.into_boxed_slice())
 }
 
 /// A cloneable caller bound to a negotiated generation.
@@ -306,11 +334,20 @@ pub struct V3Client {
 }
 
 impl V3Client {
+    /// Cancelled bus requests still waiting for provider termination.
+    pub fn pending_bus_drains(&self) -> usize {
+        self.outbound.bus_drains.len()
+    }
+
     /// Snapshot counters for the tool conduit transport in this generation.
     pub fn tool_batch_metrics(&self) -> ToolBatchMetrics {
         self.tools().metrics.snapshot()
     }
 
+    /// Whether this generation still admits new calls.
+    pub fn accepts_calls(&self) -> bool {
+        self.outbound.accepts_calls()
+    }
     pub(super) fn tools(&self) -> &Arc<CompletionHub> {
         &self.bindings.tools
     }
@@ -394,6 +431,87 @@ impl V3Client {
         self.outbound
             .invoke(opts, payload, frame, Some(session), false)
     }
+
+    /// Start a `Scoped` `CapabilityProvider` invocation with a session-scoped
+    /// `context_token` (no `EXECUTE_ONLY` bit), optional event stager, and the
+    /// executed layer and call chain for `InvokeNext`.
+    pub fn invoke_scoped_capability(
+        &self,
+        session: SessionId,
+        opts: CallOptions,
+        payload: Payload,
+        stage: Option<Arc<EventStager>>,
+        layer: Option<super::BusLayer>,
+        call_chain: crate::tool::call_chain::CallChain,
+    ) -> Result<Call, ffi::StatusCode> {
+        self.check_encoding(opts.encoding)?;
+        let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        let scope = scope::Scope {
+            session: Some(session),
+            stage,
+            layer,
+            call_chain: Some(call_chain),
+            ..Default::default()
+        };
+        self.outbound
+            .invoke_scoped_capability(id, opts, payload, scope)
+    }
+
+    /// Allocate a host-managed Slab conduit (`conduit_*_batch`) for a native bus stream.
+    pub fn open_bus_conduit(
+        &self,
+        cfg: ffi::ConduitConfig,
+    ) -> Result<(ffi::ConduitHandle, Conduit), ffi::StatusCode> {
+        self.outbound
+            .conduits
+            .open_host(cfg, &self.outbound.runtime)
+    }
+    /// Run an explicitly requested unary binary driver. The host supplies both
+    /// the session and the directory authenticated for this generation. Neither
+    /// authority can be assigned by the native transformation.
+    pub async fn run_binary_driver(
+        &self,
+        handle: u64,
+        ctx: super::BusContext,
+        schema: [u8; 32],
+        payload: Vec<u8>,
+        directory: Arc<dyn super::BusHost>,
+    ) -> Result<wire::host::InvokeCapabilityResponse, CallError> {
+        let drivers = self
+            .bindings
+            .unary_drivers
+            .as_deref()
+            .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+        if drivers.binary_search(&handle).is_err() {
+            return Err(ffi::STATUS_NOT_FOUND.into());
+        }
+        self.outbound
+            .run_binary_driver(handle, ctx, schema, payload, directory)
+            .await
+    }
+
+    /// Try a generation's optional projection of a JSON Driver.Run request.
+    /// Only a decline before dispatch returns None. A completed attempt,
+    /// including any error from the directory, must never be retried.
+    /// Accepted calls may consume a string in args. A decline leaves it intact.
+    pub async fn try_json_driver(
+        &self,
+        handle: u64,
+        ctx: super::BusContext,
+        args: &mut serde_json::Value,
+        directory: Arc<dyn super::BusHost>,
+    ) -> Result<Option<String>, CallError> {
+        let Some(drivers) = self.bindings.unary_drivers.as_deref() else {
+            return Ok(None);
+        };
+        if drivers.binary_search(&handle).is_err() {
+            return Err(ffi::STATUS_NOT_FOUND.into());
+        }
+        self.outbound
+            .try_json_driver(handle, ctx, args, directory)
+            .await
+    }
+
     /// Record whether an application-managed service needs Stop during loader teardown.
     pub fn record_service_running(&self, handle: u64, running: bool) {
         let mut managed = lock(&self.bindings.managed_services);
@@ -493,6 +611,7 @@ impl Lifecycle {
         call: ffi::CallFn,
         generation: u64,
         regs: &[(u32, u64)],
+        declared: &[wire::handshake::Export],
         neg: &wire::handshake::NegotiateRequest,
         library: Option<Arc<super::library_cache::NativeLibraryHandle>>,
     ) -> Arc<Self> {
@@ -512,6 +631,7 @@ impl Lifecycle {
                 bindings: Arc::new(ClientBindings {
                     generation,
                     services: services.into_boxed_slice(),
+                    unary_drivers: unary_drivers(declared, neg),
                     managed_services: Mutex::default(),
                     tools: Arc::default(),
                     encodings: neg.encodings.iter().map(|&e| e as u32).collect(),
@@ -607,6 +727,10 @@ impl Lifecycle {
         self.inbound.close();
         self.client.outbound.drained().await;
         self.inbound.drained().await;
+        // A timed-out caller can retire before its provider. Every handoff
+        // registers while the inbound or outbound call is still admitted.
+        self.inbound.bus_drains.close();
+        self.inbound.bus_drains.wait().await;
         conduits.drained().await;
         let managed = lock(&self.client.bindings.managed_services).clone();
         for &handle in self.client.bindings.services.iter() {

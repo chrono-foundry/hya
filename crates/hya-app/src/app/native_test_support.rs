@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 #[path = "../../../../tests/fixtures/native_library.rs"]
 pub(super) mod native_library;
 
-fn peer_library(name: &str) -> Vec<u8> {
+pub(super) fn peer_library(name: &str) -> Vec<u8> {
     let file = format!(
         "{}{name}{}",
         std::env::consts::DLL_PREFIX,
@@ -118,4 +118,25 @@ agents:
             ],
         ))
         .unwrap()
+}
+
+/// The host peer's agent without its library, for turns that must not wait
+/// for the peer's synchronization hooks.
+pub(super) fn agent_only_catalog() -> PreparedCatalog {
+    crate::bundle::prepare::prepare_package(BundleSource::new(
+        "driver-agent",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                r#"kind: Bundle
+schema_version: 2
+identity: { id: test/host-peer, version: 1.0.0, publisher: test }
+default_agent: build
+agents: [{ id: build, role: main, prompt: build.md }]
+"#,
+            ),
+            SourceFile::new("build.md", "Follow the user's request."),
+        ],
+    ))
+    .unwrap()
 }

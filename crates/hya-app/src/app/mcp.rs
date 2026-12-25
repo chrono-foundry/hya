@@ -10,10 +10,12 @@ use crate::{
         runtime_registry::SessionSourceLease,
     },
     plugin::mcp::{
-        McpClient, McpServerConfig, McpStatus, PreparedMcpServer, manager, valid_server_name,
+        McpClient, McpError, McpServerConfig, McpStatus, PreparedMcpServer, manager,
+        valid_server_name,
     },
     tool::ToolPermission,
 };
+use hya_api::error::Code;
 use hya_api::v2 as pb;
 use hya_domain::domain::SessionId;
 use std::{
@@ -186,6 +188,17 @@ async fn connect_mcp_peer(peer: &pb::SessionMcpPeer) -> Result<McpClient, ApiErr
 fn mcp_startup_failed(name: &str, phase: &str, e: &dyn std::fmt::Display) -> ApiError {
     ApiError::unavailable(format!("MCP server `{name}` failed during {phase}: {e}"))
 }
+
+/// Failures that leave the session usable without the peer: it is rate limited,
+/// or it is reachable but the user has not signed in to it yet (401/403).
+fn can_continue_without_peer(error: &manager::McpStartupError) -> bool {
+    match &error.error {
+        McpError::Rpc { code, .. } => *code == -32010,
+        McpError::Http { status, .. } => matches!(status, 401 | 403 | 429),
+        _ => false,
+    }
+}
+
 /// Keeping this value live owns the registered peer connections. Dropping
 /// it unregisters only this lease, even when the session is shared.
 #[must_use = "dropping the lease closes the session's MCP peers"]
@@ -223,10 +236,25 @@ pub async fn open_session(
                 "MCP names must be distinct namespace segments",
             ));
         }
-        let client = connect_mcp_peer(&peer).await?;
-        let prep = manager::prepare_peer(peer.name.clone(), client)
-            .await
-            .map_err(|e| mcp_startup_failed(&peer.name, e.phase, &e.error))?;
+        let client = match connect_mcp_peer(&peer).await {
+            Ok(client) => client,
+            Err(error) if error.code() == Code::Unavailable => {
+                eprintln!("hya: {}; continuing without it", error.message);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let prep = match manager::prepare_peer(peer.name.clone(), client).await {
+            Ok(prep) => prep,
+            Err(error) if can_continue_without_peer(&error) => {
+                eprintln!(
+                    "hya: MCP server `{}` failed during {error}; continuing without it",
+                    peer.name
+                );
+                continue;
+            }
+            Err(error) => return Err(mcp_startup_failed(&peer.name, error.phase, &error.error)),
+        };
         let exports = prep
             .tools_with_effects()
             .iter()
@@ -266,4 +294,45 @@ pub async fn open_session(
         _lease: sessions.engine.lease_session_mcp_sources(session, sources),
         _peers: peers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rate_limit_and_auth_startup_failures_are_degraded() {
+        let rate_limited = manager::McpStartupError {
+            phase: "tools/list",
+            error: McpError::Rpc {
+                code: -32010,
+                message: "Rate limit exceeded".into(),
+            },
+        };
+        let malformed = manager::McpStartupError {
+            phase: "tools/list",
+            error: McpError::Json("invalid page".into()),
+        };
+        let http_rate_limited = manager::McpStartupError {
+            phase: "tools/list",
+            error: McpError::Http {
+                status: 429,
+                detail: "too many requests".into(),
+            },
+        };
+
+        assert!(can_continue_without_peer(&rate_limited));
+        assert!(can_continue_without_peer(&http_rate_limited));
+        for (status, degraded) in [(401, true), (403, true), (404, false), (500, false)] {
+            let failed = manager::McpStartupError {
+                phase: "initialize",
+                error: McpError::Http {
+                    status,
+                    detail: String::new(),
+                },
+            };
+            assert_eq!(can_continue_without_peer(&failed), degraded, "{status}");
+        }
+        assert!(!can_continue_without_peer(&malformed));
+    }
 }

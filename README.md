@@ -18,6 +18,7 @@
   <a href="https://hyagent.ai/">Website</a> ·
   <a href="https://hyagent.ai/docs/">Docs</a> ·
   <a href="docs/getting-started/quickstart.md">Quickstart</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quick-install">Install</a> ·
   <a href="#ways-to-run-hya">Usage</a> ·
   <a href="#modularity--bundles">Bundles</a> ·
@@ -39,6 +40,28 @@ Bring any model provider you choose — Anthropic, OpenAI (including ChatGPT/Cod
 <tr><td><b>End-to-end encrypted remote relay</b></td><td>Run your daemon on a workstation, GPU box, or cloud VM and attach from your laptop (<code>hya attach -</code>) over a blind <code>Noise_NKpsk0</code> relay proxy — no open inbound ports, and the relay never sees plaintext.</td></tr>
 <tr><td><b>Explicit trust, permissions &amp; undo</b></td><td>Multi-root Projects with saved checkout trust (<code>none</code>, <code>limited</code>, <code>all</code>), <code>permissions.toml</code> rules, 5 built-in modes (<code>default</code>, <code>accept_edits</code>, <code>plan</code>, <code>dont_ask</code>, <code>bypass</code>), and <code>/undo</code> that reverts both chat turns and edited files on disk.</td></tr>
 </table>
+
+---
+
+## Benchmarks
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hya-benchmarks-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hya-benchmarks-light.svg">
+    <img src="docs/assets/hya-benchmarks-light.svg" alt="Hya Benchmarks: FrontierHarness Arena and Internal Workflow Benchmark" width="100%">
+  </picture>
+</p>
+
+Cost vs. pass rate comparing **Hya** against **Pi**, **Claude Code**, **Codex**, **OMP** (`oh-my-pi`), and **OpenCode**:
+
+- **[FrontierHarness Arena](https://arena.frontierharness.org)** *(5 pooled models · 25 tasks × 4 trials × 5 = 500 trials per harness)*: **Hya** (`v0.67.3-rc.2`) reaches **91.0%** (`453/498`) at **$0.193/task** (`$0.212/pass`) — leading all five compared coding agents by **+11.4 to +14.6 pp** while cutting cost per solved task by **7%–42%**.
+- **Internal Workflow Benchmark** *(42 stateful multi-step workflows × 2 runs = 84 paired trials on DeepSeek V4.1 Flash)*: **Hya** *(internal version)* reaches **95.2%** (`80/84`) at **55.1k tokens/task** — beating OpenCode (**92.9%**, `128.2k/task`) by **+2.3 pp** with **57% fewer tokens** and outperforming Pi (**90.5%**, `82.8k/task`) in both reliability and token efficiency.
+
+| Benchmark | Hya | OpenCode | Codex | Claude Code | Pi | OMP |
+| --- | --- | --- | --- | --- | --- | --- |
+| **FrontierHarness Arena** *(pass rate · USD/task)* | **91.0% · $0.193** | 79.6% · $0.188 | 79.6% · $0.198 | 78.4% · $0.286 | 78.2% · $0.178 | 76.4% · $0.200 |
+| **Internal Workflow Benchmark** *(pass rate · tokens/task)* | **95.2% · 55.1k** *(internal)* | 92.9% · 128.2k | — | — | 90.5% · 82.8k | — |
 
 ---
 
@@ -273,4 +296,4 @@ See **[Architecture & Contributing](docs/developers/contributing.md)** and **[AG
 
 ## Status
 
-`hya` is under active development (unified version `0.67.2`, minimum compatible backend `0.56.0` for remote/daemon connections).
+`hya` is under active development (unified version `0.68.0`, minimum compatible backend `0.56.0` for remote/daemon connections).

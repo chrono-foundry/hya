@@ -88,6 +88,7 @@ enum ToolAdmission {
     Leaf,
     HashlineReader,
     Coordinator,
+    ExecutionControl,
 }
 #[derive(Clone)]
 pub struct ResolvedTool {
@@ -233,6 +234,15 @@ pub trait Tool: Send + Sync {
     fn notices(&self, _: &Value) -> Notices {
         Notices::Allowed
     }
+    /// Make the provider ready to take a call, and hand it nothing of one.
+    ///
+    /// This is the boundary for falling back to another provider of the same
+    /// tool. After an error nothing ran, so the next one may serve. After
+    /// success the provider owns the call, and whatever `execute` returns is
+    /// the result.
+    fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -273,6 +283,9 @@ impl Tool for NamedTool {
     }
     fn notices(&self, o: &Value) -> Notices {
         self.inner.notices(o)
+    }
+    fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> {
+        self.inner.ready()
     }
     fn execute<'a>(
         &'a self,
@@ -332,9 +345,28 @@ impl ResolvedTool {
         }
         self
     }
+    /// A controller must be able to observe or stop a call even when that
+    /// call owns the last execution permit or an exclusive reservation.
+    pub fn with_execution_control(mut self) -> Self {
+        self.admission = ToolAdmission::ExecutionControl;
+        self
+    }
+    pub fn controls_executions(&self, input: &Value) -> bool {
+        self.admission == ToolAdmission::ExecutionControl
+            && (input["op"] == "list"
+                || (matches!(input["op"].as_str(), Some("stop" | "wait"))
+                    && input["ids"].as_array().is_some_and(|ids| {
+                        !ids.is_empty()
+                            && ids
+                                .iter()
+                                .all(|id| id.as_str().is_some_and(|id| id.starts_with("exec-")))
+                    })))
+    }
     pub fn orchestrates(&self) -> bool {
         match self.admission {
-            ToolAdmission::Leaf => self.permission == ToolPermission::Task,
+            ToolAdmission::Leaf | ToolAdmission::ExecutionControl => {
+                self.permission == ToolPermission::Task
+            }
             ToolAdmission::HashlineReader => false,
             ToolAdmission::Coordinator => true,
         }
@@ -498,6 +530,18 @@ impl ToolRegistry {
         let i = self.read();
         i.tools.get(n).or_else(|| i.aliases.get(n)).cloned()
     }
+    /// Let `alias` name the canonical tool `name`, in place of any other tool
+    /// that only has it as an alias.
+    pub fn set_alias(&self, alias: &str, name: &str) {
+        let mut i = self.write();
+        if !is_reserved_kernel_tool(alias)
+            && !i.tools.contains_key(alias)
+            && let Some(tool) = i.tools.get(name).cloned()
+        {
+            i.advertised_aliases.remove(alias);
+            i.aliases.insert(alias.into(), tool);
+        }
+    }
     pub fn has_permission(&self, p: ToolPermission) -> bool {
         self.read().tools.values().any(|t| t.permission == p)
     }
@@ -621,6 +665,12 @@ impl ToolRegistrySnapshot {
             .get(n)
             .or_else(|| self.inner.aliases.get(n))
             .cloned()
+    }
+    pub fn declared_override(&self, c: &str) -> Option<&str> {
+        self.inner.overrides.get(c).map(String::as_str)
+    }
+    pub fn builtin_bundle_origin(&self, c: &str) -> Option<&'static str> {
+        self.inner.bundle_origins.get(c).copied()
     }
     pub fn prompt_line(&self, c: &str) -> Option<&str> {
         self.inner.prompt_lines.get(c).map(String::as_str)

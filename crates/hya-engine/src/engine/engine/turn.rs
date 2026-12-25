@@ -44,6 +44,7 @@ use messages::binding_recorded;
 use routes::core_route_failure_class;
 pub use routes::{ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute};
 mod exec;
+pub(super) mod execution;
 mod invocation;
 mod nested_tools;
 use exec::{GateCtx, ToolState, TurnToolGate};
@@ -51,15 +52,17 @@ use invocation::TurnContext;
 
 fn spawn_child(
     parent: &TurnContext,
-    child: SessionId,
+    lease: TurnLease,
     spec: AgentSpec,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<FinishReason, CoreError>> {
     let engine = parent.engine.clone();
-    let binding = parent.binding.clone();
+    let activation = TurnActivation::Bound(parent.binding.clone());
     tokio::spawn(deadline::inherit(async move {
+        let child = lease.session();
+        let req = TurnRequestContext::new(cancel, &[], None, None, None).with_lease(lease);
         engine
-            .run_bound_turn(child, &spec, binding, cancel, None)
+            .run_turn_with_external_dirs_and_claim(child, &spec, activation, req)
             .await
     }))
 }
@@ -89,7 +92,6 @@ pub(in crate::engine::engine) struct UserCall {
     pub(in crate::engine::engine) call: ToolCallId,
     pub(in crate::engine::engine) name: ToolName,
     pub(in crate::engine::engine) input: serde_json::Value,
-    pub(in crate::engine::engine) agent_override: Option<AgentName>,
     pub(in crate::engine::engine) error: Arc<Mutex<Option<String>>>,
 }
 
@@ -288,7 +290,12 @@ impl SessionEngine {
                     .as_ref()
                     .map_or_else(|| cancel.clone(), |lease| lease.bind_cancel(&cancel));
                 match admit(admission_cancel).await? {
-                    Some(p) => admitted_prompt = Some(p),
+                    Some(p) => {
+                        if let Some(lease) = &lease {
+                            lease.set_prompt(p);
+                        }
+                        admitted_prompt = Some(p);
+                    }
                     None => return Ok(DrivenTurnEnd::Skipped),
                 }
             }
@@ -361,7 +368,10 @@ impl SessionEngine {
         }
         if let Some(admit) = admission {
             match admit(cancel.clone()).await {
-                Ok(Some(p)) => admitted_prompt = Some(p),
+                Ok(Some(p)) => {
+                    lease.set_prompt(p);
+                    admitted_prompt = Some(p);
+                }
                 Ok(None) => return Ok(DrivenTurnEnd::Skipped),
                 Err(e) => {
                     return self
@@ -552,6 +562,11 @@ impl SessionEngine {
         mut outcome: Result<FinishReason, CoreError>,
     ) -> Result<FinishReason, CoreError> {
         let session = lease.session();
+        // A steer can have opened a later assistant segment under this lease.
+        let message = lease.current_message().unwrap_or(message);
+        if let Some(inbox) = lease.steering() {
+            inbox.close();
+        }
         let cause = lock(&self.turn_gate.state)
             .active
             .get(&session)
@@ -761,6 +776,9 @@ impl SessionEngine {
                 id: j.id.clone(),
                 exit_code: None,
                 reason: hya_domain::domain::JobEndReason::Lost,
+                signal: None,
+                oom_killed: false,
+                residual_processes: Vec::new(),
             })
             .collect();
         if !lost.is_empty() {
@@ -769,7 +787,6 @@ impl SessionEngine {
             proj = self.store.read_projection_core(session).await?;
         }
         let (cat_gen, is_uc) = (self.catalog_input_generation(), user_call.is_some());
-        let user_ov = user_call.as_ref().and_then(|c| c.agent_override.clone());
         let (binding, resolved, root_sc_tools, mut sc_handle, overlays) = match activation {
             TurnActivation::Root => {
                 let b = tokio::select! {
@@ -777,18 +794,13 @@ impl SessionEngine {
                     () = cancel.cancelled() => return Ok(FinishReason::Cancelled),
                     b = self.prepare_turn_runtime(lease) => b?,
                 };
-                if user_ov.is_none()
-                    && self
-                        .fall_back_from_missing_agent(session, proj.session.agent.as_ref(), &b)
-                        .await?
+                if self
+                    .fall_back_from_missing_agent(session, proj.session.agent.as_ref(), &b)
+                    .await?
                 {
                     proj = self.store.read_projection_core(session).await?;
                 }
-                let sid = user_ov
-                    .as_ref()
-                    .or(proj.session.agent.as_ref())
-                    .unwrap_or(&agent.name)
-                    .as_str();
+                let sid = proj.session.agent.as_ref().unwrap_or(&agent.name).as_str();
                 let h = if is_uc || self.visitor.is_some() {
                     None
                 } else {
@@ -832,8 +844,10 @@ impl SessionEngine {
             .as_ref()
             .and_then(|h| h.hook_dispatcher())
             .map(restricted_sidecar_hooks);
-        let bound_agent = user_ov
-            .or_else(|| proj.session.agent.clone())
+        let bound_agent = proj
+            .session
+            .agent
+            .clone()
             .unwrap_or_else(|| agent.name.clone());
         let mut bound_hooks = if self.visitor.is_some() {
             Vec::new()
@@ -860,8 +874,13 @@ impl SessionEngine {
                     .await?;
             }
             let g_text = (!is_uc).then_some(guidance.as_deref()).flatten();
+            // A spawned session never holds a tool its spawners were refused.
+            let inherited = self
+                .inherited_tool_denials(proj.session.parent, bound_agent.as_str(), &binding)
+                .await?;
             let (live_agent, agents, resources) = match resolved {
                 Some((agents, policy, tools)) => {
+                    let policy = policy.with_inherited_denials(inherited);
                     let res = binding
                         .compile_agent_resources_with_sidecar_tools(&policy, &tools)
                         .map_err(CoreError::bundle)?;
@@ -879,10 +898,11 @@ impl SessionEngine {
                             &binding,
                             g_text,
                             &root_sc_tools,
+                            &inherited,
                         )?;
                         Ok((a, agent_roster(&binding, bound_agent.as_str())?, res))
                     };
-                    if g_text.is_none() && root_sc_tools.is_empty() {
+                    if g_text.is_none() && root_sc_tools.is_empty() && inherited.is_empty() {
                         self.turn_caches
                             .agent(agent, bound_agent.as_str(), &binding, build)?
                     } else {
@@ -952,6 +972,7 @@ impl SessionEngine {
             };
             let tc = Arc::new(TurnContext {
                 engine: self.clone(),
+                steering: lease.steering(),
                 spawn_child,
                 session,
                 message,

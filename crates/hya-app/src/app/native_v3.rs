@@ -1,7 +1,7 @@
 //! Attach a negotiated native generation to runtime services, scoped APIs and hooks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -12,7 +12,9 @@ use crate::engine::{
     PushService, ServiceLease, SourceApi,
 };
 use crate::tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
-use crate::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+use crate::tool::host_runtime::{
+    BinaryDriverReport, BinaryDriverRequest, DriverReport, DriverRequest, HostError, NativeDriver,
+};
 use crate::tool_loader::{
     Attachment, HostRpc, Incoming, LoadedV3, Reply, V3LoadError, wire_finish_cause,
 };
@@ -32,6 +34,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::host_runtime::AppHostRuntime;
 
+pub(crate) mod bus;
+mod driver_args;
 mod hooks;
 mod rewrite;
 
@@ -40,7 +44,7 @@ pub(super) use super::lock_unpoison as lock;
 use super::native_generation::{GOVERNOR_INTERFACE, Negotiated, declares_providers};
 use super::native_rpc::{
     LazyLoaded, Peer, attach_json, attachment, box_async, decode_json, offer_dispatch,
-    offer_host_rpc, rpc_error, rpc_handler,
+    offer_host_rpc, offered_events, rpc_error, rpc_handler,
 };
 
 /// Offline callers can supply a catalog only. Use the normal unconfigured
@@ -59,21 +63,38 @@ pub(super) fn load_read_only(
     source: &RuntimeBundle,
     host: impl crate::tool::host_runtime::ports::OfflineCatalogRead + 'static,
 ) -> Result<LoadedV3, V3LoadError> {
-    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(
-        source,
-        crate::tool_loader::runtime_host_rpc_with_ports(
-            &source.bundle().identity().id,
-            offline_ports(host),
-            None,
-            None,
-        ),
-    )?;
+    let mut rpc = crate::tool_loader::runtime_host_rpc_with_ports(
+        &source.bundle().identity().id,
+        offline_ports(host),
+        None,
+        None,
+    );
+    rpc.interfaces.push(crate::tool_loader::BUS_INTERFACE);
+    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(source, rpc)?;
     loaded.manage_services_externally();
     Ok(loaded)
 }
 
 #[cfg(test)]
 pub(super) mod fixture;
+
+/// A service-bound observer cannot replay events sent before its conduit exists.
+/// Load it during preparation so the normal eager START precedes publication.
+fn needs_eager_start(desc: &w::handshake::DescribeResponse, services: &[Arc<Service>]) -> bool {
+    use w::handshake::registration::Descriptor;
+
+    desc.registrations.iter().any(|registration| {
+        let Some(Descriptor::Hook(hook)) = &registration.descriptor else {
+            return false;
+        };
+        hook.health_service_handle
+            .is_some_and(|id| services.iter().any(|s| s.handle == id))
+            && hook
+                .interests
+                .iter()
+                .any(|row| row.mode == b::HookMode::Observe as i32)
+    })
+}
 
 pub(crate) async fn load_generation_async(
     source: &RuntimeBundle,
@@ -85,7 +106,7 @@ pub(crate) async fn load_generation_async(
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let gen_ = match preload {
         Some(g) => g,
-        None => match Negotiated::try_load_cached(source, official)? {
+        None => match Negotiated::cached(source, official)? {
             Some(c) => Arc::new(c),
             None => {
                 let source = source.clone();
@@ -98,9 +119,10 @@ pub(crate) async fn load_generation_async(
     };
     let (gen_, regs, svcs) =
         attach_generation(source.bundle(), host, official, gen_, skip_services)?;
-    if (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID))
-        && !(defer_cached_services && gen_.loaded.get_if_loaded().is_none())
-    {
+    let deferred = defer_cached_services
+        && gen_.loaded.get_if_loaded().is_none()
+        && !needs_eager_start(&gen_.loaded.description, &svcs);
+    if !deferred && (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID)) {
         gen_.loaded
             .get_or_load_async()
             .await
@@ -127,6 +149,24 @@ fn attach_generation(
         Some(host.clone()),
         Some(Arc::new(move |i| ev.subscribe_native_events(i))),
     );
+    let directory = gen_
+        .loaded
+        .description
+        .requires
+        .iter()
+        .chain(&gen_.loaded.description.optional)
+        .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0)
+        .then(|| {
+            Arc::new(bus::Directory {
+                host: host.clone(),
+                caller: Arc::downgrade(&gen_.loaded),
+            })
+        });
+    let rpc = if let Some(directory) = &directory {
+        crate::tool_loader::with_bus(rpc, directory.clone())
+    } else {
+        rpc
+    };
     let rpc = rewrites.offer(leases.offer(rpc, host.clone()));
     let (rpc, governor) = if official {
         let inst = governor::Instance::for_bundle(&bundle.identity().id);
@@ -140,8 +180,14 @@ fn attach_generation(
     } else {
         (rpc, None)
     };
-    let (mut regs, svcs) =
-        collect_exports(bundle, &gen_.loaded, &leases, &rewrites, skip_services)?;
+    let (mut regs, svcs) = collect_exports(
+        bundle,
+        &gen_.loaded,
+        &leases,
+        &rewrites,
+        skip_services,
+        directory.as_ref(),
+    )?;
     gen_.runtime
         .set(rpc)
         .map_err(|_| anyhow::anyhow!("runtime already attached for {}", bundle.identity().id))?;
@@ -284,6 +330,7 @@ impl PeerSource<'_> {
         )))
     }
 }
+
 impl BundleApiProvider for Provider {
     box_async! { self;
         request(req: BundleApiRequest) -> Result<BundleApiReply, String> { self.request_with_offers(req).await.map(|(r, _)| r) }
@@ -300,15 +347,11 @@ impl BundleApiProvider for Provider {
             let dec = |r: Option<&w::AttachmentRef>| decode_json(&res, r).map(|v| v.unwrap_or(Value::Null)).map_err(|e| e.to_string());
             let status = u16::try_from(res.message.status).map_err(|e| e.to_string())?;
             let body = dec(res.message.body.as_ref())?;
-            let mut events = Vec::new();
-            if (200..300).contains(&status) {
-                for ev in &res.message.prepared_event_offers {
-                    events.push(Event::Extension {
-                        session: ev.session.parse::<SessionId>().map_err(|e| e.to_string())?,
-                        bundle: self.bundle.clone(), kind: ev.kind.clone(), payload: dec(ev.payload.as_ref())?,
-                    });
-                }
-            }
+            let events = if (200..300).contains(&status) {
+                offered_events(&res, &res.message.prepared_event_offers, &self.bundle)?
+            } else {
+                Vec::new()
+            };
             Ok((BundleApiReply { status, body }, events))
         }
     }
@@ -368,6 +411,14 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    #[cfg(test)]
+    pub(super) fn leases_drained(&self) -> bool {
+        self.leases.upgrade().is_none_or(|leases| {
+            let state = lock(&leases.0);
+            state.live.is_empty() && state.held.is_empty()
+        })
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -458,6 +509,7 @@ impl PushService for Service {
 }
 
 struct Driver {
+    directory: Option<Arc<bus::Directory>>,
     peer: Peer,
     handle: u64,
     name: String,
@@ -467,17 +519,28 @@ impl NativeDriver for Driver {
         &self.name
     }
     box_async! { self;
+        run_binary(req: BinaryDriverRequest, cancel: CancellationToken) -> Result<BinaryDriverReport, HostError> {
+            let directory = self.directory.as_ref().ok_or_else(|| HostError::Unavailable("hya-bus disabled".into()))?;
+            directory.run_binary(&self.peer, self.handle, req, cancel).await
+        }
         run(req: DriverRequest, cancel: CancellationToken) -> Result<DriverReport, HostError> {
             let model = req.model.as_ref().map(|m| {
                 let (p, n) = m.as_str().split_once('/').filter(|(p, n)| !p.is_empty() && !n.is_empty())
                     .ok_or_else(|| HostError::InvalidInput(format!("driver model `{m}` must have the form provider/model")))?;
                 Ok::<_, HostError>(w::ModelRef { provider: p.into(), model: n.into(), reasoning: None })
             }).transpose()?;
+            let mut req = req;
+            if let Some(directory) = &self.directory
+                && driver_args::can_project(&req)
+                && let Some(report) = directory.try_json(&self.peer, self.handle, &mut req, &cancel).await?
+            {
+                return Ok(report);
+            }
             let mut pkt = Packet::new(b::RunRequest {
                 handle: self.handle, session: req.session.to_string(), agent: req.agent.map(|a| a.to_string()),
-                model, workdir: req.workdir.as_os_str().as_bytes().to_vec(), args: None, read_only: false,
+                model, workdir: req.workdir.into_os_string().into_vec(), args: None, read_only: false,
             });
-            pkt.message.args = attach_json(&mut pkt, &req.args)?;
+            pkt.message.args = driver_args::attach(&mut pkt, req.args)?;
             let r = self.peer.call(driver::RUN, pkt, Some(req.session), Some(&cancel)).await?.message;
             Ok(DriverReport { stdout: r.stdout, stderr: r.stderr, exit_code: r.exit_code })
         }
@@ -538,6 +601,7 @@ fn collect_exports(
     leases: &Arc<Leases>,
     rewrites: &Arc<rewrite::Scopes>,
     skip_services: bool,
+    directory: Option<&Arc<bus::Directory>>,
 ) -> Result<(Registrations, Vec<Arc<Service>>), HostError> {
     let (mut regs, mut svcs, mut names, peer) = (
         Registrations::default(),
@@ -581,6 +645,7 @@ fn collect_exports(
                     handle: exp.handle,
                 })),
             _ => regs.drivers.push(Arc::new(Driver {
+                directory: directory.cloned(),
                 peer: peer.clone(),
                 handle: exp.handle,
                 name: exp.name.clone(),

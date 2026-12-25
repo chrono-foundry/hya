@@ -84,7 +84,7 @@ pub(crate) struct AppHostRuntime {
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
 }
 
-struct HostContextFuture<F> {
+pub(super) struct HostContextFuture<F> {
     handle: tokio::runtime::Handle,
     future: std::mem::ManuallyDrop<F>,
 }
@@ -183,7 +183,7 @@ impl AppHostRuntime {
             .and_then(Weak::upgrade)
             .ok_or_else(|| unavail("session engine is not attached"))
     }
-    fn on_host<F: Future>(&self, future: F) -> HostContextFuture<F> {
+    pub(super) fn on_host<F: Future>(&self, future: F) -> HostContextFuture<F> {
         let obs = self
             .engine
             .get()

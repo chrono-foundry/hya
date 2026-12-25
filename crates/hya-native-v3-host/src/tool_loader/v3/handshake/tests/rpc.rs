@@ -38,14 +38,14 @@ fn decode(encoding: u32, bytes: &[u8]) -> u64 {
 }
 
 fn with_dispatch(dispatch: Arc<HostDispatch>) -> HostRpc {
-    HostRpc {
-        interfaces: vec![(
+    HostRpc::new(
+        vec![(
             "hya.native.v3.host.SessionStore",
             dispatch::INTERFACE_SESSION_STORE,
             1,
         )],
-        dispatch: Some(dispatch),
-    }
+        Some(dispatch),
+    )
 }
 
 fn load_peer(rpc: HostRpc) -> LoadedV3 {
@@ -497,7 +497,7 @@ fn stress(streaming: bool) {
                 Reply::new(ffi::STATUS_OK, vec![])
             })
         })),
-        [1].into_iter().collect(),
+        [(1, 1)].into_iter().collect(),
         vec![ffi::ENCODING_PROTOBUF as i32],
     );
     let next = std::sync::atomic::AtomicU64::new(1);
@@ -945,6 +945,8 @@ async fn cancel_call_runs_outside_the_outbound_state_lock() {
         finish: None,
         invoke: Some(invoke),
         cancel_call: Some(cancel_call),
+        binary_driver: None,
+        json_driver: None,
     };
     let out = Arc::new(Outbound::new(table, call, &inbound));
     let pending = out

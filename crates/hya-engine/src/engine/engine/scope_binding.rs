@@ -15,7 +15,9 @@ use hya_domain::domain::{
     AgentName, ConfigGeneration, Event, ModelRef, ProjectId, Projection, SessionId as Sid,
     SessionKind, ToolSchema,
 };
-use hya_runtime_catalog::bundle_apis::{BundleApiCall, BundleApiOutcome, PublishedBundleApis};
+use hya_runtime_catalog::bundle_apis::{
+    ApiScope, BundleApiCall, BundleApiOutcome, PublishedBundleApis, SourceApis,
+};
 use tokio::sync::broadcast;
 
 type R<T> = Result<T, E>;
@@ -68,7 +70,7 @@ fn proj_scope(id: ProjectId, roots: Vec<String>) -> CatalogScope {
         roots: roots.into_iter().map(PathBuf::from).collect(),
     }
 }
-fn session_workdir(s: Sid, p: &Projection) -> R<PathBuf> {
+pub(super) fn session_workdir(s: Sid, p: &Projection) -> R<PathBuf> {
     if p.session.id != Some(s) {
         return Err(E::Invalid(format!("session not found: {s}")));
     }
@@ -145,6 +147,10 @@ impl Drop for ServiceScopeHandoff {
 }
 impl SessionEngine {
     pub fn forget_deleted_session_scopes(&self, ss: &[Sid]) {
+        for &s in ss {
+            // Released work does not keep a session from being deleted.
+            self.cancel_admitted_scope_work(s);
+        }
         self.turn_gate.bundle_sessions.forget(ss);
         self.store.unpin_session_reducers(ss);
     }
@@ -226,6 +232,24 @@ impl SessionEngine {
     pub async fn bundle_apis(&self) -> Vec<PublishedBundleApis> {
         self.refresh_catalog_for_bundle_api().await;
         self.runtime.published_bundle_apis()
+    }
+    pub fn bus_mount_table(&self) -> Arc<crate::engine::mount_table::BusMountTable> {
+        self.runtime.mount_table()
+    }
+    /// The global mount table that the next global bundle API call uses.
+    pub async fn refreshed_bus_mount_table(
+        &self,
+    ) -> Arc<crate::engine::mount_table::BusMountTable> {
+        self.refresh_catalog_for_bundle_api().await;
+        self.runtime.mount_table()
+    }
+    pub async fn session_bus_mount_table(
+        &self,
+        s: Sid,
+    ) -> R<Arc<crate::engine::mount_table::BusMountTable>> {
+        Ok(Arc::new(
+            self.acquire_session_catalog(s).await?.mount_table().clone(),
+        ))
     }
     pub async fn session_bundle_apis(&self, s: Sid) -> R<Vec<PublishedBundleApis>> {
         Ok(self
@@ -552,10 +576,20 @@ impl SessionEngine {
         Ok(())
     }
     pub async fn admit_session_scope_work(&self, session: Sid) -> R<SessionScopeWorkLease> {
+        self.admit_scope_work(session, true).await
+    }
+
+    /// A capability executes against the same work binding, but cannot
+    /// read skills. Keep trust checks, hook sync, session pins and leases.
+    pub(super) async fn admit_bus_work(&self, session: Sid) -> R<SessionScopeWorkLease> {
+        self.admit_scope_work(session, false).await
+    }
+
+    async fn admit_scope_work(&self, session: Sid, skills: bool) -> R<SessionScopeWorkLease> {
         let root = self.bundle_root(session).await?;
         let bw = self.turn_gate.bundle_sessions.start(session, false);
         let (scope, w) = self.catalog_place_for_session(session).await?;
-        let opts = BindOpts::new(BundleBind::Work, true, true);
+        let opts = BindOpts::new(BundleBind::Work, skills, true);
         let binding = self.bind_selected(&scope, &w, session, root, opts).await?;
         Ok(self.scope_invalidations.admit(session, binding, bw))
     }
@@ -712,6 +746,28 @@ impl SessionEngine {
             .session
             .zip(b)
             .map(|(s, b)| self.scope_service_handoff(s, b));
+        apis.invoke(call).await
+    }
+
+    /// Call the bundle API that `invoke_bus_next` selected for `session`. The
+    /// generation behind `apis` serves it, whatever has been published since.
+    ///
+    /// The call inherits the session. One that names none, and that only a
+    /// global endpoint serves, reaches that endpoint like a direct call.
+    pub async fn invoke_bundle_api_layer(
+        &self,
+        mut call: BundleApiCall,
+        session: Sid,
+        apis: &SourceApis,
+    ) -> Result<BundleApiOutcome, BundleApiError> {
+        let work = self.admit_session_scope_work(session).await?;
+        let _h = self.scope_service_handoff(session, work.binding());
+        let global = call.session.is_none()
+            && !apis.serves(&call, ApiScope::Session)
+            && apis.serves(&call, ApiScope::Global);
+        if !global {
+            call.session = Some(session);
+        }
         apis.invoke(call).await
     }
 }

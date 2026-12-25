@@ -46,7 +46,7 @@ curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --bare
 
 | Profile | What gets installed |
 | --- | --- |
-| `default` | 21 official first-party bundles; every first-party bundle except the optional `hya/hashline` (recommended) |
+| `default` | 21 official first-party bundles (recommended); `hya/hashline` is temporarily deprecated and disabled |
 | `minimal` | Core coding extras, TUI presets, and Anthropic/OpenAI/Gemini/Grok providers |
 | `--bare` | Core `hya` runtime only, with zero external bundles |
 
@@ -105,6 +105,8 @@ Each release lives in its own immutable directory under `<prefix>/lib/hya/releas
 For official releases, `hya update` verifies `SHA256SUMS` (and `release-manifest.json` when published) before downloading an archive. It requires the keyless Sigstore `messageSignature` (`SHA256SUMS.sigstore.json` / `release-manifest.json.sigstore.json`) that hya's release workflow produces with `cosign sign-blob`. It rejects DSSE provenance attestations and releases published without the signature. To install an unsigned release, use the one-line installer with `--version`.
 
 With no version specified, `hya update` compares the verified release tag with the running Hya version using semantic version precedence. It refuses older releases and selects only an archive for the verified tag. To downgrade intentionally to a signed release, pass `--version <VERSION>`. Mirrors set through `HYA_RELEASES_URL` or `HYA_REPO` use their own `SHA256SUMS` and are checksum-only.
+
+Re-running the one-line installer over an existing installation also updates it. Before it installs the release's bundles, it switches every running daemon to the new release. A daemon of Hya 0.64.0 or newer keeps its sessions and the turns that are running. An older daemon is restarted, which cancels a running turn. If a daemon cannot be switched, the installer stops before it installs any bundle and prints how to continue.
 
 ## Retired official bundles
 

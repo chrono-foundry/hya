@@ -1,0 +1,24 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/provider-anthropic
+  version: "0.4.5"
+  publisher: hya
+check:
+  command: [bun, test, --pass-with-no-tests]
+  timeout_secs: 120
+runtime:
+  kind: js
+  mode: process
+  entry: dist/main.mjs
+  command: [bun, run, '${BUNDLE_ROOT}/dist/main.mjs']
+  capabilities: [providers]
+mounts:
+  exports:
+    - point: hya.provider/anthropic
+      topology: exclusive
+      mode: scoped
+      streams: true
+    - point: hya.oauth/claude-plan
+      topology: exclusive
+      mode: scoped

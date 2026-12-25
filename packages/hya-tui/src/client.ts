@@ -20,6 +20,9 @@ export type SessionInstructionsPatch = { text: string }
 export type ProjectInfo = { id: string; name: string; roots: string[]; createdAt?: string; updatedAt?: string; sessionCount?: number; busy?: boolean }
 export type ToolCallPart = { tool: string; state?: string; callId?: string; inputJson?: string; outputJson?: string; durationMs?: string; errorCode?: string; errorMessage?: string; errorJson?: string }
 export type TurnInfo = { id: string; state: string; finish?: string; errorCode?: string; errorMessage?: string }
+export type HealthInfo = { ok?: boolean; capabilities?: string[] }
+export type SteerTurnOutcome = "injected" | "noActiveTurn" | "turnMismatch" | "notSteerable"
+export type SteerTurnResponse = { outcome?: SteerTurnOutcome | string; turnId?: string; messageId?: string; turn_id?: string; message_id?: string }
 export type PageInfo = { nextCursor?: string; hasMore?: boolean }
 export type AttachmentPart = { name: string; mime?: string; path?: string; size?: string }
 export type MessagePart = { id: string; text?: { text?: string }; reasoning?: { text?: string }; toolCall?: ToolCallPart; attachment?: AttachmentPart }
@@ -32,6 +35,19 @@ export type SessionGrant = { id: string; session: string; toolOrEffect: string; 
 export type ModelSummary = { id: string; displayName?: string; auth?: string; providerId?: string; modelId?: string; contextLimit?: string; outputLimit?: string; reasoning?: boolean; reasoningVariants?: string[]; reasoningDefault?: string; imageInput?: boolean; source?: string }
 export type ProviderSummary = { id: string; name?: string; auth?: string; result?: string; kind?: string; baseUrl?: string; keySource?: string; modelCount?: number }
 export type BundleSummary = { id: string; version?: string; publisher?: string; scope?: string; kind?: string; state?: string; enabled?: boolean; removable?: boolean; description?: string; preparedDigest?: string; error?: string; components?: { agents?: string[]; skills?: string[]; tools?: string[]; mcpServers?: string[]; permissionModes?: string[]; apis?: string[]; hooks?: number; tui?: boolean; tuiPermissions?: string[] } }
+export type BusMountTopology = "BUS_MOUNT_TOPOLOGY_UNSPECIFIED" | "BUS_MOUNT_TOPOLOGY_EXCLUSIVE_STACK" | "BUS_MOUNT_TOPOLOGY_ORDERED_PIPELINE" | "BUS_MOUNT_TOPOLOGY_FAN_OUT"
+export type BusExecutionMode = "BUS_EXECUTION_MODE_UNSPECIFIED" | "BUS_EXECUTION_MODE_PURE" | "BUS_EXECUTION_MODE_SCOPED"
+export type BusMountStatus = "BUS_MOUNT_STATUS_UNSPECIFIED" | "BUS_MOUNT_STATUS_ACTIVE" | "BUS_MOUNT_STATUS_FALLBACK" | "BUS_MOUNT_STATUS_CONFLICT" | "BUS_MOUNT_STATUS_EMPTY"
+export type BusScopeTier = "BUS_SCOPE_TIER_UNSPECIFIED" | "BUS_SCOPE_TIER_BUILTIN" | "BUS_SCOPE_TIER_GLOBAL" | "BUS_SCOPE_TIER_PROFILE" | "BUS_SCOPE_TIER_PROJECT" | "BUS_SCOPE_TIER_SESSION"
+export type BusMountCandidate = { providerId: string; runtimeKind?: string; tier?: BusScopeTier | string; mode?: BusExecutionMode | string; effectClass?: string; active?: boolean; shadowed?: boolean; isolated?: boolean; unavailable?: boolean; lazy?: boolean; instanceId?: string; replaces?: string[]; before?: string[]; after?: string[]; supportsStream?: boolean; contractMajor?: number; contractRevision?: number; schemaSha256?: string }
+export type BusMountEntry = { point: string; domain?: string; kind?: string; topology?: BusMountTopology | string; status?: BusMountStatus | string; activeOwner?: string; candidates?: BusMountCandidate[]; pipelineOrder?: string[]; conflictingProviders?: string[]; conflictReason?: string; diagnostics?: string[]; setBy?: BusOrderSetBy | string; providerOrder?: string[] }
+export type BusOrderSetBy = "BUS_ORDER_SET_BY_UNSPECIFIED" | "BUS_ORDER_SET_BY_AUTO" | "BUS_ORDER_SET_BY_USER" | "BUS_ORDER_SET_BY_PROJECT"
+export type SetToolPriorityResponse = { mount?: BusMountEntry; generation?: string }
+export type BusMountConflict = { point: string; topology?: BusMountTopology | string; status?: BusMountStatus | string; tier?: BusScopeTier | string; candidates?: string[]; fallbackOwner?: string; reason?: string }
+export type BusDiagnostic = { point: string; code?: string; message?: string; providers?: string[] }
+export type ListBusMountsResponse = { mounts?: BusMountEntry[]; conflictCount?: number; generation?: string; diagnostics?: BusDiagnostic[]; project?: string }
+export type InspectBusMountResponse = { mount?: BusMountEntry; conflicts?: BusMountConflict[]; diagnostics?: BusDiagnostic[] }
+export type ListBusConflictsResponse = { conflicts?: BusMountConflict[]; sharedTools?: BusMountEntry[]; diagnostics?: BusDiagnostic[]; generation?: string }
 export type ProviderProtocol = { kind: string; description?: string; supportsOauth?: boolean }
 export type DiscoveryOutcome = { ok?: boolean; result?: string; errorMessage?: string; modelCount?: number }
 export type ProviderInfo = { summary?: ProviderSummary; models?: ModelSummary[]; supportsApiKey?: boolean; supportsOauth?: boolean }
@@ -51,7 +67,8 @@ export type SkillListing = { skills: SkillSummary[]; diagnostics: CatalogDiagnos
 export type CommandSummary = { name: string; description?: string; argumentHint?: string; source?: string; scope?: string }
 export type CommandListing = { commands: CommandSummary[]; diagnostics: CatalogDiagnostic[] }
 export type TodoItem = { id: string; content: string; status: string }
-export type BackgroundJob = { id: string; command?: string; cwd?: string; pgid?: number; outputPath?: string; status?: string; exitCode?: number; startedAt?: string; finishedAt?: string; notified?: boolean; tty?: boolean; service?: boolean; notify?: string }
+export type ResidualProcess = { pid: number; command?: string }
+export type BackgroundJob = { id: string; command?: string; cwd?: string; pgid?: number; outputPath?: string; status?: string; exitCode?: number; startedAt?: string; finishedAt?: string; notified?: boolean; tty?: boolean; service?: boolean; notify?: string; oomKilled?: boolean; signal?: number; residualProcesses?: ResidualProcess[] }
 export type AgentSummary = { name: string; model?: { providerId?: string; modelId?: string; variant?: string }; description?: string; hidden?: boolean }
 export type VcsStatus = { branch?: string; head?: string; dirty?: number; ahead?: number; behind?: number }
 export type LocationInfo = { version?: string; directory?: string; pid?: number; hostname?: string; generation?: string; instanceId?: string; draining?: boolean; drainUrl?: string; replacementUrl?: string; tuiBuildId?: string; tuiWebBuildId?: string }
@@ -199,8 +216,10 @@ export class HyaClient {
   getSession = (s: string) => this.get<SessionInfo>(`/v2/sessions/${enc(s)}`)
   updateSession = (s: string, patch: { title?: string; agent?: string; permissionMode?: string; model?: string; archived?: boolean; additionalRoots?: { roots: string[] }; instructions?: SessionInstructionsPatch }) => this.patch<SessionInfo>(`/v2/sessions/${enc(s)}`, patch)
   updateSessionModel = (s: string, model: string) => this.updateSession(s, { model }); setArchived = (s: string, archived: boolean) => this.updateSession(s, { archived }); deleteSession = async (s: string) => { await this.del(`/v2/sessions/${enc(s)}`) }
+  health = () => this.get<HealthInfo>("/v2/health")
   createTurn = async (s: string, text: string, attachments?: PromptAttachment[]) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { prompt: { text, ...(attachments?.length ? { attachments } : {}) } })).turn
-  createShellTurn = async (s: string, command: string, agent?: string, model?: { providerId?: string; modelId?: string }) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { shell: { command, agent, ...(model?.providerId && model.modelId ? { model: { providerId: model.providerId, modelId: model.modelId } } : {}) } })).turn
+  steerTurn = (s: string, turn: string, text: string, attachments?: PromptAttachment[], clientMessageId?: string) => this.post<SteerTurnResponse>(`/v2/sessions/${enc(s)}/turns/${enc(turn)}/steer`, { prompt: { text, ...(attachments?.length ? { attachments } : {}) }, ...(clientMessageId ? { clientMessageId } : {}) })
+  createShellTurn = async (s: string, command: string, model?: { providerId?: string; modelId?: string }) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { shell: { command, ...(model?.providerId && model.modelId ? { model: { providerId: model.providerId, modelId: model.modelId } } : {}) } })).turn
   createCommandTurn = async (s: string, command: string, argumentsText: string) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { command: { command, arguments: argumentsText } })).turn
   cancelTurn = (s: string, t: string) => this.post(`/v2/sessions/${enc(s)}/turns/${enc(t)}/cancel`); revertSession = (s: string, body: { messageId?: string; undo?: boolean }) => this.post<{ session: SessionInfo; files?: RevertedFile[] }>(`/v2/sessions/${enc(s)}/revert`, body)
   forkSession = (s: string, messageId?: string) => this.post<{ session: SessionInfo; promptText?: string }>(`/v2/sessions/${enc(s)}/fork`, messageId ? { messageId } : {}); compactSession = (s: string) => this.post<{ compactedUntilSeq?: string; strategy?: string }>(`/v2/sessions/${enc(s)}/compact`)
@@ -225,6 +244,17 @@ export class HyaClient {
   refreshBundles = async (sig?: AbortSignal, session?: string) => { const r = await this.post<{ errors?: Array<{ bundleId: string; message: string }> }>("/v2/bundles:refresh", { directory: this.scope, session }, sig); if (r.errors?.length) throw new Error(r.errors.map((e) => `${e.bundleId}: ${e.message}`).join("; ")) }
   installBundle = async (path: string, project: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:install", { directory: this.scope, path, project }, sig) }; uninstallBundle = async (bundleId: string, project: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:uninstall", { directory: this.scope, bundleId, project }, sig) }
   setBundleEnabled = async (bundleId: string, enabled: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:set-enabled", { directory: this.scope, bundleId, enabled }, sig) }
+  listBusMounts = (o: { session?: string; kind?: string; conflictsOnly?: boolean } = {}, sig?: AbortSignal) => {
+    const q = [o.session ? `session=${enc(o.session)}` : "", o.kind ? `kind=${enc(o.kind)}` : "", o.conflictsOnly ? "conflictsOnly=true" : ""].filter(Boolean).join("&")
+    return this.get<ListBusMountsResponse>(this.scoped(`/v2/bus/mounts${q ? `?${q}` : ""}`), sig)
+  }
+  inspectBusMount = (point: string, session?: string, sig?: AbortSignal) =>
+    this.get<InspectBusMountResponse>(this.scoped(`/v2/bus/mounts/${enc(point)}${session ? `?session=${enc(session)}` : ""}`), sig)
+  /** Changes the user's order, or that of the project at `project`. Without `providers`, it removes the entry. */
+  setToolPriority = (tool: string, providers: string[] | undefined, project?: string, sig?: AbortSignal) =>
+    this.put<SetToolPriorityResponse>("/v2/bus/priority", { tool, ...(providers ? { providers } : { auto: true }), ...(project ? { project: true, directory: project } : {}) }, sig)
+  listBusConflicts = (session?: string, sig?: AbortSignal) =>
+    this.get<ListBusConflictsResponse>(this.scoped(`/v2/bus/conflicts${session ? `?session=${enc(session)}` : ""}`), sig)
   listCommands = async (s?: string) => (await this.listCommandCatalog(s)).commands; listCommandCatalog = async (s?: string): Promise<CommandListing> => { const { rows, diagnostics } = await this.catalogPages<CommandSummary>("/v2/commands", "commands", s); return { commands: rows, diagnostics } }
   listSkills = async (s?: string): Promise<SkillListing> => { const { rows, diagnostics } = await this.catalogPages<SkillSummary>("/v2/skills", "skills", s); return { skills: rows, diagnostics } }
   getVcsStatus = () => this.get<VcsStatus>(this.scoped("/v2/vcs")); getVcsDiff = async () => (await this.get<{ diff?: string }>(this.scoped("/v2/vcs/diff"))).diff ?? ""

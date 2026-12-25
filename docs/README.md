@@ -30,7 +30,7 @@ Hya is an open-source, local-first AI coding runtime that works inside your term
 ## Reference
 
 - **[CLI Reference](reference/cli.md)** — Every `hya` command, subcommand, global flag, and exit code.
-- **[Configuration Reference](reference/configuration.md)** — `config.toml`, `models.toml`, `permissions.toml`, `tui.toml`, profiles, and file locations.
+- **[Configuration Reference](reference/configuration.md)** — `config.toml`, `models.toml`, `permissions.toml`, `tool-priority.toml`, `tui.toml`, profiles, and file locations.
 - **[Slash Commands & Keybindings](reference/commands-and-keybindings.md)** — Interactive `/commands`, keyboard shortcuts, and custom keybindings.
 - **[Tools & Bundles](reference/tools-and-bundles.md)** — Core tools, built-in agent roles, the 21 bundles in the `default` profile, and optional bundles.
 - **[Troubleshooting](reference/troubleshooting.md)** — Fixes for common daemon, port, permission, auth, and relay issues.
@@ -42,7 +42,9 @@ Hya is an open-source, local-first AI coding runtime that works inside your term
 - **[Building & Publishing Bundles](developers/bundles.md)** — Packaging `.hyabundle` archives, `bundle.yaml` manifests, and static registries.
 - **[Plugins & Hooks](developers/plugins-and-hooks.md)** — Extending tool execution and lifecycle events with out-of-process plugins and hooks.
 - **[TUI Extensions](developers/tui-extensions.md)** — Building sandboxed custom panels, status items, and slash commands with `@hya/tui-sdk`.
+- **[hya-bus](developers/hya-bus.md)** — Publishing, discovering and invoking versioned capabilities across native plugins.
 - **[Native Runtime ABI v3](developers/native-abi.md)** — Authoring compiled Rust and C bundles against the versioned ABI v3 boundary.
 - **[Protocol & SDK](developers/protocol-and-sdk.md)** — Integrating custom clients over `/v2` HTTP/SSE/WebSocket, gRPC, and the Rust `hya-sdk`.
+- **[ACP Session Steering](developers/acp-steering.md)** — Pre-standard `_session/steering` contract for injecting a user message into an active ACP prompt.
 - **[Generated API Reference](protocol/api-reference.md)** — Complete `hya.v2` service, endpoint, and message schemas.
 - **[Contributing to Hya](developers/contributing.md)** — Workspace architecture, crate boundaries, local development loop, and testing standards.

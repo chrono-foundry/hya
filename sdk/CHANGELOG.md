@@ -1,0 +1,158 @@
+# 4.0.0 (major)
+
+Adds the order of tool providers of a Project to the `hya.v2` protocol and the
+Rust client, and reports how a background job ended in `hya-domain` and
+`hya.v2`. The release is major only because public Rust structs and an event
+variant gain fields and an enum gains a value. `hya-bus` and `hya-bundle-sdk`
+re-export the changed `hya-domain` types and functions, so they change too.
+Native ABI v3 and the TUI SDK are unchanged from 3.1.0. Built bundles, TUI
+extensions, stored event journals and `hya.v2` wire clients keep working.
+
+Impact: Rust code no longer compiles if it
+
+- builds `SetToolPriorityRequest` (`project`, `directory`) or
+  `ListMountsResponse` (`project`) with a complete struct literal,
+- matches `BusOrderSetBy` (`Project`) without a wildcard arm, or
+- builds or matches `hya_domain::domain::JobProjection`,
+  `hya_domain::domain::Event::JobFinished` or `hya_api::pb::BackgroundJob`
+  (`signal`, `oom_killed`, `residual_processes`) without `..`. In a bundle these
+  are `hya_bus::Event`, `hya_bundle_sdk::Event` and `JobProjection`.
+
+`bare_model_id` in `hya_bus::context` and `hya_bundle_sdk::context` now also
+removes a pinned `@version` or `@preset/...`: `google/gemini-2.5-pro@001` gives
+`gemini-2.5-pro` instead of `gemini-2.5-pro@001`. `same_model_id` therefore
+treats two pins of one model as the same model. This compiles unchanged, but a
+provider bundle that sends the result would drop the pin.
+
+Migration: set the new fields, end struct literals with
+`..Default::default()` where the type has a default, end patterns with `..`, and
+add an arm for `BusOrderSetBy::Project`. Change the Cargo requirement of
+`hya-bus` or `hya-bundle-sdk` from `3` to `4`. Where a bundle sends a model id to
+a provider, use `wire_model_id` instead of `bare_model_id`.
+
+New in this release:
+
+- `Bus.SetToolPriority` with `project` and `directory` changes the order in
+  `<project>/.hya/tool-priority.toml`. The daemon refuses it unless the Project
+  is fully trusted.
+- `BUS_ORDER_SET_BY_PROJECT` marks a mount entry whose order comes from the
+  Project of the session or directory.
+- `project` in the answer of `Bus.ListMounts` is the Project root that can have
+  its own order. It is empty without full trust.
+- `JobFinished`, `JobProjection` and `hya.v2.BackgroundJob` add `signal`, the raw
+  signal that ended the shell, `oom_killed`, set when the system likely killed
+  the job for lack of memory, and `residual_processes`, the processes still
+  running when the shell exited. Journals omit them when empty.
+- `ResidualProcess` (`pid`, `command`) in `hya-domain` and `hya.v2` describes one
+  such process.
+- `context::wire_model_id` gives the id to send to a provider: without the
+  provider path and `#variant`, but with a pinned `@version` or `@preset/...`.
+
+# 3.1.0 (minor)
+
+Adds bus inspection, the order of tool providers and logical API calls to the
+`hya.v2` protocol and the Rust client. Native ABI v3, `hya-bus`,
+`hya-bundle-sdk` and the TUI SDK are unchanged from 3.0.0, and no migration is
+needed. The new calls need a daemon that serves `hya.v2.Bus`; an older one
+answers them with 404 or `UNIMPLEMENTED`.
+
+New in this release:
+
+- `Bus.ListMounts`, `InspectMount` and `ListConflicts` (`/v2/bus/mounts`,
+  `/v2/bus/conflicts`) read the resolved mount table. A tool lists the full
+  order of its providers, the active one and those that cannot be called.
+  Tools with several providers are listed apart from unresolved conflicts. The
+  Rust client adds `Sdk::list_bus_mounts`, `inspect_bus_mount` and
+  `list_bus_conflicts`, with matching `Client` methods.
+- `Bus.SetToolPriority` (`PUT /v2/bus/priority`, `set_tool_priority`) sets the
+  order of a tool's providers or returns the tool to the default order. Mount
+  entries show the order in `provider_order` and who set it in `set_by`.
+- `Bus.InvokeGlobalLogicalApi` and `InvokeSessionLogicalApi`
+  (`/v2/bus/apis/{service}/{path}`, `/v2/sessions/{session}/bus/apis/...`) call
+  the active owner of `hya.api/<service>` without naming its bundle.
+
+# 3.0.0 (major)
+
+Adds unified `hya-bus` dynamic mount declarations, `ExclusiveStack` delegation
+(`invoke_next`), bidirectional Slab Conduit bus streams (`open_stream`), and
+scoped prepared event minting across Native ABI v3 revision 2. Existing bundles
+built with `2.0.0` continue loading without recompilation.
+
+The release is major only because public Rust structs gain fields. No existing
+interface, method or field is removed, and nothing is deprecated. The TUI SDK
+compatibility level stays the same, so TUI extensions keep loading.
+
+Impact: Rust code that builds one of these structs with a complete struct
+literal no longer compiles:
+
+- `bus::Reply` (`prepared_events`)
+- `DescribeResponse` (`mount_offers`)
+- `DiscoverCapabilitiesRequest` and `InvokeCapabilityRequest` (`mount_point`)
+- `InvokeCapabilityResponse` (`prepared_events`)
+- `ExecuteCapabilityRequest` (`mount_point`, `stack_cursor`)
+- `ExecuteCapabilityResponse` (`prepared_event_offers`)
+- `hya_domain::domain::bundle::Bundle` (`mounts`)
+
+Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
+`2` to `3`. In a literal of a generated message, set the new fields or end it
+with `..Default::default()`. In a `bus::Reply` literal, such as a test double,
+add `prepared_events: Vec::new()`. In a `Bundle` literal, add `mounts: None`.
+
+New in this release:
+
+- `DescribeResponse.mount_offers` (field 14) and `bus::mount` / `MountBuilder`
+  let bundles advertise `hya.<kind>/<target>` and `<namespace>/<operation>`
+  mounts with explicit `ExclusiveStack`, `OrderedPipeline`, or `FanOut`
+  topologies, `Pure` or `Scoped` execution modes, `replaces`, `before`/`after`
+  ordering, and streaming support.
+- `CapabilityDirectory` `16@2` adds `mount_point` on `Discover` and `Invoke`,
+  `prepared_events` on `InvokeCapabilityResponse`, `InvokeNext` (method 3), and
+  `OpenStream` (method 4). The SDK adds `bus::requirement_v2`,
+  `bus::available_v2`, `bus::discover_point`, `bus::invoke_point`,
+  `bus::invoke_point_on`, `bus::invoke_next`, `bus::open_stream`, `BusStream`,
+  `StreamTarget`, and `PreparedEventGrant`.
+- `CapabilityProvider` `112@2` adds `mount_point`, `stack_cursor`, and
+  `prepared_event_offers` on `Execute`, plus `OpenStream` (method 2).
+- Every bundle in a session's catalog can discover and call every other one.
+  `HYA_BUS_POLICY` and `HYA_BUS_DRIVER_POLICY` are gone from the host, and a
+  manifest declares no access.
+- Layout 4 `abi-manifest.json` `sdk_features` now advertises
+  `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, and `"scoped_bus"`.
+
+# 2.0.0 (major)
+
+Adds turn steering to the `hya.v2` protocol and the Rust client. The release is
+major only because two generated Rust message structs gain a field. Native ABI
+v3, `hya-bus`, `hya-bundle-sdk`, the TUI SDK and every existing `hya.v2` call
+are unchanged from 1.0.0, and nothing is deprecated or removed.
+
+Impact: Rust code that builds `hya_api::pb::CreateTurnRequest` or
+`hya_api::pb::GetHealthResponse` with a complete struct literal no longer
+compiles. Bundles and TUI extensions built with 1.0.0 keep loading.
+
+Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
+`1` to `2`; no source change is needed there. In a struct literal of the two
+messages, set `client_message_id: None` or `capabilities: Vec::new()`, or end
+the literal with `..Default::default()`.
+
+New in this release:
+
+- `Turn.SteerTurn` (`POST /v2/sessions/{session}/turns/{turn}/steer`) delivers
+  user input into the running prompt turn without cancelling it. The Rust client
+  adds `Sdk::steer_turn` and `Client::steer_turn_request`.
+- `GetHealthResponse.capabilities` lists optional server capabilities. Call
+  `Sdk::supports_steering`, or look for `hya_api::CAPABILITY_STEERING`, before
+  steering; a daemon from before this release omits the field.
+- `CreateTurnRequest.client_message_id` makes the prompt of a turn idempotent.
+  `Sdk::create_turn` leaves it unset.
+
+# 1.0.0 (major)
+
+First independent Hya SDK release. Use `hya-bus` or the existing
+`hya-bundle-sdk` import with Cargo requirement `1`. Both use ABI v3.
+The layout 4 source kit includes the bus directory, JSON and binary drivers.
+Check optional interfaces before use; a missing directory is not a grant.
+
+TUI extensions still declare their TUI API and minimum TUI capabilities.
+The Rust client uses `hya.v2`. Neither protocol is renumbered by this release.
+Old `0.1.0` archives remain identified by their original release and digest.

@@ -117,30 +117,6 @@ pub async fn build_session_engine<S: ApplicationStorage>(
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
-    build_session_engine_inner(
-        store,
-        router,
-        agent,
-        mcp,
-        plugins,
-        tool_config,
-        options,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn build_session_engine_inner<S: ApplicationStorage>(
-    store: S,
-    router: ProviderRouter,
-    agent: &AgentSpec,
-    mcp: BTreeMap<String, McpServerConfig>,
-    plugins: Vec<PluginSpec>,
-    tool_config: (PermissionModel, config::EngineSettings),
-    options: EngineBuild,
-    preloaded_bundles: Option<PreloadedRegistry>,
-) -> anyhow::Result<BuiltSessionEngine<S>> {
     build_session_engine_inner_excluding(
         store,
         router,
@@ -149,7 +125,7 @@ async fn build_session_engine_inner<S: ApplicationStorage>(
         plugins,
         tool_config,
         options,
-        preloaded_bundles,
+        None,
         &HashSet::new(),
     )
     .await
@@ -218,6 +194,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
+    let whole = !options.pure && settings.has_whole_installation();
     let tools = settings
         .take_base_tools()
         .unwrap_or_else(bare_tool_registry);
@@ -290,6 +267,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
             .with_project_plugins(project_plugins)
             .with_permissions(permissions)
+            .with_tool_priority_updates(whole)
             .with_config_plugins(reconciler.clone(), options.pure)?,
     );
     let (interaction, questions) = InteractionPlane::new();
@@ -452,6 +430,9 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         .await
     {
         eprintln!("hya: startup runtime reconciliation rejected ({e})");
+    }
+    if !options.pure {
+        catalog_refresh.refresh_tool_priority(&engine.runtime_registry());
     }
     startup_trace::mark("engine_runtime", None);
     let (weak_eng, stop) = (Arc::downgrade(&engine), lifecycle.work.stop.clone());

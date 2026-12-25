@@ -66,6 +66,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/undo` / `/redo` | Revert the last prompt and its structured file edits / restore an undone turn before sending a new prompt. |
 | `/fork` | Branch the conversation into a new session at the latest reply or before any chosen prompt. |
 | `/compact` (`/summarize`) | Compact earlier conversation turns immediately to free context window space. After `/undo`, run `/redo` or start a new prompt or shell turn before compacting. The status area shows `Compacting context…` while it runs; the transcript refreshes afterward. |
+| `/steer <message>` | Send a mid-turn correction into the running turn without cancelling it. The receipt reports the steer as accepted; it is marked `steered` in the transcript once applied at the next safe boundary. Enter still queues follow-ups, and `Esc` still stops the turn. Servers without native steering report it as unavailable and restore the draft; use Enter to queue instead. `/steer` targets your own turn, or else the last turn the transcript shows; when no user message is among the loaded rows, it first waits until the session's transcript has been read once since it was opened (a session the TUI just created has none to read), but not for later reads, and if that read fails, also before you ran `/steer`, it reports the message as not sent; then it loads earlier rows until one shows or the session's start is reached. It reports the server's answer: accepted, no active turn, a turn that is no longer active, a turn that cannot take a steer, a session that no longer exists, a session that is being deleted or a server that is shutting down, or a rejected steer. Any other request that fails before the steer is sent reports the message as not sent; once the steer is sent, a server error, a lost connection or an answer `/steer` does not know reports its delivery as unknown, and it is not retried. With no session open, or in a subagent's session, which is read-only, `/steer` says so, sends nothing and does not restore the draft. Otherwise, apart from loading earlier rows, it answers without contacting the server only in these cases. For work this TUI started in the session you steer, until that work's request returns: your running `!` shell command or manual compaction cannot take a steer, and a prompt you sent cannot be steered until the server has returned its turn, also while it retries a busy session. From the transcript: a session with no turn yet has no turn to steer, and another client's `!` shell command whose turn row has not arrived cannot take a steer. If you leave the session before the answer arrives, by switching sessions or because it is closed or deleted, a steer not sent yet is not sent, and the transcript now shown says that the steer for the other session was not applied or has an unknown delivery; an accepted steer changes nothing there. Every answer but accepted, except with no session open or in a subagent's session, restores the draft into an empty composer, also after you leave. |
 | `/project` (`/projects`) | Open the Projects manager (`Enter` switch, `n` new, `e` edit roots, `r` rename, `d` delete, `t` temp session). |
 | `/trust [all\|limited\|none]` | Inspect or save checkout trust for the active directory (`/trust none` blocks and exits). |
 | `/exit` (`/quit`) | Quit Hya and archive the current session. |
@@ -77,7 +78,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | --- | --- |
 | `/key` | Open **Providers** (`a` add provider, `k` set API key, `x` remove key, `r` refresh catalog, `t` test model, `m`/`e`/`d` model overrides). |
 | `/model [<provider/model>]` (`/models`) | Open the model picker or switch model directly. |
-| `/effort [<level>]` (`/think`) | Pick or set reasoning effort (`default`, `none`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `/effort [<level>]` (`/think`) | Pick or set reasoning effort (`default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). An [unsupported level](../guide/models-and-auth.md#unsupported-effort-levels) is lowered with a warning. |
 | `/agent [<id>]` | Open **Agents** (`Enter` switch, `m` pin default model, `t` pin default effort) or switch agent directly. |
 | `/permissions [<mode>]` | Open the permission mode picker or switch directly (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). |
 | `/rules` | Inspect saved rules and active session grants (`/` filter, `r` refresh, `d` revoke grant or delete rule). |
@@ -90,11 +91,15 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | Command | Description |
 | --- | --- |
 | `/subagents` | Open subagent picker and live viewer (`Ctrl+A` archived, `s` steer, `Esc` interrupt; subcommands: `select`, `view`, `pin`, `follow`, `steer <id> <msg>`, `interrupt <id>`, `archive <id>`). Provided by `hya/multi-agent`. |
-| `/workflow ...` (`/workflows`) | `list`, `info <name>`, `select <name>` (`use`), `run [<name>] [k=v ...]`, `state`. Provided by `hya/workflow`. |
+| `/workflow ...` (`/workflows`) | `list`, `info <name>`, `select <name>` (`use`), `run [<name>] [k=v ...]`, `state`. Quote a value that contains spaces (`bug="button stays disabled"`). Provided by `hya/workflow`. |
+| `/goal <condition>` | Work on `<condition>` in the open session until the goal's independent reviewer confirms it. `/goal` or `/goal status` shows the run or its outcome; `/goal stop` stops it. One goal per session. Provided by `hya/goal`. |
+| `/loop <target> [--budget <n>] [--until <cmd> \| --while <cmd>]` | Run `hya loop` from the open session, with its agent, model, and working directory. `--until` and `--while` take the rest of the line as the shell command. `/loop status` and `/loop stop` read and stop the run. Provided by `hya/loop`. |
+| `/plan <request>` | Plan `<request>` with the read-only `hya-plan` agent in a child session. When you approve the plan, the open session's own agent implements it. `/plan status` and `/plan stop` read and stop the run. Provided by `hya/plan`. |
 | `/skills [<filter>]` | Browse discovered `SKILL.md` skills (`u` inserts `/skill:<name> ` into the composer). |
 | `/skill:<name> [<request>]` | Load and invoke `<name>` for this turn. |
 | `/mcp` | Open **MCP Servers** (`Enter` inspect tools, `c` connect, `x` disconnect, `a` OAuth login, `r` refresh). |
 | `/bundles` | Open **Bundles** (`i` install, `x` uninstall, `e` enable/disable, `t` trust TUI extension, `r` refresh). |
+| `/bus [<filter>]` | Open **Bus Mounts** (mounts by domain, active owner, provider and pipeline order, unavailable providers, conflict banner, `Enter` inspect, `u`/`d` move the selected provider of a tool, `a` default order, `p` save changes for you or for the fully trusted Project, `c` only conflicts and tools with several providers, `r` refresh). |
 | `/extensions ...` | Manage TUI extensions (`enable`, `disable`, `reload`, `trust`, `untrust`, `sandbox`). |
 | `/init` / `/review` | Built-in slash templates from `hya/core-commands`: generate `AGENTS.md` or review uncommitted Git changes. |
 
@@ -104,7 +109,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | --- | --- |
 | `/diff` | Open side-by-side Git working tree diff (`n`/`p` next/prev file, `r` reload). |
 | `/todos` | Open the active session's todo checklist in the main view. |
-| `/jobs` | Open the active session's background jobs (status, runtime, command, and output file) in the main view. See [Background jobs](tools-and-bundles.md#background-jobs). |
+| `/jobs` | Open the active session's background jobs (status including OOM kills, runtime, command, output file, and any residual processes) in the main view. See [Background jobs](tools-and-bundles.md#background-jobs). |
 | `/status` | Show daemon URL/PID/DB/uptime, runtime generation and server instance (including draining/update status), WebUI URL, Project, agent, model, effort, permission mode, and known session cost in USD (including subagents). |
 | `/copy` / `/paste` | Copy the last assistant reply to the clipboard / paste text or image from the clipboard. |
 | `/editor` | Edit the current composer draft in `$VISUAL` or `$EDITOR`. |

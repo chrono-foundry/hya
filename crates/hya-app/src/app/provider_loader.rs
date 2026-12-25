@@ -73,7 +73,7 @@ pub(super) async fn load_from_file(
     {
         let mut misses = Vec::new();
         for (id, b, off) in native_specs {
-            match Negotiated::try_load_cached(&b, off) {
+            match Negotiated::cached(&b, off) {
                 Ok(Some(neg)) => {
                     bundles.insert(
                         id,

@@ -8,17 +8,22 @@ use super::{
     HostControls, PersistentAgentModelControl,
     control::{ApiError, parse_msg, parse_project, parse_session},
     projects::{Projects, canonical_workdir},
+    provider_catalog::catalog_model,
     runs::{RunRegistry, SessionRuns},
     service_storage::ServiceStorage,
 };
 use crate::{
     bundle::BundleError,
-    core_kernel::CoreError,
+    core_kernel::{
+        CoreError,
+        kernel::effort_fallback::{EffortFallback, with_effort},
+    },
     engine::{
         AgentSpec, CatalogScope, CreateSession, ForkAt, ForkError, RevertError, RevertTarget,
         SessionEngine, SessionPermissionMode, TurnBinding, catalog_scope::canonical_project_path,
         fork_cut,
     },
+    provider::ReasoningEffort,
 };
 use hya_api::{error::Code, v2 as pb};
 use hya_domain::domain::{
@@ -104,6 +109,38 @@ impl Sessions<'_> {
     async fn proj_core(&self, id: SessionId) -> Result<Arc<Projection>, ApiError> {
         Ok(self.storage.sessions().read_projection_core(id).await?)
     }
+    /// Check a requested model reference and lower an effort its catalog row
+    /// does not list. When no lower level fits, the reference stays as it is:
+    /// without its suffix a default effort would apply. `#default` asks for
+    /// that and is dropped. An unknown effort is refused for a catalogued model.
+    fn resolve_model_effort_ref(
+        &self,
+        model: ModelRef,
+    ) -> Result<(ModelRef, Option<EffortFallback>), ApiError> {
+        let Some((base, suffix)) = model.as_str().split_once('#') else {
+            return Ok((model, None));
+        };
+        if suffix.trim().is_empty() {
+            return Err(ApiError::invalid_argument(format!(
+                "model reference `{model}` ends with an empty `#effort` suffix"
+            )));
+        }
+        if suffix.trim().eq_ignore_ascii_case("default") {
+            return Ok((ModelRef::new(base), None));
+        }
+        let row = catalog_model(self.engine, base);
+        let Some(requested) = ReasoningEffort::parse(suffix) else {
+            if row.is_some() {
+                return Err(ApiError::invalid_argument(format!(
+                    "unknown thinking effort `{suffix}` for `{base}`"
+                )));
+            }
+            return Ok((model, None));
+        };
+        let fallback = row.and_then(|r| EffortFallback::for_row(&r, base, requested));
+        let lowered = fallback.as_ref().and_then(EffortFallback::effective);
+        Ok((with_effort(base, lowered.unwrap_or(requested)), fallback))
+    }
     pub async fn require(&self, s: SessionId) -> Result<(), ApiError> {
         require_session(self.engine, s).await
     }
@@ -114,12 +151,16 @@ impl Sessions<'_> {
         schedule: impl FnOnce(SessionId),
     ) -> Result<SessionId, ApiError> {
         SessionEngine::validate_session_instructions(req.instructions.as_deref())?;
+        let (explicit, effort_fallback) = match req.model.trim() {
+            "" => (None, None),
+            m => {
+                let (m, fb) = self.resolve_model_effort_ref(ModelRef::new(m))?;
+                (Some(m), fb)
+            }
+        };
         let (session_id, parent, workdir, scope, kind) =
             self.placement(&req, defaults.scratch_root).await?;
         let requested = Some(req.agent.trim()).filter(|a| !a.is_empty());
-        let explicit = Some(req.model.trim())
-            .filter(|m| !m.is_empty())
-            .map(ModelRef::new);
         let binding = self
             .engine
             .bind_scope_runtime(&scope, Path::new(&workdir))
@@ -149,6 +190,9 @@ impl Sessions<'_> {
                 req.instructions,
             )
             .await?;
+        if let Some(fb) = effort_fallback {
+            self.engine.emit_effort_fallback(session, fb).await?;
+        }
         if temp_chat || ephemeral {
             schedule(session);
         }
@@ -359,13 +403,21 @@ impl Sessions<'_> {
                 SessionArchiveError::NotRoot.to_string(),
             ));
         }
+        // Refuse bad input before this point: the changes below are separate
+        // commits, so a later refusal would leave the update half applied.
+        let (model, effort_fallback) = match req.model.filter(|m| !m.is_empty()) {
+            Some(m) => {
+                let (m, fb) = self.resolve_model_effort_ref(ModelRef::new(m))?;
+                (Some(m), fb)
+            }
+            None => (None, None),
+        };
         if let Some(roots) = req.additional_roots {
             self.engine.set_additional_roots(s, roots.roots).await?;
         }
         if let Some(t) = req.title.filter(|t| !t.is_empty()) {
             self.engine.set_title(s, t).await?;
         }
-        let model = req.model.filter(|m| !m.is_empty()).map(ModelRef::new);
         if let Some(m) = &model {
             self.engine.switch_model(s, m.clone()).await?;
         }
@@ -376,6 +428,9 @@ impl Sessions<'_> {
             && let Some(a) = self.proj_core(s).await?.session.agent.clone()
         {
             self.engine.set_agent_model_override(s, a, Some(m)).await?;
+        }
+        if let Some(fb) = effort_fallback {
+            self.engine.emit_effort_fallback(s, fb).await?;
         }
         if let Some(mode) = req.permission_mode {
             let root = self.engine.set_permission_mode(s, &mode).await?;

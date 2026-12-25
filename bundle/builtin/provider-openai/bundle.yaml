@@ -1,0 +1,17 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/provider-openai
+  version: "0.3.9"
+  publisher: hya
+runtime:
+  kind: native
+  abi_version: 3
+  crate_dir: native
+  capabilities: [providers]
+mounts:
+  exports:
+    - point: hya.provider/openai-response
+      topology: exclusive
+      mode: scoped
+      streams: true

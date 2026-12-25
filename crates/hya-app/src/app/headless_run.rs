@@ -38,10 +38,22 @@ pub async fn run_headless_lead(
         Some(_) => absent_request_paths(&prompt),
         None => Vec::new(),
     };
+    let id = MessageId::new();
     let Some(prompt) = engine
-        .admit_turn(session, TurnStart::Always, &cancel, async {
-            engine.admit_user_prompt(session, prompt).await.map(Some)
-        })
+        .admit_prompt_turn(
+            session,
+            TurnStart::Always,
+            &cancel,
+            id,
+            false,
+            None,
+            async {
+                engine
+                    .admit_user_prompt_with_attachments(session, id, prompt, Vec::new())
+                    .await
+                    .map(Some)
+            },
+        )
         .await
         .context("admit prompt")?
     else {
@@ -615,7 +627,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn finite_job_wait_uses_final_window_or_waits_for_completion() {
-        use crate::tool::jobs::{JobHub, NewJob};
+        use crate::tool::jobs::{JobEnd, JobHub, NewJob};
         use hya_domain::domain::JobEndReason;
 
         let session = SessionId::new();
@@ -637,6 +649,7 @@ mod tests {
             output_path,
             stop: CancellationToken::new(),
             done,
+            released: tokio::sync::oneshot::channel().1,
             sink: None,
             input: None,
             notify: None,
@@ -658,7 +671,9 @@ mod tests {
         tokio::time::advance(Duration::from_secs(605)).await;
         assert!(futures::poll!(&mut waiting).is_pending());
 
-        finish.send((Some(0), JobEndReason::Exited)).unwrap();
+        finish
+            .send(JobEnd::simple(Some(0), JobEndReason::Exited))
+            .unwrap();
         let notice = waiting.await.unwrap();
         assert!(notice.contains(&format!("[BACKGROUND JOB {id} FINISHED · exited 0")));
     }

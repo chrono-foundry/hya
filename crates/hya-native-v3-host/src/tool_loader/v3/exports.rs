@@ -27,10 +27,8 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use super::completions::{MAX_CALLS, Metrics, WaiterGuard};
 use super::conduit::ConduitItem;
 use super::generation::executor;
-use super::host_services::{
-    HOST_MESSAGE_BYTES, attachment, body, bounded_envelope, wire_actor_claim,
-};
-use super::rpc::{call_opts, lock, next_call_id};
+use super::host_services::{attachment, body, bounded_envelope, wire_actor_claim};
+use super::rpc::{HOST_MESSAGE_BYTES, call_opts, lock, next_call_id};
 use super::scope::{self, Scope, Scopes, ToolScope};
 use super::{Attachment, CallOptions, EventStager, LazyV3Loader, LoadedV3, Slab, V3Client};
 
@@ -464,8 +462,12 @@ impl NativeTools {
     pub fn exports(&self) -> &crate::tool::ToolRegistrySnapshot {
         &self.exports
     }
-    /// Apply this generation's exports to a candidate Harness registry.
-    pub fn register(&self, reg: &ToolRegistry) -> Result<(), String> {
+    /// Apply the exports that this generation `serves` to a candidate Harness registry.
+    pub fn register(
+        &self,
+        reg: &ToolRegistry,
+        serves: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
         let slots = self.tools.first().and_then(|t| t.permits.clone());
         let queries = self
             .tools
@@ -491,6 +493,7 @@ impl NativeTools {
             dyn_tools,
             queries,
             slots,
+            serves,
         )
     }
 }
@@ -590,7 +593,7 @@ fn prepare_tools(
         tools: list,
         exports: reg.snapshot(),
     };
-    nt.register(&reg)?;
+    nt.register(&reg, &|_| true)?;
     nt.exports = reg.snapshot();
     Ok(nt)
 }
@@ -736,6 +739,15 @@ impl Tool for NativeTool {
     fn notices(&self, _: &Value) -> Notices {
         self.notices
     }
+    fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> {
+        Box::pin(async move {
+            if self.client().await?.0.accepts_calls() {
+                Ok(())
+            } else {
+                Err(call_err(STATUS_UNAVAILABLE.into()))
+            }
+        })
+    }
 
     fn execute<'a>(
         &'a self,
@@ -841,7 +853,7 @@ impl Tool for NativeTool {
                 run: Some(crate::tool::deadline::context()),
                 deadline_mono_ns: opts.deadline_mono_ns,
                 stage,
-                tool: Some(scope.clone()),
+                ..Scope::for_tool(scope.clone())
             };
             let att = raw_args(&client.tools().metrics, raw.as_deref(), &input)?;
             if self.conduit {

@@ -24,6 +24,7 @@ Hya uses four per-user directories. Setting a non-empty `HYA_HOME` relocates all
 | **Config** | `config.toml` | Core backend configuration (`schema_version = 3`). `--config` overrides `$HYA_CONFIG`. |
 | **Config** | `models.toml` | Provider endpoints and model overrides (`schema_version = 1`). |
 | **Config** | `permissions.toml` | Saved `allow`/`ask`/`deny` rules, named presets, remembered grants, and checkout trust (`schema_version = 1`). |
+| **Config** | `tool-priority.toml` | [Order of the providers](configuration.md#tool-provider-order-tool-prioritytoml) of tools with the same name. `hya` maintains it, with its own record in `.tool-priority.json`. |
 | **Config** | `profiles/*.toml` | Standalone configuration profiles (`--profile <name>` or `$HYA_PROFILE`). |
 | **Config** | `bundles/<publisher>/<name>.toml` | Per-bundle TOML settings (merged underneath inline `[bundles."..."]` tables). |
 | **Config** | `tui.toml` | Declarative TUI layout, theme, statusline, and shortcut defaults (`version = 2`). |
@@ -50,6 +51,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | --- | --- |
 | `<root>/AGENTS.md` | Project instructions loaded into session context. |
 | `<root>/.hya/config.toml`, `config.local.toml` | Shared and gitignored machine-local Project config overrides. |
+| `<root>/.hya/tool-priority.toml` | The Project's own [order of tool providers](configuration.md#the-order-of-a-project). |
 | `<root>/.hya/skills/<name>/SKILL.md` (or `.agents/skills/`) | Project skills. |
 | `<root>/.hya/commands/**/*.md` | Project slash commands. |
 | `<root>/.hya/workflows/*.hya.md` | Project Workflows. |
@@ -81,7 +83,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | --- | --- | --- |
 | `HYA_DISABLE_MODELS_FETCH` | `0` | Set `1` to disable the remote `models.dev` and LiteLLM catalogs: Hya fetches neither and ignores their cached copies, including cached LiteLLM prices. |
 | `HYA_DISABLE_LOCAL_DISCOVERY` | `0` | Set `1` to skip automatic local Ollama / LM Studio discovery. |
-| `HYA_REGISTRY_URL` | Official GitHub registry | Override default `official` Registry v2 URL. |
+| `HYA_REGISTRY_URL` | Official GitHub registry | Override default `official` Registry v2 URL, or point it at a [single-file catalog](../advanced/profiles-and-bundles.md#single-file-catalogs-registryjson) `registry.json`. The catalog replaces the `official` registry, so it must carry the chrono-foundry/hya release signature. |
 | `HYA_REGISTRY_NO_CACHE` | `0` | Set `1` to bypass the bundle artifact download cache. |
 | `HYA_TOKEN_ACCOUNTING` | `auto` | Override `context.token_accounting` (`auto`, `provider`, `estimate`). |
 | `HYA_COMPACT_MAX_CONTEXT` | `400000` | Override `context.compact_max_context` (`0` disables the compaction window cap). |
@@ -108,6 +110,19 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | **`Not sent · the backend is not connected · /reconnect to try again`** | The TUI lost its backend and could not attach to the replacement (`Connection failed: … · /reconnect to try again`), or you declined trust for the project. The composer keeps your draft; run `/reconnect` once the backend is reachable, then send it again. |
 | **`Bun is required` or `the TUI is not installed`** | You copied `~/.local/bin/hya` without `~/.local/lib/hya`, or ran `./target/debug/hya` without frontend dependencies. Re-run `hya update --force` (or `bun install --frozen-lockfile` inside `packages/hya-tui` and `packages/hya-tui-web` for source builds). |
 | **Need daemon or TUI crash logs** | Run `hya doctor`, inspect the daemon log with `hya server logs -n 50` (`-f` to follow), or check `~/.local/state/hya/hya.log` (`~/.local/state/hya/profiles/<name>/hya.log` under `--profile <name>`) for TUI/WebUI launcher errors. |
+
+#### Daemon holds the database but does not answer
+
+Use the same `--db` path as the ACP client. Before restarting, record the time, the last successful probe and the output of these commands.
+
+```sh
+hya server status --db "$DB"
+hya server logs -n 100 --db "$DB"
+```
+
+If HTTP health fails for a discovered daemon, `status` also asks its Unix control socket for status with a one-second timeout. A reply from the holder PID shows that the control socket still works. HTTP is required for ACP, so the command still exits with code 1. On macOS, set `PID` to the holder PID and run `sample "$PID" 5 -file threads.txt` to capture thread stacks. Check logs and samples for private data before sharing them.
+
+The daemon allows 30 seconds for the first request headers, gaps between HTTP request body frames and the opening control message. Stalled clients can temporarily exhaust file descriptors. Retry `status` after 30 seconds. If it still fails, try `hya server restart --timeout 12 --db "$DB"`. During final shutdown, the server gives outstanding TCP connections two seconds to drain. If restart still times out, `hya server stop --force --db "$DB"` followed by `hya server start --db "$DB"` can recover the server but may interrupt running work.
 
 ### Model, auth & permission issues
 

@@ -67,19 +67,26 @@ pub(crate) struct CachedBundleSource {
     pub(crate) providers: Option<Arc<BundleKinds>>,
     #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) native: Option<Arc<NativeGeneration>>,
+    process: Option<std::sync::Weak<PluginHost>>,
 }
 
 impl CachedBundleSource {
-    /// Whether the source's native services failed to start, which shut its library down.
+    /// Whether the source can only be replaced: its native services failed to
+    /// start, which shut its library down, or its process will not start again.
     pub(crate) fn failed(&self) -> bool {
         #[cfg(all(unix, feature = "native-v3"))]
         let failed = self
             .native
             .as_ref()
-            .is_some_and(|n| n.failed.load(Ordering::Acquire));
+            .is_some_and(|n| n.failed.load(Ordering::Acquire) || n.loaded.bus.stale());
         #[cfg(not(all(unix, feature = "native-v3")))]
         let failed = false;
         failed
+            || self
+                .process
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|host| host.is_disabled())
     }
 }
 
@@ -126,6 +133,17 @@ pub(crate) struct BundleRuntimeParts<'a> {
 }
 
 #[cfg(all(unix, feature = "native-v3"))]
+impl crate::app::native_v3::bus::Generation for NativeGeneration {
+    fn peer(&self) -> &Arc<crate::app::native_rpc::LazyLoaded> {
+        &self.loaded
+    }
+
+    fn has_services(&self) -> bool {
+        !self.services.is_empty()
+    }
+}
+
+#[cfg(all(unix, feature = "native-v3"))]
 impl NativeGeneration {
     pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
         if self.retired.load(Ordering::Acquire) {
@@ -147,15 +165,27 @@ impl NativeGeneration {
                 "start native v3 service `{name}`: {e}"
             )));
         }
+        self.loaded.bus.started();
         Ok(())
     }
 
     pub(crate) fn retire(&self) {
+        self.loaded.bus.retire();
         self.retired.store(true, Ordering::Release);
     }
 
-    pub(crate) async fn stop_services(&self) {
+    pub(crate) async fn stop_services(self: &Arc<Self>) {
         self.retire();
+        let generation = self.clone();
+        self.loaded
+            .bus
+            .after_drain(async move {
+                generation.stop_ready_services().await;
+            })
+            .await;
+    }
+
+    async fn stop_ready_services(&self) {
         let deadline = tokio::time::Instant::now() + crate::tool_loader::TEARDOWN_DEADLINE;
         futures::future::join_all(self.services.iter().map(|s| async move {
             if let Err(e) = s
@@ -206,9 +236,13 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
             .map(|p| p as &dyn crate::engine::hooks::ChatParamsHook)
     }
     #[cfg(all(unix, feature = "native-v3"))]
-    fn register_native_tools(&self, reg: &crate::tool::ToolRegistry) -> Result<(), String> {
+    fn register_native_tools(
+        &self,
+        reg: &crate::tool::ToolRegistry,
+        serves: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
         if let Some(n) = &self.native {
-            n.tools.register(reg)?;
+            n.tools.register(reg, serves)?;
         }
         Ok(())
     }
@@ -232,15 +266,22 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
         Box::pin(async move {
             #[cfg(all(unix, feature = "native-v3"))]
             if let Some(n) = &self.native {
-                n.stop_services().await;
-                let report = n.loaded.shutdown().await;
-                if !report.service_errors.is_empty() {
-                    tracing::warn!(
-                        bundle = n.loaded.description.bundle_id,
-                        ?report,
-                        "native v3 service stop failed"
-                    );
-                }
+                n.retire();
+                let retired = n.clone();
+                n.loaded
+                    .bus
+                    .after_drain(async move {
+                        retired.stop_ready_services().await;
+                        let report = retired.loaded.shutdown().await;
+                        if !report.service_errors.is_empty() {
+                            tracing::warn!(
+                                bundle = retired.loaded.description.bundle_id,
+                                ?report,
+                                "native v3 service stop failed"
+                            );
+                        }
+                    })
+                    .await;
             }
             if let Some(p) = &self.plugin {
                 p.shutdown().await;
@@ -252,7 +293,7 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
     }
 }
 
-fn is_native_runtime(b: &Bundle) -> bool {
+pub(super) fn is_native_runtime(b: &Bundle) -> bool {
     b.runtime()
         .is_some_and(|rt| rt.kind == crate::bundle::PreparedRuntimeKind::Native)
 }
@@ -652,6 +693,7 @@ pub(crate) async fn prepare_source(
         rt.capabilities
             .contains(&crate::bundle::PreparedNativeCapability::Providers)
     });
+    let eff_mounts = crate::bundle::effective_mounts(bundle);
     #[cfg(all(unix, feature = "native-v3"))]
     let (native, mut bundle_providers, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
@@ -748,6 +790,7 @@ pub(crate) async fn prepare_source(
     let mut resources = BTreeMap::new();
     let mut hooks = None;
     let mut api_provider = None;
+    let mut process_host = None;
     let mut decl = Sha256::new();
     decl.update(fp);
     if process.is_some() || !bundle.mcp().is_empty() {
@@ -821,6 +864,7 @@ pub(crate) async fn prepare_source(
                 }
                 h
             };
+            process_host = Some(Arc::downgrade(&host));
             let declared_providers = host.declared_providers();
             if declares_providers {
                 ensure_inv!(
@@ -1005,6 +1049,118 @@ pub(crate) async fn prepare_source(
             owner._root = root_guard;
         }
     }
+    let mut mount_nodes: Vec<crate::engine::mount_table::MountNode> = eff_mounts
+        .exports
+        .iter()
+        .map(|decl| {
+            let mut node = crate::engine::mount_table::MountNode::new(
+                decl.point.canonical(),
+                id,
+                decl.topology,
+                decl.mode,
+                crate::engine::mount_table::ScopeTier::Global,
+            );
+            node.replaces = decl.replaces.clone();
+            node.before = decl.before.clone();
+            node.after = decl.after.clone();
+            node.mutable =
+                decl.topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+            node.supports_stream = decl.streams;
+            if let Some(hex_sha) = decl.schema_sha256.as_deref().or_else(|| {
+                decl.contract
+                    .as_ref()
+                    .and_then(|c| c.schema_sha256.as_deref())
+            }) {
+                let mut digest = [0u8; 32];
+                if hex::decode_to_slice(hex_sha, &mut digest).is_ok() {
+                    node.contract_digest = Some(digest);
+                }
+            }
+            node
+        })
+        .collect();
+    if let Some(plugin) = &owner.plugin {
+        for conn in plugin.plugins() {
+            for offer in &conn.contributions().mounts {
+                let point = offer.point.canonical();
+                if let Some(existing) = mount_nodes.iter_mut().find(|n| n.point == point) {
+                    existing.supports_stream |= offer.supports_stream;
+                    continue;
+                }
+                let topology = offer
+                    .topology
+                    .unwrap_or_else(|| offer.point.default_topology());
+                let mode = offer.mode.unwrap_or_else(|| offer.point.default_mode());
+                let mut node = crate::engine::mount_table::MountNode::new(
+                    point,
+                    id,
+                    topology,
+                    mode,
+                    crate::engine::mount_table::ScopeTier::Global,
+                );
+                node.replaces = offer.replaces.clone();
+                node.before = offer.before.clone();
+                node.after = offer.after.clone();
+                node.mutable =
+                    topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+                node.supports_stream = offer.supports_stream;
+                mount_nodes.push(node);
+            }
+        }
+    }
+    #[cfg(all(unix, feature = "native-v3"))]
+    let mut stream_handlers = match &owner.plugin {
+        Some(plugin) => plugin
+            .plugins()
+            .iter()
+            .flat_map(|conn| {
+                crate::app::native_v3::bus::process_streams(conn, &eff_mounts.exports, &mount_nodes)
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    #[cfg(all(unix, feature = "native-v3"))]
+    if let Some(n) = &native {
+        let inst = n.loaded.bus.id();
+        for node in &mut mount_nodes {
+            node.instance_id = inst;
+        }
+        for offer in &n.loaded.description.mount_offers {
+            let topology =
+                crate::engine::mount_table::MountTopology::from_proto_u32(offer.topology)
+                    .unwrap_or(crate::engine::mount_table::MountTopology::ExclusiveStack);
+            let mode = crate::engine::mount_table::ExecutionMode::from_proto_u32(offer.mode)
+                .unwrap_or(crate::engine::mount_table::ExecutionMode::Scoped);
+            if let Some(existing) = mount_nodes.iter_mut().find(|m| m.point == offer.point) {
+                existing.supports_stream |= offer.supports_stream;
+                existing.needs_start |= offer.needs_start;
+                existing.mode = mode;
+                continue;
+            }
+            let mut node = crate::engine::mount_table::MountNode::new(
+                offer.point.clone(),
+                id,
+                topology,
+                mode,
+                crate::engine::mount_table::ScopeTier::Global,
+            );
+            node.instance_id = inst;
+            node.replaces = offer.replaces.clone();
+            node.before = offer.before.clone();
+            node.after = offer.after.clone();
+            node.mutable = topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+            node.supports_stream = offer.supports_stream;
+            node.needs_start = offer.needs_start;
+            mount_nodes.push(node);
+        }
+    }
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    let streaming: BTreeSet<String> = mount_nodes
+        .iter()
+        .filter(|n| n.supports_stream)
+        .map(|n| n.point.clone())
+        .collect();
     let mut source = RuntimeSource::new(
         RuntimeSourceId::bundle(id),
         decl.finalize().into(),
@@ -1015,7 +1171,8 @@ pub(crate) async fn prepare_source(
     .with_resources(resources)
     .with_schemas(claims)
     .with_stateful(stateful)
-    .with_commands(commands);
+    .with_commands(commands)
+    .with_mount_nodes(mount_nodes);
     let publishes_modes = hooks.is_some();
     #[cfg(all(unix, feature = "native-v3"))]
     let publishes_modes = publishes_modes || !native_hooks.is_empty();
@@ -1024,6 +1181,26 @@ pub(crate) async fn prepare_source(
     }
     #[cfg(all(unix, feature = "native-v3"))]
     {
+        if let Some(n) = &native {
+            source = source.with_bus_instance(n.loaded.bus.id());
+        }
+        if let Some(n) = &native
+            && (!n.loaded.description.capability_offers.is_empty()
+                || !n.loaded.description.mount_offers.is_empty())
+        {
+            let offers = crate::app::native_v3::bus::offers(n)
+                .map_err(|e| CoreError::Invalid(e.to_string()))?;
+            stream_handlers.extend(
+                offers
+                    .streams
+                    .into_iter()
+                    .filter(|s| streaming.contains(&s.point)),
+            );
+            source = source
+                .with_bus(offers.contracts)
+                .with_mount_handlers(offers.mounts);
+        }
+        source = source.with_stream_handlers(stream_handlers);
         source = source.with_native_integrations(
             native_hooks,
             regs.rewriters,
@@ -1054,6 +1231,7 @@ pub(crate) async fn prepare_source(
         providers: bundle_providers,
         #[cfg(all(unix, feature = "native-v3"))]
         native,
+        process: process_host,
     })
 }
 

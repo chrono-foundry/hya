@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+pub(super) mod directory;
+mod driver_wait;
+mod unary;
+
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
 #[cfg(test)]
@@ -17,11 +21,18 @@ use hya_native_v3_wire::{
     rpc::{CallError, Method, Packet, WireMessage},
 };
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use super::conduit::Conduits;
 use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
 use super::scope::{self, Scope, Scopes, ToolScope};
+
+/// Maximum encoded control message or counted frame, excluding attachments.
+pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Most events that one batch can append, and so one reply can offer.
+pub(super) const MAX_BATCH_WRITES: usize = 2048;
 
 pub(super) type HostObject = Arc<dyn std::any::Any + Send + Sync>;
 
@@ -34,6 +45,12 @@ pub(super) fn call_opts(interface_id: u32, method_id: u32, encoding: u32) -> Cal
         encoding,
         ..Default::default()
     }
+}
+
+/// One-shot prepared extension event capability redeemable in `SessionStore.AppendBatch`.
+pub(super) struct Prepared {
+    pub(super) issuer: Weak<Mutex<()>>,
+    pub(super) event: hya_domain::domain::Event,
 }
 
 /// A terminal reply. Status detail uses the original call's encoding.
@@ -143,6 +160,23 @@ pub struct HostRpc {
     pub interfaces: Vec<(&'static str, u32, u32)>,
     /// Handler for granted interfaces.
     pub dispatch: Option<Arc<HostDispatch>>,
+    /// Per-generation prepared-event issuer shared across `SessionStore`,
+    /// `ExtensionRegistry`, and `CapabilityDirectory`.
+    pub(super) prepared_commit: Arc<Mutex<()>>,
+}
+
+impl HostRpc {
+    /// Create a new [`HostRpc`] with a fresh prepared-event commit issuer.
+    pub fn new(
+        interfaces: Vec<(&'static str, u32, u32)>,
+        dispatch: Option<Arc<HostDispatch>>,
+    ) -> Self {
+        Self {
+            interfaces,
+            dispatch,
+            prepared_commit: Arc::new(Mutex::new(())),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +224,7 @@ struct Credit {
     remaining: u64,
     cancelled: bool,
     terminal: bool,
+    bus_cancel: Option<CancellationToken>,
     provisional: Vec<ffi::Handle>,
     provisional_conduits: Vec<ffi::ConduitHandle>,
 }
@@ -209,6 +244,7 @@ struct InboundCall {
 pub struct Incoming {
     /// Call header options.
     pub options: CallOptions,
+    pub(super) grant_revision: u32,
     inner: Arc<InboundCall>,
     endpoint: Arc<Inbound>,
 }
@@ -218,6 +254,9 @@ impl InboundCall {
         let mut st = lock(&self.state);
         if !st.terminal && !st.cancelled {
             st.cancelled = true;
+            if let Some(token) = &st.bus_cancel {
+                token.cancel();
+            }
             self.changed.notify_waiters();
         }
     }
@@ -277,9 +316,79 @@ impl Incoming {
         });
         Self {
             options,
+            grant_revision: hya_native_v3_wire::dispatch::REVISIONS
+                .iter()
+                .find(|(_, id, _)| *id == options.interface_id)
+                .map_or(1, |(_, _, r)| *r),
             inner,
             endpoint,
         }
+    }
+
+    /// A reverse hya-bus request borrows the scope of a live session call
+    /// on this very endpoint. Neither the payload nor the plugin supplies its session.
+    #[cfg(test)]
+    pub(super) fn bus_context(&self) -> Result<super::BusContext, CallError> {
+        self.bus_context_inner(false)
+    }
+
+    /// Build a [`BusContext`] for `CapabilityDirectory` dispatch.
+    ///
+    /// Unknown or expired non-zero `context_token`s are always rejected with
+    /// `STATUS_PERMISSION_DENIED`. Sessionless calls (`context_token == 0` or
+    /// a live scope with `session == None`) produce `BusContext { session: None, .. }`
+    /// so `16@2` system-mount calls (`hya.api/*`, `hya.hook/*`) work from
+    /// `Service::start()` and global handlers while exact-contract / session-scoped
+    /// methods still require `Some(session)`.
+    pub(super) fn bus_context_opt(&self) -> Result<super::BusContext, CallError> {
+        self.bus_context_inner(true)
+    }
+
+    fn bus_context_inner(&self, allow_sessionless: bool) -> Result<super::BusContext, CallError> {
+        let token = self.options.context_token;
+        let (session, parent_deadline, cancel, layer, call_chain) = if token == 0 {
+            if !allow_sessionless {
+                return Err(ffi::STATUS_PERMISSION_DENIED.into());
+            }
+            (None, 0, CancellationToken::new(), None, None)
+        } else {
+            let mut scopes = lock(&self.endpoint.scopes);
+            let scope = scopes
+                .get_mut(&token)
+                .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+            if !allow_sessionless && scope.session.is_none() {
+                return Err(ffi::STATUS_PERMISSION_DENIED.into());
+            }
+            let cancel = scope.bus_lifetime.get_or_insert_default().child_token();
+            (
+                scope.session,
+                scope.deadline_mono_ns,
+                cancel,
+                scope.layer.clone(),
+                scope.call_chain.clone(),
+            )
+        };
+        let mut st = lock(&self.inner.state);
+        if st.cancelled || st.terminal {
+            return Err(ffi::STATUS_CANCELLED.into());
+        }
+        st.bus_cancel = Some(cancel.clone());
+        let requested = self.options.deadline_mono_ns;
+        let deadline_mono_ns = match (parent_deadline, requested) {
+            (0, t) | (t, 0) => t,
+            (p, r) => p.min(r),
+        };
+        Ok(super::BusContext {
+            session,
+            deadline_mono_ns,
+            cancel,
+            layer,
+            call_chain: call_chain.unwrap_or_default(),
+        })
+    }
+
+    pub(super) fn bus_runtime(&self) -> (&tokio::runtime::Handle, &tokio_util::task::TaskTracker) {
+        (&self.endpoint.runtime, &self.endpoint.bus_drains)
     }
 
     pub(crate) fn call_id(&self) -> u64 {
@@ -392,6 +501,64 @@ impl Incoming {
         self.inner.handles.get(id)
     }
 
+    /// Mint a one-shot [`PreparedEvent`] capability redeemable in `SessionStore.AppendBatch`.
+    pub(super) fn mint_prepared_event<M>(
+        &self,
+        prepared_commit: &Arc<Mutex<()>>,
+        out: &mut Packet<M, super::Attachment>,
+        event: hya_domain::domain::Event,
+    ) -> Result<hya_native_v3_wire::wire::host::PreparedEvent, CallError> {
+        let hya_domain::domain::Event::Extension { session, .. } = &event else {
+            return Err(CallError {
+                code: ffi::STATUS_INVALID_ARGUMENT,
+                message: "only extension events may be offered".into(),
+                detail: Vec::new(),
+            });
+        };
+        let encoded = hya_native_v3_wire::codec::encode_event(out, &event)?;
+        let ts = session.to_string();
+        let grant = Prepared {
+            issuer: Arc::downgrade(prepared_commit),
+            event,
+        };
+        let tok = self
+            .export_handle(Arc::new(grant))
+            .ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        Ok(hya_native_v3_wire::wire::host::PreparedEvent {
+            event: Some(encoded),
+            capability: Some(hya_native_v3_wire::wire::PreparedEventCapability {
+                token: tok.handle_id,
+            }),
+            session: ts,
+        })
+    }
+
+    /// Open a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    /// It closes if this request fails.
+    pub(super) fn open_bus_conduit(
+        &self,
+        cfg: ffi::ConduitConfig,
+    ) -> Result<(ffi::ConduitHandle, super::Conduit), ffi::StatusCode> {
+        let mut st = lock(&self.inner.state);
+        if st.cancelled || st.terminal {
+            return Err(ffi::STATUS_CANCELLED);
+        }
+        let (id, conduit) = self
+            .endpoint
+            .conduits
+            .open_host(cfg, &self.endpoint.runtime)?;
+        st.provisional_conduits.push(id);
+        Ok((id, conduit))
+    }
+
+    /// Lifetime of the native call this request borrows. Unlike the token of
+    /// [`Self::bus_context`], it outlives the request.
+    pub(super) fn call_lifetime(&self) -> Option<CancellationToken> {
+        lock(&self.endpoint.scopes)
+            .get_mut(&self.options.context_token)
+            .map(|s| s.bus_lifetime.get_or_insert_default().child_token())
+    }
+
     /// Wait for advisory cancellation.
     pub async fn cancelled(&self) {
         wait_notify(&self.inner.changed, || {
@@ -500,7 +667,7 @@ impl Incoming {
 
 #[derive(Default)]
 struct InboundState {
-    grants: HashSet<u32>,
+    grants: HashMap<u32, u32>,
     encodings: Vec<i32>,
     dispatch: Option<Arc<HostDispatch>>,
     accepting: bool,
@@ -515,6 +682,8 @@ pub(super) struct Inbound {
     handles: Arc<HandleTable<HostObject>>,
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) scopes: Scopes,
+    drivers: Arc<driver_wait::Waiters>,
+    pub(super) bus_drains: tokio_util::task::TaskTracker,
     bundle_id: Arc<str>,
     peer: OnceLock<ReversePeer>,
 }
@@ -536,6 +705,8 @@ impl Inbound {
             handles,
             bundle_id,
             scopes: Arc::default(),
+            drivers: Arc::default(),
+            bus_drains: tokio_util::task::TaskTracker::new(),
             peer: OnceLock::new(),
         }
     }
@@ -545,7 +716,7 @@ impl Inbound {
     pub(super) fn activate(
         &self,
         dispatch: Option<Arc<HostDispatch>>,
-        grants: HashSet<u32>,
+        grants: HashMap<u32, u32>,
         encodings: Vec<i32>,
     ) {
         let mut st = lock(&self.state);
@@ -559,7 +730,7 @@ impl Inbound {
         id: u64,
         opts: CallOptions,
         call: Arc<InboundCall>,
-    ) -> Result<Arc<HostDispatch>, ffi::StatusCode> {
+    ) -> Result<(Arc<HostDispatch>, u32), ffi::StatusCode> {
         let mut st = lock(&self.state);
         if !st.accepting {
             return Err(ffi::STATUS_UNAVAILABLE);
@@ -567,17 +738,18 @@ impl Inbound {
         if !st.encodings.contains(&(opts.encoding as i32)) {
             return Err(ffi::STATUS_INVALID_ARGUMENT);
         }
-        let d = st
-            .dispatch
-            .as_ref()
-            .filter(|_| st.grants.contains(&opts.interface_id))
-            .cloned()
-            .ok_or(ffi::STATUS_UNIMPLEMENTED)?;
+        let (Some(d), Some(&revision)) = (&st.dispatch, st.grants.get(&opts.interface_id)) else {
+            return Err(ffi::STATUS_UNIMPLEMENTED);
+        };
+        if opts.context_token & EXECUTE_ONLY != 0 {
+            return Err(ffi::STATUS_PERMISSION_DENIED);
+        }
+        let d = Arc::clone(d);
         if st.active.contains_key(&id) {
             return Err(ffi::STATUS_ALREADY_EXISTS);
         }
         st.active.insert(id, call);
-        Ok(d)
+        Ok((d, revision))
     }
     pub(super) fn cancel(&self, id: u64) {
         if let Some(c) = lock(&self.state).active.get(&id) {
@@ -649,7 +821,7 @@ impl Inbound {
             slabs: Arc::clone(&self.slabs),
             handles: Arc::clone(&self.handles),
         });
-        let dispatch = match self.admit(id, opts, Arc::clone(&inner)) {
+        let (dispatch, grant_revision) = match self.admit(id, opts, Arc::clone(&inner)) {
             Ok(d) => d,
             Err(code) => {
                 unsafe { discard(h.attachments, &self.slabs) };
@@ -661,9 +833,10 @@ impl Inbound {
             unsafe { out_cancel.write(id) };
         }
         let ep = Arc::clone(self);
-        self.runtime.spawn(async move {
+        let work = async move {
             let call = Incoming {
                 options: opts,
+                grant_revision,
                 inner,
                 endpoint: Arc::clone(&ep),
             };
@@ -673,6 +846,13 @@ impl Inbound {
                 .unwrap_or_else(crate::tool::deadline::context);
             let reply = run
                 .scope(contain_future(&ep.bundle_id, async {
+                    // Refuse an over-budget borrowed buffer before copying it.
+                    if opts.interface_id == super::BUS_INTERFACE.1
+                        && !unsafe { bus_frame_fits(req.0, req.1, 1) }
+                    {
+                        unsafe { discard(req.1, &ep.slabs) };
+                        return Reply::status(ffi::STATUS_RESOURCE_EXHAUSTED);
+                    }
                     let Some(p) = (unsafe { req.receive(&ep.slabs) }) else {
                         return Reply::status(ffi::STATUS_INVALID_ARGUMENT);
                     };
@@ -686,7 +866,13 @@ impl Inbound {
             call.complete(reply, &ep).await;
             lock(&ep.state).active.remove(&id);
             ep.changed.notify_waiters();
-        });
+        };
+        if opts.interface_id == super::BUS_INTERFACE.1 && opts.context_token != 0 {
+            self.drivers
+                .schedule(opts.context_token, Box::pin(work), &self.runtime);
+        } else {
+            self.runtime.spawn(work);
+        }
     }
 }
 
@@ -714,6 +900,9 @@ impl ReversePeer {
 
 #[derive(Default)]
 struct Pending {
+    /// A synchronous driver step has no asynchronous native cancellation token. Its
+    /// directory request is cancelled directly on generation shutdown.
+    unary_cancel: Option<CancellationToken>,
     returned: bool,
     cancel_token: ffi::Cancel,
     completed: bool,
@@ -738,6 +927,8 @@ pub(super) struct Outbound {
     bundle_id: Arc<str>,
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) scopes: Scopes,
+    drivers: Arc<driver_wait::Waiters>,
+    pub(super) bus_drains: tokio_util::task::TaskTracker,
 }
 
 // SAFETY: bundle table is immutable and valid until generation shutdown finishes.
@@ -746,6 +937,7 @@ unsafe impl Sync for Outbound {}
 
 /// A started invocation. Dropping the waiter leaves request storage with the terminal callback.
 pub struct Call {
+    driver: bool,
     id: u64,
     result: oneshot::Receiver<Reply>,
     owner: Arc<Outbound>,
@@ -769,7 +961,26 @@ impl Call {
     /// Signal cancellation and wait for the peer to release call-local work.
     pub async fn wait_cancellable(self, cancel: &tokio_util::sync::CancellationToken) -> Reply {
         let (owner, id) = (self.owner.clone(), self.id);
-        let wait = self.wait();
+        let mut assist = (self.driver
+            && tokio::runtime::Handle::try_current()
+                .is_ok_and(|current| current.id() == owner.runtime.id()))
+        .then(|| driver_wait::DriverWait {
+            parent: id,
+            waiters: Arc::clone(&owner.drivers),
+            runtime: owner.runtime.clone(),
+            running: None,
+        });
+        let terminal = self.wait();
+        tokio::pin!(terminal);
+        let wait = std::future::poll_fn(|cx| {
+            let reply = terminal.as_mut().poll(cx);
+            if reply.is_pending()
+                && let Some(waiting) = &mut assist
+            {
+                waiting.poll(cx);
+            }
+            reply
+        });
         tokio::pin!(wait);
         tokio::select! {
             biased;
@@ -781,6 +992,7 @@ impl Call {
 
 struct OutboundCall {
     id: u64,
+    bus_execute: bool,
     request: EncodedPayload,
     result: CompletionSink,
     owner: Arc<Outbound>,
@@ -798,12 +1010,18 @@ enum Delivery {
     Terminal(Reply),
 }
 
+// Execute receives a non-delegable context, even for providers that also
+// implement other interfaces. It cannot acquire a scope or be replayed after
+// completion. Normal scope tokens are issued only from the low half.
+const EXECUTE_ONLY: u64 = 1 << 63;
 static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 
 #[allow(deprecated)]
 pub(super) fn next_call_id() -> Option<u64> {
     NEXT_CALL
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id < EXECUTE_ONLY).then_some(id + 1)
+        })
         .ok()
 }
 
@@ -820,6 +1038,8 @@ impl Outbound {
             call,
             slabs: Arc::clone(&inbound.slabs),
             scopes: Arc::clone(&inbound.scopes),
+            drivers: Arc::clone(&inbound.drivers),
+            bus_drains: inbound.bus_drains.clone(),
             bundle_id: Arc::clone(&inbound.bundle_id),
             runtime: inbound.runtime.clone(),
             changed: Notify::new(),
@@ -848,7 +1068,35 @@ impl Outbound {
         self.invoke_scoped(id, opts, payload, frame, scope, teardown)
     }
 
+    pub(super) fn accepts_calls(&self) -> bool {
+        let st = lock(&self.state);
+        st.callable && st.accepting
+    }
+
     pub(super) fn invoke_scoped(
+        self: &Arc<Self>,
+        id: u64,
+        opts: CallOptions,
+        payload: Payload,
+        frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
+        scope: Option<Scope>,
+        teardown: bool,
+    ) -> Result<Call, ffi::StatusCode> {
+        self.invoke_with_mode(id, opts, payload, frame, scope, teardown, false)
+    }
+
+    pub(super) fn invoke_scoped_capability(
+        self: &Arc<Self>,
+        id: u64,
+        opts: CallOptions,
+        payload: Payload,
+        scope: Scope,
+    ) -> Result<Call, ffi::StatusCode> {
+        self.invoke_with_mode(id, opts, payload, None, Some(scope), false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_with_mode(
         self: &Arc<Self>,
         id: u64,
         mut opts: CallOptions,
@@ -856,8 +1104,11 @@ impl Outbound {
         frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
         scope: Option<Scope>,
         teardown: bool,
+        allow_scoped_capability: bool,
     ) -> Result<Call, ffi::StatusCode> {
-        let request = {
+        let run = crate::tool::deadline::context();
+        scope::apply_run(&mut opts, run.deadline());
+        let (request, scope) = {
             let mut st = lock(&self.state);
             if !st.callable || (!st.accepting && !teardown) {
                 return Err(ffi::STATUS_UNAVAILABLE);
@@ -870,17 +1121,28 @@ impl Outbound {
                 return Err(ffi::STATUS_UNIMPLEMENTED);
             }
             let req = EncodedPayload::new(payload, &self.slabs)?;
+            // Publish the scope before making the call visible to cancel/close.
+            // Pure CapabilityProvider calls receive EXECUTE_ONLY; Scoped mounts
+            // receive a session-scoped context_token inheriting write-set fence.
+            let scope = if opts.interface_id
+                == hya_native_v3_wire::dispatch::bundle::capability_provider::ID
+                && !allow_scoped_capability
+            {
+                opts.context_token = EXECUTE_ONLY | id;
+                None
+            } else {
+                let scope = scope.or_else(|| super::BusFrame::sessionless(&opts));
+                scope.map(|mut s| {
+                    opts.context_token = id;
+                    super::BusFrame::apply(&mut s, &mut opts, &self.bundle_id);
+                    (s.run, s.deadline_mono_ns) = (Some(run), opts.deadline_mono_ns);
+                    lock(&self.scopes).insert(id, s);
+                    id
+                })
+            };
             st.active.insert(id, Pending::default());
-            req
+            (req, scope)
         };
-        let run = crate::tool::deadline::context();
-        scope::apply_run(&mut opts, run.deadline());
-        let scope = scope.map(|mut s| {
-            opts.context_token = id;
-            (s.run, s.deadline_mono_ns) = (Some(run), opts.deadline_mono_ns);
-            lock(&self.scopes).insert(id, s);
-            id
-        });
         let (reply, result) = oneshot::channel();
         let frame_cb = frame.as_ref().map(|_| outbound_frame as ffi::FrameBatchFn);
         let sink = if let Some(mut handler) = frame {
@@ -932,6 +1194,8 @@ impl Outbound {
         };
         let call = Arc::new(OutboundCall {
             id,
+            bus_execute: opts.interface_id
+                == hya_native_v3_wire::dispatch::bundle::capability_provider::ID,
             request,
             result: sink,
             owner: Arc::clone(self),
@@ -984,6 +1248,8 @@ impl Outbound {
         }
         self.cancel_calls(st, deferred.into_iter().collect());
         Ok(Call {
+            driver: scope.is_some()
+                && opts.interface_id == hya_native_v3_wire::dispatch::bundle::driver::ID,
             id,
             result,
             owner: self.clone(),
@@ -1035,6 +1301,13 @@ impl Outbound {
             return None;
         }
         p.cancelled = true;
+        if let Some(cancel) = &p.unary_cancel {
+            cancel.cancel();
+            return None;
+        }
+        if let Some(scope) = lock(&self.scopes).get_mut(&id) {
+            scope.bus_lifetime.get_or_insert_default().cancel();
+        }
         p.returned
             .then(|| self.signal_cancel(id, p.cancel_token))
             .flatten()
@@ -1164,6 +1437,14 @@ unsafe extern "C" fn outbound_complete(
 ) {
     let call = unsafe { Arc::from_raw(user.cast::<OutboundCall>()) };
     let reply = contain(&call.owner.bundle_id, || {
+        if call.bus_execute {
+            let table = unsafe { attachment_table(attachments) };
+            // Each offered event has an attachment besides the payload's.
+            if !unsafe { bus_frame_fits(message, table, MAX_BATCH_WRITES + 1) } {
+                unsafe { discard(table, &call.owner.slabs) };
+                return Reply::status(ffi::STATUS_RESOURCE_EXHAUSTED);
+            }
+        }
         let payload = unsafe { receive(message, attachments, &call.owner.slabs) };
         if let Some(failure) = lock(&call.failure).take() {
             return Reply::internal(failure);
@@ -1188,9 +1469,13 @@ unsafe extern "C" fn outbound_complete(
     if let Err(msg) = contain(&call.owner.bundle_id, || {
         if let Some(tok) = call.scope
             && let Some(scope) = lock(&call.owner.scopes).remove(&tok)
-            && let Some(tool) = scope.tool
         {
-            tool.expired.cancel();
+            if let Some(expired) = scope.bus_lifetime {
+                expired.cancel();
+            }
+            if let Some(tool) = scope.tool {
+                tool.expired.cancel();
+            }
         }
         match &call.result {
             CompletionSink::Stream(send) => {
@@ -1209,11 +1494,29 @@ unsafe extern "C" fn outbound_complete(
     }
 }
 
-unsafe fn receive(msg: ffi::Bytes, att: *const ffi::Attachments, slabs: &Slabs) -> Option<Payload> {
-    let descs = unsafe { att.as_ref().copied() }.unwrap_or(ffi::Attachments {
+// SAFETY: the ABI lends the descriptor table for the duration of the call.
+/// Bound a frame before copying it: at most `count` attachments, which share
+/// the payload budget.
+unsafe fn bus_frame_fits(message: ffi::Bytes, table: ffi::Attachments, count: usize) -> bool {
+    message.len <= HOST_MESSAGE_BYTES
+        && table.len <= count
+        && unsafe { slice(table.ptr, table.len) }.is_some_and(|rows| {
+            let total = rows
+                .iter()
+                .try_fold(0usize, |sum, a| sum.checked_add(a.bytes.len));
+            total.is_some_and(|bytes| bytes <= ffi::BUS_MAX_PAYLOAD)
+        })
+}
+
+unsafe fn attachment_table(att: *const ffi::Attachments) -> ffi::Attachments {
+    unsafe { att.as_ref().copied() }.unwrap_or(ffi::Attachments {
         ptr: ptr::null(),
         len: 0,
-    });
+    })
+}
+
+unsafe fn receive(msg: ffi::Bytes, att: *const ffi::Attachments, slabs: &Slabs) -> Option<Payload> {
+    let descs = unsafe { attachment_table(att) };
     unsafe { super::payload::receive(msg, descs, slabs) }
 }
 
@@ -1238,3 +1541,6 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod bus_tests;

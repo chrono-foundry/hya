@@ -1,4 +1,5 @@
 //! Negotiate a native descriptor and provider codecs before binding a live host.
+pub(super) mod bus;
 pub(crate) mod descriptor_cache;
 pub(super) mod model_provider;
 
@@ -67,6 +68,7 @@ impl Offers {
         let oauth = Arc::new(model_provider::Flows::default());
         let rt = Arc::clone(&runtime);
         let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
+        interfaces.push(crate::tool_loader::BUS_INTERFACE);
         interfaces.push((
             "hya.native.v3.host.RewriteHost",
             host::rewrite_host::ID,
@@ -81,9 +83,9 @@ impl Offers {
             HostRpc::default()
         };
         interfaces.append(&mut oauth_rpc.interfaces);
-        let rpc = HostRpc {
+        let rpc = HostRpc::new(
             interfaces,
-            dispatch: Some(Arc::new(move |call, packet| {
+            Some(Arc::new(move |call, packet| {
                 match reverse_route(call.options.interface_id, &oauth_rpc, &rt) {
                     Ok(HostRpc {
                         dispatch: Some(d), ..
@@ -91,7 +93,7 @@ impl Offers {
                     _ => Box::pin(async { Reply::new(STATUS_UNAVAILABLE, vec![]) }),
                 }
             })),
-        };
+        );
         Self {
             runtime,
             oauth,
@@ -113,13 +115,46 @@ impl Negotiated {
         granted: Vec<u32>,
         eager: Option<Arc<LoadedV3>>,
         offers: Offers,
+        official: bool,
     ) -> anyhow::Result<Self> {
         let Offers {
             runtime,
             oauth,
             rpc,
         } = offers;
-        let loaded = Arc::new(LazyLoaded::new(source, desc, granted, eager, rpc));
+        bus::validate(
+            &desc,
+            source
+                .bundle()
+                .runtime()
+                .is_some_and(|r| r.capabilities.contains(&Cap::Apis)),
+        )?;
+        let loaded = Arc::new(LazyLoaded::new(desc, granted, eager, {
+            let source = source.clone();
+            move |lazy| {
+                let raw = load_raw(&source, rpc.clone()).map_err(|e| e.to_string())?;
+                if raw.description.capability_offers != lazy.description.capability_offers
+                    || raw.description.mount_offers != lazy.description.mount_offers
+                    || ((!lazy.description.capability_offers.is_empty()
+                        || !lazy.description.mount_offers.is_empty())
+                        && (raw.description.exports != lazy.description.exports
+                            || raw.description.requires != lazy.description.requires
+                            || raw.description.optional != lazy.description.optional))
+                {
+                    lazy.bus.invalidate();
+                    if let Some(pending) = descriptor_cache::prepare_entry(
+                        source.bundle(),
+                        official,
+                        &raw.description,
+                        granted_of(&raw),
+                    ) {
+                        descriptor_cache::store_batch(vec![pending]);
+                    }
+                    return Err("hya-bus descriptor changed during activation".into());
+                }
+                Ok(raw)
+            }
+        }));
         let kinds = model_provider::registrations(source.bundle(), &loaded, &oauth)?;
         Ok(Self {
             loaded,
@@ -148,15 +183,12 @@ impl Negotiated {
             descriptor_cache::prepare_entry(bundle, official, &raw.description, granted.clone());
         let desc = Arc::new(raw.description.clone());
         Ok((
-            Self::assemble(source, desc, granted, Some(raw), offers)?,
+            Self::assemble(source, desc, granted, Some(raw), offers, official)?,
             pending,
         ))
     }
 
-    pub(crate) fn try_load_cached(
-        source: &RuntimeBundle,
-        official: bool,
-    ) -> anyhow::Result<Option<Self>> {
+    pub(crate) fn cached(source: &RuntimeBundle, official: bool) -> anyhow::Result<Option<Self>> {
         let bundle = source.bundle();
         crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
         if !crate::tool_loader::has_runtime_v3_library_available(source) {
@@ -172,6 +204,7 @@ impl Negotiated {
             c.granted_interfaces,
             None,
             offers,
+            official,
         )?))
     }
 }

@@ -13,6 +13,7 @@ use tokio_util::task::TaskTracker;
 use super::super::locks::lock;
 use super::super::roots::SessionWorkspace;
 use super::super::tool_completion::ToolHookContext;
+use super::super::turn_gate::TurnLease;
 use super::super::{AgentSpec, SessionEngine, permissions::ToolPermission};
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::FileCapture;
@@ -30,7 +31,7 @@ use crate::tool::{
 
 type SpawnChild = fn(
     &TurnContext,
-    SessionId,
+    TurnLease,
     AgentSpec,
     CancellationToken,
 ) -> JoinHandle<Result<FinishReason, CoreError>>;
@@ -51,6 +52,7 @@ pub(super) struct TurnContext {
     pub(super) guidance: Option<Arc<str>>,
     pub(super) cancel: CancellationToken,
     pub(super) depth: u32,
+    pub(super) steering: Option<Arc<super::super::steering::Steering>>,
 }
 
 impl TurnContext {
@@ -64,6 +66,65 @@ impl TurnContext {
 
     pub(super) async fn validate(&self) -> Result<(), CoreError> {
         self.engine.validate_actor_claim(self.claim()).await
+    }
+
+    /// The provider of the tool `name` that can take a call now, with its place
+    /// among [`CompiledResourceView::tool_layers`].
+    pub(super) async fn serving_tool(
+        &self,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(usize, ResolvedTool)>, ToolError> {
+        for (place, layer) in self.resources.tool_layers(name).iter().enumerate() {
+            if self.can_serve(name, place, cancel).await? {
+                return Ok(Some((place, layer.tool.clone())));
+            }
+        }
+        Ok(self.resources.resolve_tool(name).map(|tool| (0, tool)))
+    }
+
+    /// Whether the call goes to the provider at `place`. This is false only
+    /// while a lower one is left and nothing has been handed to this one.
+    pub(super) async fn can_serve(
+        &self,
+        name: &str,
+        place: usize,
+        cancel: &CancellationToken,
+    ) -> Result<bool, ToolError> {
+        let layers = self.resources.tool_layers(name);
+        match layers.get(place) {
+            Some(layer) if place + 1 < layers.len() => {
+                self.provider_ready(&layer.provider, &layer.tool, cancel)
+                    .await
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Ask a provider whether it can take a call. One that cannot is left out
+    /// from the next binding on, so later turns show the tool that serves.
+    pub(super) async fn provider_ready(
+        &self,
+        provider: &str,
+        tool: &ResolvedTool,
+        cancel: &CancellationToken,
+    ) -> Result<bool, ToolError> {
+        let runtime = &self.engine.runtime;
+        if !runtime.is_provider_available(&self.binding, provider) {
+            return Ok(false);
+        }
+        let ready = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ToolError::Cancelled),
+            r = tool.tool.ready() => r,
+        };
+        if let Err(error) = &ready {
+            let name = tool.tool.name();
+            tracing::warn!(provider, tool = name, %error, "tool provider is unavailable");
+            runtime.mark_provider_unavailable(&self.binding, provider);
+            self.engine.scope_invalidations.advance();
+        }
+        Ok(ready.is_ok())
     }
 
     pub(super) async fn emit_batch(&self, evs: Vec<Event>) -> Result<(), CoreError> {
@@ -99,7 +160,7 @@ impl TurnContext {
     }
 
     pub(super) fn hook_ctx<'b>(
-        &self,
+        &'b self,
         call: ToolCallId,
         tool: &'b str,
         effect: Option<EffectClass>,
@@ -110,6 +171,7 @@ impl TurnContext {
             call,
             tool,
             effect,
+            job_hub: self.engine.job_hub(),
         }
     }
 

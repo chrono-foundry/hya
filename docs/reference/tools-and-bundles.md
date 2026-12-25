@@ -12,14 +12,56 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
-| `edit` | Ask | Exact text replacement on an existing file (the optional `hya/hashline` bundle upgrades this to `LINE#HASH` anchor edits in full mode). |
+| `edit` | Ask | Exact text replacement on an existing file using `old` and `new`. |
 | `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `service`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. Use `service: true` to keep it running after headless exit. |
-| `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
+| `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs, and list, wait for, or stop its [detached tool executions](#detached-tool-executions) (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
 | `todo` | Allow | Update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps of the current turn behind a clean summary marker while keeping user messages and todos. Kernel-exclusive; cannot be overridden. |
 | `skill` | Allow | Load the full Markdown instructions of a discovered or bundled `SKILL.md` by name. |
-| `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program calling `tools.*` (`searchTools()`, `describeTool()`, and `agent()` / `agents.run` when `task` is available). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
+| `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program that finds and calls other tools (see [Code Mode scripts](#code-mode-scripts)). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
+
+### Code Mode scripts
+
+A `code-mode__run` script is the body of an async TypeScript function. The tool
+description names the MCP namespaces behind Code Mode and, with
+`tools.code.mode = "only"`, the tools that only scripts can call. Scripts look up
+everything else at run time:
+
+| Script API | What it does |
+| --- | --- |
+| `tools.search(query, {limit?, namespace?})` | Return matching tools as `[{name, description}]`, 8 unless `limit` is set. Same as the global `searchTools`. |
+| `await tools.call(name, args)` | Call a tool and resolve to its result. |
+| `tools.call_async(name, args)` | Start a call and return a handle at once. |
+| `await tools.get_result(handle)` | Wait for that call's result. A handle can be read more than once. |
+| `await tools.<name>(args)` | Short form of `tools.call`. Characters that are not valid in a JavaScript identifier become `_`. |
+| `describeTool(name)`, `describeNamespace(name)`, `ALL_TOOLS` | A tool's TypeScript declaration, a namespace's details and tools, and every callable tool. |
+| `await agent({agent, prompt, ...})` or `agents.run(...)` | Run a child agent. Available when the agent has the `task` tool. |
+| `await models.classify({state, questions})` | Ask the [configured classifier](configuration.md#toolscode-and-toolscodejudge). |
+| `args`, `text(value)`, `console.log(...)`, `return value` | The call's `args` and the script's output. |
+
+A tool that is itself named `search`, `call`, `call_async` or `get_result` keeps its
+name and hides that helper. `searchTools` and `tools.<name>` still work.
+
+File and shell tools resolve to `{title, output, metadata}`, where `output` is the text
+of a direct call. Before a script runs, Hya checks tool names and literal arguments for
+unknown or missing keys. Each tool validates its other input itself, after
+`tool.execute.before` hooks. When a script ends, fails or times out, its running calls are
+dropped and calls still waiting for a slot never start. The trace marks the first kind
+`abandoned` and the second `not started`.
+
+A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of one run:
+
+| Option | Default | Maximum | Limit |
+| --- | --- | --- | --- |
+| `timeout_ms` | `1800000` | `3000000` | Run time of the script. |
+| `max_output_chars` | `3000` | `3600` | Output returned to the model. Longer output keeps its start and end. |
+| `max_concurrency` | `32` | `256` | Calls running at once. Further calls wait for a free slot. |
+
+A script can have up to 10,000 unfinished calls. One more throws an error, because it
+usually means that a loop is missing an `await`.
+
+### Files, ordering and undo
 
 The `read` tool pages UTF-8 regular files under `local://` and `artifact://` using
 `offset` and `limit`. URI query projections such as `?head=10` require a source file
@@ -39,16 +81,24 @@ writes separately from shell commands.
 Hya orders conflicting declared targets, including reads after writes to the same file.
 It does not infer paths from shell command text. Submit dependent commands in separate
 steps, for example finishing an edit before building the edited file. Exclusive calls,
-unresolved effects and session-control calls run alone in their batch. Other sessions
-schedule their own calls independently. Nested calls
-from one Code Mode program or native tool call follow the same dependency rules.
+unresolved effects and session-control calls run alone in their batch, and only their
+own session waits for them. Conflicting declared targets are ordered across sessions and
+workspace roots too: a call waits for another session's call to end when their targets
+overlap and either one writes. A call that cannot start, because its tool is unknown,
+its input is rejected before the tool starts, a hook blocks it or permission is refused,
+returns its error without waiting for other calls; it waits only for a free slot when its
+batch already runs as many calls at once as the configured
+[concurrency limits](../advanced/tuning.md#default-admission-pools-by-session-depth) allow.
+Nested calls from one Code Mode program or native tool call follow the same dependency rules.
 
 A background job can continue after its shell call returns. If a post-write
-normalizer rewrites an existing file while a job is running in that session,
+normalizer rewrites an existing file while a job is running in that session, or
+while processes that a finished job left behind are still alive,
 Hya cannot tell which writer produced the final contents. In this case
 `/undo` reports the file as skipped and leaves it unchanged, even if the
-same undo also covers an earlier edit to that file. Wait for the job to
-finish before editing to avoid that ambiguity.
+same undo also covers an earlier edit to that file. To avoid that ambiguity,
+wait for the job and its processes to end before editing, or end them with the
+`stop` operation of the `job` tool.
 
 `/undo` records structured file edits. Files changed only by foreground or background
 shell commands stay as they are when you undo a turn. Workspace watches can report
@@ -101,20 +151,23 @@ processes with `background: true, service: true`.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 
-### Ranked tool results and artifact search
+### Long tool results and artifact search
 
-When the model has the standard `read` tool, Hya can shorten direct foreground
-`bash` results and text-only MCP results larger than 4,096 bytes, up to 16 MiB.
-The model receives selected excerpts in source order, the original byte count,
-and an `artifact://` handle. Bash keeps the exit status or timeout notice.
-If the capture limit stops a command, only the captured bytes are available.
+When the model has the standard `read` tool, Hya shortens direct foreground
+`bash` results and text-only MCP results larger than 8 KiB (8,192 bytes), up to
+16 MiB. The model receives up to the first 3 KiB and the last 5 KiB, cut at line
+breaks where possible. A marker between them gives the number of bytes and lines
+left out and an `artifact://` handle for the full text. If shortening would leave
+out less than 512 bytes, the model receives the whole text instead. Bash keeps
+the exit status or timeout notice. If the capture limit stops a command, only
+the captured bytes are available.
 
-Hya ranks lines using words from the current user request, common diagnostic
-markers, and unusual lines in repeated logs. For a JSON array of objects up to
-2 MiB and 10,000 records, it can select rows with rare field values. Line and
-row numbers start at 1. A row number refers to an array position, independent
-of how the original JSON was formatted. A preview may omit important lines.
-Use `read` for exact text or `?q=.271.status` for a zero-based JSON path.
+The preview does not look at the content, so an important line in the middle is
+not shown. Search the artifact, use `read` with `offset` and `limit` for exact
+text, or add `?q=.271.status` for a zero-based JSON path. Search ranks matching
+lines. For a JSON array of objects up to 2 MiB and 10,000 records, it ranks rows
+instead. Line and row numbers start at 1. A row number refers to an array
+position, independent of how the original JSON was formatted.
 
 | Example `read` path | Result |
 |---|---|
@@ -130,17 +183,18 @@ source in the current worktree. It never scans the output directory for
 other sessions. Multi-source and recent searches are features of the built-in
 `read` tool. If history was compacted, use the explicit ID when available.
 
-The excerpt budget uses one eighth of the estimated remaining model window,
-clamped to 800–2,000 estimated tokens for Bash and 800–1,500 for MCP. Handles
-and status notices are additional. Search shares 2,000 estimated tokens across
-the requested sources. Search runs on demand and needs no separate index.
-Bash reuses its expiring capture file. MCP saves the normalized text in the
-worktree's artifact store. The result metadata includes `artifact`,
-`originalBytes`, `returnedBytes` and `compressionStrategy` (`ranked`).
+Search shares 2,000 estimated tokens across the requested sources. It runs on
+demand and needs no separate index. Bash reuses its expiring capture file. MCP
+saves the raw text in the worktree's artifact store. The metadata of a shortened
+result includes `artifact`, `originalBytes`, `returnedBytes` and
+`compressionStrategy` (`head_tail`). Sessions recorded by older versions may
+contain `ranked` instead.
 
 Small results, explicit file reads, direct user shell commands, Code Mode's
 internal calls and the Actions view keep their existing behavior. If storage
-is unavailable or the output exceeds 16 MiB, the usual output limits apply.
+is unavailable, the output exceeds 16 MiB or the model has no `read` tool, the
+usual output limits apply. A text-only MCP result below the preview limit always
+reaches the model whole.
 
 ### Background jobs
 
@@ -154,25 +208,41 @@ owner-only (`0700` directory, `0600` file) temporary file in the OS temporary di
 which Bash does not remove, and `metadata.logPath` points there.
 The environment variable `HYA_JOB_ID` holds the job id.
 
-- **Finite jobs.** A finite job stops when it exits, the model stops it, its explicit
-  `timeout` passes, or the run's time budget expires. A finite job started by a subagent
+- **Finite jobs.** A finite job finishes as soon as its main shell exits, without waiting
+  for background descendants to exit. It also stops when the model stops it, its explicit
+  `timeout` passes, or the run's time budget expires; if the shell already exited as a
+  stop or timeout raced, the real exit status is preserved. A finite job started by a subagent
   stops when that subagent's turn ends. After the lead's last turn, `hya exec` waits for its
   finite jobs and delivers completion notices as new turns. With `--time-budget` it stops
   waiting when the final window begins and stops any remaining finite jobs at exit.
+  On normal main-shell exit, lingering descendants are not killed immediately; instead they
+  are captured as residual processes (matching the job's process group or per-job capture
+  scope marker on Linux and macOS, excluding zombies) and reported separately.
+- **Processes left behind.** After the shell exits, Hya keeps control of what it left
+  running, for services too, until the last of those processes exits. `job` op `stop`, the
+  job's `timeout`, the time budget, a subagent's turn end, session archive or deletion, and
+  shutdown end them as they would end the job itself, and `notify` keeps matching their
+  output. The job is already finished, so stopping them sends no second completion notice.
+  The exception is a service's child that starts its own session, for example with
+  `setsid`: stop it yourself. `hya exec` does not wait for processes a finished job left
+  behind, so do not put `&` inside a background command whose result you need.
+  For example, after `npm run dev & echo started` reports `exited 0`, stopping that job id
+  stops the server.
 - **Services.** Use `{"command":"npm run dev","background":true,"service":true}` for a
   server or watcher that must stay running after `hya exec` exits. A service starts in
-  its own process session, can survive a subagent's turn, and is exempt from the run's
-  time budget and headless exit cleanup. `service: true` requires `background: true`
-  and rejects `tty: true` and `timeout`. Bash reports the flag as `metadata.service`.
-  Check readiness in a separate foreground call, for example by curling the server's port.
-- **Managed jobs.** A session can have up to 16 running jobs. Session archive and
+  its own process session without ownership or capture scope markers, can survive a
+  subagent's turn, and is exempt from the run's time budget and headless exit cleanup.
+  `service: true` requires `background: true` and rejects `tty: true` and `timeout`. Bash
+  reports the flag as `metadata.service`. Check readiness in a separate foreground call,
+  for example by curling the server's port.
+- **Managed jobs.** A session can have up to 16 jobs with live processes. Session archive and
   graceful `hya server` shutdown stop all tracked jobs, including services.
   When you delete a session, the server stops tracked jobs in that session and
   its children and waits for their final event writes before removing the sessions.
   While hya supervises a service, `job` can list, wait for, and stop it.
 - **Output notices (`notify`).** `{"command":"npm run dev","background":true,"notify":"ready|error"}`
-  watches the job's output while it runs. Each output line that matches the regex
-  ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
+  watches the job's output while any of its processes runs. Each output line that matches
+  the regex ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
   as a notice, the same way as a completion notice: appended to the next tool result during a
   turn, or as the prompt of a new turn when the main session is idle. Matches that arrive
   close together are delivered in one notice. A notice holds at most 50 lines, each cut to
@@ -182,18 +252,36 @@ The environment variable `HYA_JOB_ID` holds the job id.
   stdin, stdout, stderr, and controlling terminal, and its output, including the echo of
   typed input, goes to the job's output file. Without `tty`, a job's stdin is empty.
 - **Completion notice.** When a job ends on its own, the model gets one notice with the
-  job id, the exit code, the runtime, the output file, and the last 20 lines of output. If the
-  session is in a turn, the notice is appended to the next tool result. If the session is idle,
-  Hya starts a turn with the notice as its prompt, for the main session only. A job that was
-  stopped on request sends no notice.
-- **`job` tool.** `{"op":"list"}` shows every job of the session with its status, runtime,
-  service tag, and output file. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
+  job id, the exit code, the runtime, the output file, and the last 20 lines of output.
+  When the OS out-of-memory (OOM) killer likely terminated the job or a child process
+  belonging to it, the notice includes `Cause: likely the OS out-of-memory (OOM) killer`
+  and marks the status `(likely out of memory)` while keeping the shell's exit code (for
+  example `137`). On Linux, Hya snapshots the job's deepest readable cgroup v2
+  (`memory.events` `oom_kill`) or cgroup v1 (`memory.oom_control` `oom_kill`) counter at
+  spawn (walking upward only when no deeper counter file is readable, avoiding
+  sibling-cgroup false positives) and re-checks it only when the shell exits with
+  `SIGKILL` (9) or code `137`, with a non-blocking `/dev/kmsg` fallback when readable.
+  Jobs share Hya's cgroup, so the counter also rises when the kernel kills another process
+  there: a job that was killed for a different reason in the same period is marked too. On
+  macOS, Hya checks `kqueue` `NOTE_EXIT_MEMORY` exit detail and preserves raw terminating
+  signals without misclassifying plain `kill -9` or `exit 137` as OOM. When live
+  processes belonging to the job remain after the main shell exits, the notice lists
+  them separately after `Last lines:` under `Residual processes still running:` with each
+  PID and command; `job` op `stop` ends them. If the session is in a turn, the notice is
+  appended to the next tool result. If the session is idle, Hya starts a turn with the
+  notice as its prompt, for the main session only. A job that was stopped on request sends
+  no notice.
+- **`job` tool.** `{"op":"list"}` shows every job of the session with its status
+  (including OOM indication), runtime, service tag, output file, and any processes left
+  running when its shell exited. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
   one of the jobs finishes or the timeout elapses. Without `ids` it watches running finite
-  jobs, running services with a `notify` pattern, and jobs with pending notices. Explicit
+  jobs, running services with a `notify` pattern, finished jobs with a `notify` pattern that
+  left processes behind, and jobs with pending notices. Explicit
   ids can include any of the session's jobs. The default wait is 300 seconds (at most
   3,600), and the run's time budget can shorten it.
-  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups. `wait` also returns
-  when a watched job prints a line that matches its `notify` regex.
+  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups, including processes
+  left behind by a finished job. `wait` also returns when a watched job prints a line that
+  matches its `notify` regex.
   `{"op":"input","ids":["j1a2b3c"],"text":"print(1 + 1)\n"}` writes `text` to the terminal
   of one running `tty` job; include `\n` to press Enter and `\u0003` to send Ctrl-C. It
   returns the output that follows, once the output has been quiet for 0.5 seconds or after
@@ -205,15 +293,64 @@ The environment variable `HYA_JOB_ID` holds the job id.
   them, and the session stream sends a `jobUpdated` event for each change. A job's exit
   `status` is `exited`, `stopped`, `timed_out`, `budget`, `shutdown`, or `lost`.
   `BackgroundJob.tty`, `BackgroundJob.notify`, and `BackgroundJob.service` record how the
-  job was started. For a service that survives headless exit the final event can be
+  job was started. On completion, `BackgroundJob.oom_killed`, `BackgroundJob.signal`, and
+  `BackgroundJob.residual_processes` (each with `pid` and `command`) record OOM detection,
+  raw terminating signal, and lingering processes captured when the main shell exited.
+  The same additive fields are recorded on `job_finished` events so replay reproduces the
+  projection exactly. For a service that survives headless exit the final event can be
   `job_started`. If another hya process resumes the session, it marks previously running
   jobs `lost`, meaning the process that supervised them is gone.
 - **TUI.** The default status bar shows how many background jobs are running (the `jobs`
   segment), and `/jobs` lists the session's jobs, tagging services, terminal jobs, and
-  `notify` patterns.
+  `notify` patterns, marking OOM-killed jobs, and listing residual processes with PID and
+  command.
 - **ACP.** Under `hya acp`, `session/prompt` stays open while a finite job runs and ends
   after the turn that reports it; cancelling the prompt stops the job. See
   [Background work in editors](../guide/editor-integration.md#background-work-and-the-end-of-a-prompt).
+
+### Detached tool executions
+
+A steer (TUI `/steer`, ACP `_session/steering`, or `Turn.SteerTurn`) never stops a
+tool call that has started. If it arrives while a foreground call runs, Hya
+detaches the call: the model gets the tool result
+`{"status":"running","executionId":"exec-…","notification":"automatic"}` and
+answers the steer while the call keeps running. Calls of the same batch that had
+not started return `{"status":"skipped","reason":"steered"}`.
+
+- **Completion notice.** When a detached execution ends, Hya stores its whole
+  result as an artifact and adds one `[Execution updates]` system message to the
+  same turn, with a line
+  `execution <id> <tool>: <status> in <ms>ms; <media type>, <bytes> bytes; artifact://…`
+  (`artifact_unavailable: <reason>` when the result could not be stored, and
+  `; error: <summary>` for a failure). A `lost` execution's line is
+  `<id> lost: execution owner stopped; do not retry automatically`. The model
+  reads the result with `read`. The turn stays open until every detached
+  execution has reported. If the turn is stopped or ends with a refusal or an
+  error instead, its detached executions are stopped with it and no notice is
+  delivered.
+- **Status.** `running`, `succeeded`, `failed`, `cancelled`, or `lost` (it ended
+  without reporting a result, for example in a crash; a stopped turn cancels
+  its executions instead).
+- **`job` tool.** `list` adds one `<id>  <status>  <tool>` line per execution and
+  `metadata.executions` (`id`, `status`, `tool`, `running`).
+  `{"op":"wait","ids":["exec-…"]}` returns when one of them ends or the timeout
+  elapses, with the title `execution wait` and `metadata.executions`; without
+  `ids`, `wait` watches bash jobs only. `{"op":"stop","ids":["exec-…"]}` only
+  requests cancellation and returns the title `execution stop requested` with
+  `metadata.requested` and `metadata.executions`; the result still arrives as a
+  notice. `input` accepts bash jobs only, and one call cannot mix `exec-` IDs
+  with bash job IDs.
+- **Record.** The server process keeps executions in memory: `list` shows this
+  session's detached executions that are running or among the 256 most recently
+  finished ones, a limit all sessions share, and not those from before a restart. The
+  session log records `hya.steer` extension events `detached`
+  (`executionId`, `callId`), `finished` (`turnId`, `executionId`, `status`,
+  `tool`, `durationMs`, `artifact`, `notice`), `delivered` (`turnId`,
+  `assistantId`, `noticeId`, `executionId`; `noticeId` is the `[Execution
+  updates]` message that carried the notice), and `lost` (`executionId`,
+  `callId`). Recovery
+  writes `lost` for a detached execution with no `finished` or `delivered` record
+  when its turn was interrupted, for example by a crash.
 
 ### When the hya process dies
 
@@ -264,9 +401,9 @@ stops tools only on timeout, cancellation,
 
 With the `default` profile installed and `bundles.builtin.profile = "full"`, Native ABI v3 bundles extend and override the core toolset. Disable any bundle in `config.toml` under `bundles.builtin.disable` to remove its tools cleanly.
 
-### `hya/hashline` (`overrides: hya/bare`, optional)
+### `hya/hashline` (temporarily deprecated and disabled)
 
-No profile installs `hya/hashline`. Install it on its own with `hya bundle install hya/hashline -y`. It replaces core `read`, `write`, `edit`, and `grep` with content-hashed `LINE#HASH` anchors so edits never silently corrupt shifted lines. Disable `hya/hashline` to fall back to standard exact-string file tools:
+Large stale-anchor batches can exceed the turn deadline. This host does not load the override, even if an older copy is installed. Use the built-in file tools. On older hosts, disable the override explicitly:
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
@@ -277,23 +414,15 @@ profile = "full"
 disable = ["hya/hashline"]
 ```
 
-| Tool | Default permission | What it does |
-| --- | --- | --- |
-| `read` | Allow | Read UTF-8 text with `LINE#HASH` anchors (or `raw: true`), directories, images/PDFs, and custom URI schemes. |
-| `write` | Ask | Atomic file write (strips copied `LINE#HASH` prefixes when requested) and `local://` / custom URI writes. |
-| `edit` | Ask | Hashline-verified `replace`, `append`, `prepend`, or `replace_text` with stale-anchor recovery. |
-| `grep` | Allow | Regex or literal content search returning `LINE#HASH`-anchored matches. |
-
 ### `hya/coding-extras` (Search, Patching, Questions, LSP & Formatters)
 
-Provides 7 workspace tools plus the `lsp-formatter` background service (runs configured formatters and collects LSP error diagnostics automatically after every `write` or `edit`).
+Provides 6 workspace tools plus the `lsp-formatter` background service (runs configured formatters and collects LSP error diagnostics automatically after every `write` or `edit`).
 
 | Tool | Default permission | What it does |
 | --- | --- | --- |
 | `ls` | Allow | Compact directory tree listing (respects ignore files). |
 | `glob` | Allow | Fast breadth-first filename glob search (up to 100 matches). |
 | `find` | Allow | Structured file and directory search. |
-| `apply_patch` | Ask *(alias `patch`)* | Multi-file unified patch application (advertised automatically to `gpt*` / `*codex*` models). |
 | `ask_user` | Interactive *(alias `question`)* | Structured multiple-choice or free-text prompt (auto-hidden in headless runs). |
 | `lsp` | Allow | Query language servers (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`). |
 | `project_activity` | Allow | Summarize recent work across sessions in the active Project. |
@@ -317,7 +446,8 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
-| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Submit a completed plan from `hya-plan` for user approval before editing files (auto-hidden in headless runs). |
+| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Show the user the full text of the required `plan` argument and ask for approval (auto-hidden in headless runs). In a `/plan` run, approval starts the implementation by the session's own agent. In a session that runs `hya-plan` itself, the tool cannot switch agents: switch with `/agent` after approving. In any other session, approval tells the agent to implement the plan. |
+| `goal_complete` | `hya/goal` | Allow | Submit a completion report for the active goal. The tool acknowledges receipt. After the worker ends its turn, the reviewer checks the workspace against the goal and the latest report. Fails if the session has no active goal. |
 | `webfetch` | `hya/network` | Ask *(alias `fetch`)* | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (5 MiB cap; blocks loopback and private IPs by default). |
 | `websearch` | `hya/network` | Ask *(alias `search`)* | Search the web via Exa (default) or Parallel. |
 | `workflow` | `hya/workflow` | Allow / Ask | Inspect or run multi-stage `*.hya.md` Workflow DAGs (`list`, `info`, `select`, `run`, `state`). |
@@ -332,12 +462,14 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 | --- | --- | --- | --- | --- |
 | `hya-main` | `hya/core-agents` | Main *(default)* | Full toolset (`can_spawn: ["*"]`) | Everyday coding, debugging, refactoring, and delegating subtasks. |
 | `hya-bare` | Core runtime | Main *(`--bare` default)* | Core `hya-bare` tools only | Minimal single-agent kernel mode with zero bundles. |
-| `hya-plan` | `hya/plan` | Main | Read-only (denies `write`, `edit`, `apply_patch`, `bash`) + `plan_exit` | Explore code and draft an implementation plan for approval. |
+| `hya-plan` | `hya/plan` | Main | Read, search, web and `ask_user` tools + `plan_exit`; spawns only `hya-scout` | Explore code and draft an implementation plan for approval. |
 | `hya-task` | `hya/multi-agent` | Subagent *(default)* | Full toolset | Focused implementation, testing, or multi-step subtasks via `task`. |
-| `hya-scout` | `hya/multi-agent` | Subagent | Read-only (denies file edits, `bash`, `task`, `archive`) | Fast parallel codebase search and inspection. |
-| `hya-reviewer` | `hya/multi-agent` | Subagent | Read-only + `bash` (denies `write`, `edit`, `apply_patch`) | Code review and running test/lint commands without editing files. |
+| `hya-scout` | `hya/multi-agent` | Subagent | Read, search and web tools only | Fast parallel codebase search and inspection. |
+| `hya-reviewer` | `hya/multi-agent` | Subagent | Read, search and web tools + `bash` and `job`; spawns only `hya-scout` | Code review and running test/lint commands without editing files. |
 
-*(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, and `plan-impl-review`.)*
+*(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, `hya-loop-verifier` in `hya/loop`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, `hya loop`, and `plan-impl-review`.)*
+
+The restricted roles list the tools they may use, so a bundle installed later adds nothing to them. A subagent is also refused what its spawning session was refused, and, unless the spawning agent names it in `can_spawn`, every tool that agent was not given: `hya-plan` names only `hya-scout`, so a `hya-task` started from `hya-plan` cannot write, and neither can anything it starts. See [Agent tool views](../developers/bundles.md#agent-tool-views).
 
 ---
 
@@ -358,13 +490,13 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 
 | Bundle ID | Runtime | What it provides |
 | --- | --- | --- |
-| `hya/coding-extras` | Native ABI v3 | `ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`, plus post-edit formatter/LSP hooks. |
+| `hya/coding-extras` | Native ABI v3 | `ls`, `glob`, `find`, `ask_user`, `lsp`, `project_activity`, plus post-edit formatter/LSP hooks. The `apply_patch` tool is switched off for now. |
 | `hya/multi-agent` | Native ABI v3 + TUI v2 | Subagent supervisor, `task`/`wait`/`report`/`archive`/`list_agents`/`search_agent`, `hya-task`/`hya-scout`/`hya-reviewer`, and `/subagents` UI panes. |
 | `hya/agent-channels` | Native ABI v3 + static + TUI v2 | Team mailbox (`send`, `list_channel`), `channel://` URI handler, unread-mail steering hook, and mail status badge. |
 | `hya/network` | Native ABI v3 | `webfetch` and `websearch` tools with SSRF protection and Exa/Parallel search. |
-| `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, and plan card renderer. |
-| `hya/goal` | Native ABI v3 | Autonomous `hya goal` driver, evaluator loop, and goal skills. |
-| `hya/loop` | Native ABI v3 | Autonomous `hya loop` (`--until` / `--while`) verifier/planner driver. |
+| `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, `/plan` command, and plan card renderer. |
+| `hya/goal` | Native ABI v3 + TUI v2 | Autonomous `hya goal` driver, `goal_complete` tool, `hya-goal-verifier` reviewer agent, `/goal` command, and goal skills. |
+| `hya/loop` | Native ABI v3 + TUI v2 | Autonomous `hya loop` (`--until` / `--while`) driver, `hya-loop-verifier` agent, planner, and `/loop` command. |
 | `hya/workflow` | Native ABI v3 + TUI v2 | Durable `*.hya.md` Workflow DAG engine, `workflow` tool, `hya workflow` CLI, `/workflow` TUI pane, and `plan-impl-review`. |
 | `hya/compaction` | Native ABI v3 | Automatic 80% context window `Rewriter` (`shake` + `remote` summarization) before kernel `Rewrite`. |
 | `hya/workspace-files` | Native ABI v3 | Workspace file search, Git diff/worktree APIs, and `references` directory mounts. |
@@ -380,7 +512,7 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 | `hya/provider-grok` | Native ABI v3 | xAI Grok provider codec (`grok`). |
 | `hya/openai-oauth` | Native ABI v3 | ChatGPT subscription OAuth provider and loopback sign-in flow (`chatgpt-plan`). |
 
-The first-party `hya/hashline` bundle is in the registry but in no profile. See [`hya/hashline`](#full-mode-tools-from-official-bundles) above.
+Historical `hya/hashline` releases remain in the registry, but the bundle is temporarily disabled.
 
 ---
 

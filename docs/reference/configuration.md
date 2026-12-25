@@ -8,7 +8,7 @@ Authoritative reference for Hya's TOML configuration files, profile inheritance,
 
 ### Live server reload
 
-The daemon watches `config.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
+The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. An invalid `tool-priority.toml` is the exception: the request returns HTTP 200 with the reason in `errors`, the other files still apply, and the last valid order of the providers stays. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
 
 ### Configuration files
 
@@ -20,10 +20,12 @@ All user configuration files default to `~/.config/hya/` (or `$XDG_CONFIG_HOME/h
 | `profiles/<name>.toml` | `schema/v3/profile.json` *(no `schema_version`)* | Composable overrides (`extends = "default"`) selected via `--profile <name>` or `$HYA_PROFILE`. |
 | `models.toml` | `schema_version = 1` (`schema/v3/models.json`) | Provider endpoints, catalog discovery settings, compatibility flags, and model metadata overrides. |
 | `permissions.toml` | `schema_version = 1` (`schema/v3/permissions.json`) | Global and per-Project `allow`/`ask`/`deny` rules, named presets, remembered grants, and checkout trust. |
+| `tool-priority.toml` | None | [Order of the providers](#tool-provider-order-tool-prioritytoml) of tools with the same name. `hya` maintains it, and you can reorder it. |
 | `tui.toml` | `version = 2` (`schema/v3/tui.json`) | Declarative TUI layout preset, theme, statusline segments, composer behavior, and default shortcuts. |
 | `bundles/<publisher>/<name>.toml` | Extension-owned TOML | External per-bundle settings merged underneath inline `[bundles."<publisher>/<name>"]` tables. |
 | `<project>/.hya/config.toml` | Subset of `config.toml` | Shared repository overrides (loaded only when Project checkout trust is `all`). |
 | `<project>/.hya/config.local.toml` | Subset of `config.toml` | Machine-local gitignored repository overrides (loaded only when Project checkout trust is `all`). |
+| `<project>/.hya/tool-priority.toml` | None | The Project's own [order of tool providers](#the-order-of-a-project), used only when Project checkout trust is `all`. |
 
 ### Merge & layer precedence (lowest → highest)
 
@@ -57,7 +59,7 @@ reasoning = "medium"
 | `schema_version` | `u32` | **Required (`3`)** | Base configuration schema version. |
 | `default_model` | `string` | First live model, else `hya/offline` | Default `provider/model` (`#effort` suffix or `@role` allowed) when no agent pin or `--model` applies. |
 | `default_agent` | `string` | `hya-main` (or `hya-bare` under `--bare`) | Default root agent ID for new sessions. |
-| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). An [unsupported level](../guide/models-and-auth.md#unsupported-effort-levels) is lowered with a warning. |
 | `profile` | `string` | `"default"` | Default standalone profile when `--profile` and `$HYA_PROFILE` are unset. |
 | `models_file` | `string` | Sibling `models.toml` | Path override for model and provider declarations (`$HYA_MODELS_CONFIG` wins). |
 | `permissions_file` | `string` | Sibling `permissions.toml` | Path override for permission rules and Project trust (`$HYA_PERMISSIONS_CONFIG` wins). |
@@ -101,6 +103,10 @@ disable = ["hya/network", "hya/session-title"]
 
 `bundles.session_idle_secs` (`u64`, default `3600`) sets how many seconds a session tree must remain idle before its next root turn automatically activates newly published stateless bundles (`0` activates after any idle pause; `/reload` activates immediately when idle).
 
+### Calls between bundles
+
+There is nothing to configure. All bundles in a session's catalog can call each other over [hya-bus](../developers/hya-bus.md#who-can-call-whom), so installing a bundle is the trust decision. `HYA_BUS_POLICY` and `HYA_BUS_DRIVER_POLICY` have no effect any more.
+
 ### Roles & `agents.<id>`
 
 Define `@role` aliases with ordered failover candidates and pin specific agents to models or roles:
@@ -141,7 +147,7 @@ Stdio replies and Streamable HTTP POST response bodies (JSON or SSE) are capped 
 | `env` | `map<string, string>` | `{}` | Environment variables for stdio servers (supports `{env:VAR}` and `{file:path}`). |
 | `enabled` | `bool` | `true` | Enable or disable this server. |
 | `timeout_ms` | `u64` | `30000` | Per-request timeout in milliseconds (up to 64 concurrent requests per connection). |
-| `description` | `string` | — | Summary shown in the Code Mode namespace index. |
+| `description` | `string` | — | Shown to the model next to the server's namespace in the `code-mode__run` description, where Code Mode is offered. |
 | `exposure` | `"code" \| "direct" \| "hidden"` | `"code"` | `"code"` exposes tools through `code-mode__run` when Code Mode is active (or directly when Code Mode is `"normal"`). `"direct"` always advertises tools directly to the model. `"hidden"` suppresses registration. |
 | `tool_exposure` | `map<pattern, exposure>` | `{}` | Per-tool or `*` glob override on top of `exposure` (exact names beat globs; longer globs beat shorter ones). |
 
@@ -185,6 +191,8 @@ mode = "with_tools"
 api_key = "{env:JEV_API_KEY}"
 timeout_ms = 20000
 ```
+
+Limits on a single run are set by the script itself, see [Code Mode scripts](tools-and-bundles.md#code-mode-scripts).
 
 ### `plugins.<id>`
 
@@ -236,6 +244,26 @@ show why the turn is waiting: the TUI shows a countdown on its working line,
 ACP editors receive a warning notice, and `hya exec` prints a line to stderr.
 Errors that cannot succeed on retry, such as a 400 for insufficient credits,
 end the turn at once with the provider's message.
+
+A request rejected because the model does not support its thinking effort is
+sent again at once with the next lower level, without using up a retry. The
+session records a `hya/engine` `effort_fallback` event: the TUI shows a warning
+in the transcript, ACP editors receive a warning notice, and `hya exec` prints a
+line to stderr. See
+[Unsupported effort levels](../guide/models-and-auth.md#unsupported-effort-levels).
+
+#### `effort_fallback` event
+
+Clients receive it as a `StreamEvent.extensionEvent` with the payload
+`{ model, requested_effort, effective_effort, reason }`: the model reference
+without its `#effort` suffix, the requested level, the level sent instead
+(`none` when no effort is sent and the provider's default applies), and the
+provider's error (at most 300 characters), or a fixed text when the model's
+catalog row excludes the level. `model` can be a failover model rather than the session's own.
+Creating or updating a session with an effort its model does not list records
+it too. `PUT /v2/model-effort-preferences/{provider_id}/{model_id}` records no
+event: its response has the level that was saved. In Rust, read the event with
+`hya_engine::core_kernel::kernel::effort_fallback::EffortFallback::parse`.
 
 ### `catalog_scopes`
 
@@ -374,7 +402,7 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | `providers.<id>.include` / `exclude` | `string[]` | `[]` | Glob filters (`*`, `?`) applied to discovered model IDs. |
 | `providers.<id>.prompt_cache` | `bool` | Kind default | Override route-level prompt caching. |
 | `providers.<id>.retry` | `ProviderRetryFile` | Inherits `[provider_retry]` | Per-provider `max_attempts`, `backoff_base_ms`, `backoff_max_ms`. |
-| `providers.<id>.compat` | `Compat` | — | Wire compatibility flags (`reasoning_field`, `max_tokens_field`, `require_reasoning_replay`, `supports_stream_options`, `supports_developer_role`, `headers`). |
+| `providers.<id>.compat` | `Compat` | — | Wire compatibility flags (`reasoning_field`, `max_tokens_field`, `require_reasoning_replay`, `supports_stream_options`, `supports_developer_role`, `headers`). `require_reasoning_replay = true` puts the reasoning field on every assistant message, empty when the message had no reasoning; `false` never sends it. By default Hya does so for known DeepSeek, GLM, Kimi, QwQ, MiniMax and Muse models unless the effort is `off`, and for any model once the history holds its reasoning. |
 | `providers.<id>.models` | `array` or `table` | — | Model IDs/objects array or `[providers.<id>.models."<model-id>"]` override tables (`name`, `kind`, `limit`, `reasoning`, `modalities`, `tools`, `prompt_cache`, `cost`, `compat`). |
 
 ### `models.toml` examples
@@ -459,6 +487,69 @@ schema_version = 1
 [providers.ollama]
 models = ["qwen3-coder:30b"]
 ```
+
+---
+
+## Tool provider order (`tool-priority.toml`)
+
+Several bundles can provide a tool with the same name. All of them stay installed, and the first available one in this order serves the name:
+
+1. The order of [the Project](#the-order-of-a-project), if it has one for that tool and you fully trust it.
+2. Your order in `tool-priority.toml`, if you set one for that tool.
+3. Project bundles, then globally installed ones, then the built-in tool. Within one level, the bundle you installed later comes first.
+
+`hya` maintains `tool-priority.toml` next to `config.toml`. It lists every tool name that several installed bundles, plugins or `hya` itself provide:
+
+```toml
+[grep]
+providers = ["acme/semantic-grep", "builtin"]
+set_by = "auto"
+
+[glob]
+providers = ["builtin", "acme/fast-glob"]
+set_by = "user"
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `<tool>.providers` | `string[]` | The providers of the tool, highest first: a bundle ID, `plugin:<id>`, or `builtin`. |
+| `<tool>.set_by` | `"auto"` or `"user"` | Who decides the order. An entry without this key is yours. |
+
+- **To change an order**, run [`hya bus priority <tool> <provider>...`](cli.md#hya-bus), press `u` or `d` on a provider in `/bus`, or move the names in `providers` yourself. `hya` then sets `set_by = "user"` and keeps your order. You can also add an entry yourself.
+- **To return a tool to `hya`**, run `hya bus priority <tool> --auto`, press `a` in `/bus`, set `set_by` to `"auto"`, or delete the entry. To return every tool, delete or empty the file. `hya` waits a second before it writes a new one, because some editors empty a file before they save it.
+- **`auto` entries** follow the default order, so a newly installed bundle goes first. The entry disappears when only one provider is left.
+- **`user` entries** never change their order. New providers go to the end. Absent ones keep their place, and the entry stays when only one provider is left.
+
+An edit applies to the running daemon without a restart. Active turns keep the order they started with. Your comments stay. If the file is a symbolic link, `hya` writes the file it points to. If the file is invalid, `hya` reports the path and the key and does not write to it. A running daemon keeps the last valid order, and a new one starts with the default order. `hya config validate` checks the file, and `hya config paths` prints its location.
+
+The file covers everything that is installed, so it stays the same when you disable a bundle or switch profiles. Runs with `--bare`, `--pure` or `--bundles` never write it, and `--pure` does not read it. If the directory is read-only, `hya` logs a warning and still applies your order. `hya` keeps its own record of the last written order in `.tool-priority.json`; do not edit that one.
+
+Project bundles are not listed. Inside their project, they come first by default. If you set an order for a tool, they follow the providers you listed. You can add the ID of a project bundle to your entry to rank it.
+
+Updating a bundle keeps its place. Removing it and installing it again makes it the newest. For project bundles, `hya` records install times in `.hya/bundles/.install-times.json`. Commit this file to share the order. A bundle that you copied there by hand has no time, so it ranks below the others, by ID.
+
+If a provider cannot be called, the next one serves: it is disabled or removed, its library does not load, or its process does not start. The next provider checks the arguments and asks for permission itself. Later turns show its description of the tool. `hya bundle refresh` gives the first one another try. Once a provider has received a call, its result stands: an error, a timeout or a crash never runs the next provider.
+
+`read` is protected. A bundle can only replace it with a native tool that declares `overrides` for the built-in one. Other bundles with a `read` tool are not listed.
+
+### The order of a Project
+
+A Project can have its own order in `<project>/.hya/tool-priority.toml`. It applies only when the Project's checkout trust is `all` (`hya trust all <path>`), and then completely. With any other trust level the file has no effect. When you lower the trust, the order ends with the next turn.
+
+```toml
+[grep]
+providers = ["acme/semantic-grep"]
+```
+
+The file holds only what you set. `hya` never adds entries and never writes the file unless you ask for a change, so nothing changes in a repository by itself. Every entry is yours, so the file has no `set_by`. With that key, the file is invalid.
+
+- **To change it**, add `--project` to [`hya bus priority`](cli.md#hya-bus) in the Project's directory, press `p` in `/bus` to save your changes for the Project, or edit the file.
+- **To remove an entry**, run `hya bus priority <tool> --auto --project`. Without entries or comments of your own, the file goes away.
+- **Providers it does not list** follow in the order that applies without the entry: your own order, then the default one. A provider that is not installed is no error and keeps its place.
+
+The order applies to the sessions of this Project only. It is found like `.hya/config.toml`: in the registered roots of the Project, also for sessions in a directory below them or opened through a link. In a Project with several roots, the first fully trusted root with an entry for the tool decides. A change goes to the root that contains the directory, and is refused if an earlier root already sets the tool.
+
+An edit applies to the running daemon without a restart, while active turns keep their order. An invalid file is reported with its path and key and is never overwritten. The last valid order stays in use. After a restart, the order without the file applies until you fix it. If the file is a symbolic link, `hya` writes the file it points to, and neither reads nor writes one outside the Project. `--pure` ignores it.
 
 ---
 
@@ -635,8 +726,7 @@ Configure any bundle either in its own file at `~/.config/hya/bundles/<publisher
 | `hya/workspace-files` | `bundles/hya/workspace-files.toml` | `references = map<name, path_or_git>` (mounted into prompts as `<available_references>` with automatic external-directory read access) |
 | `hya/compaction` | `bundles/hya/compaction.toml` | `compaction = { keep_recent = 6 }` |
 | `hya/multi-agent` | `bundles/hya/multi-agent.toml` | `subagents = { max_concurrency?, per_run_budget = 1024, per_team_turn_budget = 1024, per_team_message_budget = 1024 }`, `summary_max_tokens = 4096` |
-| `hya/goal` | `bundles/hya/goal.toml` | `goal = { evaluator_model? = "provider/model" }` |
-| `hya/loop` | `bundles/hya/loop.toml` | `loop = { evaluator_model? = "provider/model" }` (falls back to `goal.evaluator_model`) |
+| `hya/loop` | `bundles/hya/loop.toml` | `loop = { evaluator_model? = "provider/model" }` (Loop still reads the legacy `goal.evaluator_model` setting as a fallback) |
 
 Example `~/.config/hya/bundles/hya/network.toml`:
 

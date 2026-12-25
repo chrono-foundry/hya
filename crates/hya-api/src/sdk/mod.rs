@@ -109,6 +109,7 @@ impl Tx {
             session: s.into(),
             kind,
             await_background_work: false,
+            client_message_id: None,
         };
         let p = format!("/v2/sessions/{}/turns", enc(s));
         let r: pb::CreateTurnResponse =
@@ -121,6 +122,27 @@ impl Tx {
 
     async fn get<R: DeserializeOwned>(&self, p: &str, q: Option<&str>) -> CRes<R> {
         self.send(Method::GET, p, q, NB, false).await
+    }
+
+    async fn supports_steering(&self) -> bool {
+        self.get::<pb::GetHealthResponse>("/v2/health", None)
+            .await
+            .is_ok_and(|h| {
+                h.capabilities
+                    .iter()
+                    .any(|c| c == crate::CAPABILITY_STEERING)
+            })
+    }
+
+    async fn steer_turn_request(&self, r: &pb::SteerTurnRequest) -> CRes<pb::SteerTurnResponse> {
+        let p = format!(
+            "/v2/sessions/{}/turns/{}/steer",
+            enc(&r.session),
+            enc(&r.turn)
+        );
+        // The daemon answers once it applies the input, which can wait for a
+        // settling turn; a timeout would report an input as failed and apply it.
+        self.send(Method::POST, &p, None, Some(r), true).await
     }
 
     async fn respond(
@@ -264,6 +286,12 @@ impl Client {
             .await
     }
 
+    /// Whether the daemon advertises `Turn.SteerTurn`. Transport failures and
+    /// older daemons report `false`.
+    pub async fn supports_steering(&self) -> bool {
+        self.0.supports_steering().await
+    }
+
     pub async fn respond_interaction(
         &self,
         id: &str,
@@ -303,6 +331,7 @@ impl Client {
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::CreateTurnResponse : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r;
         get_turn(id: &str, turn: &str) -> pb::TurnInfo : GET format!("/v2/sessions/{}/turns/{}", enc(id), enc(turn));
         cancel_turn_request(r: &pb::CancelTurnRequest) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns/{}/cancel", enc(&r.session), enc(&r.turn)), b = r;
+        steer_turn_request(r: &pb::SteerTurnRequest) -> pb::SteerTurnResponse : POST format!("/v2/sessions/{}/turns/{}/steer", enc(&r.session), enc(&r.turn)), b = r;
         list_events_request(r: &pb::ListEventsRequest) -> pb::ListEventsResponse : GET format!("/v2/sessions/{}/events", enc(&r.session)), q = jq([(r.since_seq != 0).then(|| format!("sinceSeq={}", r.since_seq)), (r.limit != 0).then(|| format!("limit={}", r.limit)), r.include_raw.then(|| "includeRaw=true".into())]);
         list_session_grants_request(r: &pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = jq([Some(format!("session={}", enc(&r.session))), r.page.as_ref().map(pq)]);
         revoke_session_grant_request(r: &pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse : DELETE format!("/v2/permissions/grants/{}", enc(&r.grant)), q = Some(format!("session={}", enc(&r.session)));
@@ -310,6 +339,10 @@ impl Client {
         list_interactions_request(r: &pb::ListInteractionsRequest) -> pb::ListInteractionsResponse : GET "/v2/interactions", q = jq([(!r.session.is_empty()).then(|| format!("session={}", enc(&r.session))), (r.r#type != 0).then(|| format!("type={}", r.r#type().as_str_name())), r.page.as_ref().map(pq)]);
         list_interactions(k: Option<pb::InteractionType>) -> Vec<pb::Interaction> : GET "/v2/interactions", q = k.filter(|k| *k != pb::InteractionType::Unspecified).map(|k| format!("type={}", k.as_str_name())) => pb::ListInteractionsResponse, field.interactions;
         list_bundle_apis(sess: Option<&str>, dir: Option<&str>) -> pb::ListBundleApisResponse : GET "/v2/bundle-apis", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
+        list_bus_mounts(sess: Option<&str>, dir: Option<&str>, kind: Option<&str>, conflicts_only: bool) -> pb::ListMountsResponse : GET "/v2/bus/mounts", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v))), kind.map(|v| format!("kind={}", enc(v))), conflicts_only.then(|| "conflictsOnly=true".into())]);
+        inspect_bus_mount(point: &str, sess: Option<&str>, dir: Option<&str>) -> pb::InspectMountResponse : GET format!("/v2/bus/mounts/{}", enc(point)), q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
+        set_tool_priority(r: &pb::SetToolPriorityRequest) -> pb::SetToolPriorityResponse : PUT "/v2/bus/priority", b = r;
+        list_bus_conflicts(sess: Option<&str>, dir: Option<&str>) -> pb::ListConflictsResponse : GET "/v2/bus/conflicts", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
         reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
         reload_session(r: &pb::ReloadSessionRequest) -> pb::ReloadSessionResponse : POST format!("/v2/sessions/{}/reload", enc(&r.session)), b = r;
         check_update(r: &pb::CheckUpdateRequest) -> pb::CheckUpdateResponse : GET "/v2/system/update/check", q = jq([(!r.version.is_empty()).then(|| format!("version={}", enc(&r.version))), (!r.bundles_mode.is_empty()).then(|| format!("bundlesMode={}", enc(&r.bundles_mode)))]);
@@ -361,6 +394,22 @@ impl Sdk {
 
     pub async fn wait_turn(&self, id: &str, turn: &str, to: Duration) -> SRes<pb::TurnInfo> {
         Ok(self.1.wait_turn(id, turn, to.as_millis()).await?)
+    }
+
+    /// Whether the bound daemon advertises `Turn.SteerTurn` (capability
+    /// `steering` on `GetHealth`). Older daemons and transport failures report
+    /// `false`.
+    pub async fn supports_steering(&self) -> bool {
+        self.1.supports_steering().await
+    }
+
+    /// Deliver a user steer into the active target turn. Never creates a turn;
+    /// inspect `outcome` (`injected`, `noActiveTurn`, `turnMismatch`,
+    /// `notSteerable`) before waiting for updates. While the session is being
+    /// deleted or the daemon shuts down this fails with `session_busy`; a
+    /// recorded `client_message_id` still replays its receipt.
+    pub async fn steer_turn(&self, r: &pb::SteerTurnRequest) -> SRes<pb::SteerTurnResponse> {
+        Ok(self.1.steer_turn_request(r).await?)
     }
 
     pub async fn compact_session(&self, id: &str) -> SRes<pb::CompactSessionResponse> {
@@ -442,6 +491,36 @@ impl Sdk {
     pub async fn list_bundle_apis(&self, sess: Option<&str>) -> SRes<pb::ListBundleApisResponse> {
         let q = jq([sess.map(|v| format!("session={}", enc(v))), self.dq()]);
         Ok(self.1.get("/v2/bundle-apis", q.as_deref()).await?)
+    }
+
+    pub async fn list_bus_mounts(
+        &self,
+        sess: Option<&str>,
+        kind: Option<&str>,
+        conflicts_only: bool,
+    ) -> SRes<pb::ListMountsResponse> {
+        let q = jq([
+            sess.map(|v| format!("session={}", enc(v))),
+            self.dq(),
+            kind.map(|v| format!("kind={}", enc(v))),
+            conflicts_only.then(|| "conflictsOnly=true".into()),
+        ]);
+        Ok(self.1.get("/v2/bus/mounts", q.as_deref()).await?)
+    }
+
+    pub async fn inspect_bus_mount(
+        &self,
+        point: &str,
+        sess: Option<&str>,
+    ) -> SRes<pb::InspectMountResponse> {
+        let q = jq([sess.map(|v| format!("session={}", enc(v))), self.dq()]);
+        let path = format!("/v2/bus/mounts/{}", enc(point));
+        Ok(self.1.get(&path, q.as_deref()).await?)
+    }
+
+    pub async fn list_bus_conflicts(&self, sess: Option<&str>) -> SRes<pb::ListConflictsResponse> {
+        let q = jq([sess.map(|v| format!("session={}", enc(v))), self.dq()]);
+        Ok(self.1.get("/v2/bus/conflicts", q.as_deref()).await?)
     }
 
     bundle_api! { session 1, SdkError; invoke_session_bundle_api => false; invoke_session_bundle_api_unbounded => true; }
@@ -527,7 +606,7 @@ impl Sdk {
         delete_project(p: &str) -> () : DELETE format!("/v2/projects/{}", enc(p)) => pb::DeleteProjectResponse, drop;
         resolve_project(p: &str) -> Option<pb::ProjectInfo> : GET "/v2/projects/resolve", q = Some(format!("path={}", enc(p))) => pb::ResolveProjectResponse, field.project;
         ensure_project_for_path(p: &str) -> pb::EnsureProjectForPathResponse : POST "/v2/projects/ensure", b = &pb::EnsureProjectForPathRequest { path: p.into() };
-        create_turn(id: &str, kind: pb::create_turn_request::Kind) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(id)), b = &pb::CreateTurnRequest { session: id.into(), kind: Some(kind), await_background_work: false } => pb::CreateTurnResponse, opt.turn;
+        create_turn(id: &str, kind: pb::create_turn_request::Kind) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(id)), b = &pb::CreateTurnRequest { session: id.into(), kind: Some(kind), await_background_work: false, client_message_id: None } => pb::CreateTurnResponse, opt.turn;
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r => pb::CreateTurnResponse, opt.turn;
         list_messages(id: &str) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id));
         list_messages_page(id: &str, p: &pb::PageRequest) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id)), q = Some(pq(p));
@@ -546,6 +625,7 @@ impl Sdk {
         list_interaction_members(id: &str, p: &pb::PageRequest) -> pb::ListInteractionMembersResponse : GET format!("/v2/interactions/{}/members", enc(id)), q = Some(pq(p));
         list_session_grants(id: &str, p: &pb::PageRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = Some(format!("session={}&{}", enc(id), pq(p)));
         revoke_session_grant(id: &str, g: &str) -> bool : DELETE format!("/v2/permissions/grants/{}", enc(g)), q = Some(format!("session={}", enc(id))) => pb::RevokeSessionGrantResponse, field.revoked;
+        set_tool_priority(r: &pb::SetToolPriorityRequest) -> pb::SetToolPriorityResponse : PUT "/v2/bus/priority", b = r;
         get_settings() -> pb::SettingsState : GET "/v2/settings";
         update_settings(r: pb::UpdateSettingsRequest) -> pb::SettingsState : PATCH "/v2/settings", b = &r;
         list_providers() -> pb::ListProvidersResponse : GET "/v2/providers";

@@ -189,7 +189,7 @@ When registering a tool (in `tools/<id>.json` inside a bundle, in `tool.<name>` 
 - `effect_class` is one of `read_only`, `workspace_write`, `process_exec`, `network_external`, `session_control`, or `irreversible`.
 - `read_set` and `write_set` are JSON Pointers into the tool's arguments after `tool.execute.before` rewrites. Declare the full resource set so Hya can run calls with disjoint targets together.
 - Hya orders dependencies among calls in the same assistant message. Concurrent process calls may overlap reads, writes and other process calls. Overlapping declared targets are ordered when either call writes. Declare `exclusivity: "concurrent"` to opt a process or network selector into this scheduling. Hya does not parse shell commands to infer dependencies. A process with no declared targets runs separately from direct local writers and whole-file overwrites. An overwrite can write back identical bytes, so a later difference may belong to the process. New-file `write` calls can overlap Bash. Built-in `edit` can also overlap Bash when no post-write normalizer is registered. A normalizer can restore the original bytes, so Hya orders normalized edits and processes with no declared targets separately.
-- An exclusive or unresolvable effect, `session_control`, `irreversible`, or a tool that ends the turn waits for all earlier calls in its batch. Later calls in the batch wait for it. Sessions schedule calls independently.
+- An exclusive or unresolvable effect, `session_control`, `irreversible`, or a tool that ends the turn waits for all earlier calls in its batch. Later calls in the batch wait for it. This waiting is local to the session; a call from another session or workspace root waits only for a call whose declared targets overlap its own when either one writes. A call that cannot start (unknown tool, input rejected before the tool starts, a hook blocks it, or permission is refused) returns its error without waiting for other calls; it waits only for a free slot when its batch already runs as many calls at once as the configured [concurrency limits](../advanced/tuning.md#default-admission-pools-by-session-depth) allow.
 
 ## Calling Back into Hya (`host/capability`)
 
@@ -215,7 +215,7 @@ Register only the hooks your plugin uses so Hya skips unnecessary process round-
 | Hook name | Mode & failure behavior | What it can do |
 | --- | --- | --- |
 | `tool.execute.before` | Guard (fail-closed) or observe | Rewrite tool arguments (`{ outcome: "continue", input }`), block execution (`{ outcome: "veto", reason }`), or issue a turn grant (`{ outcome: "grant", directory? }`). |
-| `tool.execute.after` | Enrich (fail-open) or observe | Inspect or rewrite `{ status, output, time_ms }` via `{ outcome: "continue", result }` before the model sees it. |
+| `tool.execute.after` | Enrich (fail-open) or observe | Inspect or rewrite `{ status, output, time_ms }` via `{ outcome: "continue", result }` before the model sees it. The params include `running_jobs`, the ids of the session's running finite [background jobs](../reference/tools-and-bundles.md#background-jobs). Native hooks do not receive this field. |
 | `tool.visibility` | Enrich (fail-open) | Filter tool visibility before a model round. |
 | `permission.ask` | Chain | Auto-answer permission prompts (`allow_once`, `allow_always`, `reject`, or `defer` to pass to the next handler / user). |
 | `permission.approve` | Mode approver | Handle approvals when the user selects your bundle's custom `permission_modes:` mode. |
@@ -226,7 +226,7 @@ Register only the hooks your plugin uses so Hya skips unnecessary process round-
 | `experimental.text.complete` | Enrich (fail-open) | Observe or adjust completed assistant text blocks. |
 | `compaction.before` / `compaction.after` | Observe | Notified in a 1:1 pair before and after automatic 80% context reductions and manual `/compact` runs. |
 | `session.start` / `session.end` / `event` | Observe | Track session lifecycle or receive streamed event envelopes. |
-| `<bundle-id>:<point>` | First non-`null` wins | Implement a hook point declared by another bundle—such as `hya/goal:evaluate`, `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, or `hya/multi-agent:spawn` (see [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#customizing-goal--loop-evaluators)). |
+| `<bundle-id>:<point>` | First non-`null` wins | Implement a hook point declared by another bundle—such as `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, or `hya/multi-agent:spawn` (see [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#customizing-goal--loop-evaluators)). |
 
 ### Filtering Tool Hooks with Matchers & Turn Grants
 

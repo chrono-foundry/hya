@@ -1,0 +1,32 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/session-title
+  version: "0.2.8"
+  publisher: hya
+namespace: session-title
+# The title call runs the `hya-title` agent that `hya/core-agents` defines.
+requires: [hya/core-agents]
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 4, min_revision: 1 }
+  crate_dir: native
+  capabilities: [hooks, services]
+mounts:
+  exports:
+    - point: hya.hook/event.observe
+      topology: fan_out
+      mode: scoped
+    - point: hya.hook/session.end
+      topology: fan_out
+      mode: scoped
+    - point: hya.hook/session.restore
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/headless.run
+      topology: pipeline
+      mode: scoped

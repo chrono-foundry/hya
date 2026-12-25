@@ -1,12 +1,11 @@
 use super::{AppHostRuntime, bad, map_core};
-use crate::engine::{BundleApiCall, BundleApiError, HookChain, SessionEngine};
+use crate::engine::{BundleApiCall, BundleApiError, HookChain, SessionEngine, SourceApis};
 use crate::tool::host_runtime::{BundleApiInvocation, BundleApiResult, HostError, ports};
 #[cfg(all(unix, feature = "native-v3"))]
 use futures::future::BoxFuture;
 use hya_domain::domain::{Event, SessionId};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::PoisonError;
 
@@ -55,40 +54,7 @@ impl AppHostRuntime {
                 None => engine.bind_root_runtime(&wd).await,
             }
             .map_err(map_core)?;
-            let owner = point.split_once(':').map(|(o, _)| o);
-            let is_owner = b
-                .resolve_agent(&agent)
-                .is_some_and(|a| a.origin.bundle_id() == owner);
-            let sel = b.bundle_hooks_for_agent(if is_owner {
-                crate::engine::MAIN_AGENT_ID
-            } else {
-                &agent
-            });
-            let agless: Vec<_> = b
-                .bundle_catalog()
-                .bundles()
-                .iter()
-                .filter(|x| x.agents().is_empty() && Some(x.identity().id.as_str()) != owner)
-                .flat_map(|x| b.bundle_hook_entries(&x.identity().id).iter().cloned())
-                .collect();
-            let mut entries = engine.process_hooks().entries().to_vec();
-            for e in b
-                .native_hooks()
-                .cloned()
-                .chain(b.global_plugin_hooks())
-                .chain(agless)
-                .chain(sel)
-                .chain(
-                    owner
-                        .into_iter()
-                        .flat_map(|o| b.bundle_hook_entries(o).iter().cloned()),
-                )
-            {
-                if !entries.iter().any(|x| Arc::ptr_eq(x.hook(), e.hook())) {
-                    entries.push(e);
-                }
-            }
-            let hooks = HookChain::new(entries);
+            let hooks = b.declared_hook_chain(engine.process_hooks(), &agent, point);
             if !hooks.declares(point) && !self.is_declared_hook(&engine, point) {
                 return Err(bad(format!(
                     "no loaded bundle declares hook point `{point}`"
@@ -99,15 +65,25 @@ impl AppHostRuntime {
         .await
     }
 
-    pub(super) async fn invoke_api_with_offers(
+    pub(in crate::app) async fn invoke_api_with_offers(
         &self,
         c: BundleApiInvocation,
+    ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
+        self.invoke_selected_api(c, None).await
+    }
+
+    /// Call the generation in `layer` for its session, or resolve the bundle.
+    pub(in crate::app) async fn invoke_selected_api(
+        &self,
+        c: BundleApiInvocation,
+        layer: Option<(SessionId, SourceApis)>,
     ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
         self.on_host(async move {
             let engine = self.engine()?;
             // A bundle's call on a session (such as mail through
             // `hya/agent-channels`) can wake that session or its parent.
-            let _active = c.session.map(|s| engine.note_bundle_activity(s));
+            let session = layer.as_ref().map(|(s, _)| *s).or(c.session);
+            let _active = session.map(|s| engine.note_bundle_activity(s));
             let call = BundleApiCall {
                 bundle: c.bundle,
                 method: c.method,
@@ -116,7 +92,11 @@ impl AppHostRuntime {
                 query: c.query,
                 body: c.body,
             };
-            let out = engine.invoke_bundle_api(call).await.map_err(|e| match e {
+            let out = match &layer {
+                Some((session, apis)) => engine.invoke_bundle_api_layer(call, *session, apis).await,
+                None => engine.invoke_bundle_api(call).await,
+            };
+            let out = out.map_err(|e| match e {
                 BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
                     HostError::NotFound(e.to_string())
                 }

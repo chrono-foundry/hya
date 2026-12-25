@@ -28,8 +28,9 @@ use serde_json::Value;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
+use super::rpc::MAX_BATCH_WRITES;
 use super::scope::{Reservation, ToolScope};
-use super::{Attachment, CallOptions, HostRpc, Incoming, Reply, Slab};
+use super::{Attachment, CallOptions, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply, Slab};
 
 use hya_native_v3_wire::codec as shared;
 pub use shared::cause as wire_finish_cause;
@@ -56,11 +57,8 @@ pub fn encode_v3_message_with_budget<M>(
 }
 pub(super) use shared::{attachment, body};
 
-/// Maximum encoded control message or counted frame, excluding attachments.
-pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
 const BATCH_MESSAGE_BYTES: usize = 1024 * 1024;
 const PAGE_ITEMS: usize = 32;
-const MAX_BATCH_WRITES: usize = 2048;
 const FENCE_NAMESPACE: &str = "hya.session.turn_fence";
 
 type Request<T> = Packet<T, Attachment>;
@@ -199,8 +197,8 @@ impl ServedCatalogs {
     }
 }
 struct ExtensionRegistry {
-    prepared_commit: Arc<std::sync::Mutex<()>>,
     prepared_api: Option<Arc<dyn PreparedApi>>,
+    prepared_commit: Arc<std::sync::Mutex<()>>,
     extensions: Arc<dyn ports::ExtensionDispatch>,
 }
 struct ToolHost;
@@ -212,12 +210,7 @@ struct Interactions {
     bundle: String,
     interactions: Arc<dyn ports::Interactions>,
 }
-// The same generation lock authorizes and serializes grant consumption.
-// A retained offer must not keep a host or generation alive.
-struct Prepared {
-    issuer: std::sync::Weak<std::sync::Mutex<()>>,
-    event: p::Event,
-}
+use super::rpc::Prepared;
 
 macro_rules! runtime_interfaces {
     ($m:ident) => {
@@ -316,8 +309,8 @@ pub fn runtime_host_rpc_with_ports(
             served: Default::default(),
         },
         extension_registry: ExtensionRegistry {
-            prepared_commit,
             prepared_api,
+            prepared_commit: Arc::clone(&prepared_commit),
             extensions: ports.extensions,
         },
         tool_host: ToolHost,
@@ -351,13 +344,14 @@ pub fn runtime_host_rpc_with_ports(
                             Err(STATUS_RESOURCE_EXHAUSTED.into())
                         } else {
                             match o.interface_id {
-                                $($m::ID => $m::dispatch(&svc.$m, &call, $m::REVISION, o.method_id, o.encoding, pkt).await,)+
+                                $($m::ID => $m::dispatch(&svc.$m, &call, call.grant_revision, o.method_id, o.encoding, pkt).await,)+
                                 _ => Err(STATUS_UNIMPLEMENTED.into()),
                             }.and_then(|p| bounded_with(p, max_msg))
                         };
                         Reply::from(r)
                     })
                 })),
+                prepared_commit,
             }
         };
     }

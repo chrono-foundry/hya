@@ -9,14 +9,17 @@ use std::time::Duration;
 use crate::app::InstalledBundleRefresh;
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
-use crate::app::native_test_support::{host_catalog, prepare_host_peer};
+use crate::app::native_test_support::{agent_only_catalog, host_catalog, prepare_host_peer};
 use crate::app::test_registry;
-use crate::bundle::{BundleCatalog, PreparedCatalog};
+use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
 use crate::engine::{
     AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
     RuntimeRegistry, SessionEngine,
 };
 use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::tool::host_runtime::{
+    BinaryDriverReport, BinaryDriverRequest, DriverRequest, NativeDriver,
+};
 use crate::tool::host_runtime::{
     HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
     ports::{Interactions as _, SessionRead as _},
@@ -35,14 +38,16 @@ use hya_native_v3_wire::{
 use hya_store::store::SessionStore;
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     host_runtime::AppHostRuntime,
     native_generation::Negotiated,
     native_rpc::attach_json,
     native_v3::{
-        PeerSource,
+        PeerSource, bus,
         fixture::{attach_without_services, load, send_observation},
+        load_generation_async,
     },
 };
 use crate::app::native_generation::{model_provider, reverse_route};
@@ -93,6 +98,12 @@ async fn pending_and_attached_generation_route_oauth_independently() {
     assert!(std::ptr::eq(first, runtime.get().unwrap()));
     generation.loaded.shutdown().await;
 }
+
+#[path = "../../tests/fixtures/bus/adoption.rs"]
+mod bus_adoption;
+
+#[path = "../../tests/fixtures/bus/roundtrip.rs"]
+mod bus_roundtrip;
 
 struct Fixture {
     store: SessionStore,
@@ -306,7 +317,6 @@ async fn install_host_peer(registry: &BundleRegistry, catalog: &PreparedCatalog,
                 source_digest: [revision; 32],
                 prepared_digest: catalog.digest().to_owned(),
                 prepared_bytes: catalog.bytes().to_vec(),
-                installed_at: revision.into(),
             },
         )
         .await
@@ -720,15 +730,59 @@ async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
 
 // A cold descriptor cache loads the peer eagerly, so there is no deferred START.
 async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
-    let bundle = &catalog.bundles()[0];
-    if Negotiated::try_load_cached(&bundle.clone().into(), false)
-        .unwrap()
-        .is_none()
-    {
-        let primed = Negotiated::load(&bundle.clone().into(), false).unwrap();
+    let bundle = catalog.runtime_bundle();
+    if Negotiated::cached(bundle, false).unwrap().is_none() {
+        let primed = Negotiated::load(bundle, false).unwrap();
         if let Some(raw) = primed.loaded.get_if_loaded() {
             raw.shutdown().await;
         }
+    }
+}
+
+#[tokio::test]
+async fn cached_service_observer_is_loaded_before_the_first_event() {
+    use w::handshake::registration::Descriptor;
+
+    let f = Fixture::build_without_direct_load().await;
+    cache_host_peer_descriptor(host_catalog()).await;
+    let bundle = host_catalog().runtime_bundle();
+    for bound in [false, true] {
+        let mut generation = Negotiated::cached(bundle, false).unwrap().unwrap();
+        let lazy = Arc::get_mut(&mut generation.loaded).unwrap();
+        let desc = Arc::make_mut(&mut lazy.description);
+        let service = desc
+            .exports
+            .iter()
+            .find(|e| e.interface == "hya.native.v3.bundle.Service")
+            .unwrap()
+            .handle;
+        let hook = desc
+            .registrations
+            .iter_mut()
+            .find_map(|r| match &mut r.descriptor {
+                Some(Descriptor::Hook(h))
+                    if h.interests.iter().any(|i| !i.observe_conduit.is_empty()) =>
+                {
+                    Some(h)
+                }
+                _ => None,
+            })
+            .unwrap();
+        hook.health_service_handle = bound.then_some(service);
+        assert!(lazy.get_if_loaded().is_none());
+        let (generation, _, services) = load_generation_async(
+            bundle,
+            &f.host,
+            false,
+            Some(Arc::new(generation)),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!services.is_empty());
+        assert_eq!(generation.loaded.get_if_loaded().is_some(), bound);
+        generation.loaded.shutdown().await;
     }
 }
 

@@ -1,22 +1,45 @@
-# 0.67.2
+# 0.68.0
 
-## Editor integrations
+## Breaking changes
 
-- **Keep each step of a turn separate in ACP editors (#627).** When one prompt runs several model calls, progress messages, tool calls and the final answer now appear in the order they happened instead of being merged into the first assistant message, with the tool calls left below it. Each assistant text and reasoning part has its own stable `messageId`, the same during streaming and after `session/load`.
+- **Two bundles can provide the same tool (#659).** They no longer conflict. The first available provider serves the name: project bundles before global ones, bundles before the built-in tool, and later installed bundles before earlier ones. After the upgrade, a tool that several bundles provide can therefore come from a different one. `hya bus conflicts` lists these tools.
+- **Bundles can always call each other (#659).** `$HYA_BUS_POLICY` and `$HYA_BUS_DRIVER_POLICY` no longer have any effect. If you used them to restrict calls between bundles, remove the bundles you do not trust. Permission prompts for tools, project trust and the limits of agents are unchanged.
+- **`hya exec` does not wait for processes that a finished background job left behind (#669).** Do not put `&` inside a background command if you need its result.
 
-## Performance
+## Choose which bundle serves a tool
 
-In a 300-round headless stress run with a scripted provider, these changes cut Hya's CPU time by about 36% and wall time by about 28%, with no change in peak memory.
+- **Set the order (#660).** Use `hya bus priority <tool> <provider>...`, `/bus` in the TUI or `tool-priority.toml` next to `config.toml`. The change applies without a restart. If the first provider is disabled, removed or cannot start, the next one serves.
+- **Set it per project (#665).** `hya bus priority --project` saves the order in `<project>/.hya/tool-priority.toml`. It applies only while you fully trust the project.
+- **Inspect the bus (#660).** `hya bus tree`, `hya bus inspect` and `/bus` show the tools, APIs and hooks that bundles provide, and which provider is active.
 
-- **Keep large session stores fast (#607, #608, #609, #618, #619, #626).** Session listings, session costs and usage reports, file lookups for @-mentions, file reads, LSP queries and TUI hydration no longer fold every session's full history. A session tree is read with one query instead of one per session. Cached sessions are updated in place after each write instead of being copied or re-read from disk. The first listing on a large database no longer blocks writes in other sessions. A session that keeps a removed or disabled bundle no longer holds up other sessions while that bundle's reducer runs.
-- **Run headless sessions without re-reading their logs (#621).** `hya exec` no longer re-reads the whole session log when it exits or falls behind, and `hya exec --continue` finds the newest session without paging through all of them.
-- **Spend less time between model rounds (#610, #611, #622, #623).** Hya no longer re-measures the transcript when a bundle only records its own state. Large tool outputs are trimmed off the async workers. Waiting for a background job to end no longer scans `/proc` every 15 ms. Background job output is split into lines in one pass.
-- **Watch workspaces per directory (#624).** A change in one workspace no longer invalidates the caches of sessions in other workspaces. One 3-second deadline now bounds the scan of a whole workspace. A workspace that cannot be watched falls back to checking the files Hya already knows about, with retries at growing intervals instead of every 30 seconds. Unreadable directories are skipped instead of failing the workspace every round.
-- **Keep the TUI responsive during long turns (#606, #615).** The transcript no longer pages back to the start of the turn on every refresh, and subagent transcripts are reloaded once per burst of events. Git branch and change status is read with one `git status` call, at most once per burst of finished messages.
-- **Serve remote and paired clients with less overhead (#613, #614, #616, #617).** A paired relay bridge reuses one relay connection for all of its streams instead of a full handshake per connection. Remote visitor streams reload their access scope only for sessions outside it. The terminal replay buffer is trimmed in 2 MiB steps instead of on every read.
-- **Start bundle commands faster (#612, #620).** Bundle CLI commands are listed from the bundle cache instead of re-verifying every installed bundle. ACP checks only retry events when it looks for retry notices.
-- **Read the end of the daemon log directly (#625).** `hya server logs` reads backward from the end of the file instead of reading the whole log.
+## Background jobs and undo
 
-## Claude plugins
+- **Finish a job when its shell exits (#669).** Processes it left running are listed in the notice, and `job stop`, a timeout or shutdown still ends them. Before, the job stayed open until they ended.
+- **See why a job was killed (#669).** The notice reports the signal and says when the system likely ran out of memory.
+- **Keep files that leftover processes may have written (#669).** `/undo` skips such a file and says so, instead of overwriting it.
 
-- **Run matching hooks together (#605).** Hook commands that match the same event now start at the same time, as in Claude Code, and their output is parsed in one pass. Commands can no longer rely on running in order, and one failing command no longer stops the others. For `PreToolUse`, any command that fails or blocks still blocks the tool.
+## Prompts and tool output
+
+- **Reuse more of the provider's prompt cache (#669).** The start of the prompt stays the same between requests.
+- **Predictable previews of long output (#669).** Foreground Bash results and text-only MCP results over 8 KiB show up to the first 3 KiB and the last 5 KiB, with an `artifact://` handle for the full text. Hya no longer picks lines from the middle, so search the artifact for them.
+- **Find tools in Code Mode scripts (#661).** Scripts look tools up with `tools.search` and can run calls at the same time with `tools.call_async`. A loop that forgets `await` stops before it fills the memory.
+
+## Fixes
+
+- Open ACP sessions when an MCP server asks for a sign-in (HTTP 401 or 403). The server is skipped and named in the daemon log (#664).
+- Remove a question from the screen as soon as its tool call is cancelled (#645).
+- Show staged files in the diff of a repository without commits (#641).
+- Keep a configuration table when you replace its content with an empty one (#643).
+- Notice bundles that another process installs while the daemon runs (#659).
+
+## Bundle authors
+
+- [Hya SDK 4.0.0](https://github.com/chrono-foundry/hya/releases/tag/sdk-v4.0.0) adds unified mounts, `invoke_next` and streams between bundles. Bundles built with SDK 1 and 2 keep loading. See the [SDK changelog](https://github.com/chrono-foundry/hya/blob/sdk-v4.0.0/sdk/CHANGELOG.md) for the migration.
+
+## Until the next official bundle release
+
+The official bundles are released separately and do not change with this version. These improvements of #669 need the next bundle release:
+
+- Compaction rewrites earlier history less often.
+- The Anthropic adapter replays earlier signed thinking only when the request allows it.
+- The Google, OpenAI and Grok adapters keep a pinned `@version` of a model.
