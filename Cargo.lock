@@ -2314,7 +2314,6 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tower",
- "tower-http",
  "tracing",
  "uuid",
 ]
@@ -5502,7 +5501,6 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
- "tokio",
  "tower",
  "tower-layer",
  "tower-service",

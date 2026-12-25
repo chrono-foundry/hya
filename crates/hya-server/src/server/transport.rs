@@ -12,6 +12,7 @@ use axum::{
     http::{Extensions, HeaderValue, header},
     response::Response,
 };
+use futures::StreamExt as _;
 #[cfg(feature = "relay")]
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
@@ -23,9 +24,21 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt as _;
-use tower_http::timeout::TimeoutBody;
 
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Fail a body whose client sends nothing for [`REQUEST_READ_TIMEOUT`]. The
+/// time counts only while the handler waits for data.
+fn bounded_reads(body: Body) -> Body {
+    let data = futures::stream::unfold(Some(body.into_data_stream()), |data| async move {
+        let mut data = data?;
+        match tokio::time::timeout(REQUEST_READ_TIMEOUT, data.next()).await {
+            Ok(item) => item.map(|item| (item, Some(data))),
+            Err(elapsed) => Some((Err(axum::Error::new(elapsed)), None)),
+        }
+    });
+    Body::from_stream(data)
+}
 
 /// Active connection set returned when [`Server::serve_with_handoff`] yields its listener FD
 /// without closing active client connections.
@@ -101,7 +114,7 @@ impl Server {
         // Limit gaps between incoming frames, leaving handler execution,
         // streaming responses and bidirectional gRPC streams unrestricted.
         let req = if req.extensions().get::<ConnectInfo<SocketAddr>>().is_some() {
-            req.map(|body| Body::new(TimeoutBody::new(REQUEST_READ_TIMEOUT, body)))
+            req.map(|body| bounded_reads(Body::new(body)))
         } else {
             req.map(Body::new)
         };
