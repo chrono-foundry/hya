@@ -110,6 +110,16 @@ impl BusMountTable {
         self
     }
 
+    /// Append external diagnostics (such as isolated sources) to this mount table.
+    #[must_use]
+    pub fn with_extra_diagnostics(
+        mut self,
+        extra: impl IntoIterator<Item = MountDiagnostic>,
+    ) -> Self {
+        self.diagnostics.extend(extra);
+        self
+    }
+
     /// The project's own order of tool providers, which this table follows
     /// before the user's.
     #[must_use]

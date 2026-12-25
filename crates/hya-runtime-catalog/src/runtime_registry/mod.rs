@@ -188,6 +188,27 @@ pub struct RuntimeSourceManifest {
     pub skill_entries: Vec<SkillCatalogEntry>,
     pub resources: Arc<BTreeMap<String, Value>>,
 }
+/// Record of a bundle or plugin source excluded as a whole after failing runtime validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolatedSource {
+    pub id: RuntimeSourceId,
+    pub provider_id: String,
+    pub point: String,
+    pub reason: String,
+}
+
+impl IsolatedSource {
+    /// Convert into a [`MountDiagnostic::SourceIsolated`] entry.
+    #[must_use]
+    pub fn to_diagnostic(&self) -> MountDiagnostic {
+        MountDiagnostic::SourceIsolated {
+            provider_id: self.provider_id.clone(),
+            point: self.point.clone(),
+            reason: self.reason.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RuntimeSource {
     id: RuntimeSourceId,
@@ -214,6 +235,7 @@ pub struct RuntimeSource {
     permission_modes: Vec<RuntimePermissionMode>,
     scope_tier: ScopeTier,
     mount_nodes: Vec<MountNode>,
+    explicit_mounts: bool,
     installed_at: i64,
     /// Shared by all clones, so the provider is marked in every scope at once.
     available: Arc<AtomicBool>,
@@ -231,6 +253,11 @@ pub struct ScopeOverlay {
     pub permission: Option<crate::tool::PermissionPlane>,
     /// The scope's own order of tool providers. It comes before the user's.
     pub tool_priority: ToolPriority,
+    /// When true, invalid bundle/plugin sources are isolated individually with
+    /// [`MountDiagnostic::SourceIsolated`] instead of failing scope composition.
+    pub isolate_invalid_sources: bool,
+    /// Pre-composition isolated sources (e.g. bundles that failed decode/prepare).
+    pub isolated_sources: Vec<IsolatedSource>,
 }
 impl ScopeOverlay {
     pub fn new(catalog: Arc<AgentCatalog>) -> Self {
@@ -245,6 +272,8 @@ impl ScopeOverlay {
             trusted_skill_roots: None,
             permission: None,
             tool_priority: ToolPriority::new(),
+            isolate_invalid_sources: false,
+            isolated_sources: Vec::new(),
         }
     }
 }
@@ -255,6 +284,7 @@ pub struct RuntimeCandidate {
     tools: ToolRegistry,
     skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
+    isolated_sources: Vec<IsolatedSource>,
     schemes: BTreeMap<String, SchemeBinding>,
     tool_priority: ToolPriority,
     scope_priority: ToolPriority,
@@ -271,6 +301,7 @@ pub struct RuntimeSnapshot {
     tools: ToolRegistrySnapshot,
     skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
+    isolated_sources: Arc<Vec<IsolatedSource>>,
     global_plugin_hooks: Option<Arc<HookChain>>,
     directory: Arc<SnapshotDirectory>,
     mount_table: Arc<BusMountTable>,
@@ -357,6 +388,7 @@ impl RuntimeSnapshot {
             tools,
             skills: BTreeMap::new(),
             sources: BTreeMap::new(),
+            isolated_sources: Arc::default(),
             global_plugin_hooks: None,
             directory: Arc::default(),
             mount_table,
@@ -374,6 +406,10 @@ impl RuntimeSnapshot {
     }
     pub fn mount_table(&self) -> &BusMountTable {
         &self.mount_table
+    }
+    /// Sources excluded as a whole during publication due to validation or conflict errors.
+    pub fn isolated_sources(&self) -> &[IsolatedSource] {
+        &self.isolated_sources
     }
     /// The user's order of the providers of each tool name.
     pub fn tool_priority(&self) -> &ToolPriority {
@@ -718,11 +754,13 @@ impl RuntimeSource {
         with_schemas(schemas: Vec<SourceSchema>),
         with_scope_tier(scope_tier: ScopeTier),
         with_mount_nodes(mount_nodes: Vec<MountNode>),
+        with_explicit_mounts(explicit_mounts: bool),
         with_installed_at(installed_at: i64)
     );
     getters!(val pub is_stateful -> bool : stateful;);
     getters!(val pub declaration_digest -> [u8; 32] : declaration_digest;);
     getters!(val pub scope_tier -> ScopeTier : scope_tier;);
+    getters!(val pub has_explicit_mounts -> bool : explicit_mounts;);
     getters! {
         pub id -> &RuntimeSourceId : id;
         pub permission_modes -> &[RuntimePermissionMode] : permission_modes;
@@ -814,9 +852,139 @@ impl RuntimeSource {
             permission_modes: Vec::new(),
             scope_tier: ScopeTier::Global,
             mount_nodes: Vec::new(),
+            explicit_mounts: false,
             installed_at: 0,
             available: Arc::new(AtomicBool::new(true)),
         }
+    }
+    /// When this source comes from a bundle with explicit `mounts`, verify that
+    /// every runtime export corresponds to a declared mount point in `mount_nodes`.
+    fn validate_explicit_mounts(&self) -> Result<(), (String, String)> {
+        if !self.explicit_mounts {
+            return Ok(());
+        }
+        let declared: BTreeSet<&str> = self.mount_nodes.iter().map(|m| m.point.as_str()).collect();
+        for ex in &self.exports {
+            if ex.permission == ToolPermission::Mcp {
+                continue;
+            }
+            let by_decl = format!("hya.tool/{}", ex.declared_id);
+            let by_canon = format!("hya.tool/{}", ex.canonical_name);
+            if !declared.contains(by_decl.as_str()) && !declared.contains(by_canon.as_str()) {
+                return Err((
+                    by_decl.clone(),
+                    format!(
+                        "source {}: runtime tool export `{}` is missing explicit mount `{by_decl}`",
+                        self.id, ex.declared_id
+                    ),
+                ));
+            }
+        }
+        if let Some(native) = self.owner.native_tools() {
+            for (name, _) in native.canonical_tools() {
+                if crate::tool::is_reserved_kernel_tool(&name) {
+                    continue;
+                }
+                let point = format!("hya.tool/{name}");
+                if !declared.contains(point.as_str()) {
+                    return Err((
+                        point.clone(),
+                        format!(
+                            "source {}: native tool `{name}` is missing explicit mount `{point}`",
+                            self.id
+                        ),
+                    ));
+                }
+            }
+        }
+        for sk in &self.skills {
+            let point = format!("hya.skill/{}", sk.local_id);
+            if !declared.contains(point.as_str()) {
+                return Err((
+                    point.clone(),
+                    format!(
+                        "source {}: skill `{}` is missing explicit mount `{point}`",
+                        self.id, sk.local_id
+                    ),
+                ));
+            }
+        }
+        for sc in &self.schemas {
+            let point = format!("hya.uri/{}", sc.scheme);
+            if !declared.contains(point.as_str()) {
+                return Err((
+                    point.clone(),
+                    format!(
+                        "source {}: schema `{}` is missing explicit mount `{point}`",
+                        self.id, sc.scheme
+                    ),
+                ));
+            }
+        }
+        for (_, h) in &self.uri_handlers {
+            let point = format!("hya.uri/{}", h.scheme());
+            if !declared.contains(point.as_str()) {
+                return Err((
+                    point.clone(),
+                    format!(
+                        "source {}: URI handler `{}` is missing explicit mount `{point}`",
+                        self.id,
+                        h.scheme()
+                    ),
+                ));
+            }
+        }
+        if self.apis.is_some() && !declared.iter().any(|p| p.starts_with("hya.api/")) {
+            let provider = self.provider_label();
+            let service = provider
+                .split_once('/')
+                .map_or(provider.as_str(), |(_, name)| name);
+            let point = format!("hya.api/{service}");
+            return Err((
+                point.clone(),
+                format!(
+                    "source {}: runtime API export is missing explicit `{point}` mount",
+                    self.id
+                ),
+            ));
+        }
+        if let Ok(offers) = &self.offers {
+            for offer in offers.iter() {
+                let point = format!("{}/{}", offer.spec.namespace, offer.spec.operation);
+                if !declared.contains(point.as_str()) {
+                    return Err((
+                        point.clone(),
+                        format!(
+                            "source {}: capability offer `{point}` is missing from explicit mounts",
+                            self.id
+                        ),
+                    ));
+                }
+            }
+        }
+        for h in self.mount_handlers.iter() {
+            if !declared.contains(h.point.as_str()) {
+                return Err((
+                    h.point.clone(),
+                    format!(
+                        "source {}: mount handler `{}` is missing from explicit mounts",
+                        self.id, h.point
+                    ),
+                ));
+            }
+        }
+        for s in self.stream_handlers.iter() {
+            if !declared.contains(s.point.as_str()) {
+                return Err((
+                    s.point.clone(),
+                    format!(
+                        "source {}: stream handler `{}` is missing from explicit mounts",
+                        self.id, s.point
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
     pub fn with_resources(mut self, resources: BTreeMap<String, Value>) -> Self {
         self.resources = Arc::new(resources);
@@ -900,6 +1068,7 @@ impl RuntimeCandidate {
             tools: ToolRegistry::from_snapshot(&s.source_tools),
             skills: s.skills.clone(),
             sources: s.sources.clone(),
+            isolated_sources: s.isolated_sources.as_ref().clone(),
             schemes: s.schemes.as_ref().clone(),
             tool_priority: s.tool_priority.as_ref().clone(),
             scope_priority: s.mount_table.scope_priority().clone(),
@@ -914,6 +1083,18 @@ impl RuntimeCandidate {
         } else {
             self.skills.insert(w.to_path_buf(), Arc::new(skills));
         }
+    }
+    pub fn record_isolated_source(&mut self, isolated: IsolatedSource) {
+        self.isolated_sources.retain(|e| e.id != isolated.id);
+        self.isolated_sources.push(isolated);
+        self.isolated_sources.sort_by(|a, b| {
+            a.id.cmp(&b.id)
+                .then_with(|| a.point.cmp(&b.point))
+                .then_with(|| a.reason.cmp(&b.reason))
+        });
+    }
+    pub fn clear_isolated_sources_of_kind(&mut self, kind: RuntimeSourceKind) {
+        self.isolated_sources.retain(|e| e.id.kind != kind);
     }
     pub fn replace_sources_of_kind(
         &mut self,
@@ -930,7 +1111,70 @@ impl RuntimeCandidate {
             .cloned()
             .collect();
         self.remove_sources(&rem);
+        self.clear_isolated_sources_of_kind(kind);
         self.upsert_sources(sources)
+    }
+    /// Replace all sources of `kind` using whole-source fault isolation so one
+    /// offending bundle or plugin never prevents healthy peers from activating.
+    pub fn replace_sources_of_kind_isolating(
+        &mut self,
+        kind: RuntimeSourceKind,
+        sources: Vec<RuntimeSource>,
+    ) -> Vec<IsolatedSource> {
+        let rem: BTreeSet<_> = self
+            .sources
+            .keys()
+            .filter(|id| id.kind == kind)
+            .cloned()
+            .collect();
+        self.remove_sources(&rem);
+        self.clear_isolated_sources_of_kind(kind);
+        let (matching, wrong_kind): (Vec<_>, Vec<_>) =
+            sources.into_iter().partition(|s| s.id.kind == kind);
+        let mut isolated = Vec::new();
+        for bad in wrong_kind {
+            let provider_id = bad.provider_label();
+            let iso = IsolatedSource {
+                point: format!("source/{provider_id}"),
+                reason: format!("source {} not of kind {kind:?}", bad.id),
+                id: bad.id,
+                provider_id,
+            };
+            tracing::warn!(
+                source = %iso.id,
+                provider = %iso.provider_id,
+                point = %iso.point,
+                reason = %iso.reason,
+                "isolated invalid runtime source"
+            );
+            self.record_isolated_source(iso.clone());
+            isolated.push(iso);
+        }
+        isolated.extend(self.upsert_sources_isolating(matching));
+        isolated
+    }
+    /// Remove isolated bundle IDs from this candidate's `AgentCatalog` / `BundleCatalog`
+    /// so their static entries and agents are excluded alongside their runtime source.
+    pub fn prune_isolated_bundles(&mut self, isolated_bundle_ids: &BTreeSet<String>) {
+        if isolated_bundle_ids.is_empty() {
+            return;
+        }
+        let entries: Vec<_> = self
+            .catalog
+            .bundles()
+            .entries()
+            .into_iter()
+            .filter(|e| !isolated_bundle_ids.contains(&e.bundle().identity().id))
+            .collect();
+        if entries.len() == self.catalog.bundles().bundles().len() {
+            return;
+        }
+        match BundleCatalog::from_entries(entries).and_then(|c| AgentCatalog::new(Arc::new(c))) {
+            Ok(cat) => self.replace_catalog(Arc::new(cat)),
+            Err(e) => {
+                tracing::warn!(%e, "failed to prune isolated bundles from agent catalog");
+            }
+        }
     }
     pub fn remove_sources(&mut self, removed: &BTreeSet<RuntimeSourceId>) {
         for id in removed {
@@ -939,6 +1183,7 @@ impl RuntimeCandidate {
                     self.tools.remove(&e.canonical_name);
                 });
             }
+            self.isolated_sources.retain(|e| &e.id != id);
         }
         self.schemes = self.adjudicate_schemes(&[]).1;
     }
@@ -954,6 +1199,7 @@ impl RuntimeCandidate {
             && self.tool_priority == *s.tool_priority
             && self.scope_priority == *s.mount_table.scope_priority()
             && self.unavailable() == *s.unavailable
+            && self.isolated_sources == *s.isolated_sources
             && self.sources.len() == s.sources.len()
             && self.sources.iter().all(|(id, a)| {
                 s.sources.get(id).is_some_and(|b| {
@@ -962,6 +1208,7 @@ impl RuntimeCandidate {
                         && a.same_bus(b)
                         && a.scope_tier == b.scope_tier
                         && a.installed_at == b.installed_at
+                        && a.explicit_mounts == b.explicit_mounts
                         && a.mount_nodes == b.mount_nodes
                         && a.stateful == b.stateful
                         && a.commands == b.commands
@@ -1000,6 +1247,7 @@ impl RuntimeCandidate {
             skills,
             configure_tools,
             sources,
+            isolated_sources,
             schemes,
             tool_priority,
             scope_priority,
@@ -1019,12 +1267,17 @@ impl RuntimeCandidate {
             let own = nodes.iter_mut().filter(|n| n.provider_id == label);
             own.for_each(|node| node.available = false);
         }
+        let extra_diags: Vec<MountDiagnostic> = isolated_sources
+            .iter()
+            .map(IsolatedSource::to_diagnostic)
+            .collect();
         let mount_table = if scope_priority.is_empty() {
             build_mount_table(nodes, &sources, &tool_priority)
         } else {
             let order = layered_priority(&scope_priority, &tool_priority);
             build_mount_table(nodes, &sources, &order).with_scope_priority(scope_priority)
-        };
+        }
+        .with_extra_diagnostics(extra_diags);
         let mount_table = Arc::new(mount_table);
         let masks = tool_masks(&mount_table);
         let ordered_sources = |point: &str| -> Vec<&RuntimeSource> {
@@ -1149,6 +1402,7 @@ impl RuntimeCandidate {
             tools,
             skills,
             sources,
+            isolated_sources: Arc::new(isolated_sources),
             global_plugin_hooks: None,
             masks: Arc::new(masks),
             schemes: Arc::new(schemes),
@@ -1164,6 +1418,9 @@ impl RuntimeCandidate {
         let mut ids = BTreeSet::new();
         for s in &sources {
             s.validate_bus()?;
+            if let Err((_, reason)) = s.validate_explicit_mounts() {
+                return Err(inv(reason));
+            }
             if !ids.insert(&s.id) {
                 return Err(inv(format!("duplicate runtime source {}", s.id)));
             }
@@ -1185,6 +1442,7 @@ impl RuntimeCandidate {
                     self.tools.remove(&e.canonical_name);
                 });
             }
+            self.isolated_sources.retain(|e| e.id != s.id);
         }
         for s in sources {
             let (mut decl, mut sks) = (BTreeSet::new(), BTreeSet::new());
@@ -1238,9 +1496,212 @@ impl RuntimeCandidate {
         }
         Ok(())
     }
+    /// Upsert `sources` with whole-source fault isolation.
+    ///
+    /// Sources are admitted in priority order (`ScopeTier` descending, then
+    /// `installed_at` descending, then `RuntimeSourceId` ascending). Existing
+    /// valid sources remain active; any offending source is excluded as a whole,
+    /// logged with `tracing::warn!`, and recorded as an [`IsolatedSource`]
+    /// diagnostic on this candidate's mount table.
+    pub fn upsert_sources_isolating(
+        &mut self,
+        mut sources: Vec<RuntimeSource>,
+    ) -> Vec<IsolatedSource> {
+        sources.sort_by(|a, b| {
+            b.scope_tier
+                .cmp(&a.scope_tier)
+                .then_with(|| b.installed_at.cmp(&a.installed_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut seen_ids = BTreeSet::new();
+        let mut isolated = Vec::new();
+        for src in sources {
+            let id = src.id.clone();
+            let provider_id = src.provider_label();
+            let failure = if !seen_ids.insert(id.clone()) {
+                Some((
+                    format!("source/{provider_id}"),
+                    format!("duplicate runtime source {id}"),
+                ))
+            } else {
+                self.validate_single_source(&src).err()
+            };
+            if let Some((point, reason)) = failure {
+                let iso = IsolatedSource {
+                    id,
+                    provider_id,
+                    point,
+                    reason,
+                };
+                tracing::warn!(
+                    source = %iso.id,
+                    provider = %iso.provider_id,
+                    point = %iso.point,
+                    reason = %iso.reason,
+                    "isolated invalid runtime source"
+                );
+                self.record_isolated_source(iso.clone());
+                isolated.push(iso);
+                continue;
+            }
+            let prev = self.sources.remove(&id);
+            if let Some(old) = &prev {
+                for ex in &old.exports {
+                    self.tools.remove(&ex.canonical_name);
+                }
+            }
+            let mut registered = Vec::with_capacity(src.exports.len());
+            let mut reg_err = None;
+            for ex in &src.exports {
+                match self.tools.register_resolved(
+                    ex.resolved_tool(),
+                    &[],
+                    Some(dispatch_id(&src, ex)),
+                ) {
+                    Ok(()) => registered.push(ex.canonical_name.clone()),
+                    Err(e) => {
+                        reg_err = Some((format!("hya.tool/{}", ex.canonical_name), e.to_string()));
+                        break;
+                    }
+                }
+            }
+            if let Some((point, reason)) = reg_err {
+                for name in registered {
+                    self.tools.remove(&name);
+                }
+                if let Some(old) = prev {
+                    for ex in &old.exports {
+                        let _ = self.tools.register_resolved(
+                            ex.resolved_tool(),
+                            &[],
+                            Some(dispatch_id(&old, ex)),
+                        );
+                    }
+                    self.sources.insert(old.id.clone(), old);
+                }
+                let iso = IsolatedSource {
+                    id,
+                    provider_id,
+                    point,
+                    reason,
+                };
+                tracing::warn!(
+                    source = %iso.id,
+                    provider = %iso.provider_id,
+                    point = %iso.point,
+                    reason = %iso.reason,
+                    "isolated invalid runtime source"
+                );
+                self.record_isolated_source(iso.clone());
+                isolated.push(iso);
+                continue;
+            }
+            self.isolated_sources.retain(|e| e.id != id);
+            self.sources.insert(id, src);
+        }
+        self.schemes = self.adjudicate_schemes(&[]).1;
+        isolated
+    }
+    fn validate_single_source(&self, src: &RuntimeSource) -> Result<(), (String, String)> {
+        let default_point = || format!("source/{}", src.provider_label());
+        src.validate_bus()
+            .map_err(|e| (default_point(), e.to_string()))?;
+        src.validate_explicit_mounts()?;
+        let (mut decl, mut sks) = (BTreeSet::new(), BTreeSet::new());
+        for ex in &src.exports {
+            if !decl.insert(ex.declared_id.as_str()) {
+                return Err((
+                    format!("hya.tool/{}", ex.declared_id),
+                    format!("duplicate export {} for source {}", ex.declared_id, src.id),
+                ));
+            }
+            if ex.tool.name() != ex.canonical_name {
+                return Err((
+                    format!("hya.tool/{}", ex.canonical_name),
+                    format!(
+                        "export {} canonical {} != tool {}",
+                        ex.declared_id,
+                        ex.canonical_name,
+                        ex.tool.name()
+                    ),
+                ));
+            }
+        }
+        for sk in &src.skills {
+            if !sks.insert(sk.stable_id.as_str()) {
+                return Err((
+                    format!("hya.skill/{}", sk.local_id),
+                    format!("duplicate Skill {} for source {}", sk.stable_id, src.id),
+                ));
+            }
+            if sk.local_id.is_empty() || sk.entry.name != sk.local_id {
+                return Err((
+                    format!("hya.skill/{}", sk.local_id),
+                    format!("Skill {} local id mismatch for {}", sk.stable_id, src.id),
+                ));
+            }
+            let owned = match src.id.kind {
+                RuntimeSourceKind::Bundle => {
+                    sk.stable_id == format!("bundle:{}/skill/{}", src.id.configured_id, sk.local_id)
+                }
+                _ => !sk.stable_id.starts_with("bundle:"),
+            };
+            if !owned {
+                return Err((
+                    format!("hya.skill/{}", sk.local_id),
+                    format!("Skill {} ownership mismatch for {}", sk.stable_id, src.id),
+                ));
+            }
+        }
+        if let Some((point, err)) = self
+            .check_names_detailed(std::slice::from_ref(src))
+            .into_iter()
+            .next()
+        {
+            return Err((point, err));
+        }
+        let mut seen_schemes = BTreeSet::new();
+        for sc in &src.schemas {
+            let s = sc.scheme.as_str();
+            let point = format!("hya.uri/{s}");
+            if SchemeRegistry::is_internal_scheme(s) {
+                return Err((
+                    point,
+                    format!("source {}: internal scheme `{s}` reserved", src.id),
+                ));
+            }
+            if !SchemeRegistry::is_valid_scheme_token(s) {
+                return Err((point, format!("source {}: invalid scheme `{s}`", src.id)));
+            }
+            if src.id.kind != RuntimeSourceKind::Bundle
+                && src
+                    .exports
+                    .iter()
+                    .all(|e| e.canonical_name != sc.canonical_tool)
+            {
+                return Err((
+                    point,
+                    format!(
+                        "source {}: schema `{s}` claims unexported tool `{}`",
+                        src.id, sc.canonical_tool
+                    ),
+                ));
+            }
+            if !seen_schemes.insert(s) {
+                return Err((point, format!("source {}: duplicate scheme `{s}`", src.id)));
+            }
+        }
+        Ok(())
+    }
     /// Problems in the names that `incoming` declares. Two providers of the
     /// same tool name are none.
     fn check_names(&self, incoming: &[RuntimeSource]) -> Vec<String> {
+        self.check_names_detailed(incoming)
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect()
+    }
+    fn check_names_detailed(&self, incoming: &[RuntimeSource]) -> Vec<(String, String)> {
         const RESERVED: [&str; 3] = ["mcp", "harness", "builtin"];
         let valid = |t: &str| {
             !t.is_empty()
@@ -1255,6 +1716,23 @@ impl RuntimeCandidate {
             let names = src.exports.iter().map(|e| e.canonical_name.clone());
             owners.extend(names.map(|name| (name, label.clone())));
         }
+        let is_protected = |name: &str| {
+            tools.is_protected(name)
+                || self
+                    .sources
+                    .iter()
+                    .filter(|(id, _)| !replaced.contains(id))
+                    .any(|(_, s)| {
+                        s.owner
+                            .native_tools()
+                            .is_some_and(|nt| nt.is_protected(name))
+                    })
+                || incoming.iter().any(|s| {
+                    s.owner
+                        .native_tools()
+                        .is_some_and(|nt| nt.is_protected(name))
+                })
+        };
         for src in incoming {
             let (lbl, mut aliases) = (src.provider_label(), BTreeSet::new());
             for ex in &src.exports {
@@ -1284,30 +1762,45 @@ impl RuntimeCandidate {
                             src.id
                         )
                     };
-                    errs.push(msg);
+                    errs.push((format!("hya.tool/{n}"), msg));
                     continue;
                 }
                 if let Some(o) = owners.get(n) {
-                    errs.push(format!(
-                        "source {}: canonical `{n}` already provided by {o}",
-                        src.id
+                    errs.push((
+                        format!("hya.tool/{n}"),
+                        format!("source {}: canonical `{n}` already provided by {o}", src.id),
                     ));
                     continue;
                 }
                 owners.insert(n.into(), lbl.clone());
                 for a in &ex.aliases {
-                    if tools.is_protected(a) {
-                        errs.push(format!(
-                            "source {}: protected tool `{a}` cannot be masked",
-                            src.id
+                    if is_protected(a) {
+                        errs.push((
+                            format!("hya.tool/{a}"),
+                            format!("source {}: protected tool `{a}` cannot be masked", src.id),
                         ));
                     } else if owners.get(a).is_some_and(|o| o == &lbl) {
-                        errs.push(format!(
-                            "source {}: alias `{a}` collides with own canonical",
-                            src.id
+                        errs.push((
+                            format!("hya.tool/{a}"),
+                            format!("source {}: alias `{a}` collides with own canonical", src.id),
                         ));
                     } else if !aliases.insert(a) {
-                        errs.push(format!("source {}: duplicate alias `{a}`", src.id));
+                        errs.push((
+                            format!("hya.tool/{a}"),
+                            format!("source {}: duplicate alias `{a}`", src.id),
+                        ));
+                    }
+                }
+            }
+            if let Some(native) = src.owner.native_tools() {
+                for (canon, _) in native.canonical_tools() {
+                    for a in native.aliases_for_canonical(&canon) {
+                        if is_protected(&a) {
+                            errs.push((
+                                format!("hya.tool/{a}"),
+                                format!("source {}: protected tool `{a}` cannot be masked", src.id),
+                            ));
+                        }
                     }
                 }
             }
@@ -4689,8 +5182,19 @@ fn compose_scope(
             }
         }
         cand.replace_catalog(Arc::clone(&ov.catalog));
-        cand.replace_sources_of_kind(RuntimeSourceKind::Bundle, sources)
-            .map_err(fail)?;
+        if ov.isolate_invalid_sources {
+            let isolated =
+                cand.replace_sources_of_kind_isolating(RuntimeSourceKind::Bundle, sources);
+            let bad_ids: BTreeSet<String> = isolated
+                .into_iter()
+                .filter(|iso| iso.id.kind == RuntimeSourceKind::Bundle)
+                .map(|iso| iso.id.configured_id().to_owned())
+                .collect();
+            cand.prune_isolated_bundles(&bad_ids);
+        } else {
+            cand.replace_sources_of_kind(RuntimeSourceKind::Bundle, sources)
+                .map_err(fail)?;
+        }
     }
     let plugins: Vec<_> = ov
         .plugin_sources
@@ -4704,7 +5208,14 @@ fn compose_scope(
         })
         .collect();
     if !plugins.is_empty() {
-        cand.upsert_sources(plugins).map_err(fail)?;
+        if ov.isolate_invalid_sources {
+            cand.upsert_sources_isolating(plugins);
+        } else {
+            cand.upsert_sources(plugins).map_err(fail)?;
+        }
+    }
+    for iso in &ov.isolated_sources {
+        cand.record_isolated_source(iso.clone());
     }
     let g = next_gen(last_gen).map_err(fail)?;
     Ok(Arc::new(
@@ -5655,5 +6166,160 @@ mod tests {
             tool.execute(&ctx, json!({"path": "/etc/passwd"})).await,
             Err(ToolError::Input(_))
         ));
+    }
+
+    #[test]
+    fn isolating_upsert_preserves_higher_priority_sources_and_emits_diagnostics() {
+        let tools = ToolRegistry::default();
+        for (name, perm) in [
+            ("read", ToolPermission::ReadOnly),
+            ("edit", ToolPermission::Tool),
+        ] {
+            tools
+                .register_with_permission(Arc::new(StubTool(name)), perm)
+                .unwrap();
+        }
+        // Dynamic `protected: true` tool registered on the base registry.
+        tools
+            .register_with_permission(Arc::new(StubTool("vault_op")), ToolPermission::ReadOnly)
+            .unwrap();
+        tools.set_protected("vault_op");
+        let reg = RuntimeRegistry::new(
+            tools,
+            Arc::new(
+                AgentCatalog::new(Arc::new(BundleCatalog::from_prepared(&[]).unwrap())).unwrap(),
+            ),
+        );
+
+        let bundle_src = |id: &str, tier: ScopeTier, installed_at: i64, exports| {
+            RuntimeSource::new(RuntimeSourceId::bundle(id), [1; 32], Arc::new(()), exports)
+                .with_scope_tier(tier)
+                .with_installed_at(installed_at)
+        };
+        let export = |decl: &str, canon: &'static str, aliases: &[&str]| {
+            RuntimeSourceExport::tool(
+                decl,
+                canon,
+                aliases.iter().map(|a| (*a).to_owned()).collect(),
+                Arc::new(StubTool(canon)),
+                ToolPermission::Tool,
+            )
+        };
+
+        // Winner has newer installed_at (200) over loser (100) for colliding `shared__op`.
+        let winner = bundle_src(
+            "acme/winner",
+            ScopeTier::Global,
+            200,
+            vec![export("op", "shared__op", &[])],
+        );
+        // Loser also has an unrelated tool `loser__extra`; whole-bundle isolation must exclude BOTH.
+        let loser = bundle_src(
+            "acme/loser",
+            ScopeTier::Global,
+            100,
+            vec![
+                export("op", "shared__op", &[]),
+                export("extra", "loser__extra", &[]),
+            ],
+        );
+        // Bad bundle with valid tool + protected `read` alias; must be isolated as a whole.
+        let bad_read = bundle_src(
+            "acme/bad-read",
+            ScopeTier::Global,
+            300,
+            vec![
+                export("ok", "bad_read__ok", &[]),
+                export("mask", "bad_read__mask", &["read"]),
+            ],
+        );
+        // Bad bundle masking dynamic `protected: true` tool `vault_op`.
+        let bad_dyn = bundle_src(
+            "acme/bad-dyn",
+            ScopeTier::Global,
+            300,
+            vec![export("mask", "bad_dyn__mask", &["vault_op"])],
+        );
+        // Explicit mounts bundle missing `hya.tool/undeclared`.
+        let bad_explicit = bundle_src(
+            "acme/bad-explicit",
+            ScopeTier::Global,
+            300,
+            vec![export("undeclared", "bad_explicit__undeclared", &[])],
+        )
+        .with_explicit_mounts(true);
+        // Project tier wins over Global tier even with older installed_at.
+        let proj_winner = bundle_src(
+            "acme/proj-win",
+            ScopeTier::Project,
+            1,
+            vec![export("run", "tier_clash__run", &[])],
+        );
+        let global_loser = bundle_src(
+            "acme/global-lose",
+            ScopeTier::Global,
+            999,
+            vec![export("run", "tier_clash__run", &[])],
+        );
+
+        let mut isolated = Vec::new();
+        reg.refresh(|c| {
+            isolated = c.replace_sources_of_kind_isolating(
+                RuntimeSourceKind::Bundle,
+                vec![
+                    loser,
+                    bad_read,
+                    bad_dyn,
+                    bad_explicit,
+                    global_loser,
+                    winner,
+                    proj_winner,
+                ],
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        let snap = reg.active_snapshot();
+        assert!(snap.tools().resolve("shared__op").is_some());
+        assert!(snap.tools().resolve("tier_clash__run").is_some());
+        // Whole-bundle exclusion: secondary tools of isolated bundles must not leak in.
+        assert!(snap.tools().resolve("loser__extra").is_none());
+        assert!(snap.tools().resolve("bad_read__ok").is_none());
+        assert!(snap.tools().resolve("bad_dyn__mask").is_none());
+        assert!(snap.tools().resolve("bad_explicit__undeclared").is_none());
+
+        let isolated_providers: BTreeSet<&str> =
+            isolated.iter().map(|i| i.provider_id.as_str()).collect();
+        assert_eq!(
+            isolated_providers,
+            BTreeSet::from([
+                "acme/bad-dyn",
+                "acme/bad-explicit",
+                "acme/bad-read",
+                "acme/global-lose",
+                "acme/loser",
+            ])
+        );
+        let diags = snap.mount_table().diagnostics();
+        for (provider, point) in [
+            ("acme/bad-read", "hya.tool/read"),
+            ("acme/bad-dyn", "hya.tool/vault_op"),
+            ("acme/bad-explicit", "hya.tool/undeclared"),
+            ("acme/loser", "hya.tool/shared__op"),
+            ("acme/global-lose", "hya.tool/tier_clash__run"),
+        ] {
+            assert!(
+                diags.iter().any(|d| matches!(
+                    d,
+                    MountDiagnostic::SourceIsolated {
+                        provider_id,
+                        point: p,
+                        ..
+                    } if provider_id == provider && p == point
+                )),
+                "missing SourceIsolated diagnostic for {provider} at {point}: {diags:?}"
+            );
+        }
     }
 }
