@@ -152,17 +152,6 @@ impl TokenAccounting {
     pub fn estimate_with_reasoning_policy(&self, msgs: &[Message], pol: Policy) -> usize {
         self.est_range(msgs, 0..msgs.len(), Some(pol))
     }
-    /// Estimated tokens for `msgs[range]` with route reasoning replay `pol`,
-    /// using full `msgs` context for turn boundaries and tool-image replay.
-    #[must_use]
-    pub fn estimate_range_with_reasoning_policy(
-        &self,
-        msgs: &[Message],
-        range: std::ops::Range<usize>,
-        pol: Policy,
-    ) -> usize {
-        self.est_range(msgs, range, Some(pol))
-    }
     /// Estimated tokens for `msgs`, counting every reasoning part.
     #[must_use]
     pub fn estimate(&self, msgs: &[Message]) -> usize {

@@ -13,9 +13,9 @@ use hya_domain::domain::{
     ToolSchema,
     context::{
         REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy, TOOL_RECOVERY_NOTICE_PREFIX,
-        current_turn_start,
+        ToolImageReplay, current_turn_start, tool_attachment_limit_notice, tool_result_text,
     },
-    context_tokens::TokenAccounting,
+    context_tokens::{CalibratedTokenizer, TokenAccounting, Tokenizer},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -108,11 +108,106 @@ struct SystemRowFlags {
     was_superseded: bool,
 }
 
+#[derive(Clone, Copy)]
+struct BatchMeta {
+    part_end: usize,
+    step_starts_idx: usize,
+    is_sealed: bool,
+    action_entries_end: usize,
+    action_budget_remaining: usize,
+}
+
+fn render_assistant_suffix(
+    r: &MessageProjection,
+    env: &RenderEnv<'_>,
+    start_part: usize,
+    step_starts_offset: usize,
+    out: &mut Vec<Message>,
+    batches: Option<&mut Vec<BatchMeta>>,
+) {
+    if sent_parts(r).is_empty() {
+        return;
+    }
+    // One transcript id may span many model requests. Emit the tool
+    // batches in their original order, without inventing text between
+    // them. Only the tail carries the aggregate usage and image cursor.
+    let model = r.served_model().unwrap_or(env.model);
+    let mut start = start_part;
+    let mut scanned = start_part;
+    let boundaries = if env.split_batches {
+        r.step_starts.get(step_starts_offset..).unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let mut batches = batches;
+    for (rel_idx, &end) in boundaries.iter().enumerate() {
+        if end <= scanned || end >= r.parts.len() {
+            continue;
+        }
+        let new_parts = &r.parts[scanned..end];
+        scanned = end;
+        if !new_parts.iter().any(|p| matches!(p, PP::Tool { .. })) {
+            continue;
+        }
+        out.push(Message::Assistant {
+            id: r.id,
+            agent: env.agent.clone(),
+            model: model.clone(),
+            parts: map_parts(&r.parts[start..end]),
+            finish: Some(FinishReason::ToolCalls),
+            tokens: None,
+            last_round: None,
+            last_step_start: None,
+        });
+        if let Some(bs) = batches.as_deref_mut() {
+            bs.push(BatchMeta {
+                part_end: end,
+                step_starts_idx: step_starts_offset + rel_idx + 1,
+                is_sealed: true,
+                action_entries_end: 0,
+                action_budget_remaining: 0,
+            });
+        }
+        start = end;
+    }
+    let last_step_start = r
+        .last_step_start
+        .filter(|_| env.vis_a == Some(r.id))
+        .map(|s| s.saturating_sub(start));
+    let current_usage = usage_in_current_context(r, env.marker);
+    let usage = r.usage.as_ref().filter(|_| current_usage);
+    out.push(Message::Assistant {
+        id: r.id,
+        agent: env.agent.clone(),
+        model: model.clone(),
+        parts: map_parts(&r.parts[start..]),
+        finish: r.finish,
+        // A turn can span many requests before MessageFinished. A partial
+        // fold keeps the last round but invalidates the whole-turn total.
+        tokens: r
+            .tokens
+            .or_else(|| usage.map(|u| u.tokens))
+            .filter(|_| current_usage && r.folded_parts == 0),
+        last_round: usage.map(|u| u.last_round),
+        last_step_start,
+    });
+    if let Some(bs) = batches {
+        bs.push(BatchMeta {
+            part_end: r.parts.len(),
+            step_starts_idx: r.step_starts.len(),
+            is_sealed: false,
+            action_entries_end: 0,
+            action_budget_remaining: 0,
+        });
+    }
+}
+
 fn render_row<'a>(
     r: &'a MessageProjection,
     env: &RenderEnv<'_>,
     user_text: &mut Option<&'a str>,
     out: &mut Vec<Message>,
+    batches: Option<&mut Vec<BatchMeta>>,
 ) -> SystemRowFlags {
     let mut sys_flags = SystemRowFlags::default();
     let msg = match r.role {
@@ -127,62 +222,8 @@ fn render_row<'a>(
             }
         }
         Role::Assistant => {
-            if sent_parts(r).is_empty() {
-                return sys_flags;
-            }
-            // One transcript id may span many model requests. Emit the tool
-            // batches in their original order, without inventing text between
-            // them. Only the tail carries the aggregate usage and image cursor.
-            let model = r.served_model().unwrap_or(env.model);
-            let mut start = r.folded_parts;
-            let mut scanned = start;
-            let boundaries = if env.split_batches {
-                r.step_starts.as_slice()
-            } else {
-                &[]
-            };
-            for &end in boundaries {
-                if end <= scanned || end >= r.parts.len() {
-                    continue;
-                }
-                let new_parts = &r.parts[scanned..end];
-                scanned = end;
-                if !new_parts.iter().any(|p| matches!(p, PP::Tool { .. })) {
-                    continue;
-                }
-                out.push(Message::Assistant {
-                    id: r.id,
-                    agent: env.agent.clone(),
-                    model: model.clone(),
-                    parts: map_parts(&r.parts[start..end]),
-                    finish: Some(FinishReason::ToolCalls),
-                    tokens: None,
-                    last_round: None,
-                    last_step_start: None,
-                });
-                start = end;
-            }
-            let last_step_start = r
-                .last_step_start
-                .filter(|_| env.vis_a == Some(r.id))
-                .map(|s| s.saturating_sub(start));
-            let current_usage = usage_in_current_context(r, env.marker);
-            let usage = r.usage.as_ref().filter(|_| current_usage);
-            Message::Assistant {
-                id: r.id,
-                agent: env.agent.clone(),
-                model: model.clone(),
-                parts: map_parts(&r.parts[start..]),
-                finish: r.finish,
-                // A turn can span many requests before MessageFinished. A partial
-                // fold keeps the last round but invalidates the whole-turn total.
-                tokens: r
-                    .tokens
-                    .or_else(|| usage.map(|u| u.tokens))
-                    .filter(|_| current_usage && r.folded_parts == 0),
-                last_round: usage.map(|u| u.last_round),
-                last_step_start,
-            }
+            render_assistant_suffix(r, env, r.folded_parts, 0, out, batches);
+            return sys_flags;
         }
         Role::System => {
             let text = collect_text(&r.parts);
@@ -272,7 +313,7 @@ fn render_projection(
     let mut out = Vec::with_capacity(msgs.len());
     let mut user_text = None;
     for r in msgs.iter().filter(|r| !refused.contains(&r.id)) {
-        render_row(r, &env, &mut user_text, &mut out);
+        render_row(r, &env, &mut user_text, &mut out, None);
     }
     out
 }
@@ -504,6 +545,245 @@ struct RowMeta {
     msg_end: usize,
     action_entries_end: usize,
     action_budget_remaining: usize,
+    batches: Vec<BatchMeta>,
+}
+
+fn value_exact_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => {
+            x == y
+                && if x.is_f64() || y.is_f64() {
+                    x.is_f64()
+                        && y.is_f64()
+                        && x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits)
+                } else {
+                    true
+                }
+        }
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| value_exact_eq(x, y))
+        }
+        (Value::Object(xs), Value::Object(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|((kx, vx), (ky, vy))| kx == ky && value_exact_eq(vx, vy))
+        }
+        _ => false,
+    }
+}
+
+fn opt_value_exact_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => value_exact_eq(x, y),
+        _ => false,
+    }
+}
+
+fn part_exact_eq(a: &P, b: &P) -> bool {
+    match (a, b) {
+        (
+            P::Reasoning {
+                provider_data: pa, ..
+            },
+            P::Reasoning {
+                provider_data: pb, ..
+            },
+        ) => opt_value_exact_eq(pa.as_ref(), pb.as_ref()),
+        (
+            P::Tool {
+                state: sa,
+                provider_data: pa,
+                ..
+            },
+            P::Tool {
+                state: sb,
+                provider_data: pb,
+                ..
+            },
+        ) => {
+            if !opt_value_exact_eq(pa.as_ref(), pb.as_ref()) {
+                return false;
+            }
+            match (sa, sb) {
+                (TS::Pending { input: ia }, TS::Pending { input: ib })
+                | (TS::Running { input: ia }, TS::Running { input: ib }) => value_exact_eq(ia, ib),
+                (
+                    TS::Completed {
+                        input: ia,
+                        output: oa,
+                        ..
+                    },
+                    TS::Completed {
+                        input: ib,
+                        output: ob,
+                        ..
+                    },
+                ) => value_exact_eq(ia, ib) && value_exact_eq(oa, ob),
+                (
+                    TS::Error {
+                        input: ia,
+                        value: va,
+                        ..
+                    },
+                    TS::Error {
+                        input: ib,
+                        value: vb,
+                        ..
+                    },
+                ) => value_exact_eq(ia, ib) && opt_value_exact_eq(va.as_ref(), vb.as_ref()),
+                _ => false,
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Exact serialized equivalence for cached `Message` reuse.
+/// `PartialEq` treats JSON `0.0` and `-0.0` as equal (and ignores `preserve_order`
+/// object key order), even though their canonical bytes and token costs differ.
+fn messages_exact_eq(a: &Message, b: &Message) -> bool {
+    if a != b {
+        return false;
+    }
+    match (a, b) {
+        (Message::User { parts: pa, .. }, Message::User { parts: pb, .. })
+        | (Message::Assistant { parts: pa, .. }, Message::Assistant { parts: pb, .. }) => {
+            pa.len() == pb.len() && pa.iter().zip(pb).all(|(x, y)| part_exact_eq(x, y))
+        }
+        _ => true,
+    }
+}
+
+const IMAGE_TOKENS: usize = 5_000;
+
+fn tok_ct(s: &str) -> usize {
+    CalibratedTokenizer.count_text(s)
+}
+
+fn tok_json(v: &Value) -> usize {
+    v.as_str().map_or_else(|| tok_ct(&v.to_string()), tok_ct)
+}
+
+fn tok_opt_json(v: Option<&Value>) -> usize {
+    v.map_or(0, tok_json)
+}
+
+fn measured_reasoning(tokens: Option<TokenUsage>) -> Option<usize> {
+    tokens
+        .filter(|t| !t.reasoning_unknown && t.reasoning > 0)
+        .and_then(|t| usize::try_from(t.reasoning).ok())
+}
+
+fn encrypted_reasoning_metadata(data: &Value) -> Option<usize> {
+    let fields = data.as_object()?;
+    if data.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    if !data
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let metadata = fields
+        .iter()
+        .filter(|(key, _)| *key != "encrypted_content")
+        .map(|(key, value)| tok_ct(key) + tok_json(value))
+        .sum();
+    Some(metadata)
+}
+
+fn score_part(part: &P, img: &ToolImageReplay<'_>) -> usize {
+    match part {
+        P::Reasoning {
+            text,
+            provider_data,
+            ..
+        } => tok_ct(text) + tok_opt_json(provider_data.as_ref()),
+        P::Text { text, .. } => tok_ct(text),
+        P::Media { media_type, .. }
+            if media_type
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("image/")) =>
+        {
+            IMAGE_TOKENS
+        }
+        P::Media { data, .. } => data.len() / 4,
+        P::Tool {
+            id, name, state, ..
+        } => {
+            let extra = match state {
+                TS::Pending { input } | TS::Running { input } => tok_json(input),
+                TS::Completed { input, output, .. } => {
+                    let atts: usize = img
+                        .attachments(id, output, |_, _| true)
+                        .map(|(_, _, n)| n.map_or(IMAGE_TOKENS, |s| tok_ct(&s)))
+                        .sum();
+                    let lim = tool_attachment_limit_notice(output).map_or(0, tok_ct);
+                    tok_json(input) + tok_ct(&tool_result_text(output)) + atts + lim
+                }
+                TS::Error {
+                    input,
+                    message,
+                    value,
+                } => tok_json(input) + tok_ct(message) + tok_opt_json(value.as_ref()),
+            };
+            tok_ct(name.as_str()) + extra
+        }
+    }
+}
+
+/// Scores a single message's base token cost (treating encrypted `ProviderData`
+/// items as raw JSON) and returns `(base_tokens, encrypted_items_totals)` where
+/// `encrypted_items_totals` is `Some((sum_raw_json_tokens, sum_metadata_tokens))`
+/// across all encrypted reasoning items in an assistant message under `ProviderData`.
+fn score_message(
+    msg: &Message,
+    idx: usize,
+    pol: ReasoningReplayPolicy,
+    turn: Option<usize>,
+    img: &ToolImageReplay<'_>,
+) -> (usize, Option<(usize, usize)>) {
+    let (parts, track_enc) = match msg {
+        Message::System { content, .. } => return (tok_ct(content), None),
+        Message::User { parts, .. } => (parts.as_slice(), false),
+        Message::Assistant { parts, .. } => {
+            (parts.as_slice(), pol == ReasoningReplayPolicy::ProviderData)
+        }
+    };
+    let mut total = 0usize;
+    let mut enc_totals: Option<(usize, usize)> = None;
+    for part in parts {
+        let part_toks = match (part, pol) {
+            (P::Reasoning { .. }, pl) if !pl.replays(turn, idx, part) => 0,
+            (
+                P::Reasoning {
+                    provider_data: Some(data),
+                    ..
+                },
+                ReasoningReplayPolicy::ProviderData,
+            ) => {
+                let raw = tok_json(data);
+                if track_enc && let Some(meta) = encrypted_reasoning_metadata(data) {
+                    enc_totals = Some(match enc_totals {
+                        Some((r, m)) => (r + raw, m + meta),
+                        None => (raw, meta),
+                    });
+                }
+                raw
+            }
+            _ => score_part(part, img),
+        };
+        total += part_toks;
+    }
+    (total, enc_totals)
 }
 
 fn user_attachments_hash(m: &MessageProjection, att: &AttachmentData) -> u64 {
@@ -525,10 +805,14 @@ fn user_attachments_hash(m: &MessageProjection, att: &AttachmentData) -> u64 {
 struct TokenPrefixCache {
     policy: ReasoningReplayPolicy,
     sends_tool_images: bool,
-    cumulative: Vec<usize>,
+    cumulative_base: Vec<usize>,
     assistant_ids: Vec<Option<MessageId>>,
+    group_last_enc: Vec<Option<(usize, usize)>>,
+    group_tail_adj: Vec<(usize, usize)>,
     turn_start: Option<usize>,
     last_assistant: Option<usize>,
+    #[cfg(test)]
+    turn_start_calls: usize,
 }
 
 impl TokenPrefixCache {
@@ -536,33 +820,34 @@ impl TokenPrefixCache {
         Self {
             policy,
             sends_tool_images,
-            cumulative: Vec::new(),
+            cumulative_base: Vec::new(),
             assistant_ids: Vec::new(),
+            group_last_enc: Vec::new(),
+            group_tail_adj: Vec::new(),
             turn_start: None,
             last_assistant: None,
+            #[cfg(test)]
+            turn_start_calls: 0,
         }
     }
 
-    fn truncate(&mut self, mut limit: usize) {
-        if limit >= self.cumulative.len() {
+    fn truncate(&mut self, limit: usize) {
+        if limit >= self.cumulative_base.len() {
             return;
         }
-        if self.policy == ReasoningReplayPolicy::ProviderData
-            && limit > 0
-            && let Some(id) = self.assistant_ids[limit - 1]
-            && self.assistant_ids[limit] == Some(id)
-        {
-            while limit > 0 && self.assistant_ids[limit - 1] == Some(id) {
-                limit -= 1;
-            }
-        }
-        self.cumulative.truncate(limit);
+        self.cumulative_base.truncate(limit);
         self.assistant_ids.truncate(limit);
+        self.group_last_enc.truncate(limit);
+        self.group_tail_adj.truncate(limit);
     }
 
     fn clamp_for_messages(&mut self, msgs: &[Message]) -> (Option<usize>, Option<usize>) {
-        let mut limit = self.cumulative.len().min(msgs.len());
+        let mut limit = self.cumulative_base.len().min(msgs.len());
         let cur_turn = if self.policy == ReasoningReplayPolicy::SignedCurrentTurn {
+            #[cfg(test)]
+            {
+                self.turn_start_calls += 1;
+            }
             current_turn_start(msgs)
         } else {
             None
@@ -586,20 +871,6 @@ impl TokenPrefixCache {
                 (None, Some(b)) => limit.min(b),
                 (None, None) => limit,
             };
-        }
-        if self.policy == ReasoningReplayPolicy::ProviderData
-            && limit > 0
-            && limit < msgs.len()
-            && let (Message::Assistant { id: prev_id, .. }, Message::Assistant { id: next_id, .. }) =
-                (&msgs[limit - 1], &msgs[limit])
-            && prev_id == next_id
-        {
-            let group_id = *prev_id;
-            while limit > 0
-                && matches!(&msgs[limit - 1], Message::Assistant { id, .. } if *id == group_id)
-            {
-                limit -= 1;
-            }
         }
         self.truncate(limit);
         (cur_turn, cur_last_a)
@@ -717,6 +988,8 @@ pub struct RenderedTranscriptCache {
     hash_cache: RequestHashCache,
     #[cfg(test)]
     rendered_rows: usize,
+    #[cfg(test)]
+    rendered_messages: usize,
 }
 impl RenderedTranscriptCache {
     pub fn seq(&self) -> Option<u64> {
@@ -901,11 +1174,66 @@ impl RenderedTranscriptCache {
             action_remaining = ActionViews::BUDGET;
         }
 
+        // When `dirty_row` is an existing assistant row whose earlier steps are
+        // already sealed batches before the earliest mutated part, retain those
+        // sealed batches in place and re-render only the dirty suffix batches.
+        let mut reused_batches: Vec<BatchMeta> = Vec::new();
+        if !full_rebuild
+            && let Some(old_meta) = self.rows.get(dirty_row)
+            && let Some(r) = msgs.get(dirty_row)
+            && old_meta.id == r.id
+            && old_meta.role == Role::Assistant
+            && r.role == Role::Assistant
+            && !next_globals.refused.contains(&r.id)
+            && old_meta.folded_parts == r.folded_parts
+            && old_meta.served_model.as_ref() == r.served_model()
+            && r.parts.len() >= old_meta.parts_len
+            && !old_meta.batches.is_empty()
+        {
+            let mut dirty_part_idx = old_meta.parts_len;
+            if let Some(changes) = ch {
+                for c in changes {
+                    match c {
+                        TranscriptChange::Part(mid, pid) if *mid == r.id => {
+                            if let Some(pidx) = r.parts.iter().rposition(|p| p.id() == *pid) {
+                                dirty_part_idx = dirty_part_idx.min(pidx);
+                            } else {
+                                dirty_part_idx = 0;
+                            }
+                        }
+                        TranscriptChange::PartDeleted(mid, _) if *mid == r.id => {
+                            dirty_part_idx = 0;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut reuse_count = 0usize;
+            for b in &old_meta.batches {
+                if !b.is_sealed
+                    || b.part_end > dirty_part_idx
+                    || b.part_end >= r.parts.len()
+                    || r.step_starts.get(..b.step_starts_idx)
+                        != old_meta.step_starts.get(..b.step_starts_idx)
+                {
+                    break;
+                }
+                reuse_count += 1;
+            }
+            if reuse_count > 0 {
+                reused_batches.extend_from_slice(&old_meta.batches[..reuse_count]);
+                let last = &reused_batches[reuse_count - 1];
+                action_index = last.action_entries_end;
+                action_remaining = last.action_budget_remaining;
+            }
+        }
+        let effective_msg_prefix = msg_prefix + reused_batches.len();
+
         let old_tail = if full_rebuild {
             self.messages.clear();
             Vec::new()
         } else {
-            self.messages.split_off(msg_prefix)
+            self.messages.split_off(effective_msg_prefix)
         };
         self.rows.truncate(dirty_row);
 
@@ -929,27 +1257,70 @@ impl RenderedTranscriptCache {
                 [PP::Text { text, .. }] => Some(text.as_str()),
                 _ => None,
             });
-        for r in &msgs[dirty_row..] {
+        for (offset, r) in msgs[dirty_row..].iter().enumerate() {
             #[cfg(test)]
             {
                 self.rendered_rows += 1;
             }
             let start_msg = self.messages.len();
+            let mut row_batches = if offset == 0 && !reused_batches.is_empty() {
+                std::mem::take(&mut reused_batches)
+            } else {
+                Vec::new()
+            };
+            let new_batch_start = row_batches.len();
             let sys = if next_globals.refused.contains(&r.id) {
                 SystemRowFlags::default()
+            } else if new_batch_start > 0 {
+                let last = row_batches[new_batch_start - 1];
+                render_assistant_suffix(
+                    r,
+                    &env,
+                    last.part_end,
+                    last.step_starts_idx,
+                    &mut self.messages,
+                    Some(&mut row_batches),
+                );
+                SystemRowFlags::default()
             } else {
-                render_row(r, &env, &mut user_text, &mut self.messages)
+                let batches_opt = (r.role == Role::Assistant).then_some(&mut row_batches);
+                render_row(r, &env, &mut user_text, &mut self.messages, batches_opt)
             };
             let end_msg = self.messages.len();
+            #[cfg(test)]
+            {
+                self.rendered_messages += end_msg - start_msg;
+            }
             if let Some(mode) = actions
                 && start_msg < end_msg
             {
-                self.action_views.render_slice(
-                    &mut self.messages[start_msg..end_msg],
-                    mode,
-                    &mut action_index,
-                    &mut action_remaining,
-                );
+                if r.role == Role::Assistant
+                    && row_batches.len() - new_batch_start == end_msg - start_msg
+                {
+                    for (j, bm) in row_batches[new_batch_start..].iter_mut().enumerate() {
+                        let msg_idx = start_msg + j;
+                        self.action_views.render_slice(
+                            &mut self.messages[msg_idx..=msg_idx],
+                            mode,
+                            &mut action_index,
+                            &mut action_remaining,
+                        );
+                        bm.action_entries_end = action_index;
+                        bm.action_budget_remaining = action_remaining;
+                    }
+                } else {
+                    self.action_views.render_slice(
+                        &mut self.messages[start_msg..end_msg],
+                        mode,
+                        &mut action_index,
+                        &mut action_remaining,
+                    );
+                }
+            } else if r.role == Role::Assistant {
+                for bm in &mut row_batches[new_batch_start..] {
+                    bm.action_entries_end = action_index;
+                    bm.action_budget_remaining = action_remaining;
+                }
             }
             self.rows.push(RowMeta {
                 id: r.id,
@@ -969,6 +1340,7 @@ impl RenderedTranscriptCache {
                 msg_end: end_msg,
                 action_entries_end: action_index,
                 action_budget_remaining: action_remaining,
+                batches: row_batches,
             });
         }
         self.action_views.entries.truncate(action_index);
@@ -976,11 +1348,11 @@ impl RenderedTranscriptCache {
         self.unchanged_prefix = if full_rebuild {
             0
         } else {
-            msg_prefix
+            effective_msg_prefix
                 + old_tail
                     .iter()
-                    .zip(&self.messages[msg_prefix..])
-                    .take_while(|(x, y)| x == y)
+                    .zip(&self.messages[effective_msg_prefix..])
+                    .take_while(|(x, y)| messages_exact_eq(x, y))
                     .count()
         };
         for entry in &mut self.token_prefixes {
@@ -1315,38 +1687,58 @@ impl RequestTokenEstimate {
         };
         let entry = &mut self.prefixes[entry_idx];
         let (cur_turn, cur_last_a) = entry.clamp_for_messages(&req.messages);
-        let mut i = entry.cumulative.len();
-        let mut running = entry.cumulative.last().copied().unwrap_or(0);
-        while i < req.messages.len() {
-            let group_end = if p == ReasoningReplayPolicy::ProviderData
-                && let Message::Assistant { id, .. } = &req.messages[i]
-            {
-                let mut end = i + 1;
-                while end < req.messages.len()
-                    && matches!(&req.messages[end], Message::Assistant { id: next_id, .. } if next_id == id)
+        let start = entry.cumulative_base.len();
+        if start < req.messages.len() {
+            let img_replay = ToolImageReplay::new(&req.messages, img);
+            for (i, msg) in req.messages.iter().enumerate().skip(start) {
+                #[cfg(test)]
                 {
-                    end += 1;
+                    self.scored_messages += 1;
                 }
-                end
-            } else {
-                i + 1
-            };
-            #[cfg(test)]
-            {
-                self.scored_messages += group_end - i;
-            }
-            running += a.estimate_range_with_reasoning_policy(&req.messages, i..group_end, p);
-            for msg in &req.messages[i..group_end] {
-                entry.cumulative.push(running);
-                entry.assistant_ids.push(match msg {
+                let cur_id = match msg {
                     Message::Assistant { id, .. } => Some(*id),
                     _ => None,
-                });
+                };
+                let (prev_base, prev_enc) = if i == 0 {
+                    (0, None)
+                } else {
+                    let same_group = cur_id.is_some() && entry.assistant_ids[i - 1] == cur_id;
+                    if same_group {
+                        (entry.cumulative_base[i - 1], entry.group_last_enc[i - 1])
+                    } else {
+                        let (sub, add) = entry.group_tail_adj[i - 1];
+                        (entry.cumulative_base[i - 1] - sub + add, None)
+                    }
+                };
+                let (msg_base, own_enc) = score_message(msg, i, p, cur_turn, &img_replay);
+                let cur_base = prev_base + msg_base;
+                let cur_enc = match (prev_enc, own_enc) {
+                    (Some((r1, m1)), Some((r2, m2))) => Some((r1 + r2, m1 + m2)),
+                    (a, b) => a.or(b),
+                };
+                let cur_tail_adj = if p == ReasoningReplayPolicy::ProviderData
+                    && let Message::Assistant { tokens, .. } = msg
+                    && let Some(total) = measured_reasoning(*tokens)
+                    && let Some((sum_raw, sum_meta)) = cur_enc
+                {
+                    (sum_raw, total.saturating_add(sum_meta))
+                } else {
+                    (0, 0)
+                };
+                entry.cumulative_base.push(cur_base);
+                entry.assistant_ids.push(cur_id);
+                entry.group_last_enc.push(cur_enc);
+                entry.group_tail_adj.push(cur_tail_adj);
             }
-            i = group_end;
         }
         entry.turn_start = cur_turn;
         entry.last_assistant = cur_last_a;
+        let running = if let Some(&base) = entry.cumulative_base.last() {
+            let (sub, add) = entry.group_tail_adj.last().copied().unwrap_or((0, 0));
+            base - sub + add
+        } else {
+            0
+        };
         let c = overhead + running;
         self.cached.push((p, img, c));
         c
@@ -3100,5 +3492,405 @@ mod tests {
             expected.as_slice()
         );
         assert_eq!(cache.unchanged_prefix(), 3);
+    }
+
+    #[test]
+    fn tool_payload_negative_zero_invalidates_digest_and_tokens() {
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        let agent = AgentName::new("build");
+        let model = ModelRef::new("p/m");
+        let att = AttachmentData::new();
+        let w = ModelWindow {
+            max_context: 128_000,
+            usage_reporting: false,
+            reasoning_replay: ReasoningReplayPolicy::None,
+            sends_tool_images: false,
+        };
+        let (a1, p1, call) = (MessageId::new(), PartId::new(), ToolCallId::new());
+        apply_ev(
+            &mut proj,
+            crate::events::started(session, a1, Role::Assistant),
+        );
+        apply_ev(
+            &mut proj,
+            Event::ToolCallRequested {
+                session,
+                message: a1,
+                part: p1,
+                call,
+                name: ToolName::new("read"),
+                input: json!({}),
+                provider_data: None,
+            },
+        );
+        apply_ev(
+            &mut proj,
+            Event::ToolPartUpdated {
+                session,
+                message: a1,
+                part: p1,
+                state: TS::Completed {
+                    input: json!({}),
+                    output: json!(0.0),
+                    time_ms: 1,
+                },
+            },
+        );
+
+        let mut cache = RenderedTranscriptCache::default();
+        cache.update(&agent, &proj, &model, &att, None);
+        let req = request_with_messages("sys", vec![], &model, cache.take_messages(), None);
+        let mut est = cache.request_tokens(&req, Some(req.messages.len()), None);
+        let full_toks_1 = TokenAccounting::default()
+            .with_tool_images(false)
+            .estimate_request(
+                &req.messages,
+                req.system.as_deref(),
+                &req.tools,
+                w.reasoning_replay,
+            );
+        assert_eq!(est.estimate(&req, w), full_toks_1);
+        assert_eq!(
+            cache
+                .request_sha256(&req, Some(1), req.messages.len())
+                .unwrap(),
+            request_sha256(&req).unwrap()
+        );
+        cache.reclaim_messages(req.messages);
+        cache.reclaim_tokens(est);
+
+        // Mutate 0.0 -> -0.0: PartialEq considers them equal, but serialized bytes and tokens differ.
+        let neg_zero_ev = Event::ToolPartUpdated {
+            session,
+            message: a1,
+            part: p1,
+            state: TS::Completed {
+                input: json!({}),
+                output: json!(-0.0),
+                time_ms: 1,
+            },
+        };
+        let ch: Vec<TranscriptChange> = TranscriptChange::from_event(&neg_zero_ev)
+            .into_iter()
+            .collect();
+        apply_ev(&mut proj, neg_zero_ev);
+
+        cache.update(&agent, &proj, &model, &att, Some(&ch));
+        assert_eq!(cache.unchanged_prefix(), 0);
+        let req2 = request_with_messages("sys", vec![], &model, cache.take_messages(), None);
+        let unchanged2 = req2.messages.len();
+        let mut est2 = cache.request_tokens(&req2, Some(unchanged2), None);
+        let full_toks_2 = TokenAccounting::default()
+            .with_tool_images(false)
+            .estimate_request(
+                &req2.messages,
+                req2.system.as_deref(),
+                &req2.tools,
+                w.reasoning_replay,
+            );
+        assert_ne!(full_toks_1, full_toks_2);
+        assert_eq!(est2.estimate(&req2, w), full_toks_2);
+        assert_eq!(
+            cache.request_sha256(&req2, Some(1), unchanged2).unwrap(),
+            request_sha256(&req2).unwrap()
+        );
+        cache.reclaim_messages(req2.messages);
+        cache.reclaim_tokens(est2);
+    }
+
+    #[test]
+    fn cold_signed_current_turn_estimation_scans_turn_start_once() {
+        const BATCHES: usize = 120;
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        let agent = AgentName::new("build");
+        let model = ModelRef::new("p/m");
+        let att = AttachmentData::new();
+
+        let (u1, up1) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
+        apply_ev(&mut proj, crate::events::text_start(session, u1, up1));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, u1, up1, "analyze codebase".into()),
+        );
+
+        let a1 = MessageId::new();
+        apply_ev(
+            &mut proj,
+            crate::events::started(session, a1, Role::Assistant),
+        );
+        for step in 1..=BATCHES {
+            apply_ev(
+                &mut proj,
+                Event::StepStarted {
+                    session,
+                    message: a1,
+                    step: step as u32,
+                    view: None,
+                },
+            );
+            if step % 10 == 0 {
+                let rp = PartId::new();
+                apply_ev(
+                    &mut proj,
+                    Event::ReasoningStart {
+                        session,
+                        message: a1,
+                        part: rp,
+                        reason: None,
+                    },
+                );
+                apply_ev(
+                    &mut proj,
+                    Event::ReasoningEnd {
+                        session,
+                        message: a1,
+                        part: rp,
+                        provider_data: Some(json!({
+                            "type": "thinking",
+                            "signature": format!("sig-{step}"),
+                            "thinking": format!("step {step} reasoning")
+                        })),
+                    },
+                );
+            }
+            let (tp, call) = (PartId::new(), ToolCallId::new());
+            apply_ev(
+                &mut proj,
+                Event::ToolCallRequested {
+                    session,
+                    message: a1,
+                    part: tp,
+                    call,
+                    name: ToolName::new("read"),
+                    input: json!({"step": step}),
+                    provider_data: None,
+                },
+            );
+            apply_ev(
+                &mut proj,
+                Event::ToolResult {
+                    session,
+                    message: a1,
+                    part: tp,
+                    call,
+                    output: json!({"output": "ok"}),
+                    time_ms: 1,
+                    authorization: None,
+                },
+            );
+        }
+
+        let msgs = projection_to_messages(&agent, &proj, &model, &att);
+        assert_eq!(msgs.len(), BATCHES + 1);
+        let req = request_with_messages("sys", vec![], &model, msgs, None);
+        let w = ModelWindow {
+            max_context: 200_000,
+            usage_reporting: false,
+            reasoning_replay: ReasoningReplayPolicy::SignedCurrentTurn,
+            sends_tool_images: false,
+        };
+
+        let mut est = RequestTokenEstimate::default();
+        let actual = est.estimate(&req, w);
+        let expected = TokenAccounting::default()
+            .with_tool_images(false)
+            .estimate_request(
+                &req.messages,
+                req.system.as_deref(),
+                &req.tools,
+                w.reasoning_replay,
+            );
+        assert_eq!(actual, expected);
+        assert_eq!(est.scored_messages, BATCHES + 1);
+        assert_eq!(est.prefixes.len(), 1);
+        assert_eq!(est.prefixes[0].turn_start_calls, 1);
+    }
+
+    #[test]
+    fn single_assistant_tool_loop_scales_linearly_across_120_steps() {
+        const STEPS: usize = 120;
+        let session = SessionId::new();
+        let agent = AgentName::new("build");
+        let model = ModelRef::new("p/m");
+        let att = AttachmentData::new();
+        let w = ModelWindow {
+            max_context: 200_000,
+            usage_reporting: true,
+            reasoning_replay: ReasoningReplayPolicy::ProviderData,
+            sends_tool_images: true,
+        };
+
+        for with_encrypted_reasoning in [false, true] {
+            let mut proj = Projection::default();
+            let (u1, up1) = (MessageId::new(), PartId::new());
+            apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
+            apply_ev(&mut proj, crate::events::text_start(session, u1, up1));
+            apply_ev(
+                &mut proj,
+                crate::events::text_delta(session, u1, up1, "run 120 tool steps".into()),
+            );
+            let a1 = MessageId::new();
+            apply_ev(
+                &mut proj,
+                crate::events::started(session, a1, Role::Assistant),
+            );
+
+            let mut cache = RenderedTranscriptCache::default();
+            let mut total_scored = 0usize;
+
+            for step in 1..=STEPS {
+                let mut changes = Vec::new();
+                let ev_step = Event::StepStarted {
+                    session,
+                    message: a1,
+                    step: step as u32,
+                    view: None,
+                };
+                if let Some(c) = TranscriptChange::from_event(&ev_step) {
+                    changes.push(c);
+                }
+                apply_ev(&mut proj, ev_step);
+
+                if with_encrypted_reasoning && (step == 1 || step % 25 == 0) {
+                    let rp = PartId::new();
+                    let ev_rs = Event::ReasoningStart {
+                        session,
+                        message: a1,
+                        part: rp,
+                        reason: None,
+                    };
+                    if let Some(c) = TranscriptChange::from_event(&ev_rs) {
+                        changes.push(c);
+                    }
+                    apply_ev(&mut proj, ev_rs);
+                    let ev_re = Event::ReasoningEnd {
+                        session,
+                        message: a1,
+                        part: rp,
+                        provider_data: Some(json!({
+                            "type": "reasoning",
+                            "encrypted_content": format!("enc-blob-step-{step}-{}", "x".repeat(64)),
+                            "summary": [{"text": format!("summary {step}")}]
+                        })),
+                    };
+                    if let Some(c) = TranscriptChange::from_event(&ev_re) {
+                        changes.push(c);
+                    }
+                    apply_ev(&mut proj, ev_re);
+                }
+
+                let (tp, call) = (PartId::new(), ToolCallId::new());
+                let ev_req = Event::ToolCallRequested {
+                    session,
+                    message: a1,
+                    part: tp,
+                    call,
+                    name: ToolName::new("read"),
+                    input: json!({"step": step}),
+                    provider_data: None,
+                };
+                if let Some(c) = TranscriptChange::from_event(&ev_req) {
+                    changes.push(c);
+                }
+                apply_ev(&mut proj, ev_req);
+
+                let ev_res = Event::ToolResult {
+                    session,
+                    message: a1,
+                    part: tp,
+                    call,
+                    output: json!({"output": "ok"}),
+                    time_ms: 1,
+                    authorization: None,
+                };
+                if let Some(c) = TranscriptChange::from_event(&ev_res) {
+                    changes.push(c);
+                }
+                apply_ev(&mut proj, ev_res);
+
+                if with_encrypted_reasoning {
+                    apply_ev(
+                        &mut proj,
+                        Event::UsageRecorded {
+                            session,
+                            message: Some(a1),
+                            step: Some(step as u32),
+                            model: model.clone(),
+                            purpose: hya_domain::domain::UsagePurpose::Turn,
+                            tokens: TokenUsage {
+                                input: 100 + step as u64,
+                                output: 20,
+                                reasoning: 400 + (step as u64) * 5,
+                                ..Default::default()
+                            },
+                            cost: None,
+                        },
+                    );
+                }
+
+                let ch = if step == 1 {
+                    None
+                } else {
+                    Some(changes.as_slice())
+                };
+                cache.update(&agent, &proj, &model, &att, ch);
+                let msgs = cache.take_messages();
+                assert_eq!(msgs.len(), step + 1);
+                let req = request_with_messages("sys", vec![], &model, msgs, None);
+                let unchanged = req.messages.len();
+                let mut est = cache.request_tokens(&req, Some(unchanged), None);
+                let toks = est.estimate(&req, w);
+                let scored_now = est.scored_messages;
+                total_scored += scored_now;
+                let sha = cache.request_sha256(&req, Some(1), unchanged).unwrap();
+
+                if step >= 3 {
+                    assert!(
+                        scored_now <= 2,
+                        "expected O(1) scored messages at step {step} (enc={with_encrypted_reasoning}), got {scored_now}"
+                    );
+                }
+                if step == 1 || step % 20 == 0 || step == STEPS {
+                    let expected_msgs = projection_to_messages(&agent, &proj, &model, &att);
+                    assert_eq!(req.messages, expected_msgs);
+                    let expected_toks = TokenAccounting::default()
+                        .with_tool_images(w.sends_tool_images)
+                        .estimate_request(
+                            &req.messages,
+                            req.system.as_deref(),
+                            &req.tools,
+                            w.reasoning_replay,
+                        );
+                    assert_eq!(
+                        toks, expected_toks,
+                        "token mismatch at step {step} (enc={with_encrypted_reasoning})"
+                    );
+                    assert_eq!(sha, request_sha256(&req).unwrap());
+                }
+
+                cache.reclaim_messages(req.messages);
+                cache.reclaim_tokens(est);
+            }
+
+            // Quadratic full rebuild/rescore across 120 steps would touch ~7,260 messages.
+            // Incremental batch reuse and O(1) ProviderData prefix caching touch <= ~245.
+            assert!(
+                cache.rendered_messages <= STEPS * 3,
+                "expected linear rendered messages (enc={with_encrypted_reasoning}), got {}",
+                cache.rendered_messages
+            );
+            assert!(
+                total_scored <= STEPS * 3,
+                "expected linear token-scored messages (enc={with_encrypted_reasoning}), got {total_scored}"
+            );
+            assert!(
+                cache.hash_cache.canonicalized_messages <= STEPS * 3,
+                "expected linear canonicalized hash messages (enc={with_encrypted_reasoning}), got {}",
+                cache.hash_cache.canonicalized_messages
+            );
+        }
     }
 }
