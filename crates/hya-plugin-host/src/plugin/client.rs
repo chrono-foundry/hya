@@ -747,7 +747,7 @@ impl PluginClient {
             .transpose()?;
         let bus_lease = match (lease.as_ref(), bus_scope) {
             (Some(cap_lease), Some(scope)) => {
-                Some(self.bind_bus_scope(cap_lease.1.clone(), scope, false))
+                Some(self.bind_bus_scope(cap_lease.1.clone(), scope, true))
             }
             (None, Some(scope)) => Some(self.register_bus_scope(scope)?),
             (_, None) => None,
@@ -3009,6 +3009,166 @@ for line in sys.stdin:
         assert!(matches!(ev2, Some(BusStreamEvent::Data(ref f)) if f.payload.len() == 3500));
 
         stream.close(0, None);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn call_tool_scoped_cancels_detached_reverse_bus_call_on_completion() {
+        use crate::plugin::bus_stream::BusCallScope;
+        use crate::plugin::client::{BusReverseHandler, HostCapabilityHandler};
+        use crate::plugin::protocol::{JsonRpcError, JsonRpcResponse};
+        use crate::tool::call_chain::CallChain;
+        use async_trait::async_trait;
+        use hya_domain::domain::{SessionId, ToolCallId};
+        use serde_json::Value;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+
+        struct NoopCap;
+        #[async_trait]
+        impl HostCapabilityHandler for NoopCap {
+            async fn handle(&self, _method: &str, _params: Value) -> Result<Value, JsonRpcError> {
+                Ok(Value::Null)
+            }
+        }
+
+        struct SlowReverseBus {
+            started: Arc<Notify>,
+            cancelled: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl BusReverseHandler for SlowReverseBus {
+            async fn handle_bus(
+                &self,
+                _method: &str,
+                _params: Value,
+                scope: Option<BusCallScope>,
+                _client: &PluginClient,
+            ) -> Result<Value, JsonRpcError> {
+                let scope = scope.expect("tool reverse bus call must carry scope");
+                self.started.notify_one();
+                scope.cancel.cancelled().await;
+                self.cancelled.store(true, Ordering::SeqCst);
+                Err(JsonRpcError {
+                    code: -32004,
+                    message: "bus call cancelled".into(),
+                    data: Some(json!({ "bus_status": 1, "status_name": "CANCELLED" })),
+                })
+            }
+        }
+
+        let (client_io, server_io) = duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        client.set_bus_handler(Arc::new(SlowReverseBus {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        }));
+
+        let (peer_read, mut peer_write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(peer_read).lines();
+
+        let session = SessionId::new();
+        let call_id = ToolCallId::new();
+        let parent_cancel = CancellationToken::new();
+        let scope = BusCallScope {
+            session: Some(session),
+            call_chain: CallChain::new(),
+            layer: None,
+            deadline_mono_ns: 0,
+            cancel: parent_cancel.child_token(),
+        };
+
+        let (tool_res, reverse_resp) = tokio::join!(
+            client.call_tool_scoped(
+                "detached_tool",
+                session,
+                call_id,
+                json!({}),
+                Some(Arc::new(NoopCap)),
+                Some(scope),
+                Duration::from_secs(5),
+            ),
+            async {
+                let req_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let req: Value = serde_json::from_str(&req_line).unwrap();
+                assert_eq!(req["method"], "tool/call");
+                let token = req["params"]["host_capability"]
+                    .as_str()
+                    .expect("tool/call must include host_capability")
+                    .to_owned();
+
+                // Launch a detached reverse bus/invoke with the tool's scoped token.
+                let bus_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": "detached:1",
+                    "method": "bus/invoke",
+                    "params": {
+                        "mount_point": "demo.js/slow",
+                        "host_capability": token,
+                    }
+                });
+                peer_write
+                    .write_all(format!("{bus_req}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_write.flush().await.unwrap();
+
+                // Wait until the host accepts the reverse call before finishing tool/call.
+                tokio::time::timeout(Duration::from_secs(2), started.notified())
+                    .await
+                    .expect("reverse bus call should enter handler");
+
+                // Complete tool/call normally while the detached reverse call is still running.
+                let tool_reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": { "ok": true, "output": { "finished": true } }
+                });
+                peer_write
+                    .write_all(format!("{tool_reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_write.flush().await.unwrap();
+
+                // The detached reverse bus call must be cancelled promptly on tool completion.
+                let bus_reply_line =
+                    tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                        .await
+                        .expect("detached reverse bus call must terminate on tool/call completion")
+                        .unwrap()
+                        .unwrap();
+                serde_json::from_str::<JsonRpcResponse>(&bus_reply_line).unwrap()
+            }
+        );
+
+        let reply = tool_res.expect("tool/call must succeed");
+        assert!(reply.ok);
+        assert!(
+            !parent_cancel.is_cancelled(),
+            "parent token must stay uncancelled when only the per-call child token drops"
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "detached reverse bus call scope must be cancelled on tool/call completion"
+        );
+        assert_eq!(reverse_resp.id, "detached:1");
+        let err = reverse_resp
+            .error
+            .expect("detached reverse bus call must fail with CANCELLED");
+        assert_eq!(err.code, -32004);
+        assert_eq!(err.data.as_ref().unwrap()["bus_status"], 1);
         client.shutdown().await;
     }
 }
