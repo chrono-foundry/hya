@@ -374,7 +374,7 @@ impl RuntimeSnapshot {
     #[must_use]
     pub fn initial(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
         let mount_table = Arc::new(build_mount_table(
-            tool_nodes(&tools, &BTreeMap::new(), &SnapshotDirectory::default()),
+            tool_nodes(&tools, &BTreeMap::new(), &HashSet::new()),
             &BTreeMap::new(),
             &BTreeMap::new(),
         ));
@@ -1317,7 +1317,7 @@ impl RuntimeCandidate {
             tools,
             skills,
             configure_tools,
-            sources,
+            mut sources,
             isolated_sources,
             schemes,
             tool_priority,
@@ -1326,13 +1326,16 @@ impl RuntimeCandidate {
         } = self;
         let (source_tools, same) = (tools.snapshot(), tools.logically_matches(&base_tools));
         let basic = ToolRegistry::from_snapshot(&base_tools);
-        let directory = SnapshotDirectory::build(
-            &catalog,
-            sources.values().filter_map(RuntimeSource::directory_slot),
-        );
+        let agentless: HashSet<&str> = catalog
+            .bundles()
+            .bundles()
+            .iter()
+            .filter(|b| b.agents().is_empty())
+            .map(|b| b.identity().id.as_str())
+            .collect();
         // The table, the name masks and the registered tools all follow from
         // these nodes, so they agree on who serves a name.
-        let mut nodes = tool_nodes(&source_tools, &sources, &directory);
+        let mut nodes = tool_nodes(&source_tools, &sources, &agentless);
         for src in unavailable.iter().filter_map(|id| sources.get(id)) {
             let label = src.provider_label();
             let own = nodes.iter_mut().filter(|n| n.provider_id == label);
@@ -1350,6 +1353,35 @@ impl RuntimeCandidate {
         }
         .with_extra_diagnostics(extra_diags);
         let mount_table = Arc::new(mount_table);
+        let gen_num = generation.get();
+        for src in sources.values_mut() {
+            let ctx = crate::hooks::HookMountContext {
+                provider_id: Arc::from(src.provider_label()),
+                mount_table: Arc::clone(&mount_table),
+                generation: gen_num,
+                explicit_mounts: src.explicit_mounts,
+            };
+            if !src.hooks.is_empty() {
+                src.hooks = src
+                    .hooks
+                    .iter()
+                    .cloned()
+                    .map(|e| e.with_mount_context(ctx.clone()))
+                    .collect();
+            }
+            if !src.native_hooks.is_empty() {
+                src.native_hooks = src
+                    .native_hooks
+                    .iter()
+                    .cloned()
+                    .map(|e| e.with_mount_context(ctx.clone()))
+                    .collect();
+            }
+        }
+        let directory = SnapshotDirectory::build(
+            &catalog,
+            sources.values().filter_map(RuntimeSource::directory_slot),
+        );
         let masks = tool_masks(&mount_table);
         let sources_by_label: HashMap<String, &RuntimeSource> = sources
             .values()
@@ -1455,7 +1487,7 @@ impl RuntimeCandidate {
             {
                 for alias in &ex.aliases {
                     // A private tool never takes a name from a public one.
-                    let taken = is_private(src, &directory) && reg.resolve(alias).is_some();
+                    let taken = is_private(src, &agentless) && reg.resolve(alias).is_some();
                     if !masks.contains_key(alias) && !taken {
                         reg.set_alias(alias, &ex.canonical_name);
                     }
@@ -2700,14 +2732,14 @@ impl RuntimeRegistry {
         retired: &mut Vec<Arc<RuntimeSnapshot>>,
         before_pub: impl FnOnce() -> RefRes<()>,
     ) -> RefRes<Arc<RuntimeSnapshot>> {
-        let ghooks: Vec<_> = cand
+        let next = last_gen.checked_next().ok_or(RRE::GenerationExhausted)?;
+        let mut snap = cand.into_snapshot(next, cur.base_tools.clone())?;
+        let ghooks: Vec<_> = snap
             .sources
             .values()
             .filter(|s| s.id.kind == RuntimeSourceKind::Plugin)
             .flat_map(|s| s.hooks.iter().cloned())
             .collect();
-        let next = last_gen.checked_next().ok_or(RRE::GenerationExhausted)?;
-        let mut snap = cand.into_snapshot(next, cur.base_tools.clone())?;
         snap.global_plugin_hooks = (!ghooks.is_empty()).then(|| Arc::new(HookChain::new(ghooks)));
         let snap = Arc::new(snap);
         {
@@ -4915,8 +4947,8 @@ fn permission_effect_class(permission: ToolPermission) -> EffectClass {
 }
 
 /// Whether only the agents of the bundle itself see what it exports.
-fn is_private(src: &RuntimeSource, directory: &SnapshotDirectory) -> bool {
-    src.id.kind == RuntimeSourceKind::Bundle && !directory.agentless(src.id.configured_id())
+fn is_private(src: &RuntimeSource, agentless: &HashSet<&str>) -> bool {
+    src.id.kind == RuntimeSourceKind::Bundle && !agentless.contains(src.id.configured_id())
 }
 
 /// Whether the builtin `name` stays. Only a tool that declares it as such
@@ -4932,7 +4964,7 @@ fn keeps_protected(tools: &ToolRegistrySnapshot, name: &str, declared: Option<&s
 fn tool_nodes(
     registered: &ToolRegistrySnapshot,
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
-    directory: &SnapshotDirectory,
+    agentless: &HashSet<&str>,
 ) -> Vec<MountNode> {
     let mut nodes = Vec::new();
     let exports = sources.values().flat_map(|s| &s.exports);
@@ -4962,7 +4994,7 @@ fn tool_nodes(
     }
     for src in sources.values() {
         for ex in &src.exports {
-            let aliases = ex.aliases.iter().filter(|_| !is_private(src, directory));
+            let aliases = ex.aliases.iter().filter(|_| !is_private(src, agentless));
             for name in std::iter::once(&ex.canonical_name).chain(aliases) {
                 let effect = Some(effect_class_for_export(ex));
                 nodes.push(src.tool_node(name, &ex.canonical_name, effect));
