@@ -16,7 +16,7 @@ use base64::Engine as _;
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     SessionId,
-    bundle::ApiMethod,
+    bundle::{ApiMethod, ApiScope},
     bus_mount::{CapabilitySpecDecl, MountExportDecl, MountPoint, SystemMountKind},
     tool_error::{FailureKind, ToolFailure},
 };
@@ -25,7 +25,6 @@ use serde_json::{Value, json};
 
 use crate::app::bus_bridge;
 use crate::app::host_runtime::AppHostRuntime;
-use crate::engine::SourceApis;
 use crate::engine::hya_bus::{
     self as bus, CallContext, Endpoint, Error, LayerReply, MountHandler, Offer, Reply, Spec,
     StreamEndpoint, StreamHandler, StreamLimits, StreamPeer, StreamRequest, StreamTarget,
@@ -33,6 +32,7 @@ use crate::engine::hya_bus::{
 use crate::engine::mount_table::{
     ExecutionMode, MountNode, MountStatus, ResolvedExclusiveStack, ResolvedMount,
 };
+use crate::engine::{BundleApiCall, SourceApis};
 use crate::plugin::messages::{
     BusDiscoverParams, BusDiscoverResult, BusInvokeNextParams, BusInvokeParams, BusInvokeReply,
     BusInvokeResult, BusMatchWire, BusSpecWire, BusStreamOpenParams, BusStreamOpenResult,
@@ -349,6 +349,20 @@ pub(crate) fn process_record_bytes(limits: &StreamLimits) -> usize {
         .min(BUS_STREAM_RECORD_BYTES as u64) as usize
 }
 
+/// Clamp peer-advertised initial send credits on caller-initiated `bus/stream_open`
+/// so an untrusted peer cannot bypass the host's 64-frame or byte-window bounds.
+/// Preserves `None` for legacy frame-only peers.
+#[must_use]
+pub(crate) fn clamp_peer_stream_credits(
+    initial_credit: u32,
+    initial_byte_credit: Option<u64>,
+    host_byte_window: u64,
+) -> (u32, Option<u64>) {
+    let frame_credit = initial_credit.clamp(1, DEFAULT_BUS_STREAM_CREDIT_WINDOW);
+    let byte_credit = initial_byte_credit.map(|b| b.clamp(1, host_byte_window.max(1)));
+    (frame_credit, byte_credit)
+}
+
 /// Build validated `StreamLimits` for a JS caller's `bus/stream_open` request.
 #[must_use]
 pub(crate) fn process_stream_limits(
@@ -655,8 +669,8 @@ impl StreamEndpoint for ProcessEndpoint {
 struct ApiMountRequest {
     method: String,
     path: String,
-    #[serde(default)]
-    session: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_tri_session")]
+    session: Option<Option<String>>,
     #[serde(default)]
     query: BTreeMap<String, String>,
     #[serde(default)]
@@ -1140,6 +1154,7 @@ impl ProcessBusReverseHandler {
         &self,
         scope: Option<&BusCallScope>,
         client: &PluginClient,
+        bound_session: Option<SessionId>,
         point: &MountPoint,
         layer: ApiLayer,
         payload: Vec<u8>,
@@ -1177,12 +1192,52 @@ impl ProcessBusReverseHandler {
             )
         })?;
         let method = parse_http_method(&req_json.method)?;
-        let session = match req_json.session.as_deref() {
-            Some(raw) if !raw.is_empty() => Some(
-                raw.parse::<SessionId>()
-                    .map_err(|_| bus_error_to_rpc(Error::Invalid))?,
-            ),
-            _ => None,
+        let session = match req_json.session {
+            Some(Some(raw)) if !raw.is_empty() => {
+                let named = raw
+                    .parse::<SessionId>()
+                    .map_err(|_| bus_error_to_rpc(Error::Invalid))?;
+                if bound_session != Some(named) {
+                    return Err(rpc_error(
+                        STATUS_PERMISSION_DENIED,
+                        "cannot invoke hya.api in a different session than the scoped token",
+                    ));
+                }
+                Some(named)
+            }
+            Some(None) | Some(Some(_)) => None,
+            None => match bound_session {
+                None => None,
+                Some(own) => {
+                    let target_apis = match &below {
+                        Some((_, apis)) => Some(apis.clone()),
+                        None => {
+                            let engine = self
+                                .host
+                                .engine()
+                                .map_err(|_| bus_error_to_rpc(Error::Unavailable))?;
+                            let binding = engine
+                                .acquire_session_catalog(own)
+                                .await
+                                .map_err(|_| bus_error_to_rpc(Error::Unavailable))?;
+                            binding.bundle_apis(&provider)
+                        }
+                    };
+                    let probe = BundleApiCall {
+                        bundle: provider.clone(),
+                        method,
+                        session: None,
+                        path: req_json.path.clone(),
+                        query: req_json.query.clone(),
+                        body: Value::Null,
+                    };
+                    let global_only = target_apis.as_ref().is_some_and(|apis| {
+                        !apis.serves(&probe, ApiScope::Session)
+                            && apis.serves(&probe, ApiScope::Global)
+                    });
+                    if global_only { None } else { Some(own) }
+                }
+            },
         };
         if let (Some((own, _)), Some(named)) = (&below, session)
             && *own != named
@@ -1321,7 +1376,8 @@ impl ProcessBusReverseHandler {
                 {
                     Ok(v) => Ok(v),
                     Err(e) if fallback_js_api && e.code == codes::METHOD_NOT_FOUND => {
-                        self.call_api(scope, client, point, layer, payload).await
+                        self.call_api(scope, client, session, point, layer, payload)
+                            .await
                     }
                     Err(e) => Err(e),
                 }
@@ -1345,7 +1401,10 @@ impl ProcessBusReverseHandler {
                     ),
                 ))
             }
-            _ => self.call_api(scope, client, point, layer, payload).await,
+            _ => {
+                self.call_api(scope, client, session, point, layer, payload)
+                    .await
+            }
         }
     }
 
@@ -1375,10 +1434,18 @@ impl ProcessBusReverseHandler {
         let target_session = match req_json.session {
             None => session,
             Some(None) => None,
-            Some(Some(raw)) => Some(
-                raw.parse::<SessionId>()
-                    .map_err(|_| bus_error_to_rpc(Error::Invalid))?,
-            ),
+            Some(Some(raw)) => {
+                let named = raw
+                    .parse::<SessionId>()
+                    .map_err(|_| bus_error_to_rpc(Error::Invalid))?;
+                if session != Some(named) {
+                    return Err(rpc_error(
+                        STATUS_PERMISSION_DENIED,
+                        "cannot invoke hya.hook in a different session than the scoped token",
+                    ));
+                }
+                Some(named)
+            }
         };
         let chain = scope
             .map(|s| s.call_chain.clone())
@@ -1654,8 +1721,15 @@ impl ProcessBusReverseHandler {
                             cursor,
                             below: Some((session, apis)),
                         };
-                        self.call_api(Some(&scope), client, &parsed_point, api_layer, payload)
-                            .await
+                        self.call_api(
+                            Some(&scope),
+                            client,
+                            Some(session),
+                            &parsed_point,
+                            api_layer,
+                            payload,
+                        )
+                        .await
                     }
                     Ok(LayerReply::Unhandled { provider, .. }) => Err(rpc_error(
                         STATUS_UNIMPLEMENTED,
@@ -1690,8 +1764,15 @@ impl ProcessBusReverseHandler {
                             cursor: next_cursor,
                             below: Some((session, apis)),
                         };
-                        self.call_api(Some(&scope), client, &parsed_point, api_layer, payload)
-                            .await
+                        self.call_api(
+                            Some(&scope),
+                            client,
+                            Some(session),
+                            &parsed_point,
+                            api_layer,
+                            payload,
+                        )
+                        .await
                     }
                     Err(err) => Err(bus_error_to_rpc(err)),
                 }
@@ -1790,13 +1871,18 @@ impl ProcessBusReverseHandler {
         let host_frame_window = process_frame_credit(&limits);
         let host_byte_window = process_byte_credit(&limits);
         let record_bytes = process_record_bytes(&limits);
+        let (peer_frame_credit, peer_byte_credit) = clamp_peer_stream_credits(
+            req.initial_credit,
+            req.initial_byte_credit,
+            host_byte_window,
+        );
         let caller_stream = client
             .accept_incoming_bus_stream(
                 stream_id.clone(),
                 host_frame_window,
                 Some(host_byte_window),
-                req.initial_credit.max(1),
-                req.initial_byte_credit,
+                peer_frame_credit,
+                peer_byte_credit,
                 record_bytes,
             )
             .map_err(|e| match e {
@@ -1874,5 +1960,125 @@ impl BusReverseHandler for ProcessBusReverseHandler {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::plugin::BusStreamFrame;
+    use tokio::io::{AsyncBufReadExt, BufReader, duplex};
+
+    #[test]
+    fn clamp_peer_stream_credits_bounds_oversized_and_zero_values() {
+        let host_bytes = 64 * 1024;
+        assert_eq!(
+            clamp_peer_stream_credits(u32::MAX, Some(u64::MAX), host_bytes),
+            (DEFAULT_BUS_STREAM_CREDIT_WINDOW, Some(host_bytes))
+        );
+        assert_eq!(
+            clamp_peer_stream_credits(0, Some(0), host_bytes),
+            (1, Some(1))
+        );
+        assert_eq!(clamp_peer_stream_credits(16, None, host_bytes), (16, None));
+        assert_eq!(
+            clamp_peer_stream_credits(u32::MAX, None, host_bytes),
+            (DEFAULT_BUS_STREAM_CREDIT_WINDOW, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_incoming_bus_stream_with_clamped_credits_caps_host_sends() {
+        let (client_io, server_io) = duplex(512 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        let (peer_read, _peer_write) = tokio::io::split(server_io);
+        let drain = tokio::spawn(async move {
+            let mut lines = BufReader::new(peer_read).lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+
+        // 1) Oversized frame & byte credits must clamp to 64 frames and host_byte_window (2048 B).
+        let host_byte_window = 2048u64;
+        let (peer_frame_credit, peer_byte_credit) =
+            clamp_peer_stream_credits(u32::MAX, Some(u64::MAX), host_byte_window);
+        let frame_stream = client
+            .accept_incoming_bus_stream(
+                "clamp-frames".into(),
+                DEFAULT_BUS_STREAM_CREDIT_WINDOW,
+                Some(host_byte_window),
+                peer_frame_credit,
+                peer_byte_credit,
+                1024,
+            )
+            .unwrap();
+        let small = |seq| BusStreamFrame {
+            seq,
+            flags: 0,
+            payload: vec![b'x'; 8],
+        };
+        for seq in 1..=u64::from(DEFAULT_BUS_STREAM_CREDIT_WINDOW) {
+            frame_stream.send(&small(seq)).await.unwrap();
+        }
+        let blocked_frame = tokio::time::timeout(
+            Duration::from_millis(60),
+            frame_stream.send(&small(u64::from(DEFAULT_BUS_STREAM_CREDIT_WINDOW) + 1)),
+        )
+        .await;
+        assert!(
+            blocked_frame.is_err(),
+            "65th frame must block when peer initial_credit was u32::MAX"
+        );
+        frame_stream.close(0, None);
+
+        // 2) Oversized byte credit clamps to host_byte_window even when frame permits remain.
+        let byte_stream = client
+            .accept_incoming_bus_stream(
+                "clamp-bytes".into(),
+                DEFAULT_BUS_STREAM_CREDIT_WINDOW,
+                Some(host_byte_window),
+                peer_frame_credit,
+                peer_byte_credit,
+                1024,
+            )
+            .unwrap();
+        let large = |seq| BusStreamFrame {
+            seq,
+            flags: 0,
+            payload: vec![b'y'; 1024],
+        };
+        byte_stream.send(&large(1)).await.unwrap();
+        byte_stream.send(&large(2)).await.unwrap();
+        let blocked_bytes =
+            tokio::time::timeout(Duration::from_millis(60), byte_stream.send(&large(3))).await;
+        assert!(
+            blocked_bytes.is_err(),
+            "3rd 1024-byte frame must block when peer initial_byte_credit was u64::MAX"
+        );
+        byte_stream.close(0, None);
+
+        // 3) Legacy frame-only peer (initial_byte_credit: None) stays frame-only while clamping frames.
+        let (legacy_frames, legacy_bytes) =
+            clamp_peer_stream_credits(u32::MAX, None, host_byte_window);
+        assert_eq!(legacy_frames, DEFAULT_BUS_STREAM_CREDIT_WINDOW);
+        assert_eq!(legacy_bytes, None);
+        let legacy_stream = client
+            .accept_incoming_bus_stream(
+                "clamp-legacy".into(),
+                DEFAULT_BUS_STREAM_CREDIT_WINDOW,
+                Some(host_byte_window),
+                legacy_frames,
+                legacy_bytes,
+                1024,
+            )
+            .unwrap();
+        legacy_stream.send(&large(1)).await.unwrap();
+        legacy_stream.send(&large(2)).await.unwrap();
+        legacy_stream.send(&large(3)).await.unwrap();
+        legacy_stream.close(0, None);
+
+        client.shutdown().await;
+        drain.abort();
     }
 }
