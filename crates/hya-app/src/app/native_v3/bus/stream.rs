@@ -125,7 +125,7 @@ mod tests {
             assert!(advertised > 0 && advertised < limits.session_bytes);
             assert!(advertised <= BUS_STREAM_RECORD_BYTES as u64);
             let credit = process_credit(&limits);
-            assert!(credit >= 16 && credit <= DEFAULT_BUS_STREAM_CREDIT_WINDOW);
+            assert!((16..=DEFAULT_BUS_STREAM_CREDIT_WINDOW).contains(&credit));
             assert_eq!(process_byte_credit(&limits), limits.total_bytes);
             assert!(advertised <= process_byte_credit(&limits) / 2);
         }
