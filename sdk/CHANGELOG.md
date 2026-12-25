@@ -12,6 +12,11 @@ Migration: none. Bundles built with SDK 4.0.0 or 4.0.1 need no rebuild.
   native provider after reading input EOF (`STATUS_CLOSED`) during half-close
   and the 2-second drain window, until the provider closes its send conduit or
   the stream lifetime ends.
+- Protected tools (`todo`, `rewrite`, `read`, and `protected: true` tools) can
+  no longer be aliased; bundles with explicit `mounts` must list every declared
+  capability without implicit fallback; invalid runtime sources are isolated as
+  a whole with `source_isolated` diagnostics instead of failing startup or
+  reload.
 
 # 4.0.1 (patch)
 
