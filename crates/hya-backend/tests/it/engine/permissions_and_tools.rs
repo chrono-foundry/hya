@@ -40,6 +40,7 @@ use hya_backend::tool::{
     Action, AskRequest, Decision, InteractionPlane, PermissionModel, PermissionPlane,
     PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
+use hya_native_v3_wire::domain::permission::PermissionSource;
 use hya_native_v3_wire::domain::{
     Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolPartState,
     ToolSchema,
@@ -343,7 +344,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
 async fn undecodable_persisted_grant_does_not_block_permission_checks() {
     use hya_native_v3_wire::domain::PermissionRequestId;
     use hya_native_v3_wire::domain::permission::{
-        PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
+        PermissionGrant, PermissionGrantBinding, PermissionGrantScope,
     };
     let dir = support::TestDir::new("perm-bad-grant");
     let (engine, mut asks) = mode_engine(
@@ -600,6 +601,71 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
         assert!(asks.try_recv().is_err());
     }
     assert_eq!(seen.lock().unwrap().len(), before);
+}
+
+/// The source recorded for the calls of a session that ran, in order.
+async fn authorization_sources(
+    engine: &SessionEngine,
+    session: SessionId,
+) -> Vec<PermissionSource> {
+    let mut announced = BTreeMap::new();
+    let mut ran = Vec::new();
+    for e in engine.replay(session).await.unwrap() {
+        match e.event {
+            Event::PermissionBatchDecided { batch, .. } => {
+                for a in &batch.attribution {
+                    announced.insert(batch.first_call, a.source.unwrap());
+                }
+            }
+            Event::ToolResult {
+                call,
+                authorization,
+                ..
+            } => {
+                ran.push(authorization.map_or_else(|| announced[&call], |a| a.source));
+            }
+            _ => {}
+        }
+    }
+    ran
+}
+
+/// A bundle mode replaces a `dont_ask` process, and the journal names a person
+/// only for the call a person approved.
+#[tokio::test]
+async fn bundle_mode_replaces_dont_ask_and_audits_who_approved() {
+    let dir = support::TestDir::new("perm-approver-audit");
+    for model in [PermissionModel::Default, PermissionModel::DontAsk] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (engine, mut asks) = mode_engine(
+            &["printf ok", "printf other"],
+            model,
+            approver_runtime(Arc::clone(&seen)),
+        )
+        .await;
+        let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+        engine
+            .set_permission_mode(session, "acme/approver/careful")
+            .await
+            .unwrap();
+
+        join_turn(spawn_mode_turn(&engine, session, dir.path())).await;
+        assert!(asks.try_recv().is_err(), "{model:?}");
+        let task = spawn_mode_turn(&engine, session, dir.path());
+        next_ask(&mut asks)
+            .await
+            .reply
+            .send(Decision::AllowOnce)
+            .unwrap();
+        join_turn(task).await;
+
+        assert_eq!(seen.lock().unwrap().len(), 2, "{model:?}");
+        assert_eq!(
+            authorization_sources(&engine, session).await,
+            [PermissionSource::Mode, PermissionSource::User],
+            "{model:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

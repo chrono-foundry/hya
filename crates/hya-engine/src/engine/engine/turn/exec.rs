@@ -825,7 +825,7 @@ impl StepEnv {
                 perm.apply_grants(call.call, &mut dec, parent_roots.as_ref(), void);
                 let mut ev =
                     AuditDecision::new(gen_id, Some(&dec), Some(perm), AuditOutcome::Denied);
-                if !consent.is_empty() && ev.grants.is_empty() {
+                if ev.grants.is_empty() && perm.consented_by_user(consent) {
                     ev.source = PermissionSource::User;
                 }
                 *audit = Some(ev);

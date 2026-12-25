@@ -47,7 +47,11 @@ pub struct GrantId(pub u64);
 #[derive(Clone)]
 pub struct CallApproval(SmallVec<[Check; 2]>);
 #[derive(Default)]
-pub struct CallConsent(SmallVec<[Check; 2]>);
+pub struct CallConsent {
+    checks: SmallVec<[Check; 2]>,
+    /// A person answered one of the checks. Hooks and mode approvers do not count.
+    answered_by_user: bool,
+}
 pub struct ParkedApproval(Vec<(Vec<Check>, oneshot::Receiver<Decision>, Arc<AtomicBool>)>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -589,7 +593,9 @@ impl CallApproval {
                 )
                 .await?;
             if c.mode == Mode::Ask {
-                consent.0.push(c.clone());
+                // Only a call the user issued gets here without a parked prompt.
+                consent.answered_by_user = true;
+                consent.checks.push(c.clone());
                 return Ok(None);
             }
         }
@@ -604,9 +610,13 @@ impl CallApproval {
 }
 
 impl CallConsent {
-    getters! { pub fn is_empty -> bool: |s| s.0.is_empty(); }
+    /// Whether the consent rests on a person: an answered prompt, or a standing
+    /// approval that `granted` finds for one of the checks.
+    pub fn is_from_user(&self, granted: impl Fn(&Action, &Resource) -> bool) -> bool {
+        self.answered_by_user || self.checks.iter().any(|c| granted(&c.action, &c.resource))
+    }
     fn covers(&self, c: &Check) -> bool {
-        self.0.iter().any(|p| {
+        self.checks.iter().any(|p| {
             p.action == c.action && p.resource == c.resource && p.resolved_path == c.resolved_path
         })
     }
@@ -648,6 +658,7 @@ impl ParkedApproval {
                     for c in checks {
                         accept(&c, d.clone(), &mut consent)?;
                     }
+                    consent.answered_by_user = true;
                 } else {
                     i += 1;
                 }
@@ -665,7 +676,7 @@ impl ParkedApproval {
 
 fn accept(c: &Check, d: Decision, consent: &mut CallConsent) -> Result<(), PermissionError> {
     match d {
-        Decision::AllowOnce => consent.0.push(c.clone()),
+        Decision::AllowOnce => consent.checks.push(c.clone()),
         Decision::AllowAlways => {}
         Decision::Reject { feedback } => {
             return Err(denied(c.action.clone(), c.resource.clone(), feedback));

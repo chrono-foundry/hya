@@ -218,7 +218,7 @@ Register only the hooks your plugin uses so Hya skips unnecessary process round-
 | `tool.execute.after` | Enrich (fail-open) or observe | Inspect or rewrite `{ status, output, time_ms }` via `{ outcome: "continue", result }` before the model sees it. The params include `running_jobs`, the ids of the session's running finite [background jobs](../reference/tools-and-bundles.md#background-jobs). Native hooks do not receive this field. |
 | `tool.visibility` | Enrich (fail-open) | Filter tool visibility before a model round. |
 | `permission.ask` | Chain | Auto-answer permission prompts (`allow_once`, `allow_always`, `reject`, or `defer` to pass to the next handler / user). |
-| `permission.approve` | Mode approver | Handle approvals when the user selects your bundle's custom `permission_modes:` mode. |
+| `permission.approve` | Mode approver | Handle approvals when the user selects your bundle's custom `permission_modes:` mode. The mode replaces a `bypass` or `dont_ask` default, so requests for approval reach your handler. The session journal records an approval from this hook or `permission.ask` with the source `mode` or `rule`, not `user`. |
 | `chat.params` | Enrich (fail-open) | Patch `system`, `model`, `temperature`, `max_output_tokens`, `reasoning_effort`, `extra` headers, or scoped `messages`/`tools`. |
 | `model.fallback` | Failover | Return `{ outcome: "retry", model: "provider/model" }` or `{ outcome: "give_up" }` on pre-stream provider errors. |
 | `message.user.before` | Enrich (fail-open) | Rewrite incoming user prompt text before turn admission. |
