@@ -17,6 +17,12 @@ Migration: none. Bundles built with SDK 4.0.0 or 4.0.1 need no rebuild.
   capability without implicit fallback; invalid runtime sources are isolated as
   a whole with `source_isolated` diagnostics instead of failing startup or
   reload.
+- `OrderedPipeline` dispatch now executes intercept hooks (`hya.hook/<point>`),
+  named context rewriters (`hya.rewriter/<id>`), and named post-write
+  normalizers (`hya.post_write/<id>`) in resolved `ScopeTier` and topological
+  `before`/`after` order, skips cyclic pipeline members while running acyclic
+  peers, and orders distinct named points lexicographically without synthetic
+  default IDs.
 
 # 4.0.1 (patch)
 
