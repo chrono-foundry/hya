@@ -1749,6 +1749,145 @@ mod tests {
         assert!(!client.is_closed());
     }
 
+    #[tokio::test]
+    async fn bus_stream_end_drains_blocked_send_and_aborts_on_close() {
+        let (client, mut child) = Child::connect();
+
+        // (a) Concurrent `end()` waits for an already-admitted `send()` blocked
+        // on credit, rejects any later `send()`, and emits data before `end`.
+        let (sender, _receiver) = child.open(&client, "drain", 1, 1024).await.split();
+        sender.send(&bus_frame(1, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 1);
+
+        let frame2 = bus_frame(2, 1);
+        let send2 = sender.send(&frame2);
+        tokio::pin!(send2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut send2)
+                .await
+                .is_err(),
+            "send(seq=2) must block when frame credit is exhausted"
+        );
+
+        let end3 = sender.end(3);
+        tokio::pin!(end3);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut end3)
+                .await
+                .is_err(),
+            "end(3) must wait for in-flight send(seq=2) to finish"
+        );
+
+        assert!(
+            matches!(
+                sender.send(&bus_frame(4, 1)).await,
+                Err(PluginError::Closed)
+            ),
+            "send(seq=4) after end(3) must fail immediately"
+        );
+
+        child
+            .write(
+                r#"{"jsonrpc":"2.0","method":"bus/stream_credit","params":{"stream_id":"drain","credit":1}}"#,
+            )
+            .await;
+
+        let (send2_res, end3_res) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send2, end3) })
+                .await
+                .expect("granting credit must complete both send(seq=2) and end(3)");
+        send2_res.expect("blocked send(seq=2) must succeed once credit arrives");
+        end3_res.expect("end(3) must succeed after send(seq=2) flushes");
+
+        let first = child.next().await;
+        assert_eq!(first["method"], "bus/stream_frame");
+        assert_eq!(first["params"]["stream_id"], "drain");
+        assert_eq!(first["params"]["seq"], 2);
+        assert_eq!(first["params"]["payload_base64"], "eA==");
+        assert!(first["params"].get("end").is_none());
+
+        let second = child.next().await;
+        assert_eq!(second["method"], "bus/stream_frame");
+        assert_eq!(
+            second["params"],
+            json!({ "stream_id": "drain", "seq": 3, "end": true })
+        );
+
+        // (b) Local `close()` aborts both a blocked `send()` and waiting `end()`
+        // promptly without granting credit or emitting `end: true`.
+        let (sender_b, _receiver_b) = child.open(&client, "abort", 1, 1024).await.split();
+        sender_b.send(&bus_frame(1, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 1);
+
+        let frame_b2 = bus_frame(2, 1);
+        let send_b2 = sender_b.send(&frame_b2);
+        tokio::pin!(send_b2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut send_b2)
+                .await
+                .is_err()
+        );
+
+        let end_b3 = sender_b.end(3);
+        tokio::pin!(end_b3);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut end_b3)
+                .await
+                .is_err()
+        );
+
+        sender_b.close(0, None);
+        let (send_b2_res, end_b3_res) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(send_b2, end_b3)
+        })
+        .await
+        .expect("close() must abort blocked send() and waiting end() promptly");
+        assert!(matches!(send_b2_res, Err(PluginError::Closed)));
+        assert!(matches!(end_b3_res, Err(PluginError::Closed)));
+
+        let close_note = child.next().await;
+        assert_eq!(close_note["method"], "bus/stream_close");
+        assert_eq!(close_note["params"]["stream_id"], "abort");
+
+        // (c) Peer `bus/stream_close` (dropping ActiveBusStream) also aborts
+        // both blocked `send()` and waiting `end()` promptly.
+        let (sender_c, _receiver_c) = child.open(&client, "peer-abort", 1, 1024).await.split();
+        sender_c.send(&bus_frame(1, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 1);
+
+        let frame_c2 = bus_frame(2, 1);
+        let send_c2 = sender_c.send(&frame_c2);
+        tokio::pin!(send_c2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut send_c2)
+                .await
+                .is_err()
+        );
+
+        let end_c3 = sender_c.end(3);
+        tokio::pin!(end_c3);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut end_c3)
+                .await
+                .is_err()
+        );
+
+        child
+            .write(
+                r#"{"jsonrpc":"2.0","method":"bus/stream_close","params":{"stream_id":"peer-abort","code":0}}"#,
+            )
+            .await;
+        let (send_c2_res, end_c3_res) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(send_c2, end_c3)
+        })
+        .await
+        .expect("peer close must abort blocked send() and waiting end() promptly");
+        assert!(matches!(send_c2_res, Err(PluginError::Closed)));
+        assert!(matches!(end_c3_res, Err(PluginError::Closed)));
+
+        client.shutdown().await;
+    }
+
     async fn shutdown_joins_child_host_capability_requests() {
         let (reader, mut server) = duplex(4096);
         let client = PluginClient::new(reader, tokio::io::sink());

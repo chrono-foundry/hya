@@ -265,10 +265,102 @@ impl ByteCredit {
     }
 }
 
+struct SendDrainState {
+    in_flight_sends: usize,
+    send_ended: bool,
+    aborted: bool,
+}
+
+pub(crate) struct SendDrain {
+    state: StdMutex<SendDrainState>,
+    notify: Notify,
+}
+
+impl SendDrain {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(SendDrainState {
+                in_flight_sends: 0,
+                send_ended: false,
+                aborted: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    fn enter_send(&self, send_credits: &Semaphore) -> Result<SendDrainGuard<'_>, PluginError> {
+        let mut st = lock(&self.state);
+        if st.aborted || st.send_ended || send_credits.is_closed() {
+            return Err(PluginError::Closed);
+        }
+        st.in_flight_sends = st.in_flight_sends.saturating_add(1);
+        Ok(SendDrainGuard { drain: self })
+    }
+
+    async fn begin_end(&self, send_credits: &Semaphore) -> Result<(), PluginError> {
+        let need_drain = {
+            let mut st = lock(&self.state);
+            if st.aborted || st.send_ended || send_credits.is_closed() {
+                return Err(PluginError::Closed);
+            }
+            st.send_ended = true;
+            st.in_flight_sends > 0
+        };
+        if need_drain {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let st = lock(&self.state);
+                    if st.aborted {
+                        return Err(PluginError::Closed);
+                    }
+                    if st.in_flight_sends == 0 {
+                        break;
+                    }
+                }
+                notified.await;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_aborted(&self) -> bool {
+        lock(&self.state).aborted
+    }
+
+    fn abort(&self) {
+        {
+            let mut st = lock(&self.state);
+            st.aborted = true;
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+struct SendDrainGuard<'a> {
+    drain: &'a SendDrain,
+}
+
+impl Drop for SendDrainGuard<'_> {
+    fn drop(&mut self) {
+        let should_notify = {
+            let mut st = lock(&self.drain.state);
+            st.in_flight_sends = st.in_flight_sends.saturating_sub(1);
+            st.in_flight_sends == 0
+        };
+        if should_notify {
+            self.drain.notify.notify_waiters();
+        }
+    }
+}
+
 pub(crate) struct ActiveBusStream {
     tx: mpsc::Sender<BusStreamEvent>,
     send_credits: Arc<Semaphore>,
     send_byte_credits: Arc<OnceLock<Arc<ByteCredit>>>,
+    send_drain: Arc<SendDrain>,
     in_flight_bytes: Arc<AtomicU64>,
     byte_window: Option<u64>,
     record_bytes: usize,
@@ -360,7 +452,9 @@ impl ActiveBusStream {
 
 impl Drop for ActiveBusStream {
     fn drop(&mut self) {
-        // Release a sender waiting for credit that can no longer arrive.
+        // Release senders waiting for credit or draining before end when the
+        // stream closes, fails, or the connection drops.
+        self.send_drain.abort();
         self.send_credits.close();
         if let Some(bc) = self.send_byte_credits.get() {
             bc.close();
@@ -399,6 +493,7 @@ pub struct BusStreamSender {
     bus_streams: BusStreams,
     send_credits: Arc<Semaphore>,
     send_byte_credits: Arc<OnceLock<Arc<ByteCredit>>>,
+    send_drain: Arc<SendDrain>,
     record_bytes: usize,
 }
 
@@ -428,11 +523,13 @@ impl BusStreamHandle {
         let (tx, rx) = mpsc::channel((frame_window as usize).saturating_add(CONTROL_SLOTS));
         let send_credits = Arc::new(Semaphore::new(0));
         let send_byte_credits = Arc::new(OnceLock::new());
+        let send_drain = Arc::new(SendDrain::new());
         let in_flight_bytes = Arc::new(AtomicU64::new(0));
         let active = ActiveBusStream {
             tx,
             send_credits: Arc::clone(&send_credits),
             send_byte_credits: Arc::clone(&send_byte_credits),
+            send_drain: Arc::clone(&send_drain),
             in_flight_bytes: Arc::clone(&in_flight_bytes),
             byte_window,
             record_bytes,
@@ -446,6 +543,7 @@ impl BusStreamHandle {
                 bus_streams,
                 send_credits,
                 send_byte_credits,
+                send_drain,
                 record_bytes,
             },
             receiver: BusStreamReceiver {
@@ -559,6 +657,7 @@ impl BusStreamSender {
                 self.record_bytes,
             )));
         }
+        let guard = self.send_drain.enter_send(&self.send_credits)?;
         let permit = self
             .send_credits
             .acquire()
@@ -567,6 +666,9 @@ impl BusStreamSender {
         if let Some(bc) = self.send_byte_credits.get() {
             bc.acquire(frame.payload.len() as u64, self.record_bytes)
                 .await?;
+        }
+        if self.send_drain.is_aborted() {
+            return Err(PluginError::Closed);
         }
         permit.forget();
         let mut params = json!({
@@ -577,18 +679,22 @@ impl BusStreamSender {
         if frame.flags != 0 {
             params["flags"] = frame.flags.into();
         }
-        self.io.notify(METHOD_BUS_STREAM_FRAME, params).await
+        let res = self.io.notify(METHOD_BUS_STREAM_FRAME, params).await;
+        drop(guard);
+        res
     }
 
     /// Tell the JS child that no more frames follow. It may keep sending.
-    /// `seq` follows that of the last frame. Later sends fail.
+    /// `seq` follows that of the last frame. Waits for any earlier admitted
+    /// `send()` calls to flush before writing the end frame; later sends fail.
     pub async fn end(&self, seq: u64) -> Result<(), PluginError> {
-        if self.send_credits.is_closed() {
-            return Err(PluginError::Closed);
-        }
+        self.send_drain.begin_end(&self.send_credits).await?;
         self.send_credits.close();
         if let Some(bc) = self.send_byte_credits.get() {
             bc.close();
+        }
+        if self.send_drain.is_aborted() {
+            return Err(PluginError::Closed);
         }
         let params = json!({ "stream_id": self.stream_id, "seq": seq, "end": true });
         self.io.notify(METHOD_BUS_STREAM_FRAME, params).await
@@ -614,6 +720,7 @@ impl BusStreamSender {
     }
 
     fn forget(&self) -> bool {
+        self.send_drain.abort();
         self.send_credits.close();
         if let Some(bc) = self.send_byte_credits.get() {
             bc.close();
