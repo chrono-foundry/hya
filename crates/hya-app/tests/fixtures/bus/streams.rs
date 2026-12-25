@@ -775,10 +775,11 @@ async fn hya_bus_process_streams_fail_alone_on_an_oversized_record() {
             (&json!(0), &json!(STATUS_CLOSED)),
             "{sent}"
         );
-        // The child's window holds no more bytes than the stream may.
+        // Dual byte+frame windowing: up to 64 frames in flight, bounded by global byte cap.
         appears(&sent_marker).await;
         let end: Value = serde_json::from_slice(&std::fs::read(&sent_marker).unwrap()).unwrap();
-        assert_eq!(end["granted"], 2, "{end}");
+        assert_eq!(end["granted"], 64, "{end}");
+        assert_eq!(end["granted_bytes"], 32u64 << 20, "{end}");
         s.run(json!({ "stream": JS_POINT, "metadata": { "release": true } }))
             .await;
     });

@@ -427,7 +427,7 @@ async fn compose_with_options(
     defer_cached_services: bool,
 ) -> Result<Composition, CoreError> {
     #[cfg(not(all(unix, feature = "native-v3")))]
-    let _ = (host_runtime, defer_cached_services);
+    let _ = defer_cached_services;
     fn is_en<'a>(c: &'a PreparedCatalog, disabled: &BTreeSet<String>) -> Option<&'a Bundle> {
         c.bundles()
             .first()
@@ -505,7 +505,6 @@ async fn compose_with_options(
                     let startup = cache.startup_providers.as_ref();
                     BundleRuntimeParts {
                         reads,
-                        #[cfg(all(unix, feature = "native-v3"))]
                         host_runtime,
                         official,
                         #[cfg(all(unix, feature = "native-v3"))]
