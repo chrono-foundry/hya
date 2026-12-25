@@ -8,10 +8,12 @@ use crate::{
     tool::rewrite::ModelWindow,
 };
 use hya_domain::domain::{
-    AgentName, FinishReason, Message, MessageId, MessageProjection, ModelRef, Part as P, PartId,
-    PartProjection as PP, Projection, Role, ToolPartState as TS, ToolSchema,
+    AgentName, FinishReason, Message, MessageId, MessageProjection, MessageUsage, ModelRef,
+    Part as P, PartId, PartProjection as PP, Projection, Role, TokenUsage, ToolPartState as TS,
+    ToolSchema,
     context::{
         REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy, TOOL_RECOVERY_NOTICE_PREFIX,
+        current_turn_start,
     },
     context_tokens::TokenAccounting,
 };
@@ -84,6 +86,144 @@ pub(crate) fn projection_to_transcript(
     render_projection(agent, proj, model, att, false)
 }
 
+struct RenderEnv<'a> {
+    agent: &'a AgentName,
+    model: &'a ModelRef,
+    att: &'a AttachmentData,
+    split_batches: bool,
+    vis_a: Option<MessageId>,
+    marker: Option<&'a MessageProjection>,
+    bare: bool,
+    a_floor: Option<uuid::Uuid>,
+    last_sup: Option<MessageId>,
+    recovery_active: bool,
+}
+
+#[derive(Default)]
+struct SystemRowFlags {
+    is_transient: bool,
+    is_kn: bool,
+    is_sup_candidate: bool,
+    was_after_a: bool,
+    was_superseded: bool,
+}
+
+fn render_row<'a>(
+    r: &'a MessageProjection,
+    env: &RenderEnv<'_>,
+    user_text: &mut Option<&'a str>,
+    out: &mut Vec<Message>,
+) -> SystemRowFlags {
+    let mut sys_flags = SystemRowFlags::default();
+    let msg = match r.role {
+        Role::User => {
+            *user_text = match r.parts.as_slice() {
+                [PP::Text { text, .. }] => Some(text.as_str()),
+                _ => None,
+            };
+            Message::User {
+                id: r.id,
+                parts: user_parts(r, env.att),
+            }
+        }
+        Role::Assistant => {
+            if sent_parts(r).is_empty() {
+                return sys_flags;
+            }
+            // One transcript id may span many model requests. Emit the tool
+            // batches in their original order, without inventing text between
+            // them. Only the tail carries the aggregate usage and image cursor.
+            let model = r.served_model().unwrap_or(env.model);
+            let mut start = r.folded_parts;
+            let mut scanned = start;
+            let boundaries = if env.split_batches {
+                r.step_starts.as_slice()
+            } else {
+                &[]
+            };
+            for &end in boundaries {
+                if end <= scanned || end >= r.parts.len() {
+                    continue;
+                }
+                let new_parts = &r.parts[scanned..end];
+                scanned = end;
+                if !new_parts.iter().any(|p| matches!(p, PP::Tool { .. })) {
+                    continue;
+                }
+                out.push(Message::Assistant {
+                    id: r.id,
+                    agent: env.agent.clone(),
+                    model: model.clone(),
+                    parts: map_parts(&r.parts[start..end]),
+                    finish: Some(FinishReason::ToolCalls),
+                    tokens: None,
+                    last_round: None,
+                    last_step_start: None,
+                });
+                start = end;
+            }
+            let last_step_start = r
+                .last_step_start
+                .filter(|_| env.vis_a == Some(r.id))
+                .map(|s| s.saturating_sub(start));
+            let current_usage = usage_in_current_context(r, env.marker);
+            let usage = r.usage.as_ref().filter(|_| current_usage);
+            Message::Assistant {
+                id: r.id,
+                agent: env.agent.clone(),
+                model: model.clone(),
+                parts: map_parts(&r.parts[start..]),
+                finish: r.finish,
+                // A turn can span many requests before MessageFinished. A partial
+                // fold keeps the last round but invalidates the whole-turn total.
+                tokens: r
+                    .tokens
+                    .or_else(|| usage.map(|u| u.tokens))
+                    .filter(|_| current_usage && r.folded_parts == 0),
+                last_round: usage.map(|u| u.last_round),
+                last_step_start,
+            }
+        }
+        Role::System => {
+            let text = collect_text(&r.parts);
+            sys_flags.is_sup_candidate = is_empty_turn_notice(&text) || is_completion_check(&text);
+            let (dl, kn) = (
+                env.bare && is_bare_transient(&text),
+                is_kernel_notice(&text),
+            );
+            let updates = text.starts_with("[Execution updates]\n");
+            let transient = !updates && (text.starts_with(CRITERIA_CHECKPOINT) || dl || kn);
+            let after_a = env.marker.is_none_or(|m| m.id < r.id)
+                && env.a_floor.is_some_and(|u| u < r.id.as_uuid());
+            let superseded = kn && env.last_sup.is_some_and(|id| id > r.id);
+            sys_flags.is_transient = transient;
+            sys_flags.is_kn = kn;
+            sys_flags.was_after_a = after_a;
+            sys_flags.was_superseded = superseded;
+            if !env.recovery_active && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
+                return sys_flags;
+            }
+            if superseded || (transient && !after_a) {
+                return sys_flags;
+            }
+            if dl || kn || updates {
+                let mut parts = map_parts(&r.parts);
+                if env.split_batches && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
+                    super::recovery::recall(&mut parts, *user_text);
+                }
+                Message::User { id: r.id, parts }
+            } else {
+                Message::System {
+                    id: r.id,
+                    content: text,
+                }
+            }
+        }
+    };
+    out.push(msg);
+    sys_flags
+}
+
 fn render_projection(
     agent: &AgentName,
     proj: &Projection,
@@ -117,106 +257,22 @@ fn render_projection(
         .rev()
         .find(|m| m.role != Role::System)
         .is_some_and(|m| m.role == Role::Assistant && m.finish.is_none());
+    let env = RenderEnv {
+        agent,
+        model,
+        att,
+        split_batches,
+        vis_a,
+        marker,
+        bare,
+        a_floor,
+        last_sup,
+        recovery_active,
+    };
     let mut out = Vec::with_capacity(msgs.len());
     let mut user_text = None;
     for r in msgs.iter().filter(|r| !refused.contains(&r.id)) {
-        let msg = match r.role {
-            Role::User => {
-                user_text = match r.parts.as_slice() {
-                    [PP::Text { text, .. }] => Some(text.as_str()),
-                    _ => None,
-                };
-                Message::User {
-                    id: r.id,
-                    parts: user_parts(r, att),
-                }
-            }
-            Role::Assistant => {
-                if sent_parts(r).is_empty() {
-                    continue;
-                }
-                // One transcript id may span many model requests. Emit the tool
-                // batches in their original order, without inventing text between
-                // them. Only the tail carries the aggregate usage and image cursor.
-                let model = r.served_model().unwrap_or(model);
-                let mut start = r.folded_parts;
-                let mut scanned = start;
-                let boundaries = if split_batches {
-                    r.step_starts.as_slice()
-                } else {
-                    &[]
-                };
-                for &end in boundaries {
-                    if end <= scanned || end >= r.parts.len() {
-                        continue;
-                    }
-                    let new_parts = &r.parts[scanned..end];
-                    scanned = end;
-                    if !new_parts.iter().any(|p| matches!(p, PP::Tool { .. })) {
-                        continue;
-                    }
-                    out.push(Message::Assistant {
-                        id: r.id,
-                        agent: agent.clone(),
-                        model: model.clone(),
-                        parts: map_parts(&r.parts[start..end]),
-                        finish: Some(FinishReason::ToolCalls),
-                        tokens: None,
-                        last_round: None,
-                        last_step_start: None,
-                    });
-                    start = end;
-                }
-                let last_step_start = r
-                    .last_step_start
-                    .filter(|_| vis_a == Some(r.id))
-                    .map(|s| s.saturating_sub(start));
-                let current_usage = usage_in_current_context(r, marker);
-                let usage = r.usage.as_ref().filter(|_| current_usage);
-                Message::Assistant {
-                    id: r.id,
-                    agent: agent.clone(),
-                    model: model.clone(),
-                    parts: map_parts(&r.parts[start..]),
-                    finish: r.finish,
-                    // A turn can span many requests before MessageFinished. A partial
-                    // fold keeps the last round but invalidates the whole-turn total.
-                    tokens: r
-                        .tokens
-                        .or_else(|| usage.map(|u| u.tokens))
-                        .filter(|_| current_usage && r.folded_parts == 0),
-                    last_round: usage.map(|u| u.last_round),
-                    last_step_start,
-                }
-            }
-            Role::System => {
-                let text = collect_text(&r.parts);
-                if !recovery_active && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
-                    continue;
-                }
-                let (dl, kn) = (bare && is_bare_transient(&text), is_kernel_notice(&text));
-                let updates = text.starts_with("[Execution updates]\n");
-                let transient = !updates && (text.starts_with(CRITERIA_CHECKPOINT) || dl || kn);
-                let after_a = marker.is_none_or(|m| m.id < r.id)
-                    && a_floor.is_some_and(|u| u < r.id.as_uuid());
-                if (kn && last_sup.is_some_and(|id| id > r.id)) || (transient && !after_a) {
-                    continue;
-                }
-                if dl || kn || updates {
-                    let mut parts = map_parts(&r.parts);
-                    if split_batches && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
-                        super::recovery::recall(&mut parts, user_text);
-                    }
-                    Message::User { id: r.id, parts }
-                } else {
-                    Message::System {
-                        id: r.id,
-                        content: text,
-                    }
-                }
-            }
-        };
-        out.push(msg);
+        render_row(r, &env, &mut user_text, &mut out);
     }
     out
 }
@@ -419,12 +475,248 @@ impl RecordedAttachment {
         })?
     }
 }
+#[derive(Clone, PartialEq, Eq)]
+struct RenderGlobals {
+    agent: AgentName,
+    model: ModelRef,
+    actions: Option<ActionView>,
+    marker: Option<(MessageId, u64)>,
+    bare: bool,
+    recovery_active: bool,
+    refused: HashSet<MessageId>,
+}
+
+struct RowMeta {
+    id: MessageId,
+    role: Role,
+    parts_len: usize,
+    files_len: usize,
+    folded_parts: usize,
+    step_starts: Vec<usize>,
+    effective_last_step_start: Option<usize>,
+    finish: Option<FinishReason>,
+    tokens: Option<TokenUsage>,
+    served_model: Option<ModelRef>,
+    usage: Option<MessageUsage>,
+    context_seq: u64,
+    att_hash: u64,
+    sys: SystemRowFlags,
+    msg_end: usize,
+    action_entries_end: usize,
+    action_budget_remaining: usize,
+}
+
+fn user_attachments_hash(m: &MessageProjection, att: &AttachmentData) -> u64 {
+    if m.role != Role::User || m.files.is_empty() {
+        return 0;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in &m.files {
+        if let Some(a) = RecordedAttachment::from_entry(f) {
+            a.blob.hash(&mut h);
+            att.get(&a.blob).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+#[derive(Clone)]
+struct TokenPrefixCache {
+    policy: ReasoningReplayPolicy,
+    sends_tool_images: bool,
+    cumulative: Vec<usize>,
+    assistant_ids: Vec<Option<MessageId>>,
+    turn_start: Option<usize>,
+    last_assistant: Option<usize>,
+}
+
+impl TokenPrefixCache {
+    fn new(policy: ReasoningReplayPolicy, sends_tool_images: bool) -> Self {
+        Self {
+            policy,
+            sends_tool_images,
+            cumulative: Vec::new(),
+            assistant_ids: Vec::new(),
+            turn_start: None,
+            last_assistant: None,
+        }
+    }
+
+    fn truncate(&mut self, mut limit: usize) {
+        if limit >= self.cumulative.len() {
+            return;
+        }
+        if self.policy == ReasoningReplayPolicy::ProviderData
+            && limit > 0
+            && let Some(id) = self.assistant_ids[limit - 1]
+            && self.assistant_ids[limit] == Some(id)
+        {
+            while limit > 0 && self.assistant_ids[limit - 1] == Some(id) {
+                limit -= 1;
+            }
+        }
+        self.cumulative.truncate(limit);
+        self.assistant_ids.truncate(limit);
+    }
+
+    fn clamp_for_messages(&mut self, msgs: &[Message]) -> (Option<usize>, Option<usize>) {
+        let mut limit = self.cumulative.len().min(msgs.len());
+        let cur_turn = if self.policy == ReasoningReplayPolicy::SignedCurrentTurn {
+            current_turn_start(msgs)
+        } else {
+            None
+        };
+        if self.policy == ReasoningReplayPolicy::SignedCurrentTurn && cur_turn != self.turn_start {
+            limit = match (self.turn_start, cur_turn) {
+                (Some(a), Some(b)) => limit.min(a.min(b)),
+                _ => 0,
+            };
+        }
+        let cur_last_a = if self.sends_tool_images {
+            msgs.iter()
+                .rposition(|m| matches!(m, Message::Assistant { .. }))
+        } else {
+            None
+        };
+        if self.sends_tool_images && cur_last_a != self.last_assistant {
+            limit = match (self.last_assistant, cur_last_a) {
+                (Some(a), Some(b)) => limit.min(a.min(b)),
+                (Some(a), None) => limit.min(a),
+                (None, Some(b)) => limit.min(b),
+                (None, None) => limit,
+            };
+        }
+        if self.policy == ReasoningReplayPolicy::ProviderData
+            && limit > 0
+            && limit < msgs.len()
+            && let (Message::Assistant { id: prev_id, .. }, Message::Assistant { id: next_id, .. }) =
+                (&msgs[limit - 1], &msgs[limit])
+            && prev_id == next_id
+        {
+            let group_id = *prev_id;
+            while limit > 0
+                && matches!(&msgs[limit - 1], Message::Assistant { id, .. } if *id == group_id)
+            {
+                limit -= 1;
+            }
+        }
+        self.truncate(limit);
+        (cur_turn, cur_last_a)
+    }
+}
+
+#[derive(Default)]
+struct RequestHashCache {
+    header_rev: Option<u64>,
+    header_system: Option<Option<String>>,
+    header_hasher: Option<Sha256>,
+    msg_bytes: Vec<Box<[u8]>>,
+    cumulative_hashers: Vec<Sha256>,
+    #[cfg(test)]
+    canonicalized_messages: usize,
+}
+
+impl RequestHashCache {
+    fn truncate(&mut self, prefix: usize) {
+        self.msg_bytes.truncate(prefix);
+        self.cumulative_hashers.truncate(prefix);
+    }
+
+    fn clear(&mut self) {
+        self.header_rev = None;
+        self.header_system = None;
+        self.header_hasher = None;
+        self.msg_bytes.clear();
+        self.cumulative_hashers.clear();
+    }
+
+    fn hash(
+        &mut self,
+        req: &CompletionRequest,
+        prompt_rev: Option<u64>,
+        unchanged: usize,
+    ) -> Result<String, CoreError> {
+        let header_hasher = if prompt_rev.is_some()
+            && self.header_rev == prompt_rev
+            && self.header_system.as_ref() == Some(&req.system)
+            && let Some(h) = &self.header_hasher
+        {
+            h.clone()
+        } else {
+            let mut sys_v = serde_json::to_value(&req.system)
+                .map_err(|e| CoreError::Invalid(format!("request content: {e}")))?;
+            sys_v.sort_all_objects();
+            let mut tools_v = serde_json::to_value(&req.tools)
+                .map_err(|e| CoreError::Invalid(format!("request content: {e}")))?;
+            tools_v.sort_all_objects();
+            let mut h = Sha256::new();
+            h.update(b"[");
+            h.update(sys_v.to_string().as_bytes());
+            h.update(b",");
+            h.update(tools_v.to_string().as_bytes());
+            h.update(b",[");
+            if prompt_rev.is_some() {
+                self.header_rev = prompt_rev;
+                self.header_system = Some(req.system.clone());
+                self.header_hasher = Some(h.clone());
+                self.cumulative_hashers.clear();
+            }
+            h
+        };
+
+        let valid_bytes = unchanged.min(self.msg_bytes.len()).min(req.messages.len());
+        let cum_valid = if prompt_rev.is_some() {
+            valid_bytes.min(self.cumulative_hashers.len())
+        } else {
+            0
+        };
+        let mut hasher = if cum_valid > 0 {
+            self.cumulative_hashers[cum_valid - 1].clone()
+        } else {
+            header_hasher
+        };
+        for (i, msg) in req.messages.iter().enumerate().skip(cum_valid) {
+            if i > 0 {
+                hasher.update(b",");
+            }
+            if i < valid_bytes {
+                hasher.update(&self.msg_bytes[i]);
+            } else {
+                #[cfg(test)]
+                {
+                    self.canonicalized_messages += 1;
+                }
+                let mut mv = serde_json::to_value(msg)
+                    .map_err(|e| CoreError::Invalid(format!("request content: {e}")))?;
+                mv.sort_all_objects();
+                let encoded = mv.to_string();
+                hasher.update(encoded.as_bytes());
+                if i < unchanged && i == self.msg_bytes.len() {
+                    self.msg_bytes.push(encoded.into_bytes().into_boxed_slice());
+                }
+            }
+            if prompt_rev.is_some() && i < unchanged && i == self.cumulative_hashers.len() {
+                self.cumulative_hashers.push(hasher.clone());
+            }
+        }
+        hasher.update(b"]]");
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+}
+
 #[derive(Default)]
 pub struct RenderedTranscriptCache {
     messages: Vec<Message>,
     seq: Option<u64>,
     unchanged_prefix: usize,
     action_views: ActionViews,
+    globals: Option<RenderGlobals>,
+    rows: Vec<RowMeta>,
+    token_prefixes: Vec<TokenPrefixCache>,
+    hash_cache: RequestHashCache,
+    #[cfg(test)]
+    rendered_rows: usize,
 }
 impl RenderedTranscriptCache {
     pub fn seq(&self) -> Option<u64> {
@@ -442,13 +734,25 @@ impl RenderedTranscriptCache {
     pub fn reclaim_messages(&mut self, messages: Vec<Message>) {
         self.messages = messages;
     }
+    pub(crate) fn reclaim_tokens(&mut self, est: RequestTokenEstimate) {
+        for mut entry in est.prefixes {
+            entry.truncate(est.persist_limit);
+            if let Some(slot) = self.token_prefixes.iter_mut().find(|e| {
+                e.policy == entry.policy && e.sends_tool_images == entry.sends_tool_images
+            }) {
+                *slot = entry;
+            } else {
+                self.token_prefixes.push(entry);
+            }
+        }
+    }
     pub fn request_sha256(
         &mut self,
         req: &CompletionRequest,
-        _: Option<u64>,
-        _: usize,
+        prompt_rev: Option<u64>,
+        unchanged: usize,
     ) -> Result<String, CoreError> {
-        request_sha256(req)
+        self.hash_cache.hash(req, prompt_rev, unchanged)
     }
     pub fn update(
         &mut self,
@@ -469,24 +773,232 @@ impl RenderedTranscriptCache {
         ch: Option<&[TranscriptChange]>,
         actions: Option<ActionView>,
     ) -> &[Message] {
-        let mut next = projection_to_messages(a, p, m, att);
-        // Apply the view before comparing prefixes, running hooks or estimating tokens.
-        self.action_views.render(&mut next, actions);
-        self.unchanged_prefix = ch.map_or(0, |_| {
-            self.messages
+        let msgs = compacted_messages(p);
+        let is_a = |r: &&MessageProjection| r.role == Role::Assistant;
+        let latest_a = p.session.messages.iter().rfind(is_a);
+        let vis_a = msgs.iter().rfind(is_a).map(|r| r.id);
+        let marker = head_marker(msgs);
+        let bare = a.as_str() == AGENT && latest_a.is_some_and(|r| r.config_generation.is_none());
+        let a_floor = latest_a.map(|la| {
+            sent_parts(la)
                 .iter()
-                .zip(&next)
-                .take_while(|(x, y)| x == y)
-                .count()
+                .fold(la.id.as_uuid(), |u, part| u.max(part.id().as_uuid()))
         });
-        self.messages = next;
+        let refused = refused_turns(p);
+        let recovery_active = msgs
+            .iter()
+            .rev()
+            .find(|r| r.role != Role::System)
+            .is_some_and(|r| r.role == Role::Assistant && r.finish.is_none());
+        let next_globals = RenderGlobals {
+            agent: a.clone(),
+            model: m.clone(),
+            actions,
+            marker: marker.map(|r| (r.id, r.context_seq)),
+            bare,
+            recovery_active,
+            refused,
+        };
+        let expected_msgs_len = self.rows.last().map_or(0, |r| r.msg_end);
+        let has_extension =
+            ch.is_some_and(|cs| cs.iter().any(|c| matches!(c, TranscriptChange::Extension)));
+        let full_rebuild = ch.is_none()
+            || has_extension
+            || self.globals.as_ref() != Some(&next_globals)
+            || self.messages.len() != expected_msgs_len;
+
+        let mut dirty_from_ch = msgs.len();
+        if !full_rebuild && let Some(changes) = ch {
+            for c in changes {
+                let id = match c {
+                    TranscriptChange::Part(id, _)
+                    | TranscriptChange::PartDeleted(id, _)
+                    | TranscriptChange::Files(id) => *id,
+                    TranscriptChange::Extension => unreachable!("handled by full_rebuild"),
+                };
+                if let Some(idx) = self.rows.iter().rposition(|r| r.id == id) {
+                    dirty_from_ch = dirty_from_ch.min(idx);
+                }
+            }
+        }
+
+        let mut last_sup = None;
+        for (i, l) in msgs.iter().enumerate() {
+            if l.role != Role::System {
+                continue;
+            }
+            let is_sup = if !full_rebuild
+                && i < dirty_from_ch
+                && let Some(meta) = self.rows.get(i)
+                && meta.id == l.id
+                && meta.role == Role::System
+                && meta.parts_len == l.parts.len()
+            {
+                meta.sys.is_sup_candidate
+            } else {
+                let t = collect_text(&l.parts);
+                is_empty_turn_notice(&t) || is_completion_check(&t)
+            };
+            if is_sup {
+                last_sup = Some(last_sup.map_or(l.id, |prev| l.id.max(prev)));
+            }
+        }
+
+        let dirty_row = if full_rebuild {
+            0
+        } else {
+            let mut dirty = dirty_from_ch.min(self.rows.len()).min(msgs.len());
+            for (i, (meta, r)) in self.rows[..dirty].iter().zip(&msgs[..dirty]).enumerate() {
+                let eff_last_step = r.last_step_start.filter(|_| vis_a == Some(r.id));
+                let sys_changed = r.role == Role::System && {
+                    let after_a = marker.is_none_or(|mk| mk.id < r.id)
+                        && a_floor.is_some_and(|u| u < r.id.as_uuid());
+                    let superseded = meta.sys.is_kn && last_sup.is_some_and(|id| id > r.id);
+                    (meta.sys.is_transient && after_a != meta.sys.was_after_a)
+                        || (meta.sys.is_kn && superseded != meta.sys.was_superseded)
+                };
+                if meta.id != r.id
+                    || meta.role != r.role
+                    || meta.parts_len != r.parts.len()
+                    || meta.files_len != r.files.len()
+                    || meta.folded_parts != r.folded_parts
+                    || meta.step_starts != r.step_starts
+                    || meta.effective_last_step_start != eff_last_step
+                    || meta.finish != r.finish
+                    || meta.tokens != r.tokens
+                    || meta.served_model.as_ref() != r.served_model()
+                    || meta.usage != r.usage
+                    || meta.context_seq != r.context_seq
+                    || meta.att_hash != user_attachments_hash(r, att)
+                    || sys_changed
+                {
+                    dirty = i;
+                    break;
+                }
+            }
+            dirty
+        };
+
+        let msg_prefix = if dirty_row == 0 {
+            0
+        } else {
+            self.rows[dirty_row - 1].msg_end
+        };
+        let mut action_index = if dirty_row == 0 {
+            0
+        } else {
+            self.rows[dirty_row - 1].action_entries_end
+        };
+        let mut action_remaining = if dirty_row == 0 {
+            ActionViews::BUDGET
+        } else {
+            self.rows[dirty_row - 1].action_budget_remaining
+        };
+        if self.action_views.mode != actions {
+            self.action_views.entries.clear();
+            self.action_views.mode = actions;
+            action_index = 0;
+            action_remaining = ActionViews::BUDGET;
+        }
+
+        let old_tail = if full_rebuild {
+            self.messages.clear();
+            Vec::new()
+        } else {
+            self.messages.split_off(msg_prefix)
+        };
+        self.rows.truncate(dirty_row);
+
+        let env = RenderEnv {
+            agent: a,
+            model: m,
+            att,
+            split_batches: true,
+            vis_a,
+            marker,
+            bare,
+            a_floor,
+            last_sup,
+            recovery_active,
+        };
+        let mut user_text = msgs[..dirty_row]
+            .iter()
+            .rev()
+            .find(|r| r.role == Role::User && !next_globals.refused.contains(&r.id))
+            .and_then(|r| match r.parts.as_slice() {
+                [PP::Text { text, .. }] => Some(text.as_str()),
+                _ => None,
+            });
+        for r in &msgs[dirty_row..] {
+            #[cfg(test)]
+            {
+                self.rendered_rows += 1;
+            }
+            let start_msg = self.messages.len();
+            let sys = if next_globals.refused.contains(&r.id) {
+                SystemRowFlags::default()
+            } else {
+                render_row(r, &env, &mut user_text, &mut self.messages)
+            };
+            let end_msg = self.messages.len();
+            if let Some(mode) = actions
+                && start_msg < end_msg
+            {
+                self.action_views.render_slice(
+                    &mut self.messages[start_msg..end_msg],
+                    mode,
+                    &mut action_index,
+                    &mut action_remaining,
+                );
+            }
+            self.rows.push(RowMeta {
+                id: r.id,
+                role: r.role,
+                parts_len: r.parts.len(),
+                files_len: r.files.len(),
+                folded_parts: r.folded_parts,
+                step_starts: r.step_starts.clone(),
+                effective_last_step_start: r.last_step_start.filter(|_| vis_a == Some(r.id)),
+                finish: r.finish,
+                tokens: r.tokens,
+                served_model: r.served_model().cloned(),
+                usage: r.usage.clone(),
+                context_seq: r.context_seq,
+                att_hash: user_attachments_hash(r, att),
+                sys,
+                msg_end: end_msg,
+                action_entries_end: action_index,
+                action_budget_remaining: action_remaining,
+            });
+        }
+        self.action_views.entries.truncate(action_index);
+
+        self.unchanged_prefix = if full_rebuild {
+            0
+        } else {
+            msg_prefix
+                + old_tail
+                    .iter()
+                    .zip(&self.messages[msg_prefix..])
+                    .take_while(|(x, y)| x == y)
+                    .count()
+        };
+        for entry in &mut self.token_prefixes {
+            entry.truncate(self.unchanged_prefix);
+        }
+        if full_rebuild {
+            self.hash_cache.clear();
+        } else {
+            self.hash_cache.truncate(self.unchanged_prefix);
+        }
+        self.globals = Some(next_globals);
         self.seq = Some(p.last_seq);
         &self.messages
     }
     pub fn request_tokens(
         &self,
         req: &CompletionRequest,
-        _: Option<usize>,
+        unchanged: Option<usize>,
         overhead: Option<usize>,
     ) -> RequestTokenEstimate {
         let o = overhead.unwrap_or_else(|| {
@@ -497,9 +1009,26 @@ impl RenderedTranscriptCache {
                 ReasoningReplayPolicy::None,
             )
         });
+        let limit = unchanged.map_or(0, |u| u.min(req.messages.len()));
+        let prefixes = if limit == 0 {
+            Vec::new()
+        } else {
+            self.token_prefixes
+                .iter()
+                .cloned()
+                .map(|mut e| {
+                    e.truncate(limit);
+                    e
+                })
+                .collect()
+        };
         RequestTokenEstimate {
             overhead: Some(o),
             cached: Vec::new(),
+            prefixes,
+            persist_limit: limit,
+            #[cfg(test)]
+            scored_messages: 0,
         }
     }
 }
@@ -517,6 +1046,7 @@ impl ActionViews {
     const MIN_BYTES: usize = 1024;
     const BUDGET: usize = 1024 * 1024;
 
+    #[cfg(test)]
     fn render(&mut self, messages: &mut [Message], mode: Option<ActionView>) {
         if self.mode != mode {
             self.entries.clear();
@@ -525,6 +1055,17 @@ impl ActionViews {
         let Some(mode) = mode else { return };
         let mut remaining = Self::BUDGET;
         let mut index = 0;
+        self.render_slice(messages, mode, &mut index, &mut remaining);
+        self.entries.truncate(index);
+    }
+
+    fn render_slice(
+        &mut self,
+        messages: &mut [Message],
+        mode: ActionView,
+        index: &mut usize,
+        remaining: &mut usize,
+    ) {
         for message in messages {
             let Message::Assistant { parts, .. } = message else {
                 continue;
@@ -544,28 +1085,27 @@ impl ActionViews {
                 let Some(text) = action_capture(output) else {
                     continue;
                 };
-                if !(Self::MIN_BYTES..=remaining).contains(&text.len()) {
+                if !(Self::MIN_BYTES..=*remaining).contains(&text.len()) {
                     compact_json_text(text, mode);
                     continue;
                 }
-                remaining -= text.len();
+                *remaining -= text.len();
                 // A fold, eviction or replacement may change the order. Rebuild
                 // the suffix on a mismatch, preserving current output metadata.
-                if let Some((source, view)) = self.entries.get(index)
+                if let Some((source, view)) = self.entries.get(*index)
                     && source.as_ref() == text.as_str()
                 {
                     text.clear();
                     text.push_str(view);
                 } else {
-                    self.entries.truncate(index);
+                    self.entries.truncate(*index);
                     let source = Box::from(text.as_str());
                     compact_json_text(text, mode);
                     self.entries.push((source, Box::from(text.as_str())));
                 }
-                index += 1;
+                *index += 1;
             }
         }
-        self.entries.truncate(index);
     }
 }
 
@@ -683,39 +1223,53 @@ fn pack_rows(field: &mut Value) -> bool {
 pub struct RequestTokenEstimate {
     overhead: Option<usize>,
     cached: Vec<(ReasoningReplayPolicy, bool, usize)>,
+    prefixes: Vec<TokenPrefixCache>,
+    persist_limit: usize,
+    #[cfg(test)]
+    scored_messages: usize,
 }
 
 /// Adapt only a kernel-authored advisory, before hooks see the request.
 /// A real user message with the same prefix must never be shortened.
-pub(crate) fn fit_tool_feedback(req: &mut CompletionRequest, proj: &Projection, w: ModelWindow) {
-    let Some(Message::User { id, parts }) = req.messages.last_mut() else {
-        return;
+/// Returns the index and original message if the tail was mutated or popped.
+pub(crate) fn fit_tool_feedback(
+    req: &mut CompletionRequest,
+    proj: &Projection,
+    w: ModelWindow,
+) -> Option<(usize, Message)> {
+    let idx = req.messages.len().checked_sub(1)?;
+    let Some(Message::User { id, parts }) = req.messages.last() else {
+        return None;
     };
-    let [P::Text { text, .. }] = parts.as_mut_slice() else {
-        return;
+    let [P::Text { text, .. }] = parts.as_slice() else {
+        return None;
     };
     if !text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
-        return;
+        return None;
     }
-    let Some(row) = proj.session.messages.iter().rev().find(|m| m.id == *id) else {
-        return;
-    };
+    let row = proj.session.messages.iter().rev().find(|m| m.id == *id)?;
     let [PP::Text { text: original, .. }] = row.parts.as_slice() else {
-        return;
+        return None;
     };
     if row.role != Role::System || !text.starts_with(original) {
-        return;
+        return None;
     }
+    let saved = req.messages[idx].clone();
+    let mut mutated = false;
     // Older signed-reasoning bundles only know the original transient
     // prefixes. Do not let an advisory open a new user turn on that route.
     let mut keep = original.len();
-    if w.reasoning_replay == ReasoningReplayPolicy::SignedCurrentTurn {
+    if w.reasoning_replay == ReasoningReplayPolicy::SignedCurrentTurn
+        && let Some(Message::User { parts, .. }) = req.messages.last_mut()
+        && let [P::Text { text, .. }] = parts.as_mut_slice()
+    {
         let prefix = "[hya] Reasoning replay notice: ";
         text.insert_str(0, prefix);
         keep += prefix.len();
+        mutated = true;
     }
     if w.max_context == 0 {
-        return;
+        return mutated.then_some((idx, saved));
     }
     let fits = |r: &CompletionRequest| {
         RequestTokenEstimate::default()
@@ -724,7 +1278,7 @@ pub(crate) fn fit_tool_feedback(req: &mut CompletionRequest, proj: &Projection, 
             <= w.max_context as usize
     };
     if fits(req) {
-        return;
+        return mutated.then_some((idx, saved));
     }
     if let Some(Message::User { parts, .. }) = req.messages.last_mut()
         && let [P::Text { text, .. }] = parts.as_mut_slice()
@@ -732,10 +1286,11 @@ pub(crate) fn fit_tool_feedback(req: &mut CompletionRequest, proj: &Projection, 
     {
         text.truncate(keep);
         if fits(req) {
-            return;
+            return Some((idx, saved));
         }
     }
     req.messages.pop();
+    Some((idx, saved))
 }
 
 impl RequestTokenEstimate {
@@ -745,10 +1300,54 @@ impl RequestTokenEstimate {
             return c;
         }
         let a = TokenAccounting::default().with_tool_images(img);
-        let c = match self.overhead {
-            Some(o) => o + a.estimate_with_reasoning_policy(&req.messages, p),
-            None => a.estimate_request(&req.messages, req.system.as_deref(), &req.tools, p),
+        let overhead = self
+            .overhead
+            .unwrap_or_else(|| a.estimate_request(&[], req.system.as_deref(), &req.tools, p));
+        let entry_idx = if let Some(idx) = self
+            .prefixes
+            .iter()
+            .position(|e| e.policy == p && e.sends_tool_images == img)
+        {
+            idx
+        } else {
+            self.prefixes.push(TokenPrefixCache::new(p, img));
+            self.prefixes.len() - 1
         };
+        let entry = &mut self.prefixes[entry_idx];
+        let (cur_turn, cur_last_a) = entry.clamp_for_messages(&req.messages);
+        let mut i = entry.cumulative.len();
+        let mut running = entry.cumulative.last().copied().unwrap_or(0);
+        while i < req.messages.len() {
+            let group_end = if p == ReasoningReplayPolicy::ProviderData
+                && let Message::Assistant { id, .. } = &req.messages[i]
+            {
+                let mut end = i + 1;
+                while end < req.messages.len()
+                    && matches!(&req.messages[end], Message::Assistant { id: next_id, .. } if next_id == id)
+                {
+                    end += 1;
+                }
+                end
+            } else {
+                i + 1
+            };
+            #[cfg(test)]
+            {
+                self.scored_messages += group_end - i;
+            }
+            running += a.estimate_range_with_reasoning_policy(&req.messages, i..group_end, p);
+            for msg in &req.messages[i..group_end] {
+                entry.cumulative.push(running);
+                entry.assistant_ids.push(match msg {
+                    Message::Assistant { id, .. } => Some(*id),
+                    _ => None,
+                });
+            }
+            i = group_end;
+        }
+        entry.turn_start = cur_turn;
+        entry.last_assistant = cur_last_a;
+        let c = overhead + running;
         self.cached.push((p, img, c));
         c
     }
@@ -1745,5 +2344,761 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert!(matches!(&msgs[1], Message::User { id, .. } if *id == notice));
         assert!(!ends_with_transient_notice(&msgs));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_cache_matches_full(
+        cache: &mut RenderedTranscriptCache,
+        agent: &AgentName,
+        proj: &Projection,
+        model: &ModelRef,
+        att: &AttachmentData,
+        ch: Option<&[TranscriptChange]>,
+        actions: Option<ActionView>,
+        sys: &str,
+        tools: &[ToolSchema],
+        prompt_rev: Option<u64>,
+        windows: &[ModelWindow],
+    ) {
+        let mut expected_msgs = projection_to_messages(agent, proj, model, att);
+        let mut av = ActionViews::default();
+        av.render(&mut expected_msgs, actions);
+
+        let actual_msgs = cache.update_profile(agent, proj, model, att, ch, actions);
+        assert_eq!(actual_msgs, expected_msgs.as_slice());
+
+        let msgs = cache.take_messages();
+        let req = request_with_messages(sys, tools.to_vec(), model, msgs, None);
+        let unchanged = req.messages.len();
+        let mut est = cache.request_tokens(&req, Some(unchanged), None);
+        for &w in windows {
+            let expected_toks = TokenAccounting::default()
+                .with_tool_images(w.sends_tool_images)
+                .estimate_request(
+                    &req.messages,
+                    req.system.as_deref(),
+                    &req.tools,
+                    w.reasoning_replay,
+                );
+            assert_eq!(
+                est.estimate(&req, w),
+                expected_toks,
+                "token mismatch for policy={:?}, sends_tool_images={}",
+                w.reasoning_replay,
+                w.sends_tool_images
+            );
+        }
+        let cached_sha = cache.request_sha256(&req, prompt_rev, unchanged).unwrap();
+        let full_sha = request_sha256(&req).unwrap();
+        assert_eq!(cached_sha, full_sha);
+        cache.reclaim_messages(req.messages);
+        cache.reclaim_tokens(est);
+    }
+
+    fn all_windows() -> Vec<ModelWindow> {
+        let mut out = Vec::new();
+        for reasoning_replay in [
+            ReasoningReplayPolicy::None,
+            ReasoningReplayPolicy::ProviderData,
+            ReasoningReplayPolicy::SignedCurrentTurn,
+            ReasoningReplayPolicy::ReasoningContent,
+            ReasoningReplayPolicy::GoogleThought,
+        ] {
+            for sends_tool_images in [false, true] {
+                out.push(ModelWindow {
+                    max_context: 128_000,
+                    usage_reporting: true,
+                    reasoning_replay,
+                    sends_tool_images,
+                });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn incremental_cache_matches_full_recompute_across_mutations_and_policies() {
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        let agent = AgentName::new("build");
+        let model = ModelRef::new("p/m");
+        let mut att = AttachmentData::new();
+        let tools = vec![ToolSchema {
+            name: ToolName::new("bash"),
+            description: "run shell".into(),
+            input_schema: json!({"z": 1, "a": {"b": [1, 2], "c": true}}),
+            output_schema: None,
+        }];
+        let windows = all_windows();
+        let mut cache = RenderedTranscriptCache::default();
+
+        // 1. Initial user message with image attachment (ch = None -> full rebuild)
+        let (u1, up1, patt1) = (MessageId::new(), PartId::new(), PartId::new());
+        att.insert("blob1".into(), "iVBORw0KGgo=".into());
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
+        apply_ev(&mut proj, crate::events::text_start(session, u1, up1));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, u1, up1, "first prompt".into()),
+        );
+        apply_ev(
+            &mut proj,
+            Event::UserPromptContextRecorded {
+                session,
+                message: u1,
+                agents: vec![],
+                files: vec![
+                    json!({"type": "image_attachment", "part": patt1.to_string(), "name": "a.png", "mime": "image/png", "size": 8, "blob": "blob1"}),
+                ],
+            },
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            None,
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        assert_eq!(cache.unchanged_prefix(), 0);
+
+        // 2. Assistant with split batches, encrypted ProviderData reasoning, signed thinking, and tool image
+        let (a1, ar1, at1, at2) = (
+            MessageId::new(),
+            PartId::new(),
+            PartId::new(),
+            PartId::new(),
+        );
+        let (c1, c2) = (ToolCallId::new(), ToolCallId::new());
+        apply_ev(
+            &mut proj,
+            crate::events::started(session, a1, Role::Assistant),
+        );
+        apply_ev(
+            &mut proj,
+            Event::StepStarted {
+                session,
+                message: a1,
+                step: 1,
+                view: None,
+            },
+        );
+        apply_ev(
+            &mut proj,
+            Event::ReasoningStart {
+                session,
+                message: a1,
+                part: ar1,
+                reason: None,
+            },
+        );
+        apply_ev(
+            &mut proj,
+            Event::ReasoningEnd {
+                session,
+                message: a1,
+                part: ar1,
+                provider_data: Some(json!({
+                    "type": "reasoning",
+                    "encrypted_content": "enc-payload-1",
+                    "summary": [{"text": "step 1"}]
+                })),
+            },
+        );
+        apply_ev(
+            &mut proj,
+            Event::ToolCallRequested {
+                session,
+                message: a1,
+                part: at1,
+                call: c1,
+                name: ToolName::new("bash"),
+                input: json!({"command": "echo json"}),
+                provider_data: None,
+            },
+        );
+        let raw_table = serde_json::to_string_pretty(&long_table()).unwrap();
+        apply_ev(
+            &mut proj,
+            Event::ToolResult {
+                session,
+                message: a1,
+                part: at1,
+                call: c1,
+                output: capture(&raw_table),
+                time_ms: 1,
+                authorization: None,
+            },
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[
+                TranscriptChange::Part(a1, ar1),
+                TranscriptChange::Part(a1, at1),
+            ]),
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        // recovery_active transitioned from false (User only) to true (active Assistant) -> full rebuild
+        assert_eq!(cache.unchanged_prefix(), 0);
+
+        // 2b. Another part delta on the active assistant keeps recovery_active = true -> incremental update
+        let at1_extra = PartId::new();
+        apply_ev(&mut proj, crate::events::text_start(session, a1, at1_extra));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, a1, at1_extra, "working...".into()),
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Part(a1, at1_extra)]),
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        assert_eq!(cache.unchanged_prefix(), 1);
+
+        // 3. Second step on same assistant message (creates split batch!) + tool image + MessageFinished
+        apply_ev(
+            &mut proj,
+            Event::StepStarted {
+                session,
+                message: a1,
+                step: 2,
+                view: None,
+            },
+        );
+        let ar2 = PartId::new();
+        apply_ev(
+            &mut proj,
+            Event::ReasoningStart {
+                session,
+                message: a1,
+                part: ar2,
+                reason: None,
+            },
+        );
+        apply_ev(
+            &mut proj,
+            Event::ReasoningEnd {
+                session,
+                message: a1,
+                part: ar2,
+                provider_data: Some(json!({
+                    "type": "thinking",
+                    "signature": "sig-123",
+                    "thinking": "careful analysis"
+                })),
+            },
+        );
+        apply_ev(
+            &mut proj,
+            Event::ToolCallRequested {
+                session,
+                message: a1,
+                part: at2,
+                call: c2,
+                name: ToolName::new("read"),
+                input: json!({"path": "img.png"}),
+                provider_data: None,
+            },
+        );
+        apply_ev(
+            &mut proj,
+            Event::ToolResult {
+                session,
+                message: a1,
+                part: at2,
+                call: c2,
+                output: json!({
+                    "output": "read image",
+                    "attachments": [{"mime": "image/png", "data": "AAAA"}]
+                }),
+                time_ms: 2,
+                authorization: None,
+            },
+        );
+        apply_ev(
+            &mut proj,
+            Event::MessageFinished {
+                session,
+                message: a1,
+                role: Role::Assistant,
+                finish: FinishReason::Stop,
+                tokens: Some(TokenUsage {
+                    input: 100,
+                    output: 50,
+                    reasoning: 420,
+                    ..Default::default()
+                }),
+                cause: None,
+            },
+        );
+        // Pass empty ch to verify metadata drift (step_starts, parts_len, finish, tokens) is caught!
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[]),
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        // u1 is unchanged; a1 split into 2 messages where batch0 matches old a1's parts? No, old a1 had finish: None, now ToolCalls.
+        assert_eq!(cache.messages().len(), 3);
+
+        // 4. New user turn shifts SignedCurrentTurn current_turn_start!
+        let (u2, up2) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, u2, Role::User));
+        apply_ev(&mut proj, crate::events::text_start(session, u2, up2));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, u2, up2, "second turn".into()),
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[]),
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        assert_eq!(cache.unchanged_prefix(), 3);
+
+        // 5. New assistant message shifts vis_a and sends_tool_images last assistant!
+        let (a2, ap2) = (MessageId::new(), PartId::new());
+        apply_ev(
+            &mut proj,
+            crate::events::started(session, a2, Role::Assistant),
+        );
+        apply_ev(&mut proj, crate::events::text_start(session, a2, ap2));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, a2, ap2, "second reply".into()),
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Part(a2, ap2)]),
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+
+        // 6. Part edit in middle (u1) and PartDeleted
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, u1, up1, " edited".into()),
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Part(u1, up1)]),
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        assert_eq!(cache.unchanged_prefix(), 0);
+
+        let extra_part = PartId::new();
+        apply_ev(
+            &mut proj,
+            crate::events::text_start(session, a2, extra_part),
+        );
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, a2, extra_part, "temp".into()),
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Part(a2, extra_part)]),
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        apply_ev(
+            &mut proj,
+            Event::PartDeleted {
+                session,
+                message: a2,
+                part: extra_part,
+            },
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[TranscriptChange::PartDeleted(a2, extra_part)]),
+            Some(ActionView::Tables),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+
+        // 7. ActionView toggle (Tables -> Json -> None)
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[]),
+            Some(ActionView::Json),
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        assert_eq!(cache.unchanged_prefix(), 0);
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[]),
+            None,
+            "sys-v1",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        assert_eq!(cache.unchanged_prefix(), 0);
+
+        // 8. System prompt change with same prompt_rev and with prompt_rev = None
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[]),
+            None,
+            "sys-v2-hooked",
+            &tools,
+            Some(1),
+            &windows,
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[]),
+            None,
+            "sys-v2-hooked",
+            &tools,
+            None,
+            &windows,
+        );
+
+        // 9. Extension change triggers full rebuild with unchanged_prefix = 0
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Extension]),
+            None,
+            "sys-v1",
+            &tools,
+            Some(2),
+            &windows,
+        );
+        assert_eq!(cache.unchanged_prefix(), 0);
+
+        // 10. ContextCompacted marker changes global compaction marker -> full rebuild
+        let (mk, mkp) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, mk, Role::System));
+        apply_ev(&mut proj, crate::events::text_start(session, mk, mkp));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, mk, mkp, format!("{COMPACT_CONTEXT_MARKER}sum")),
+        );
+        apply_ev(
+            &mut proj,
+            Event::ContextCompacted {
+                session,
+                message: mk,
+                strategy: CompactionStrategy::Rewrite,
+                from_message: u1,
+                to_message: a2,
+                folded_count: 4,
+                input_tokens_est: 0,
+                threshold: 0,
+                step_cut: None,
+            },
+        );
+        assert_cache_matches_full(
+            &mut cache,
+            &agent,
+            &proj,
+            &model,
+            &att,
+            Some(&[]),
+            None,
+            "sys-v1",
+            &tools,
+            Some(2),
+            &windows,
+        );
+        assert_eq!(cache.unchanged_prefix(), 0);
+        assert_eq!(cache.messages().len(), 1);
+    }
+
+    #[test]
+    fn multi_round_incremental_cache_scales_linearly_across_120_rounds() {
+        const ROUNDS: usize = 120;
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        let agent = AgentName::new("build");
+        let model = ModelRef::new("p/m");
+        let att = AttachmentData::new();
+        let tools = vec![ToolSchema {
+            name: ToolName::new("bash"),
+            description: "execute shell command".into(),
+            input_schema: json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+            output_schema: None,
+        }];
+        let w = ModelWindow {
+            max_context: 200_000,
+            usage_reporting: true,
+            reasoning_replay: ReasoningReplayPolicy::ProviderData,
+            sends_tool_images: true,
+        };
+        let mut cache = RenderedTranscriptCache::default();
+        let mut total_scored = 0usize;
+
+        let inc_start = std::time::Instant::now();
+        for r in 0..ROUNDS {
+            let (u, up) = (MessageId::new(), PartId::new());
+            apply_ev(&mut proj, crate::events::started(session, u, Role::User));
+            apply_ev(&mut proj, crate::events::text_start(session, u, up));
+            apply_ev(
+                &mut proj,
+                crate::events::text_delta(
+                    session,
+                    u,
+                    up,
+                    format!("round {r}: {}", "payload ".repeat(20)),
+                ),
+            );
+            let (a, ap) = (MessageId::new(), PartId::new());
+            apply_ev(
+                &mut proj,
+                crate::events::started(session, a, Role::Assistant),
+            );
+            apply_ev(&mut proj, crate::events::text_start(session, a, ap));
+            apply_ev(
+                &mut proj,
+                crate::events::text_delta(
+                    session,
+                    a,
+                    ap,
+                    format!("response {r}: {}", "detail ".repeat(20)),
+                ),
+            );
+            apply_ev(
+                &mut proj,
+                Event::MessageFinished {
+                    session,
+                    message: a,
+                    role: Role::Assistant,
+                    finish: FinishReason::Stop,
+                    tokens: Some(TokenUsage {
+                        input: 50,
+                        output: 25,
+                        ..Default::default()
+                    }),
+                    cause: None,
+                },
+            );
+
+            let ch = if r == 0 { None } else { Some(&[][..]) };
+            cache.update_profile(&agent, &proj, &model, &att, ch, Some(ActionView::Json));
+            let msgs = cache.take_messages();
+            let req = request_with_messages("system prompt", tools.clone(), &model, msgs, None);
+            let unchanged = req.messages.len();
+            let mut est = cache.request_tokens(&req, Some(unchanged), None);
+            let toks = est.estimate(&req, w);
+            total_scored += est.scored_messages;
+            let sha = cache.request_sha256(&req, Some(1), unchanged).unwrap();
+
+            // Spot-check exact equivalence periodically and on the final round
+            if r == 0 || r % 20 == 19 || r + 1 == ROUNDS {
+                let expected_msgs = projection_to_messages(&agent, &proj, &model, &att);
+                assert_eq!(req.messages, expected_msgs);
+                let expected_toks = TokenAccounting::default()
+                    .with_tool_images(w.sends_tool_images)
+                    .estimate_request(
+                        &req.messages,
+                        req.system.as_deref(),
+                        &req.tools,
+                        w.reasoning_replay,
+                    );
+                assert_eq!(toks, expected_toks);
+                assert_eq!(sha, request_sha256(&req).unwrap());
+            }
+
+            cache.reclaim_messages(req.messages);
+            cache.reclaim_tokens(est);
+        }
+        let inc_elapsed = inc_start.elapsed();
+
+        // Each round adds 2 messages (user + assistant).
+        // Quadratic full recompute would process 2 * (1 + 2 + ... + 120) = 14,520 messages!
+        // Incremental caching processes O(1) messages per round (~240 rendered, ~240 canonicalized, ~360 scored).
+        assert!(
+            cache.rendered_rows <= ROUNDS * 3,
+            "expected linear rendered rows, got {}",
+            cache.rendered_rows
+        );
+        assert!(
+            cache.hash_cache.canonicalized_messages <= ROUNDS * 3,
+            "expected linear canonicalized hash messages, got {}",
+            cache.hash_cache.canonicalized_messages
+        );
+        assert!(
+            total_scored <= ROUNDS * 4,
+            "expected linear token-scored messages, got {total_scored}"
+        );
+        // Sanity check that incremental 120-round run finishes well under a few seconds even in debug mode
+        assert!(
+            inc_elapsed.as_secs() < 10,
+            "incremental 120-round run unexpectedly slow: {inc_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn fit_tool_feedback_tail_mutation_clamps_unchanged_and_restores_cache() {
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        let (u1, up1) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
+        apply_ev(&mut proj, crate::events::text_start(session, u1, up1));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, u1, up1, "run command".into()),
+        );
+        let (a1, at1) = (MessageId::new(), PartId::new());
+        apply_ev(
+            &mut proj,
+            crate::events::started(session, a1, Role::Assistant),
+        );
+        apply_ev(
+            &mut proj,
+            Event::ToolCallRequested {
+                session,
+                message: a1,
+                part: at1,
+                call: ToolCallId::new(),
+                name: ToolName::new("bash"),
+                input: json!({}),
+                provider_data: None,
+            },
+        );
+        let notice_id = MessageId::new();
+        let notice_text = format!("{TOOL_RECOVERY_NOTICE_PREFIX} Check the interface.");
+        for ev in super::super::round::system_message_events(session, notice_id, notice_text) {
+            apply_ev(&mut proj, ev);
+        }
+
+        let agent = AgentName::new("build");
+        let model = ModelRef::new("p/m");
+        let att = AttachmentData::new();
+        let mut cache = RenderedTranscriptCache::default();
+        cache.update(&agent, &proj, &model, &att, None);
+        assert_eq!(cache.messages().len(), 3);
+
+        let w = ModelWindow {
+            max_context: 100_000,
+            usage_reporting: false,
+            reasoning_replay: ReasoningReplayPolicy::SignedCurrentTurn,
+            sends_tool_images: false,
+        };
+        let mut req = request_with_messages("sys", vec![], &model, cache.take_messages(), None);
+        let feedback_tail = fit_tool_feedback(&mut req, &proj, w);
+        assert!(feedback_tail.is_some());
+        let (tail_idx, orig_tail) = feedback_tail.unwrap();
+        assert_eq!(tail_idx, 2);
+
+        let unchanged = req.messages.len().min(tail_idx);
+        let mut est = cache.request_tokens(&req, Some(unchanged), None);
+        let expected_toks = TokenAccounting::default()
+            .with_tool_images(w.sends_tool_images)
+            .estimate_request(
+                &req.messages,
+                req.system.as_deref(),
+                &req.tools,
+                w.reasoning_replay,
+            );
+        assert_eq!(est.estimate(&req, w), expected_toks);
+        assert_eq!(
+            cache.request_sha256(&req, Some(1), unchanged).unwrap(),
+            request_sha256(&req).unwrap()
+        );
+
+        // Restore original tail before reclaiming, just as TurnHarness::reclaim_request does
+        let mut restored = req.messages;
+        restored.truncate(tail_idx);
+        restored.push(orig_tail);
+        cache.reclaim_messages(restored);
+        cache.reclaim_tokens(est);
+
+        // Next update with no changes should match projection_to_messages identically
+        let expected = projection_to_messages(&agent, &proj, &model, &att);
+        assert_eq!(
+            cache.update(&agent, &proj, &model, &att, Some(&[])),
+            expected.as_slice()
+        );
+        assert_eq!(cache.unchanged_prefix(), 3);
     }
 }
