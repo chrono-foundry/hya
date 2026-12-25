@@ -132,6 +132,8 @@ hya-bus = { version = "4", path = "../sdk/crates/hya-bus" }
 
 Explicit `mounts` declarations replace legacy `ExtensionRegistry (7)` dependencies (now deprecated with `removed_after = "0.70.0"`). Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically by the host so existing `v0.6.0` archives continue to load without recompilation.
 
+Bundles that declare explicit `mounts` do not fall back to implicit auto-projection: `mounts.exports` must list the canonical mount point for every declared capability (`hya.tool/<name>`, `hya.hook/<id>`, `hya.skill/<id>`, `hya.command/<id>`, `hya.agent/<id>`, `hya.uri/<scheme>`, `hya.driver/<driver>`, and `hya.api/<namespace>` when APIs are declared), as well as any runtime mount or contract offer emitted by the bundle. Tool `aliases` belong to their already-mounted canonical `hya.tool/<name>` and do not need separate entries in `mounts.exports`. Incomplete explicit `mounts` are rejected at package preparation and install time.
+
 ```yaml
 kind: Bundle
 schema_version: 2
@@ -159,7 +161,11 @@ mounts:
       mode: scoped
 ```
 
-`mounts` declares only what the bundle provides. Calling a peer needs no declaration. The core tool `read` is protected: a native bundle that provides it must also set `overrides: hya/bare` on the tool, or the host ignores its version. The tool runs through its `ToolRegistration`, so list its mount in `bundle.yaml` and do not `mount` it in `describe`.
+`mounts` declares only what the bundle provides. Calling a peer needs no declaration. Protected tools (`todo`, `rewrite`, and `read`, plus any dynamically registered `protected: true` tool) cannot be aliased in manifest `resources.tools[].aliases` or tool descriptor `aliases`. `todo` and `rewrite` cannot be overridden at all; `read` may be overridden only by a tool whose canonical name is `read` and that sets `overrides: hya/bare` (manifest-level or tool-level), or the host ignores its version. A native tool runs through its `ToolRegistration`, so list its mount in `bundle.yaml` and do not `mount` it in `describe`.
+
+### Whole-bundle fault isolation
+
+If an already-installed bundle or plugin fails manifest/mount validation, declares a protected tool alias, collides on a canonical tool name, or emits a runtime export missing from its explicit `mounts`, the host isolates that offending source as a whole rather than failing daemon startup or reload. Higher-priority valid sources (ranked by `ScopeTier`, then install time) remain active, a warning is logged, and a `source_isolated` diagnostic appears in `hya bus conflicts`, `hya bus inspect <point>`, `/v2/bus/conflicts`, and `/bus`.
 
 ### Publish, invoke, delegate & stream in Rust
 
