@@ -1,7 +1,7 @@
 //! `hya acp` over stdio and MCP startup errors.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -15,7 +15,6 @@ mod steer_fixture;
 
 pub(super) struct Acp {
     child: Child,
-    stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
     next: u64,
     init: Value,
@@ -34,7 +33,6 @@ impl Acp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
@@ -46,7 +44,6 @@ impl Acp {
         });
         let mut acp = Self {
             child,
-            stdin,
             lines,
             next: 0,
             init: Value::Null,
@@ -79,8 +76,7 @@ impl Acp {
         self.next += 1;
         let id = self.next;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.stdin, "{req}")?;
-        self.stdin.flush()?;
+        self.send(&req)?;
         loop {
             let line = self.lines.recv_timeout(Duration::from_secs(60))?;
             let msg: Value = serde_json::from_str(&line)?;
@@ -309,8 +305,13 @@ struct Reply {
 #[cfg(unix)]
 impl Acp {
     fn send(&mut self, msg: &Value) -> std::io::Result<()> {
-        writeln!(self.stdin, "{msg}")?;
-        self.stdin.flush()
+        let stdin = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or(std::io::ErrorKind::BrokenPipe)?;
+        writeln!(stdin, "{msg}")?;
+        stdin.flush()
     }
 
     /// Send `session/prompt`, allow permission requests, and collect the
@@ -711,6 +712,559 @@ mod steering_tests {
 
     fn text_blocks(text: &str) -> Vec<Value> {
         vec![json!({"type": "text", "text": text})]
+    }
+
+    #[test]
+    fn interrupted_prompt_recovers_two_permissions_only_for_its_editor() -> ConvResult<()> {
+        let timeout = Duration::from_secs(20);
+        let gate = Gate::new();
+        let held = gate.clone();
+        let partial = Gate::new();
+        let written = partial.clone();
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.tool_result("first").is_some() {
+                reply.text("RECOVERED", None);
+            } else if req.has_user_text("interrupted by a restart") {
+                let calls: Vec<_> = ["first", "second"].into_iter().enumerate().map(|(i, id)| {
+                    json!({"index":i, "id":id, "type":"function", "function":{"name":"bash",
+                        "arguments":json!({"command":format!("echo {id} >> {id}.ran")}).to_string()}})
+                }).collect();
+                let _ = reply.delta(json!({"role":"assistant", "tool_calls":calls}), None, None);
+                let _ = reply.delta(json!({}), Some("tool_calls"), None);
+            } else {
+                let _ = reply.delta(
+                    json!({"role":"assistant", "content":"Starting partial write"}),
+                    None,
+                    None,
+                );
+                let _ = reply.delta(
+                    json!({"tool_calls":[{"index":0,
+                    "id":"partial", "type":"function", "function":{"name":"write",
+                    "arguments":r#"{"path":"unfinished"#}}]}),
+                    None,
+                    None,
+                );
+                written.open();
+                held.wait(Duration::from_secs(40));
+            }
+        })?;
+        let scratch = Scratch::new("hya-acp-recover")?;
+        let work = scratch.0.join("work");
+        std::fs::create_dir_all(&work)?;
+        let cfg = crate::common::configure_mock(&scratch, &model.url)?;
+        std::fs::write(
+            cfg.join("permissions.toml"),
+            format!(
+                "schema_version = 1\ndefault_mode = 'default'\n[projects.{work:?}]\ntrust = 'all'\n"
+            ),
+        )?;
+        let db = scratch.0.join("acp.sqlite");
+        crate::common::create_db(&db)?;
+        let start = || {
+            let mut cmd = scratch.hya_with_runtime();
+            cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+                .arg(&db);
+            ForegroundServer::start(
+                cmd,
+                "hya server listening on ",
+                Some(&scratch.0.join("acp.sqlite.server.json")),
+            )
+        };
+        let mut server = start()?;
+        let mut a = Conversation::start(&scratch, &db)?;
+        let cwd = work.to_str().ok_or("utf-8 workdir")?;
+        let session = a.new_session(cwd, json!([]), timeout)?;
+        let load = json!({"sessionId":session, "cwd":work, "mcpServers":[]});
+        let mut b = Acp::start(&scratch, &db)?;
+        assert!(b.call("session/load", load.clone())?["result"].is_object());
+        let prompt = |text| json!({"sessionId":session,"prompt":text_blocks(text)});
+        let original = a.request("session/prompt", prompt("original task"))?;
+        assert!(partial.wait(timeout), "no streamed tool input");
+        assert!(b.call("session/close", json!({"sessionId":session}))?["result"].is_object());
+        drop(b.child.stdin.take());
+        crate::common::wait_until("observer exits", timeout, || {
+            b.child.try_wait().is_ok_and(|status| status.is_some())
+        })?;
+        assert!(b.child.wait()?.success());
+        assert_eq!(
+            http_json(&server.url, "GET", &format!("/v2/sessions/{session}"), None)?.1["busy"],
+            true
+        );
+        assert!(server.terminate()?.success());
+        gate.open();
+        let failure = a.wait_response(original, timeout)?;
+        let server = start()?;
+        let pending = || -> ConvResult<usize> {
+            let (status, list) = http_json(
+                &server.url,
+                "GET",
+                &format!("/v2/interactions?session={session}"),
+                None,
+            )?;
+            assert_eq!(status, 200, "{list}");
+            Ok(list["interactions"].as_array().map_or(0, Vec::len))
+        };
+        crate::common::wait_until("both restored approvals", timeout, || {
+            pending().is_ok_and(|count| count == 2)
+        })?;
+        let mut other = Conversation::start(&scratch, &db)?;
+        let loaded = other.request("session/load", load)?;
+        assert!(other.wait_response(loaded, timeout)?["result"].is_object());
+        let competing = other.request("session/prompt", prompt("competing"))?;
+        assert_eq!(
+            other.wait_response(competing, timeout)?["error"]["code"],
+            -32010
+        );
+        assert_eq!(pending()?, 2);
+        let retry = a.request("session/prompt", prompt("do not submit"))?;
+        let result = a.wait_response(retry, timeout)?;
+        assert_eq!(
+            result["result"]["stopReason"], "end_turn",
+            "{result}, prior response {failure}"
+        );
+        assert_eq!(
+            failure["error"]["data"]["code"], "turn_interrupted",
+            "{failure}"
+        );
+        assert_eq!(
+            a.frames
+                .iter()
+                .filter(|f| f["method"] == "session/request_permission")
+                .count(),
+            2
+        );
+        assert_eq!(pending()?, 0);
+        for id in ["first", "second"] {
+            assert_eq!(
+                std::fs::read_to_string(work.join(format!("{id}.ran")))?,
+                format!("{id}\n")
+            );
+        }
+        assert!(!work.join("unfinished").exists());
+        let transcript = session_messages(&server.url, &session)?.to_string();
+        assert!(!transcript.contains("do not submit"));
+        assert_eq!(transcript.matches("original task").count(), 1);
+        assert_eq!(transcript.matches("RECOVERED").count(), 1);
+        Ok(())
+    }
+
+    /// A daemon that can restart on the same database, with one editor.
+    struct Rig {
+        scratch: Scratch,
+        work: PathBuf,
+        db: PathBuf,
+        _model: ModelServer,
+    }
+
+    const RECOVER: Duration = Duration::from_secs(25);
+
+    impl Rig {
+        fn new(name: &str, model: ModelServer, mode: &str) -> ConvResult<Self> {
+            let scratch = Scratch::new(name)?;
+            let work = scratch.0.join("work");
+            std::fs::create_dir_all(&work)?;
+            let cfg = crate::common::configure_mock(&scratch, &model.url)?;
+            std::fs::write(
+                cfg.join("permissions.toml"),
+                format!(
+                    "schema_version = 1\ndefault_mode = '{mode}'\n[projects.{work:?}]\ntrust = 'all'\n"
+                ),
+            )?;
+            let db = scratch.0.join("acp.sqlite");
+            crate::common::create_db(&db)?;
+            Ok(Self {
+                scratch,
+                work,
+                db,
+                _model: model,
+            })
+        }
+
+        fn discovery(&self) -> PathBuf {
+            self.scratch.0.join("acp.sqlite.server.json")
+        }
+
+        fn serve(&self) -> ConvResult<ForegroundServer> {
+            let mut cmd = self.scratch.hya_with_runtime();
+            cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+                .arg(&self.db);
+            ForegroundServer::start(cmd, "hya server listening on ", Some(&self.discovery()))
+        }
+
+        fn open(&self) -> ConvResult<(Conversation, String)> {
+            let mut conv = Conversation::start(&self.scratch, &self.db)?;
+            let cwd = self.work.to_str().ok_or("utf-8 workdir")?;
+            let session = conv.new_session(cwd, json!([]), RECOVER)?;
+            Ok((conv, session))
+        }
+    }
+
+    fn prompt(conv: &mut Conversation, session: &str, text: &str) -> ConvResult<u64> {
+        conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks(text)}),
+        )
+    }
+
+    fn wait_chunk(conv: &mut Conversation, text: &str) -> ConvResult<()> {
+        conv.wait_frame(text, RECOVER, |f| f.to_string().contains(text))?;
+        Ok(())
+    }
+
+    fn permission_requests(conv: &Conversation) -> usize {
+        conv.frames
+            .iter()
+            .filter(|f| f["method"] == "session/request_permission")
+            .count()
+    }
+
+    fn assert_interrupted(response: &Value) {
+        assert_eq!(
+            response["error"]["data"]["code"], "turn_interrupted",
+            "{response}"
+        );
+    }
+
+    /// Forward each connection to `upstream`, but answer the next turn wait
+    /// with HTTP 500 when `fail` is set.
+    fn failing_proxy(
+        upstream: &str,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> ConvResult<String> {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::atomic::Ordering::SeqCst;
+        let upstream = upstream
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let forward = move |mut client: TcpStream| -> std::io::Result<()> {
+            let (mut head, mut byte) = (Vec::new(), [0; 1]);
+            while !head.ends_with(b"\r\n\r\n") {
+                client.read_exact(&mut byte)?;
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let (line, rest) = head.split_once("\r\n").unwrap_or_default();
+            if line.contains("/wait") && fail.swap(false, SeqCst) {
+                return client.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            let mut server = TcpStream::connect(&upstream)?;
+            write!(server, "{line}\r\nConnection: close\r\n{rest}")?;
+            let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
+            std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+            let _ = std::io::copy(&mut server, &mut client);
+            client.shutdown(Shutdown::Both)
+        };
+        std::thread::spawn(move || {
+            for client in listener.incoming().map_while(Result::ok) {
+                let forward = forward.clone();
+                std::thread::spawn(move || forward(client));
+            }
+        });
+        Ok(url)
+    }
+
+    #[test]
+    fn a_failed_request_to_a_live_daemon_does_not_drop_the_next_prompt() -> ConvResult<()> {
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering::SeqCst};
+        let gate = Gate::new();
+        let held = gate.clone();
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.has_user_text("second prompt") {
+                reply.text("SECOND-RAN", None);
+            } else {
+                let _ = reply.delta(json!({"role":"assistant", "content":"WORKING"}), None, None);
+                held.wait(Duration::from_secs(40));
+            }
+        })?;
+        let rig = Rig::new("hya-acp-live-error", model, "bypass")?;
+        let server = rig.serve()?;
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut discovery: Value = serde_json::from_slice(&std::fs::read(rig.discovery())?)?;
+        discovery["url"] = json!(failing_proxy(&server.url, fail.clone())?);
+        std::fs::write(rig.discovery(), serde_json::to_vec(&discovery)?)?;
+        let (mut conv, session) = rig.open()?;
+        let first = prompt(&mut conv, &session, "first prompt")?;
+        wait_chunk(&mut conv, "WORKING")?;
+        fail.store(true, SeqCst);
+        let first = conv.wait_response(first, RECOVER)?;
+        assert_eq!(first["error"]["code"], -32603, "{first}");
+        gate.open();
+        let second = prompt(&mut conv, &session, "second prompt")?;
+        let second = conv.wait_response(second, RECOVER)?;
+        assert_eq!(second["result"]["stopReason"], "end_turn", "{second}");
+        assert!(
+            session_messages(&server.url, &session)?
+                .to_string()
+                .contains("SECOND-RAN")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_steered_turn_is_recovered_after_a_restart() -> ConvResult<()> {
+        let (gate, reached, restored) = (Gate::new(), Gate::new(), Gate::new());
+        let (held, mark, release) = (gate.clone(), reached.clone(), restored.clone());
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.has_user_text("interrupted by a restart") {
+                release.wait(Duration::from_secs(40));
+                reply.text("RECOVERED", None);
+            } else if req.has_user_text("STEER-ME") {
+                let _ = reply.delta(json!({"role":"assistant", "content":"STEERED"}), None, None);
+                mark.open();
+                held.wait(Duration::from_secs(40));
+            } else {
+                let args = json!({"command": gate_command("steer", "X"), "background": false});
+                reply.tool_call("call_gate", "bash", &args, None);
+            }
+        })?;
+        let rig = Rig::new("hya-acp-steer-restart", model, "bypass")?;
+        let mut server = rig.serve()?;
+        let (mut conv, session) = rig.open()?;
+        let first = prompt(&mut conv, &session, "original task")?;
+        wait_file(&rig.work.join("steer.starts"), RECOVER)?;
+        let turn = wait_user_message_id(&server.url, &session, RECOVER)?;
+        let steer = conv.request(
+            "_session/steering",
+            steer_text_params(&session, "STEER-ME", None, Some(&turn), None),
+        )?;
+        assert_injected(&conv.wait_response(steer, RECOVER)?, &turn)?;
+        assert!(reached.wait(RECOVER), "no request after the steer");
+        wait_chunk(&mut conv, "STEERED")?;
+        assert!(server.terminate()?.success());
+        gate.open();
+        assert_interrupted(&conv.wait_response(first, RECOVER)?);
+        let _server = rig.serve()?;
+        let retry = prompt(&mut conv, &session, "do not submit")?;
+        wait_chunk(&mut conv, "Reconnected to the restored turn")?;
+        restored.open();
+        let retry = conv.wait_response(retry, RECOVER)?;
+        assert_eq!(retry["result"]["stopReason"], "end_turn", "{retry}");
+        std::fs::write(rig.work.join("steer.release"), "")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_up_turn_of_the_prompt_is_recovered_after_a_restart() -> ConvResult<()> {
+        let (gate, restored) = (Gate::new(), Gate::new());
+        let (held, release) = (gate.clone(), restored.clone());
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.has_user_text("interrupted by a restart") {
+                release.wait(Duration::from_secs(40));
+                reply.text("RECOVERED", None);
+            } else if has_runtime_notice(req) {
+                let _ = reply.delta(json!({"role":"assistant", "content":"WOKEN"}), None, None);
+                held.wait(Duration::from_secs(40));
+            } else if req.tool_result("call_job").is_some() {
+                reply.text("STARTED", None);
+            } else {
+                let args = json!({"command": "sleep 2; echo job", "background": true});
+                reply.tool_call("call_job", "bash", &args, None);
+            }
+        })?;
+        let rig = Rig::new("hya-acp-wake-restart", model, "bypass")?;
+        let mut server = rig.serve()?;
+        let (mut conv, session) = rig.open()?;
+        let first = prompt(&mut conv, &session, "original task")?;
+        wait_chunk(&mut conv, "WOKEN")?;
+        assert!(server.terminate()?.success());
+        gate.open();
+        assert_interrupted(&conv.wait_response(first, RECOVER)?);
+        let _server = rig.serve()?;
+        let retry = prompt(&mut conv, &session, "do not submit")?;
+        wait_chunk(&mut conv, "Reconnected to the restored turn")?;
+        restored.open();
+        let retry = conv.wait_response(retry, RECOVER)?;
+        assert_eq!(retry["result"]["stopReason"], "end_turn", "{retry}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_prompt_after_the_restored_turn_ended_is_submitted() -> ConvResult<()> {
+        let gate = Gate::new();
+        let held = gate.clone();
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.has_user_text("new work") {
+                reply.text("NEW-DONE", None);
+            } else if req.has_user_text("interrupted by a restart") {
+                reply.text("RECOVERED", None);
+            } else {
+                let _ = reply.delta(json!({"role":"assistant", "content":"WORKING"}), None, None);
+                held.wait(Duration::from_secs(40));
+            }
+        })?;
+        let rig = Rig::new("hya-acp-restore-ended", model, "bypass")?;
+        let mut server = rig.serve()?;
+        let (mut conv, session) = rig.open()?;
+        let first = prompt(&mut conv, &session, "original task")?;
+        wait_chunk(&mut conv, "WORKING")?;
+        assert!(server.terminate()?.success());
+        gate.open();
+        assert_interrupted(&conv.wait_response(first, RECOVER)?);
+        let server = rig.serve()?;
+        crate::common::wait_until("the restored turn ends", RECOVER, || {
+            session_messages(&server.url, &session)
+                .is_ok_and(|m| m.to_string().contains("RECOVERED"))
+                && http_json(&server.url, "GET", &format!("/v2/sessions/{session}"), None)
+                    .is_ok_and(|(_, info)| info["busy"] != true)
+        })?;
+        let next = prompt(&mut conv, &session, "new work")?;
+        let next = conv.wait_response(next, RECOVER)?;
+        assert_eq!(next["result"]["stopReason"], "end_turn", "{next}");
+        let chunk = |text: &str| {
+            conv.frames.iter().position(|f| {
+                f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                    && f.to_string().contains(text)
+            })
+        };
+        let (restored, answer) = (chunk("RECOVERED"), chunk("NEW-DONE"));
+        assert!(restored.is_some() && restored < answer, "{:?}", conv.frames);
+        assert!(chunk("Reconnected").is_none());
+        let transcript = session_messages(&server.url, &session)?.to_string();
+        assert_eq!(transcript.matches("new work").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_follows_a_second_restart_and_reports_usage() -> ConvResult<()> {
+        let gate = Gate::new();
+        let held = gate.clone();
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.tool_result("call_last").is_some() {
+                reply.text("DONE", Some((40, 6)));
+            } else if req.has_user_text("interrupted by a restart") {
+                let restores = req.raw.matches("interrupted by a restart").count();
+                let id = if restores == 1 {
+                    "call_first"
+                } else {
+                    "call_last"
+                };
+                let args = json!({"command": format!("echo {id} >> ran")});
+                reply.tool_call(id, "bash", &args, Some((31, 5)));
+            } else {
+                let _ = reply.delta(json!({"role":"assistant", "content":"WORKING"}), None, None);
+                held.wait(Duration::from_secs(60));
+            }
+        })?;
+        let rig = Rig::new("hya-acp-restart-twice", model, "default")?;
+        let mut server = rig.serve()?;
+        let (mut conv, session) = rig.open()?;
+        let first = prompt(&mut conv, &session, "original task")?;
+        wait_chunk(&mut conv, "WORKING")?;
+        assert!(server.terminate()?.success());
+        gate.open();
+        assert_interrupted(&conv.wait_response(first, RECOVER)?);
+
+        let mut server = rig.serve()?;
+        let reattached = prompt(&mut conv, &session, "do not submit")?;
+        // Read the approval without answering it, then lose the daemon again.
+        while !conv
+            .acp
+            .lines
+            .recv_timeout(RECOVER)?
+            .contains("session/request_permission")
+        {}
+        assert!(server.terminate()?.success());
+        assert_interrupted(&conv.wait_response(reattached, RECOVER)?);
+
+        // Prompt at once: the editor has not streamed the second restore yet.
+        let _server = rig.serve()?;
+        let last = prompt(&mut conv, &session, "do not submit")?;
+        let last = conv.wait_response(last, RECOVER)?;
+        assert_eq!(last["result"]["stopReason"], "end_turn", "{last}");
+        assert_eq!(last["result"]["usage"]["totalTokens"], 82, "{last}");
+        assert_eq!(permission_requests(&conv), 1);
+        assert!(
+            conv.frames.iter().any(|f| f["method"] == "session/update"
+                && f["params"]["update"]["status"] == "in_progress"
+                && f.to_string().contains("call_last")),
+            "the restored turn's running tool call never reached the editor"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rig.work.join("ran"))?,
+            "call_last\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovered_prompt_shows_the_approvals_of_its_subagents() -> ConvResult<()> {
+        let (gate, restored) = (Gate::new(), Gate::new());
+        let (held, release) = (gate.clone(), restored.clone());
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.tool_result("call_child").is_some() {
+                reply.text("CHILD-DONE", None);
+            } else if req.has_user_text("child task") {
+                let args = json!({"command": "echo child >> child.ran"});
+                reply.tool_call("call_child", "bash", &args, None);
+            } else if req.has_user_text("interrupted by a restart") {
+                let _ = reply.delta(
+                    json!({"role":"assistant", "content":"RESTORED"}),
+                    None,
+                    None,
+                );
+                release.wait(Duration::from_secs(40));
+                reply.text(" END", None);
+            } else {
+                let _ = reply.delta(json!({"role":"assistant", "content":"WORKING"}), None, None);
+                held.wait(Duration::from_secs(40));
+            }
+        })?;
+        let rig = Rig::new("hya-acp-child-approval", model, "default")?;
+        let mut server = rig.serve()?;
+        let (mut conv, session) = rig.open()?;
+        let first = prompt(&mut conv, &session, "original task")?;
+        wait_chunk(&mut conv, "WORKING")?;
+        assert!(server.terminate()?.success());
+        gate.open();
+        assert_interrupted(&conv.wait_response(first, RECOVER)?);
+
+        let server = rig.serve()?;
+        let (status, child) = http_json(
+            &server.url,
+            "POST",
+            "/v2/sessions",
+            Some(&json!({"parent": session, "workdir": rig.work})),
+        )?;
+        assert!((200..300).contains(&status), "{child}");
+        let child = child["session"]["id"]
+            .as_str()
+            .ok_or("no child session")?
+            .to_owned();
+        let (status, turn) = http_json(
+            &server.url,
+            "POST",
+            &format!("/v2/sessions/{child}/turns"),
+            Some(&json!({"prompt": {"text": "child task"}})),
+        )?;
+        assert!((200..300).contains(&status), "{turn}");
+        let retry = prompt(&mut conv, &session, "do not submit")?;
+        conv.wait_frame("the child's approval", RECOVER, |f| {
+            f["method"] == "session/request_permission"
+        })?;
+        wait_file(&rig.work.join("child.ran"), RECOVER)?;
+        restored.open();
+        let retry = conv.wait_response(retry, RECOVER)?;
+        assert_eq!(retry["result"]["stopReason"], "end_turn", "{retry}");
+        Ok(())
     }
 
     fn steer_params(

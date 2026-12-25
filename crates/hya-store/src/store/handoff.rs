@@ -2,8 +2,8 @@
 
 use crate::store::error::sqlite;
 use hya_domain::domain::{
-    Envelope, Event, FinishReason, MessageId, OwnerRunId, PartId, PartProjection, Role, SessionId,
-    ToolPartState,
+    Envelope, Event, FinishReason, MessageId, OwnerRunId, PartId, PartProjection, Projection, Role,
+    SessionId, ToolPartState,
 };
 use sqlx::Row;
 
@@ -12,6 +12,22 @@ use crate::store::{
 };
 
 pub use hya_session::store::PendingResume;
+
+/// The turn a steered user message was injected into; any other message is its
+/// own turn. Clients know only the turn that was admitted.
+fn origin_turn(projection: &Projection, message: String) -> String {
+    projection
+        .extensions
+        .get("hya.steer")
+        .and_then(|records| records.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|record| record["kind"] == "applied")
+        .map(|record| &record["payload"])
+        .find(|payload| payload["messageId"] == message.as_str())
+        .and_then(|payload| payload["turnId"].as_str())
+        .map_or(message, str::to_owned)
+}
 
 impl SessionStore {
     /// Discover pending restores in creation order without consuming them.
@@ -99,6 +115,21 @@ impl SessionStore {
             tx.commit().await?;
             return Ok(Some((prompt, Vec::new())));
         }
+        let interrupted_turn = projection
+            .session
+            .messages
+            .iter()
+            .position(|message| message.id == interrupted.id)
+            .and_then(|index| {
+                projection
+                    .session
+                    .messages
+                    .iter()
+                    .take(index)
+                    .rev()
+                    .find(|message| message.role == Role::User)
+            })
+            .map(|message| origin_turn(&projection, message.id.to_string()));
         let unfinished = interrupted
             .parts
             .iter()
@@ -128,6 +159,14 @@ impl SessionStore {
         let message = MessageId::new();
         let part = PartId::new();
         let events = [
+            // Link the new turn to its interrupted assistant atomically. Clients
+            // must not infer recovery from the text of a user message.
+            Event::Extension {
+                session,
+                bundle: "hya.restart".into(),
+                kind: "restored".into(),
+                payload: serde_json::json!({"interruptedMessageId": interrupted.id.to_string(), "interruptedTurnId": interrupted_turn, "turnId": message.to_string()}),
+            },
             Event::MessageStarted {
                 session,
                 message,
@@ -233,6 +272,20 @@ mod tests {
                 .1
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_steered_message_belongs_to_the_turn_it_was_injected_into() {
+        let mut projection = Projection::default();
+        projection.extensions.insert(
+            "hya.steer".into(),
+            serde_json::json!([
+                {"kind": "finished", "payload": {"turnId": "U9", "messageId": "U2"}},
+                {"kind": "applied", "payload": {"turnId": "U1", "messageId": "U2"}},
+            ]),
+        );
+        assert_eq!(origin_turn(&projection, "U2".into()), "U1");
+        assert_eq!(origin_turn(&projection, "U3".into()), "U3");
     }
 
     #[tokio::test]
