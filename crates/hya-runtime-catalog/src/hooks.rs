@@ -242,7 +242,7 @@ impl HookEntry {
         pub fn with_tool_hooks(v: Arc<[HostToolHook]>) { tool_hooks = Some(v) }
         pub fn with_scoped_hook(v: Arc<dyn ScopedHook>) { scoped_hook = Some(v) }
     }
-    fn admits(&self, n: &str) -> bool {
+    pub(crate) fn admits(&self, n: &str) -> bool {
         self.admits.as_ref().is_none_or(|s| s.contains(n))
     }
     fn handles(&self, pt: HookPoint) -> bool {

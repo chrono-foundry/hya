@@ -451,7 +451,7 @@ mod tests {
         assert!(table.diagnostics().is_empty());
 
         let mut x = MountNode::new(
-            "hya.rewriter/default",
+            "hya.rewriter/compaction",
             "acme/x",
             MountTopology::OrderedPipeline,
             ExecutionMode::Pure,
@@ -459,7 +459,7 @@ mod tests {
         );
         x.mutable = true;
         let mut y = MountNode::new(
-            "hya.rewriter/default",
+            "hya.rewriter/compaction",
             "acme/y",
             MountTopology::OrderedPipeline,
             ExecutionMode::Pure,

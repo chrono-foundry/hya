@@ -194,6 +194,10 @@ fn collect_legacy_replaces(
     set.into_iter().collect()
 }
 
+fn canonical_api_service(id: &str) -> &str {
+    id.split_once('/').map_or(id, |(_, name)| name)
+}
+
 fn collect_cli_drivers(cmds: &[CliCommand], out: &mut BTreeSet<String>) {
     for cmd in cmds {
         if let Some(driver) = &cmd.driver {
@@ -276,7 +280,7 @@ pub fn auto_project_mounts(bundle: &Bundle) -> PreparedBundleMounts {
     };
 
     if (!bundle.apis.is_empty() || has_native_cap(PreparedNativeCapability::Apis))
-        && let Ok(point) = MountPoint::system(SystemMountKind::Api, bundle.namespace())
+        && let Ok(point) = MountPoint::system(SystemMountKind::Api, canonical_api_service(bid))
     {
         insert_export(MountExportDecl {
             point,
@@ -476,7 +480,8 @@ pub fn validate_explicit_mounts_completeness(bundle: &Bundle) -> Result<(), Moun
             .runtime()
             .is_some_and(|rt| rt.capabilities.contains(&PreparedNativeCapability::Apis));
     if has_apis {
-        require(format!("hya.api/{}", bundle.namespace()));
+        let service = canonical_api_service(bundle.identity().id.as_str());
+        require(format!("hya.api/{service}"));
     }
 
     if !missing.is_empty() {
@@ -726,5 +731,106 @@ mod tests {
             ],
         });
         assert!(validate_explicit_mounts_completeness(&bundle).is_ok());
+    }
+
+    #[test]
+    fn explicit_mounts_api_requires_identity_basename_not_namespace() {
+        use hya_domain::domain::bundle::{
+            ApiMethod, ApiScope, PreparedApi, PreparedRuntime, PreparedRuntimeKind,
+        };
+
+        let bid = "acme/foo";
+        let export = |point: &str| MountExportDecl {
+            point: MountPoint::parse(point).unwrap(),
+            topology: MountTopology::ExclusiveStack,
+            mode: ExecutionMode::Scoped,
+            replaces: vec![],
+            before: vec![],
+            after: vec![],
+            contract: None,
+            streams: false,
+            schema_version: None,
+            schema_sha256: None,
+        };
+        let mut bundle = Bundle {
+            format_version: 5,
+            identity: BundleIdentity {
+                id: bid.into(),
+                version: "0.1.0".into(),
+                publisher: "acme".into(),
+            },
+            check: None,
+            namespace: Some("bar".into()),
+            overrides: None,
+            requires: vec![],
+            default_agent: None,
+            tool_plane: BundleToolPlane::InternalPublic,
+            profile: None,
+            services: None,
+            mounts: Some(PreparedBundleMounts {
+                exports: vec![export("hya.api/bar")],
+            }),
+            digest: String::new(),
+            agents: vec![],
+            tools: vec![],
+            skills: vec![],
+            commands: vec![],
+            mcp: vec![],
+            hooks: vec![],
+            extensions: vec![],
+            tui: None,
+            schemas: vec![],
+            process: None,
+            runtime: Some(PreparedRuntime {
+                kind: PreparedRuntimeKind::Native,
+                mode: None,
+                entry: None,
+                abi_version: Some(3),
+                crate_dir: None,
+                library: None,
+                native_artifact: None,
+                capabilities: vec![PreparedNativeCapability::Apis],
+            }),
+            apis: vec![PreparedApi {
+                id: "status".into(),
+                method: ApiMethod::Get,
+                scope: ApiScope::Global,
+                path: "/status".into(),
+                description: "status".into(),
+                request_schema: None,
+                response_schema: None,
+            }],
+            permission_modes: vec![],
+            cli: vec![],
+        };
+
+        // Declaring only `hya.api/bar` (matching namespace, not id basename) must fail and demand `hya.api/foo`.
+        let err = validate_explicit_mounts_completeness(&bundle).unwrap_err();
+        assert!(
+            err.to_string().contains("hya.api/foo"),
+            "expected missing canonical `hya.api/foo`, got: {err}"
+        );
+
+        // Declaring canonical `hya.api/foo` passes.
+        bundle.mounts = Some(PreparedBundleMounts {
+            exports: vec![export("hya.api/foo")],
+        });
+        assert!(validate_explicit_mounts_completeness(&bundle).is_ok());
+
+        // Auto-projection for legacy bundle with namespace != id basename also uses `hya.api/foo`.
+        bundle.mounts = None;
+        let projected = effective_mounts(&bundle);
+        assert!(
+            projected
+                .exports
+                .iter()
+                .any(|e| e.point.canonical() == "hya.api/foo")
+        );
+        assert!(
+            !projected
+                .exports
+                .iter()
+                .any(|e| e.point.canonical() == "hya.api/bar")
+        );
     }
 }

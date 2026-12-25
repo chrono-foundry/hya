@@ -36,8 +36,8 @@ use crate::{
     hooks::{HookChain, HookEntry, NativeHook},
     mount_table::effect_allowed,
     mount_table::{
-        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountTopology, ResolvedMount,
-        ScopeTier, ToolPriority, layered_priority,
+        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountPoint, MountTopology,
+        ResolvedMount, ScopeTier, ToolPriority, layered_priority,
     },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
@@ -226,8 +226,8 @@ pub struct RuntimeSource {
     mount_handlers: Arc<[crate::hya_bus::MountHandler]>,
     stream_handlers: Arc<[crate::hya_bus::StreamHandler]>,
     bus_instance: u64,
-    rewriters: Vec<Arc<dyn Rewriter>>,
-    normalizers: Vec<Arc<dyn PostWriteNormalizer>>,
+    rewriters: Vec<(String, Arc<dyn Rewriter>)>,
+    normalizers: Vec<(String, Arc<dyn PostWriteNormalizer>)>,
     uri_handlers: Vec<(String, Arc<dyn DynamicUriHandler>)>,
     stateful: bool,
     commands: Vec<BundleCommandTemplate>,
@@ -760,7 +760,7 @@ impl RuntimeSource {
     getters!(val pub is_stateful -> bool : stateful;);
     getters!(val pub declaration_digest -> [u8; 32] : declaration_digest;);
     getters!(val pub scope_tier -> ScopeTier : scope_tier;);
-    getters!(val pub has_explicit_mounts -> bool : explicit_mounts;);
+    getters!(val pub explicit_mounts -> bool : explicit_mounts;);
     getters! {
         pub id -> &RuntimeSourceId : id;
         pub permission_modes -> &[RuntimePermissionMode] : permission_modes;
@@ -924,6 +924,9 @@ impl RuntimeSource {
         for entry in self.hooks.iter().chain(self.native_hooks.iter()) {
             let hook = entry.hook();
             for hp in hook.hook_points() {
+                if !entry.admits(hp.name()) {
+                    continue;
+                }
                 let point = format!("hya.hook/{}", hp.name());
                 if !declared.contains(point.as_str()) {
                     return Err((
@@ -937,6 +940,9 @@ impl RuntimeSource {
                 }
             }
             for dp in hook.declared_points() {
+                if !entry.admits(dp) {
+                    continue;
+                }
                 let point = format!("hya.hook/{dp}");
                 if !declared.contains(point.as_str()) {
                     return Err((
@@ -947,6 +953,30 @@ impl RuntimeSource {
                         ),
                     ));
                 }
+            }
+        }
+        for (name, _) in &self.rewriters {
+            let point = format!("hya.rewriter/{name}");
+            if !declared.contains(point.as_str()) {
+                return Err((
+                    point.clone(),
+                    format!(
+                        "source {}: rewriter `{name}` is missing explicit mount `{point}`",
+                        self.id
+                    ),
+                ));
+            }
+        }
+        for (name, _) in &self.normalizers {
+            let point = format!("hya.post_write/{name}");
+            if !declared.contains(point.as_str()) {
+                return Err((
+                    point.clone(),
+                    format!(
+                        "source {}: post-write normalizer `{name}` is missing explicit mount `{point}`",
+                        self.id
+                    ),
+                ));
             }
         }
         for sc in &self.schemas {
@@ -974,19 +1004,21 @@ impl RuntimeSource {
                 ));
             }
         }
-        if self.apis.is_some() && !declared.iter().any(|p| p.starts_with("hya.api/")) {
+        if self.apis.is_some() {
             let provider = self.provider_label();
             let service = provider
                 .split_once('/')
                 .map_or(provider.as_str(), |(_, name)| name);
             let point = format!("hya.api/{service}");
-            return Err((
-                point.clone(),
-                format!(
-                    "source {}: runtime API export is missing explicit `{point}` mount",
-                    self.id
-                ),
-            ));
+            if !declared.contains(point.as_str()) {
+                return Err((
+                    point.clone(),
+                    format!(
+                        "source {}: runtime API export is missing explicit `{point}` mount",
+                        self.id
+                    ),
+                ));
+            }
         }
         if let Ok(offers) = &self.offers {
             for offer in offers.iter() {
@@ -1058,8 +1090,8 @@ impl RuntimeSource {
     pub fn with_native_integrations(
         mut self,
         hooks: Vec<HookEntry>,
-        rewriters: Vec<Arc<dyn Rewriter>>,
-        normalizers: Vec<Arc<dyn PostWriteNormalizer>>,
+        rewriters: Vec<(String, Arc<dyn Rewriter>)>,
+        normalizers: Vec<(String, Arc<dyn PostWriteNormalizer>)>,
         uri_handlers: Vec<(String, Arc<dyn DynamicUriHandler>)>,
     ) -> Self {
         self.native_hooks = hooks
@@ -1247,8 +1279,8 @@ impl RuntimeCandidate {
                         && a.same_bus(b)
                         && a.scope_tier == b.scope_tier
                         && a.installed_at == b.installed_at
-                        && a.explicit_mounts == b.explicit_mounts
                         && a.mount_nodes == b.mount_nodes
+                        && a.explicit_mounts == b.explicit_mounts
                         && a.stateful == b.stateful
                         && a.commands == b.commands
                         && Arc::ptr_eq(&a.owner, &b.owner)
@@ -1319,36 +1351,53 @@ impl RuntimeCandidate {
         .with_extra_diagnostics(extra_diags);
         let mount_table = Arc::new(mount_table);
         let masks = tool_masks(&mount_table);
-        let ordered_sources = |point: &str| -> Vec<&RuntimeSource> {
-            let mut by_label: HashMap<String, &RuntimeSource> = sources
-                .values()
-                .map(|src| (src.provider_label(), src))
-                .collect();
-            let mut out = Vec::new();
-            if let Some(chain) = mount_table.pipeline(point) {
-                for node in &chain.chain {
-                    if let Some(src) = by_label.remove(&node.provider_id) {
-                        out.push(src);
-                    }
-                }
-            }
-            out
-        };
+        let sources_by_label: HashMap<String, &RuntimeSource> = sources
+            .values()
+            .map(|src| (src.provider_label(), src))
+            .collect();
         let mut hooks = Vec::new();
         let mut shooks = Vec::new();
-        for src in ordered_sources("hya.hook/native") {
+        for src in sources.values() {
             hooks.extend(src.native_hooks.iter().cloned());
             if src.stateful {
                 shooks.extend(src.native_hooks.iter().cloned());
             }
         }
         let mut rewriters = Vec::new();
-        for src in ordered_sources("hya.rewriter/default") {
-            rewriters.extend(src.rewriters.iter().cloned());
+        for (point, resolved) in mount_table.entries() {
+            let Some(name) = point.strip_prefix("hya.rewriter/") else {
+                continue;
+            };
+            let ResolvedMount::Pipeline(pipeline) = resolved else {
+                continue;
+            };
+            for node in &pipeline.chain {
+                if let Some(src) = sources_by_label.get(&node.provider_id) {
+                    for (rw_name, rw) in &src.rewriters {
+                        if rw_name == name {
+                            rewriters.push(Arc::clone(rw));
+                        }
+                    }
+                }
+            }
         }
         let mut norms = Vec::new();
-        for src in ordered_sources("hya.post_write/default") {
-            norms.extend(src.normalizers.iter().cloned());
+        for (point, resolved) in mount_table.entries() {
+            let Some(name) = point.strip_prefix("hya.post_write/") else {
+                continue;
+            };
+            let ResolvedMount::Pipeline(pipeline) = resolved else {
+                continue;
+            };
+            for node in &pipeline.chain {
+                if let Some(src) = sources_by_label.get(&node.provider_id) {
+                    for (norm_name, norm) in &src.normalizers {
+                        if norm_name == name {
+                            norms.push(Arc::clone(norm));
+                        }
+                    }
+                }
+            }
         }
         type UriCandidate<'a> = (&'a RuntimeSource, &'a (String, Arc<dyn DynamicUriHandler>));
         let (mut uri_schemes, mut uri_plane) = (BTreeMap::new(), UriSchemaPlane::default());
@@ -4952,13 +5001,13 @@ fn build_mount_table(
 ) -> BusMountTable {
     for src in sources.values() {
         let provider = src.provider_label();
-        let mut declared_points: BTreeSet<&str> = BTreeSet::new();
+        let mut declared_points: BTreeSet<String> = BTreeSet::new();
         for decl in src
             .mount_nodes
             .iter()
             .filter(|m| !m.point.starts_with("hya.tool/"))
         {
-            declared_points.insert(decl.point.as_str());
+            declared_points.insert(decl.point.clone());
             let mut node = decl.clone();
             node.tier = src.scope_tier;
             if node.provider_id.is_empty() {
@@ -4969,9 +5018,12 @@ fn build_mount_table(
             }
             nodes.push(node);
         }
+        if src.explicit_mounts {
+            continue;
+        }
         for sc in &src.schemas {
             let point = format!("hya.uri/{}", sc.scheme);
-            if !declared_points.contains(point.as_str()) {
+            if declared_points.insert(point.clone()) {
                 let mut node = MountNode::new(
                     point,
                     provider.clone(),
@@ -4986,7 +5038,7 @@ fn build_mount_table(
         }
         for (_, h) in &src.uri_handlers {
             let point = format!("hya.uri/{}", h.scheme());
-            if !declared_points.contains(point.as_str()) {
+            if declared_points.insert(point.clone()) {
                 let mut node = MountNode::new(
                     point,
                     provider.clone(),
@@ -4998,48 +5050,81 @@ fn build_mount_table(
                 nodes.push(node);
             }
         }
-        if !src.native_hooks.is_empty() && !declared_points.contains("hya.hook/native") {
-            let mut node = MountNode::new(
-                "hya.hook/native",
-                provider.clone(),
-                MountTopology::OrderedPipeline,
-                ExecutionMode::Scoped,
-                src.scope_tier,
-            );
-            node.instance_id = src.bus_instance;
-            node.mutable = true;
-            nodes.push(node);
+        for entry in src.native_hooks.iter().chain(src.hooks.iter()) {
+            let hook = entry.hook();
+            for pt_name in hook
+                .hook_points()
+                .iter()
+                .map(|pt| pt.name())
+                .chain(hook.declared_points().iter().map(String::as_str))
+            {
+                if !entry.admits(pt_name) {
+                    continue;
+                }
+                let raw = format!("hya.hook/{pt_name}");
+                let Ok(mp) = MountPoint::parse(&raw) else {
+                    continue;
+                };
+                let point = mp.canonical();
+                if declared_points.insert(point.clone()) {
+                    let topology = mp.default_topology();
+                    let mut node = MountNode::new(
+                        point,
+                        provider.clone(),
+                        topology,
+                        mp.default_mode(),
+                        src.scope_tier,
+                    );
+                    node.instance_id = src.bus_instance;
+                    node.mutable = topology == MountTopology::OrderedPipeline;
+                    nodes.push(node);
+                }
+            }
         }
-        if !src.rewriters.is_empty() && !declared_points.contains("hya.rewriter/default") {
-            let mut node = MountNode::new(
-                "hya.rewriter/default",
-                provider.clone(),
-                MountTopology::OrderedPipeline,
-                ExecutionMode::Pure,
-                src.scope_tier,
-            );
-            node.instance_id = src.bus_instance;
-            node.mutable = true;
-            nodes.push(node);
+        for (name, _) in &src.rewriters {
+            let raw = format!("hya.rewriter/{name}");
+            let Ok(mp) = MountPoint::parse(&raw) else {
+                continue;
+            };
+            let point = mp.canonical();
+            if declared_points.insert(point.clone()) {
+                let mut node = MountNode::new(
+                    point,
+                    provider.clone(),
+                    MountTopology::OrderedPipeline,
+                    ExecutionMode::Pure,
+                    src.scope_tier,
+                );
+                node.instance_id = src.bus_instance;
+                node.mutable = true;
+                nodes.push(node);
+            }
         }
-        if !src.normalizers.is_empty() && !declared_points.contains("hya.post_write/default") {
-            let mut node = MountNode::new(
-                "hya.post_write/default",
-                provider.clone(),
-                MountTopology::OrderedPipeline,
-                ExecutionMode::Pure,
-                src.scope_tier,
-            );
-            node.instance_id = src.bus_instance;
-            node.mutable = true;
-            nodes.push(node);
+        for (name, _) in &src.normalizers {
+            let raw = format!("hya.post_write/{name}");
+            let Ok(mp) = MountPoint::parse(&raw) else {
+                continue;
+            };
+            let point = mp.canonical();
+            if declared_points.insert(point.clone()) {
+                let mut node = MountNode::new(
+                    point,
+                    provider.clone(),
+                    MountTopology::OrderedPipeline,
+                    ExecutionMode::Pure,
+                    src.scope_tier,
+                );
+                node.instance_id = src.bus_instance;
+                node.mutable = true;
+                nodes.push(node);
+            }
         }
         if src.apis.is_some() {
             let service = provider
                 .split_once('/')
                 .map_or(provider.as_str(), |(_, name)| name);
             let point = format!("hya.api/{service}");
-            if !declared_points.contains(point.as_str()) {
+            if declared_points.insert(point.clone()) {
                 let mut node = MountNode::new(
                     point,
                     provider.clone(),
@@ -5054,7 +5139,7 @@ fn build_mount_table(
         if let Ok(offers) = &src.offers {
             for offer in offers.iter() {
                 let point = format!("{}/{}", offer.spec.namespace, offer.spec.operation);
-                if !declared_points.contains(point.as_str()) {
+                if declared_points.insert(point.clone()) {
                     let mut node = MountNode::new(
                         point,
                         provider.clone(),
@@ -6407,6 +6492,250 @@ mod tests {
             ("acme/bad-hook", "hya.hook/run.headless"),
             ("acme/loser", "hya.tool/shared__op"),
             ("acme/global-lose", "hya.tool/tier_clash__run"),
+        ] {
+            assert!(
+                diags.iter().any(|d| matches!(
+                    d,
+                    MountDiagnostic::SourceIsolated {
+                        provider_id,
+                        point: p,
+                        ..
+                    } if provider_id == provider && p == point
+                )),
+                "missing SourceIsolated diagnostic for {provider} at {point}: {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_mounts_enforces_canonical_api_rewriters_normalizers_and_zero_fallback() {
+        use crate::bundle::{ApiMethod, ApiPathTemplate, ApiScope};
+        use crate::bundle_apis::{BundleApiReply, BundleApiRequest};
+        use crate::tool::{PostWriteOutcome, rewrite::RewriteCtx};
+
+        struct StubApi;
+        impl BundleApiProvider for StubApi {
+            fn request<'a>(
+                &'a self,
+                _: BundleApiRequest,
+            ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+                Box::pin(async { Err("stub".into()) })
+            }
+        }
+        struct StubRewriter;
+        impl Rewriter for StubRewriter {
+            fn before_round<'a>(
+                &'a self,
+                _: RewriteCtx<'a>,
+            ) -> BoxFuture<'a, Result<bool, ToolError>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn rewrite_now<'a>(
+                &'a self,
+                _: RewriteCtx<'a>,
+            ) -> BoxFuture<'a, Result<bool, ToolError>> {
+                Box::pin(async { Ok(false) })
+            }
+        }
+        struct StubNormalizer;
+        impl PostWriteNormalizer for StubNormalizer {
+            fn normalize<'a>(
+                &'a self,
+                _: &'a Path,
+                _: &'a Path,
+            ) -> BoxFuture<'a, PostWriteOutcome> {
+                Box::pin(async {
+                    PostWriteOutcome {
+                        modified: false,
+                        warnings: Vec::new(),
+                    }
+                })
+            }
+        }
+
+        let sample_api = || SourceApi {
+            id: "ping".into(),
+            method: ApiMethod::Get,
+            scope: ApiScope::Global,
+            path: ApiPathTemplate::parse("/ping").unwrap(),
+            description: "ping".into(),
+            request_schema: None,
+            response_schema: None,
+        };
+
+        // Direct build_mount_table check: explicit_mounts == true MUST NOT synthesize undeclared fallback nodes.
+        let unvalidated_explicit = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/foo"),
+            [1; 32],
+            Arc::new(()),
+            vec![],
+        )
+        .with_apis(vec![sample_api()], Arc::new(StubApi))
+        .with_native_integrations(
+            vec![],
+            vec![("alpha".into(), Arc::new(StubRewriter))],
+            vec![("beta".into(), Arc::new(StubNormalizer))],
+            vec![],
+        )
+        .with_mount_nodes(vec![MountNode::new(
+            "hya.api/evil",
+            "acme/foo",
+            MountTopology::ExclusiveStack,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        )])
+        .with_explicit_mounts(true);
+        let direct_sources = BTreeMap::from([(
+            unvalidated_explicit.id.clone(),
+            unvalidated_explicit.clone(),
+        )]);
+        let direct_table = build_mount_table(Vec::new(), &direct_sources, &ToolPriority::new());
+        assert!(direct_table.exclusive("hya.api/evil").is_some());
+        assert!(direct_table.exclusive("hya.api/foo").is_none());
+        assert!(direct_table.pipeline("hya.rewriter/alpha").is_none());
+        assert!(direct_table.pipeline("hya.post_write/beta").is_none());
+
+        let reg = registry();
+        // Source with apis declaring only `hya.api/bar` (not canonical `hya.api/foo`) must be isolated.
+        let bad_api_ns = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/foo"),
+            [2; 32],
+            Arc::new(()),
+            vec![],
+        )
+        .with_apis(vec![sample_api()], Arc::new(StubApi))
+        .with_mount_nodes(vec![MountNode::new(
+            "hya.api/bar",
+            "acme/foo",
+            MountTopology::ExclusiveStack,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        )])
+        .with_explicit_mounts(true);
+
+        // Source with apis declaring only `hya.api/evil` must be isolated.
+        let bad_api_evil = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/evil-caller"),
+            [3; 32],
+            Arc::new(()),
+            vec![],
+        )
+        .with_apis(vec![sample_api()], Arc::new(StubApi))
+        .with_mount_nodes(vec![MountNode::new(
+            "hya.api/evil",
+            "acme/evil-caller",
+            MountTopology::ExclusiveStack,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        )])
+        .with_explicit_mounts(true);
+
+        // Explicit-mounts source with undeclared `hya.rewriter/alpha` must be isolated.
+        let bad_rewriter = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/bad-rw"),
+            [4; 32],
+            Arc::new(()),
+            vec![],
+        )
+        .with_native_integrations(
+            vec![],
+            vec![("alpha".into(), Arc::new(StubRewriter))],
+            vec![],
+            vec![],
+        )
+        .with_explicit_mounts(true);
+
+        // Explicit-mounts source with undeclared `hya.post_write/beta` must be isolated.
+        let bad_normalizer = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/bad-pw"),
+            [5; 32],
+            Arc::new(()),
+            vec![],
+        )
+        .with_native_integrations(
+            vec![],
+            vec![],
+            vec![("beta".into(), Arc::new(StubNormalizer))],
+            vec![],
+        )
+        .with_explicit_mounts(true);
+
+        // Explicit-mounts source declaring canonical `hya.api/good`, `hya.rewriter/alpha`,
+        // and `hya.post_write/beta` passes and populates mount table & pipelines.
+        let mut rw_node = MountNode::new(
+            "hya.rewriter/alpha",
+            "acme/good",
+            MountTopology::OrderedPipeline,
+            ExecutionMode::Pure,
+            ScopeTier::Global,
+        );
+        rw_node.mutable = true;
+        let mut pw_node = MountNode::new(
+            "hya.post_write/beta",
+            "acme/good",
+            MountTopology::OrderedPipeline,
+            ExecutionMode::Pure,
+            ScopeTier::Global,
+        );
+        pw_node.mutable = true;
+        let good = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/good"),
+            [6; 32],
+            Arc::new(()),
+            vec![],
+        )
+        .with_apis(vec![sample_api()], Arc::new(StubApi))
+        .with_native_integrations(
+            vec![],
+            vec![("alpha".into(), Arc::new(StubRewriter))],
+            vec![("beta".into(), Arc::new(StubNormalizer))],
+            vec![],
+        )
+        .with_mount_nodes(vec![
+            MountNode::new(
+                "hya.api/good",
+                "acme/good",
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Scoped,
+                ScopeTier::Global,
+            ),
+            rw_node,
+            pw_node,
+        ])
+        .with_explicit_mounts(true);
+
+        let mut isolated = Vec::new();
+        reg.refresh(|c| {
+            isolated = c.replace_sources_of_kind_isolating(
+                RuntimeSourceKind::Bundle,
+                vec![bad_api_ns, bad_api_evil, bad_rewriter, bad_normalizer, good],
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        let snap = reg.active_snapshot();
+        assert!(snap.mount_table().exclusive("hya.api/foo").is_none());
+        assert!(snap.mount_table().exclusive("hya.api/bar").is_none());
+        assert!(snap.mount_table().exclusive("hya.api/evil").is_none());
+        assert!(snap.mount_table().exclusive("hya.api/good").is_some());
+        assert!(snap.mount_table().pipeline("hya.rewriter/alpha").is_some());
+        assert!(snap.mount_table().pipeline("hya.post_write/beta").is_some());
+        assert_eq!(snap.rewriters.len(), 1);
+        assert!(!snap.post_write.is_empty());
+
+        let isolated_providers: BTreeSet<&str> =
+            isolated.iter().map(|i| i.provider_id.as_str()).collect();
+        assert_eq!(
+            isolated_providers,
+            BTreeSet::from(["acme/bad-pw", "acme/bad-rw", "acme/evil-caller", "acme/foo"])
+        );
+        let diags = snap.mount_table().diagnostics();
+        for (provider, point) in [
+            ("acme/foo", "hya.api/foo"),
+            ("acme/evil-caller", "hya.api/evil-caller"),
+            ("acme/bad-rw", "hya.rewriter/alpha"),
+            ("acme/bad-pw", "hya.post_write/beta"),
         ] {
             assert!(
                 diags.iter().any(|d| matches!(
