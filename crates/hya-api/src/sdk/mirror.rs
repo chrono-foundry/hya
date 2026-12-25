@@ -8,6 +8,7 @@ pub struct SessionMirror {
     msgs: BTreeMap<String, pb::MessageInfo>,
     durable: HashSet<String>,
     lost: HashSet<String>,
+    seeded: HashSet<String>,
     exts: BTreeMap<String, Value>,
     ext_evs: Vec<pb::ExtensionEvent>,
     pub last_seq: u64,
@@ -28,6 +29,11 @@ impl SessionMirror {
             for p in &msg.parts {
                 let pend = matches!(&p.kind, Some(PK::ToolCall(t)) if t.state == pb::ToolExecutionState::Pending as i32 && t.input_json.is_empty());
                 (if pend { &mut m.lost } else { &mut m.durable }).insert(p.id.clone());
+                if matches!(&p.kind, Some(PK::Text(t)) if !t.text.is_empty())
+                    || matches!(&p.kind, Some(PK::Reasoning(r)) if !r.text.is_empty())
+                {
+                    m.seeded.insert(p.id.clone());
+                }
             }
             m.msgs.insert(msg.id.clone(), msg);
         }
@@ -166,7 +172,10 @@ impl SessionMirror {
                 }
             }
             P::PartAppended(a)
-                if dur || (!self.durable.contains(&a.part) && !self.lost.contains(&a.part)) =>
+                if (dur && !self.seeded.contains(&a.part))
+                    || (!dur
+                        && !self.durable.contains(&a.part)
+                        && !self.lost.contains(&a.part)) =>
             {
                 if let Some(t) = self.text_mut(&a.message, &a.part) {
                     t.push_str(&a.text_delta);
@@ -176,6 +185,7 @@ impl SessionMirror {
                 if dur {
                     self.mark_dur(&r.part);
                 }
+                self.seeded.remove(&r.part);
                 if let Some(t) = self.text_mut(&r.message, &r.part) {
                     t.clone_from(&r.text);
                 }
@@ -195,6 +205,7 @@ impl SessionMirror {
                 }
                 self.durable.remove(&d.part);
                 self.lost.remove(&d.part);
+                self.seeded.remove(&d.part);
             }
             P::ToolStateChanged(c) => {
                 if dur && !c.input_json.is_empty() {
