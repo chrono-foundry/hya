@@ -113,6 +113,7 @@ impl StreamEndpoint for Process {
                 }),
                 preferred_provider: None,
                 initial_credit: process_credit(&request.limits),
+                initial_byte_credit: None,
                 metadata,
                 session: Some(ctx.session),
                 host_capability: None,

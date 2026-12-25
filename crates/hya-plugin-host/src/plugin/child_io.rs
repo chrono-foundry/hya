@@ -4,7 +4,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -786,14 +786,20 @@ impl<E: RpcError> StdioTransport<E> {
     >(
         reader: R,
         writer: W,
-        on_line: F,
+        mut on_line: F,
     ) -> Arc<Self>
     where
         F: FnMut(&[u8], &writer::WriterLane, &Closer<E>) -> Result<Option<SpawnedHandler>, E>
             + Send
             + 'static,
     {
-        Self::new_with_hooks(reader, writer, on_line, |_, err, _| Err(err), |_| {})
+        Self::new_with_hooks(
+            reader,
+            writer,
+            move |bytes, pri, closer, _| on_line(bytes, pri, closer),
+            |_, err, _| Err(err),
+            |_| {},
+        )
     }
 
     /// `on_oversized` gets each notification that was too long to keep, with the
@@ -812,7 +818,12 @@ impl<E: RpcError> StdioTransport<E> {
         on_close: C,
     ) -> Arc<Self>
     where
-        F: FnMut(&[u8], &writer::WriterLane, &Closer<E>) -> Result<Option<SpawnedHandler>, E>
+        F: FnMut(
+                &[u8],
+                &writer::WriterLane,
+                &Closer<E>,
+                &Weak<Self>,
+            ) -> Result<Option<SpawnedHandler>, E>
             + Send
             + 'static,
         O: FnMut(
@@ -835,6 +846,15 @@ impl<E: RpcError> StdioTransport<E> {
         let (c, rc) = (closer.clone(), closer.clone());
         let (writer, pri, wt) =
             writer::spawn(writer, closer.token.clone(), move |e| c.close(e.into()));
+        let this = Arc::new(Self {
+            writer,
+            next_id: AtomicU64::new(1),
+            admission: Default::default(),
+            closer,
+            notification_limit,
+            tasks: Mutex::new(vec![wt]),
+        });
+        let weak_self = Arc::downgrade(&this);
         let rt = io_tasks::spawn(async move {
             let (p, mut reqs, mut r, mut buf) = (
                 &rc.pending,
@@ -895,7 +915,7 @@ impl<E: RpcError> StdioTransport<E> {
                     }
                     Err(e) => break e.into(),
                 }
-                let handled = on_line(buf.trim_ascii_end(), &pri, &rc);
+                let handled = on_line(buf.trim_ascii_end(), &pri, &rc, &weak_self);
                 if buf.capacity() > codec::MAX_LINE_BYTES {
                     buf.clear();
                     buf.shrink_to_fit();
@@ -912,14 +932,10 @@ impl<E: RpcError> StdioTransport<E> {
             reqs.abort_all();
             while reqs.join_next().await.is_some() {}
         });
-        Arc::new(Self {
-            writer,
-            next_id: AtomicU64::new(1),
-            admission: Default::default(),
-            closer,
-            notification_limit,
-            tasks: Mutex::new(vec![rt, wt]),
-        })
+        if let Ok(mut tasks) = this.tasks.try_lock() {
+            tasks.insert(0, rt);
+        }
+        this
     }
 
     pub(crate) fn raise_notification_limit(&self, limit: usize) {

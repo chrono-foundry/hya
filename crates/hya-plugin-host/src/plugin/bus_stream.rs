@@ -1,17 +1,27 @@
-//! Credit-windowed stdio JSON-RPC streaming and reverse bus RPC support for JS `ProcessBus` v2.
+//! Credit-windowed stdio JSON-RPC streaming, per-call scoped bus context, and
+//! reverse bus RPC support for JS `ProcessBus` v2.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use hya_domain::domain::SessionId;
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::plugin::child_io::{StdioTransport, codec::FrameError, lock};
+use crate::plugin::client::PluginClient;
+use crate::plugin::messages::BusSpecWire;
 use crate::plugin::protocol::{JsonRpcError, JsonRpcNotification, codes};
 pub use crate::tool::host_runtime::BusStreamFrame;
+use crate::tool::{NestedToolPlane, call_chain::CallChain};
 use hya_plugin_wire::PluginError;
 pub use hya_plugin_wire::messages::{
+    DEFAULT_BUS_STREAM_BYTE_CREDIT as BUS_STREAM_BYTE_CREDIT,
     DEFAULT_BUS_STREAM_CREDIT_WINDOW as BUS_STREAM_CREDIT_WINDOW, METHOD_BUS_DISCOVER,
     METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE, METHOD_BUS_STREAM_CREDIT,
     METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN,
@@ -31,10 +41,152 @@ pub(crate) fn frame_line_bytes(record_bytes: usize) -> usize {
     record_bytes.div_ceil(3) * 4 + FRAME_ENVELOPE_BYTES
 }
 
+/// Current monotonic clock timestamp in nanoseconds, matching `CLOCK_MONOTONIC`
+/// used by Native ABI v3 deadlines on Unix.
+#[must_use]
+pub fn monotonic_ns() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: `ts` is a valid out-pointer to `libc::timespec`.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: `clock_gettime` returned 0 and initialized `ts`.
+        let ts = unsafe { ts.assume_init() };
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        let elapsed = EPOCH.get_or_init(std::time::Instant::now).elapsed();
+        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Convert the currently active [`crate::tool::deadline::RunDeadline`] into a
+/// monotonic deadline timestamp in nanoseconds, or `0` if unbounded.
+#[must_use]
+pub fn current_deadline_mono_ns() -> u64 {
+    let Some(run) = crate::tool::deadline::current() else {
+        return 0;
+    };
+    let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+    let elapsed = run.elapsed();
+    monotonic_ns()
+        .saturating_add(nanos(run.budget().saturating_sub(elapsed)))
+        .saturating_sub(nanos(elapsed.saturating_sub(run.budget())))
+        .max(1)
+}
+
+/// Active mount layer bound to a host -> JS call so `bus/invoke_next` can
+/// delegate down the caller's real `ExclusiveStack` position without trusting
+/// JS-supplied cursors.
+#[derive(Clone)]
+pub enum BusCallLayer {
+    Mount {
+        point: String,
+        cursor: u32,
+        exact: Option<BusSpecWire>,
+    },
+    Tool {
+        nested: NestedToolPlane,
+    },
+}
+
+/// Host-authoritative context bound to a single-call scoped `host_capability`
+/// token for an inbound host -> JS request or stream.
+#[derive(Clone)]
+pub struct BusCallScope {
+    pub session: Option<SessionId>,
+    pub call_chain: CallChain,
+    pub layer: Option<BusCallLayer>,
+    pub deadline_mono_ns: u64,
+    pub cancel: CancellationToken,
+}
+
+impl BusCallScope {
+    /// Time left before `deadline_mono_ns`, or `None` when unbounded.
+    #[must_use]
+    pub fn remaining(&self) -> Option<Duration> {
+        (self.deadline_mono_ns != 0)
+            .then(|| Duration::from_nanos(self.deadline_mono_ns.saturating_sub(monotonic_ns())))
+    }
+}
+
+pub(crate) type BusScopes = Arc<StdMutex<HashMap<String, BusCallScope>>>;
+
+/// Lease revoking a scoped `host_capability` bus token on drop.
+pub struct BusScopeLease {
+    scopes: BusScopes,
+    token: String,
+    cancel_on_drop: bool,
+}
+
+impl BusScopeLease {
+    pub(crate) fn new(scopes: BusScopes, token: String, cancel_on_drop: bool) -> Self {
+        Self {
+            scopes,
+            token,
+            cancel_on_drop,
+        }
+    }
+
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for BusScopeLease {
+    fn drop(&mut self) {
+        if let Some(scope) = lock(&self.scopes).remove(&self.token)
+            && self.cancel_on_drop
+        {
+            scope.cancel.cancel();
+        }
+    }
+}
+
+/// Task-local frame propagating bus call chain, `hya.api/*` stack layer,
+/// session, and deadline across host adapters (`api/request`, `hook/*`) to JS
+/// `ProcessBus` v2 children. Mirrors native `BusFrame`.
+#[derive(Clone)]
+pub struct ProcessBusFrame {
+    pub call_chain: CallChain,
+    pub api_layer: Option<(String, BusCallLayer)>,
+    pub session: Option<SessionId>,
+    pub deadline_mono_ns: u64,
+}
+
+tokio::task_local! {
+    static PROCESS_BUS_FRAME: ProcessBusFrame;
+}
+
+impl ProcessBusFrame {
+    pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        PROCESS_BUS_FRAME.scope(self, future)
+    }
+
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        PROCESS_BUS_FRAME.try_with(Clone::clone).ok()
+    }
+}
+
 /// Reverse handler attached to a [`PluginClient`] for JS -> host `bus/*` requests.
 #[async_trait]
 pub trait BusReverseHandler: Send + Sync {
-    async fn handle_bus(&self, method: &str, params: Value) -> Result<Value, JsonRpcError>;
+    async fn handle_bus(
+        &self,
+        method: &str,
+        params: Value,
+        scope: Option<BusCallScope>,
+        client: &PluginClient,
+    ) -> Result<Value, JsonRpcError>;
 }
 
 /// One event delivered over a JS `ProcessBus` stream.
@@ -56,12 +208,88 @@ pub struct BusStreamClosed {
     pub reason: Option<String>,
 }
 
+struct ByteCreditState {
+    available: u64,
+    initial: u64,
+    closed: bool,
+}
+
+pub(crate) struct ByteCredit {
+    state: StdMutex<ByteCreditState>,
+    notify: Notify,
+}
+
+impl ByteCredit {
+    fn new(initial: u64) -> Self {
+        Self {
+            state: StdMutex::new(ByteCreditState {
+                available: initial,
+                initial,
+                closed: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    async fn acquire(&self, amount: u64, record_bytes: usize) -> Result<(), PluginError> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = lock(&self.state);
+                if st.closed {
+                    return Err(PluginError::Closed);
+                }
+                if amount == 0 {
+                    return Ok(());
+                }
+                if amount > st.initial {
+                    return Err(PluginError::OversizedLine(frame_line_bytes(record_bytes)));
+                }
+                if st.available >= amount {
+                    st.available -= amount;
+                    return Ok(());
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn grant(&self, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        {
+            let mut st = lock(&self.state);
+            if st.closed {
+                return;
+            }
+            st.available = st.available.saturating_add(amount);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn close(&self) {
+        {
+            let mut st = lock(&self.state);
+            st.closed = true;
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 pub(crate) struct ActiveBusStream {
     tx: mpsc::Sender<BusStreamEvent>,
     send_credits: Arc<Semaphore>,
+    send_byte_credits: Arc<OnceLock<Arc<ByteCredit>>>,
+    in_flight_bytes: Arc<AtomicU64>,
+    byte_window: Option<u64>,
     record_bytes: usize,
     /// The child has sent its end frame.
     ended: bool,
+    /// Optional scoped token lease kept alive for the stream's full lifetime.
+    _scope_lease: Option<BusScopeLease>,
 }
 
 /// Queue slots beyond the window, for the child's end and for `close`. Neither
@@ -77,12 +305,12 @@ impl ActiveBusStream {
         if self.ended {
             return Err("bus stream frame after its sender's end");
         }
-        let event = if end {
+        let reserved = if end {
             if !frame.payload.is_empty() {
                 return Err("bus stream end frame carries a payload");
             }
             self.ended = true;
-            BusStreamEvent::End
+            0
         } else {
             if frame.payload.len() > self.record_bytes {
                 return Err(OVERSIZED_RECORD);
@@ -90,15 +318,52 @@ impl ActiveBusStream {
             if self.tx.capacity() <= CONTROL_SLOTS {
                 return Err("bus stream receive window exceeded");
             }
+            let len = frame.payload.len() as u64;
+            if let Some(byte_window) = self.byte_window {
+                let mut cur = self.in_flight_bytes.load(Ordering::Acquire);
+                loop {
+                    let next = cur.saturating_add(len);
+                    if next > byte_window {
+                        return Err("bus stream receive byte window exceeded");
+                    }
+                    match self.in_flight_bytes.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                len
+            } else {
+                0
+            }
+        };
+        let event = if end {
+            BusStreamEvent::End
+        } else {
             BusStreamEvent::Data(frame)
         };
-        self.tx
-            .try_send(event)
-            .map_err(|_| "bus stream receiver is gone")
+        self.tx.try_send(event).map_err(|_| {
+            if reserved > 0 {
+                self.in_flight_bytes.fetch_sub(reserved, Ordering::AcqRel);
+            }
+            "bus stream receiver is gone"
+        })
     }
 
-    pub(crate) fn grant_send_credits(&self, credits: u32) {
-        self.send_credits.add_permits(credits as usize);
+    pub(crate) fn grant_send_credits(&self, credits: u32, byte_credits: Option<u64>) {
+        if credits > 0 {
+            self.send_credits.add_permits(credits as usize);
+        }
+        if let Some(bytes) = byte_credits
+            && bytes > 0
+            && let Some(bc) = self.send_byte_credits.get()
+        {
+            bc.grant(bytes);
+        }
     }
 
     pub(crate) fn close(self, code: i64, reason: Option<String>) {
@@ -111,6 +376,9 @@ impl Drop for ActiveBusStream {
     fn drop(&mut self) {
         // Release a sender waiting for credit that can no longer arrive.
         self.send_credits.close();
+        if let Some(bc) = self.send_byte_credits.get() {
+            bc.close();
+        }
     }
 }
 
@@ -144,6 +412,7 @@ pub struct BusStreamSender {
     io: Arc<StdioTransport<PluginError>>,
     bus_streams: BusStreams,
     send_credits: Arc<Semaphore>,
+    send_byte_credits: Arc<OnceLock<Arc<ByteCredit>>>,
     record_bytes: usize,
 }
 
@@ -152,8 +421,11 @@ pub struct BusStreamReceiver {
     stream_id: String,
     io: Arc<StdioTransport<PluginError>>,
     rx: mpsc::Receiver<BusStreamEvent>,
-    unacked: u32,
-    window: u32,
+    in_flight_bytes: Arc<AtomicU64>,
+    unacked_frames: u32,
+    unacked_bytes: u64,
+    frame_window: u32,
+    byte_window: Option<u64>,
 }
 
 impl BusStreamHandle {
@@ -161,17 +433,25 @@ impl BusStreamHandle {
         stream_id: String,
         io: Arc<StdioTransport<PluginError>>,
         bus_streams: BusStreams,
-        window: u32,
+        frame_window: u32,
+        byte_window: Option<u64>,
         record_bytes: usize,
+        scope_lease: Option<BusScopeLease>,
     ) -> (Self, ActiveBusStream) {
-        let window = window.max(1);
-        let (tx, rx) = mpsc::channel((window as usize).saturating_add(CONTROL_SLOTS));
+        let frame_window = frame_window.max(1);
+        let (tx, rx) = mpsc::channel((frame_window as usize).saturating_add(CONTROL_SLOTS));
         let send_credits = Arc::new(Semaphore::new(0));
+        let send_byte_credits = Arc::new(OnceLock::new());
+        let in_flight_bytes = Arc::new(AtomicU64::new(0));
         let active = ActiveBusStream {
             tx,
             send_credits: Arc::clone(&send_credits),
+            send_byte_credits: Arc::clone(&send_byte_credits),
+            in_flight_bytes: Arc::clone(&in_flight_bytes),
+            byte_window,
             record_bytes,
             ended: false,
+            _scope_lease: scope_lease,
         };
         let handle = Self {
             sender: BusStreamSender {
@@ -179,14 +459,18 @@ impl BusStreamHandle {
                 io: Arc::clone(&io),
                 bus_streams,
                 send_credits,
+                send_byte_credits,
                 record_bytes,
             },
             receiver: BusStreamReceiver {
                 stream_id,
                 io,
                 rx,
-                unacked: 0,
-                window,
+                in_flight_bytes,
+                unacked_frames: 0,
+                unacked_bytes: 0,
+                frame_window,
+                byte_window,
             },
         };
         (handle, active)
@@ -209,14 +493,25 @@ impl BusStreamHandle {
         self.receiver.recv().await
     }
 
-    /// Admit the frames the child granted in its `bus/stream_open` reply.
-    pub(crate) fn grant_initial_send_credit(&self, credit: u32) {
+    /// Admit the frames (and optional byte budget) the child granted on open.
+    pub(crate) fn grant_initial_send_credit(&self, credit: u32, byte_credit: Option<u64>) {
+        if let Some(bytes) = byte_credit {
+            let _ = self
+                .sender
+                .send_byte_credits
+                .set(Arc::new(ByteCredit::new(bytes)));
+        }
         self.sender.send_credits.add_permits(credit as usize);
     }
 
     /// See [`BusStreamSender::send`].
     pub async fn send(&self, frame: &BusStreamFrame) -> Result<(), PluginError> {
         self.sender.send(frame).await
+    }
+
+    /// See [`BusStreamSender::end`].
+    pub async fn end(&self, seq: u64) -> Result<(), PluginError> {
+        self.sender.end(seq).await
     }
 
     /// See [`BusStreamSender::close`].
@@ -227,20 +522,36 @@ impl BusStreamHandle {
 
 impl BusStreamReceiver {
     /// Receive the next frame from the JS child, automatically replenishing
-    /// the sliding credit window via `bus/stream_credit`.
+    /// the sliding frame and byte credit windows via `bus/stream_credit`.
     /// Cancelling it loses neither a frame nor credit.
     pub async fn recv(&mut self) -> Option<BusStreamEvent> {
-        if self.unacked >= (self.window / 2).max(1) {
-            let params = json!({ "stream_id": self.stream_id, "credit": self.unacked });
+        let frame_threshold = (self.frame_window / 2).max(1);
+        let byte_threshold = self.byte_window.map(|w| (w / 4).max(1));
+        let should_replenish = self.unacked_frames >= frame_threshold
+            || (self.unacked_frames > 0 && byte_threshold.is_some_and(|t| self.unacked_bytes >= t));
+        if should_replenish {
+            let mut params = json!({
+                "stream_id": self.stream_id,
+                "credit": self.unacked_frames,
+            });
+            if self.byte_window.is_some() {
+                params["byte_credit"] = self.unacked_bytes.into();
+            }
             let grant = JsonRpcNotification::new(METHOD_BUS_STREAM_CREDIT, params);
             // Done as soon as it is queued. A write that waits for its
             // acknowledgement is dropped with the waiter.
             let _ = self.io.writer.reply(&grant).await;
-            self.unacked = 0;
+            self.unacked_frames = 0;
+            self.unacked_bytes = 0;
         }
         let ev = self.rx.recv().await?;
-        if let BusStreamEvent::Data(_) = &ev {
-            self.unacked = self.unacked.saturating_add(1);
+        if let BusStreamEvent::Data(frame) = &ev {
+            let len = frame.payload.len() as u64;
+            if self.byte_window.is_some() && len > 0 {
+                self.in_flight_bytes.fetch_sub(len, Ordering::AcqRel);
+            }
+            self.unacked_frames = self.unacked_frames.saturating_add(1);
+            self.unacked_bytes = self.unacked_bytes.saturating_add(len);
         }
         Some(ev)
     }
@@ -252,8 +563,9 @@ impl BusStreamSender {
         &self.stream_id
     }
 
-    /// Send one frame to the JS child, awaiting send credit if its window is full.
-    /// A frame over the stream's record limit is refused and never written.
+    /// Send one frame to the JS child, awaiting send frame and byte credit if
+    /// its window is full. A frame over the stream's record limit is refused
+    /// and never written.
     pub async fn send(&self, frame: &BusStreamFrame) -> Result<(), PluginError> {
         if frame.payload.len() > self.record_bytes {
             return Err(PluginError::OversizedLine(frame_line_bytes(
@@ -265,6 +577,10 @@ impl BusStreamSender {
             .acquire()
             .await
             .map_err(|_| PluginError::Closed)?;
+        if let Some(bc) = self.send_byte_credits.get() {
+            bc.acquire(frame.payload.len() as u64, self.record_bytes)
+                .await?;
+        }
         permit.forget();
         let mut params = json!({
             "stream_id": self.stream_id,
@@ -284,6 +600,9 @@ impl BusStreamSender {
             return Err(PluginError::Closed);
         }
         self.send_credits.close();
+        if let Some(bc) = self.send_byte_credits.get() {
+            bc.close();
+        }
         let params = json!({ "stream_id": self.stream_id, "seq": seq, "end": true });
         self.io.notify(METHOD_BUS_STREAM_FRAME, params).await
     }
@@ -309,6 +628,9 @@ impl BusStreamSender {
 
     fn forget(&self) -> bool {
         self.send_credits.close();
+        if let Some(bc) = self.send_byte_credits.get() {
+            bc.close();
+        }
         let mut streams = lock(&self.bus_streams);
         let Some(streams) = streams.as_mut() else {
             return false;
