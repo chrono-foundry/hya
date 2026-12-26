@@ -1,17 +1,33 @@
+# 4.0.3 (patch)
+
+Fixes duplicate text/reasoning delta replay in `hya_api::sdk::SessionMirror`.
+No Rust declaration, protocol message, hook payload, manifest field, or stored
+event format changes.
+
+Impact: `hya-api` clients using `SessionMirror::from_messages` followed by
+`apply_event` catch-up no longer duplicate text for parts that already had
+non-empty text in the seeded snapshot; no Rust SDK, Native ABI v3, or TUI SDK
+declarations change.
+
+Migration: none. Bundles and clients built with SDK 4.0.0, 4.0.1, or 4.0.2 need
+no rebuild.
+
+- `SessionMirror::from_messages` now tracks seeded non-empty `Text` and
+  `Reasoning` part prefixes so replayed durable `PartAppended` deltas matching
+  the seeded prefix are skipped instead of duplicating text during session load
+  catch-up, while clearing the marker once the seeded prefix is consumed or
+  upon a new non-matching delta, `PartCompleted`, `PartReplaced`, or
+  `PartDeleted` so subsequent real durable deltas still append normally.
+
 # 4.0.2 (patch)
 
-Updates host `hya-bus` runtime behavior and documentation, and fixes duplicate
-text/reasoning delta replay in `hya_api::sdk::SessionMirror`. No Rust
-declaration, protocol message, hook payload, manifest field, or stored event
-format changes.
+Updates host `hya-bus` runtime behavior and documentation. No Rust declaration,
+protocol message, hook payload, manifest field, or stored event format changes.
 
-Impact: host-side `hya-bus` behavior and documentation updates, and `hya-api`
-clients using `SessionMirror::from_messages` followed by `apply_event` catch-up
-no longer duplicate text for parts that already had non-empty text in the seeded
-snapshot; no Rust SDK, Native ABI v3, or TUI SDK declarations change.
+Impact: host-side `hya-bus` behavior and documentation updates only; no Rust
+SDK, Native ABI v3, or TUI SDK declarations change.
 
-Migration: none. Bundles and clients built with SDK 4.0.0 or 4.0.1 need no
-rebuild.
+Migration: none. Bundles built with SDK 4.0.0 or 4.0.1 need no rebuild.
 
 - Native-to-native `hya-bus` streams now keep discarding replies written by a
   native provider after reading input EOF (`STATUS_CLOSED`) during half-close
@@ -33,12 +49,6 @@ rebuild.
   `AsyncLocalStorage`, inbound `bus/invoke` and `bus/stream_open`, symmetric
   `bus/invoke_next`, provider error fidelity `1..16`, and dual byte + frame
   stream flow control).
-- `SessionMirror::from_messages` now tracks seeded non-empty `Text` and
-  `Reasoning` part prefixes so replayed durable `PartAppended` deltas matching
-  the seeded prefix are skipped instead of duplicating text during session load
-  catch-up, while clearing the marker once the seeded prefix is consumed or
-  upon a new non-matching delta, `PartCompleted`, `PartReplaced`, or
-  `PartDeleted` so subsequent real durable deltas still append normally.
 
 # 4.0.1 (patch)
 
