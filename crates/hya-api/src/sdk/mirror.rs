@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::v2::{self as pb, part_info::Kind as PK, stream_event::Payload as P};
 use serde_json::Value;
@@ -8,7 +8,7 @@ pub struct SessionMirror {
     msgs: BTreeMap<String, pb::MessageInfo>,
     durable: HashSet<String>,
     lost: HashSet<String>,
-    seeded: HashSet<String>,
+    seeded: HashMap<String, usize>,
     exts: BTreeMap<String, Value>,
     ext_evs: Vec<pb::ExtensionEvent>,
     pub last_seq: u64,
@@ -32,7 +32,7 @@ impl SessionMirror {
                 if matches!(&p.kind, Some(PK::Text(t)) if !t.text.is_empty())
                     || matches!(&p.kind, Some(PK::Reasoning(r)) if !r.text.is_empty())
                 {
-                    m.seeded.insert(p.id.clone());
+                    m.seeded.insert(p.id.clone(), 0);
                 }
             }
             m.msgs.insert(msg.id.clone(), msg);
@@ -171,15 +171,42 @@ impl SessionMirror {
                     });
                 }
             }
+            P::PartAppended(a) if dur => {
+                let seeded = self.seeded.get(&a.part).copied();
+                let Some(t) = self.text_mut(&a.message, &a.part) else {
+                    return;
+                };
+                if let Some(off) = seeded {
+                    if a.text_delta.is_empty() {
+                        return;
+                    }
+                    if t.get(off..)
+                        .is_some_and(|rem| rem.starts_with(&a.text_delta))
+                    {
+                        let next = off + a.text_delta.len();
+                        let done = next == t.len();
+                        if done {
+                            self.seeded.remove(&a.part);
+                        } else if let Some(slot) = self.seeded.get_mut(&a.part) {
+                            *slot = next;
+                        }
+                        return;
+                    }
+                    t.push_str(&a.text_delta);
+                    self.seeded.remove(&a.part);
+                } else {
+                    t.push_str(&a.text_delta);
+                }
+            }
             P::PartAppended(a)
-                if (dur && !self.seeded.contains(&a.part))
-                    || (!dur
-                        && !self.durable.contains(&a.part)
-                        && !self.lost.contains(&a.part)) =>
+                if !self.durable.contains(&a.part) && !self.lost.contains(&a.part) =>
             {
                 if let Some(t) = self.text_mut(&a.message, &a.part) {
                     t.push_str(&a.text_delta);
                 }
+            }
+            P::PartCompleted(c) if dur => {
+                self.seeded.remove(&c.part);
             }
             P::PartReplaced(r) => {
                 if dur {

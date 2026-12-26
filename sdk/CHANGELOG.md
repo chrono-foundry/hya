@@ -33,12 +33,12 @@ rebuild.
   `AsyncLocalStorage`, inbound `bus/invoke` and `bus/stream_open`, symmetric
   `bus/invoke_next`, provider error fidelity `1..16`, and dual byte + frame
   stream flow control).
-- `SessionMirror::from_messages` now records seeded non-empty `Text` and
-  `Reasoning` parts so replayed durable `PartAppended` deltas for those parts
-  are skipped instead of appending duplicated text during session load catch-up.
-  `PartReplaced` and `PartDeleted` clear the seeded marker, and ephemeral
-  streaming as well as durable appends to empty or newly started parts are
-  unchanged.
+- `SessionMirror::from_messages` now tracks seeded non-empty `Text` and
+  `Reasoning` part prefixes so replayed durable `PartAppended` deltas matching
+  the seeded prefix are skipped instead of duplicating text during session load
+  catch-up, while clearing the marker once the seeded prefix is consumed or
+  upon a new non-matching delta, `PartCompleted`, `PartReplaced`, or
+  `PartDeleted` so subsequent real durable deltas still append normally.
 
 # 4.0.1 (patch)
 
