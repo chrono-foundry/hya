@@ -1598,7 +1598,11 @@ mod snapshot_tests {
         let mut reducers = BTreeMap::from([("shared".to_owned(), Arc::clone(&old))]);
 
         assert!(insert_early_reducer(&mut reducers, Arc::clone(&new)));
-        assert!(Arc::ptr_eq(reducers.get("shared").unwrap(), &new));
+        assert!(
+            reducers
+                .get("shared")
+                .is_some_and(|reducer| Arc::ptr_eq(reducer, &new))
+        );
         assert!(!insert_early_reducer(&mut reducers, Arc::clone(&new)));
     }
 
