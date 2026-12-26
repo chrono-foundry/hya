@@ -137,6 +137,19 @@ impl Drop for EarlyReducers {
     }
 }
 
+#[cfg(all(unix, feature = "native-v3"))]
+fn insert_early_reducer(
+    reducers: &mut BTreeMap<String, Arc<dyn crate::store::StatefulReducer>>,
+    reducer: Arc<dyn crate::store::StatefulReducer>,
+) -> bool {
+    let namespace = reducer.target_namespace().to_owned();
+    let changed = reducers
+        .get(&namespace)
+        .is_none_or(|old| !Arc::ptr_eq(old, &reducer));
+    reducers.insert(namespace, reducer);
+    changed
+}
+
 macro_rules! opt_builders {
     ($($vis:vis fn $fn:ident($field:ident: $ty:ty);)*) => {
         $($vis fn $fn(mut self, v: $ty) -> Self { self.$field = Some(v); self })*
@@ -1145,16 +1158,16 @@ impl InstalledBundleRefresh {
                         .filter_map(|n| n.reducer.clone())
                         .map(|r| (r.target_namespace().to_owned(), r))
                         .collect();
-                    let known = reducers.len();
+                    let mut early_reducers_changed = false;
                     for slot in &resolved {
                         let Slot::Ok(_, _, _, to_start) = slot else {
                             continue;
                         };
                         for r in to_start.iter().filter_map(|n| n.reducer.clone()) {
-                            reducers.entry(r.target_namespace().to_owned()).or_insert(r);
+                            early_reducers_changed |= insert_early_reducer(&mut reducers, r);
                         }
                     }
-                    if reducers.len() > known {
+                    if early_reducers_changed {
                         let reg = crate::store::ReducerRegistry::new(
                             reducers.into_values().collect::<Vec<_>>(),
                         )
@@ -1512,6 +1525,82 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
 mod snapshot_tests {
     use super::*;
     use crate::app::test_registry;
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    struct TestReducer {
+        owner: &'static str,
+        namespace: &'static str,
+    }
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    impl crate::store::StatefulReducer for TestReducer {
+        fn bundle_id(&self) -> &str {
+            self.owner
+        }
+
+        fn target_namespace(&self) -> &str {
+            self.namespace
+        }
+
+        fn schema_version(&self) -> u32 {
+            1
+        }
+
+        fn observed_bundles(&self) -> &[String] {
+            &[]
+        }
+
+        fn create_initial(
+            &self,
+            _: hya_domain::domain::SessionId,
+        ) -> Result<crate::store::ReducerState, crate::store::StoreError> {
+            Err(crate::store::StoreError::Reducer("unused".into()))
+        }
+
+        fn restore_snapshot(
+            &self,
+            _: hya_domain::domain::SessionId,
+            _: u64,
+            _: &[u8],
+        ) -> Result<crate::store::ReducerState, crate::store::StoreError> {
+            Err(crate::store::StoreError::Reducer("unused".into()))
+        }
+
+        fn apply_batch(
+            &self,
+            _: crate::store::StateHandle,
+            _: &[&hya_domain::domain::Envelope],
+        ) -> Result<crate::store::ReducerBatch, crate::store::StoreError> {
+            Err(crate::store::StoreError::Reducer("unused".into()))
+        }
+
+        fn snapshot(
+            &self,
+            _: crate::store::StateHandle,
+        ) -> Result<Arc<serde_json::value::RawValue>, crate::store::StoreError> {
+            Err(crate::store::StoreError::Reducer("unused".into()))
+        }
+
+        fn release_states(&self, _: &[crate::store::StateHandle]) {}
+    }
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    #[test]
+    fn starting_reducer_replaces_previous_same_namespace() {
+        let old: Arc<dyn crate::store::StatefulReducer> = Arc::new(TestReducer {
+            owner: "old",
+            namespace: "shared",
+        });
+        let new: Arc<dyn crate::store::StatefulReducer> = Arc::new(TestReducer {
+            owner: "new",
+            namespace: "shared",
+        });
+        let mut reducers = BTreeMap::from([("shared".to_owned(), Arc::clone(&old))]);
+
+        assert!(insert_early_reducer(&mut reducers, Arc::clone(&new)));
+        assert!(Arc::ptr_eq(reducers.get("shared").unwrap(), &new));
+        assert!(!insert_early_reducer(&mut reducers, Arc::clone(&new)));
+    }
 
     async fn snapshot(
         state: &mut RefreshState,
