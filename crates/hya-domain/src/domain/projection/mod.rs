@@ -617,7 +617,9 @@ impl Projection {
             E::SessionEphemeralSet { ephemeral, .. } => self.session.ephemeral = *ephemeral,
             E::SessionRootsSet { roots, .. } => self.session.additional_roots.clone_from(roots),
             E::AgentSwitched { agent, .. } => self.session.agent = Some(agent.clone()),
-            E::ModelSwitched { model, .. } => self.session.model = Some(model.clone()),
+            E::ModelSwitched { model, .. } => {
+                self.session.model = (!model.as_str().is_empty()).then(|| model.clone());
+            }
             E::SessionForked {
                 source,
                 before_message,
