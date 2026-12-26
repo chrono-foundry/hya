@@ -494,13 +494,11 @@ impl SessionSnapshot {
                 })
                 .await;
         }
-        if cfg.model_ref() != self.model
-            && let Some(model) = self.model
-        {
+        if cfg.model_ref() != self.model {
             let _ = sdk
                 .update_session(pb::UpdateSessionRequest {
                     session: id.into(),
-                    model: Some(model),
+                    model: Some(self.model.unwrap_or_default()),
                     ..Default::default()
                 })
                 .await;
