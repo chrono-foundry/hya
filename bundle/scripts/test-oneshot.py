@@ -1,5 +1,6 @@
 """Exercise installed profiles, request projection and tool interception on loopback."""
 import argparse
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -8,6 +9,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 from threading import Thread
+
+
+PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -28,6 +32,10 @@ class Provider(BaseHTTPRequestHandler):
                 handle = re.search(r"background job (j[0-9a-f]+) started", json.dumps(body))
                 if handle:
                     args = dict(args, ids=[handle[1]])
+            if self.server.scripted:
+                # An offline run offers the Code Mode REPL instead of the tools themselves.
+                script = f"const r = await tools.{tool}({json.dumps(args)}); return r.output;"
+                tool, args = "code-mode__run", {"script": script}
             delta["tool_calls"] = [{"index": 0, "type": "function", "id": f"local-{len(calls)}",
                                     "function": {"name": tool, "arguments": json.dumps(args)}}]
         else:
@@ -60,7 +68,7 @@ def exercise(hya, registry, root, server):
     (config / "models.toml").write_text(
         'schema_version = 1\n[providers.chat]\nkind = "openai-compatible"\n'
         f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
-        '[[providers.chat.models]]\nid = "chat-model"\nlimit = { context = 1000000, output = 4096 }\n')
+        '[[providers.chat.models]]\nid = "chat-model"\nlimit = { context = 1000000, output = 4096 }\nmodalities = { input = ["text", "image"] }\n')
     (home / "data/auth.json").write_text(json.dumps({"chat": {"type": "api", "token": "fixture-key"}}))
 
     def cli(*args, success=True):
@@ -71,6 +79,7 @@ def exercise(hya, registry, root, server):
 
     def run(profile, active):
         server.calls = []
+        server.scripted = active
         trace = root / "startup.jsonl"
         trace.unlink(missing_ok=True)
         env["HYA_STARTUP_TRACE_FILE"] = str(trace)
@@ -100,6 +109,8 @@ def exercise(hya, registry, root, server):
             events = [json.loads(line) for line in trace.read_text().splitlines()]
             timing = [event["oneshot_timing"] for event in events if "oneshot_timing" in event][-1]
             assert timing.get("prefixResetsTotal") == 0 and timing.get("systemStable") and timing.get("toolsStable"), timing
+        offered = {t["function"]["name"] for call in server.calls for t in call.get("tools", [])}
+        assert ("code-mode__run" in offered) == active and ("bash" in offered) != active, offered
         assert marker.exists() != active, (result.stdout[-500:], result.stderr[-500:])
 
     def check_receipts():
@@ -108,10 +119,9 @@ def exercise(hya, registry, root, server):
             ("job", {"op": "wait", "timeout": 300}),
             ("write", {"path": "note", "content": "hi"}),
             ("read", {"path": "note"}),
-            ("read", {"path": "large"}),
-            ("read", {"path": "large"}),
+            ("read", {"path": "pixel.png"}),
         ]
-        (project / "large").write_text("safe repeated text\n" * 200)
+        (project / "pixel.png").write_bytes(base64.b64decode(PIXEL))
         trace = root / "receipts.jsonl"
         env["HYA_STARTUP_TRACE_FILE"] = str(trace)
         result = cli("--model", "chat/chat-model", "--yolo", "exec", "--ephemeral", "--time-budget", "900",
@@ -121,13 +131,15 @@ def exercise(hya, registry, root, server):
         timing = [event["oneshot_timing"] for event in events if "oneshot_timing" in event][-1]
         record = dict(requests=len(server.calls), shortened=timing["shortenedWaits"],
                       early="receipt alone cannot confirm delivery" in raw,
-                      difference="expected 9, observed 2" in raw, compacted="identical output to" in raw)
+                      difference="expected 9, observed 2" in raw,
+                      image="data:image/png;base64," in json.dumps(server.calls[-1]) or "data:image/png;base64," in raw)
         print(json.dumps(record), flush=True)
-        assert record["shortened"] == 1 and record["early"] and record["difference"] and record["compacted"], result.stdout[-600:]
+        assert record["shortened"] == 1 and record["early"] and record["difference"] and record["image"], result.stdout[-600:]
         heads = {json.dumps(call["messages"][0], sort_keys=True) for call in server.calls}
         assert len(heads) == 1, sorted(heads)
         assert timing.get("prefixResetsTotal") == 0 and timing.get("systemStable") and timing.get("toolsStable"), timing
-        for prev, curr in zip(server.calls, server.calls[1:]):
+        # The last request may replace the image of an earlier one with a note.
+        for prev, curr in zip(server.calls[:5], server.calls[1:5]):
             assert curr["messages"][:len(prev["messages"])] == prev["messages"], (prev["messages"], curr["messages"])
 
     def check_job():

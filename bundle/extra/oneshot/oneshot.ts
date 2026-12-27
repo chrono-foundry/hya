@@ -63,6 +63,21 @@ export function offlineBudget(args: string[]): RunBudget | undefined {
   return new RunBudget(Number(seconds), undefined, Number(elapsed) + Math.floor(performance.now()));
 }
 
+const CODE_TOOL = "code-mode__run";
+
+/** Add notes to the result of a script, also when the script failed. */
+function withNotes(result: Obj, notes: string[]): Obj {
+  // Every call reports the state of all jobs. Only the last report is current.
+  const jobs = notes.findLastIndex(note => note.includes("next wait at most"));
+  const text = [...new Set(notes.filter((note, i) => i === jobs || !note.includes("next wait at most")))].join("\n");
+  if (!text) return result;
+  if (typeof result.message === "string") return { ...result, message: result.message + "\n" + text };
+  if (typeof result.output === "string") return { ...result, output: result.output + "\n" + text };
+  const output = obj(result.output);
+  if (typeof output.output !== "string") return result;
+  return { ...result, output: { ...output, output: output.output + "\n" + text } };
+}
+
 export type PrefixDiagnostics = {
   chatCalls: number;
   systemSha256?: string;
@@ -78,6 +93,10 @@ export type PrefixDiagnostics = {
 export class Oneshot {
   private root?: string;
   private evidence = new Evidence();
+  // Scripts that run now. Their tool calls pass the hooks as well, but only the
+  // result of the script itself reaches the model, so notes wait for it.
+  private scripts = new Set<string>();
+  private notes: string[] = [];
   private prevSystemSha?: string;
   private prevToolsSha?: string;
   private prevMessageShas: string[] = [];
@@ -145,6 +164,7 @@ export class Oneshot {
       if (budget && typeof p.session === "string" && p.root_session === p.session
           && (!this.root || this.root === p.session) && Array.isArray(request.messages)) {
         this.root = p.session;
+        this.scripts.clear();
         budget.onChat();
         this.evidence.observeTask(request.messages);
         const system = [request.system, rules].filter(Boolean).join("\n\n");
@@ -170,8 +190,14 @@ export class Oneshot {
     }
     const { tool, call, input } = p;
     const active = budget && this.root && p.session === this.root && typeof tool === "string" && typeof call === "string";
+    const script = tool === CODE_TOOL;
     if (method === "hook/tool.execute.before") {
       if (!active) return { outcome: "continue", input };
+      if (script) {
+        budget.before(tool, input, call);
+        this.scripts.add(call);
+        return { outcome: "continue", input };
+      }
       const reason = rejection(tool, input);
       if (reason) return { outcome: "veto", reason };
       const next = budget.before(tool, input, call);
@@ -181,8 +207,24 @@ export class Oneshot {
     }
     if (method === "hook/tool.execute.after") {
       const result = obj(p.result);
+      if (active && script) {
+        budget.after(tool, input, undefined, call, p.running_jobs);
+        this.scripts.delete(call);
+        const patched = this.scripts.size ? result : withNotes(result, this.notes.splice(0));
+        return { outcome: "continue", result: patched };
+      }
       if (active) {
         const diffNote = this.evidence.after(p);
+        if (this.scripts.size) {
+          const output = result.status === "ok" ? result.output : undefined;
+          const value = obj(budget.after(tool, input, output, call, p.running_jobs));
+          const before = obj(output).output;
+          if (typeof before === "string" && typeof value.output === "string" && value.output.length > before.length) {
+            this.notes.push(value.output.slice(before.length).trim());
+          }
+          if (diffNote) this.notes.push(diffNote);
+          return { outcome: "continue", result };
+        }
         let value = budget.after(tool, input, result.status === "ok" ? result.output : undefined, call, p.running_jobs);
         if (diffNote && result.status === "ok") {
           if (value && typeof value === "object" && !Array.isArray(value) && typeof (value as Obj).output === "string") {

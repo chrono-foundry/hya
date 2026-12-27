@@ -145,3 +145,37 @@ test("zero retroactive message mutation across turns, tool receipts, and complet
     prefixResetsTotal: 1,
   });
 });
+
+test("notes about calls of a script reach the result of the script", () => {
+  let now = 0;
+  const run = new Oneshot(new RunBudget(900, () => now));
+  run.handle(chat, initial);
+  const script = { session: "s", tool: "code-mode__run", call: "outer", input: { script: "..." } };
+  expect(run.handle(before, script)).toEqual({ outcome: "continue", input: script.input });
+  expect(run.handle(before, { ...script, tool: "bash", call: "x", input: { command: "stockfish" } })).toHaveProperty("outcome", "veto");
+  const long = { ...script, tool: "bash", call: "a", input: { command: "make", timeout: 9999 } };
+  expect((run.handle(before, long) as { input: { timeout: number } }).input.timeout).toBeLessThan(9999);
+  now = 880_000;
+  const ok = { status: "ok", output: { title: "", output: "done\n[exit code: 0]", metadata: { exit: 0 } } };
+  expect(run.handle(after, { ...long, result: ok })).toEqual({ outcome: "continue", result: ok });
+  const text = run.handle(after, { ...script, result: { status: "ok", output: "Script completed" } }) as { result: { output: string } };
+  expect(text.result.output).toStartWith("Script completed\n[oneshot] Only 20s remain.");
+  const again = { ...script, call: "outer2" };
+  run.handle(before, again);
+  const clean = { status: "err", message: "failed" };
+  expect(run.handle(after, { ...again, result: clean })).toEqual({ outcome: "continue", result: clean });
+});
+
+test("a script keeps the receipts of its own reads", () => {
+  const run = new Oneshot(new RunBudget(900));
+  run.handle(chat, { ...initial, request: { system: "", messages: [
+    { role: "user", parts: [{ type: "text", text: "note must be exactly 9 bytes" }] }] } });
+  const script = { session: "s", tool: "code-mode__run", call: "outer", input: {} };
+  run.handle(before, script);
+  const read = { session: "s", tool: "read", call: "r", input: { path: "note" } };
+  run.handle(before, read);
+  run.handle(after, { ...read, result: { status: "ok", output: { output: "hi",
+    metadata: { path: "/w/note", truncated: false, lineStart: 1, lineEnd: 1, totalLines: 1 } } } });
+  const done = run.handle(after, { ...script, result: { status: "err", message: "boom" } }) as { result: { message: string } };
+  expect(done.result.message).toContain("expected 9, observed 2");
+});

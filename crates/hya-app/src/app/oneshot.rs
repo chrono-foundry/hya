@@ -15,8 +15,13 @@ pub async fn run<T>(clock: Arc<RunDeadline>, future: impl Future<Output = T>) ->
     OFFLINE.scope(clock, future).await
 }
 
+/// Whether this future belongs to an offline run.
+pub(crate) fn active() -> bool {
+    OFFLINE.try_with(|_| ()).is_ok()
+}
+
 pub(crate) fn selectable(id: &str) -> bool {
-    id != BUNDLE || OFFLINE.try_with(|_| ()).is_ok()
+    id != BUNDLE || active()
 }
 
 pub(crate) fn configure(id: &str, command: &mut Vec<String>) {
