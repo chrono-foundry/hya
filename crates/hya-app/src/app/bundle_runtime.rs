@@ -833,8 +833,9 @@ pub(crate) async fn prepare_source(
                 let eff = eff
                     .as_ref()
                     .ok_or_else(|| CoreError::Invalid("bundle config missing".into()))?;
-                let (command, kind) =
+                let (mut command, kind) =
                     resolve_process_command(bundle.namespace(), proc, root, eff.file(), eff.dir())?;
+                super::oneshot::configure(id, &mut command);
                 let spec = PluginSpec {
                     id: bundle.namespace().into(),
                     kind,

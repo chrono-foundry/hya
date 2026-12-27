@@ -43,6 +43,11 @@ class CatalogTest(unittest.TestCase):
     def catalog(self, previous=None, tag='bundle-v1.0.0'):
         return generate(self.dist, self.profiles, tag, 'a' * 40, previous, '0.68.1')
 
+    def test_benchmark_extends_default(self):
+        profiles = json.loads((Path(__file__).resolve().parents[1] / "profiles.json").read_bytes())
+        self.assertNotIn("hya-extra/oneshot", profiles["default"])
+        self.assertEqual(profiles["benchmark"], profiles["default"] + ["hya-extra/oneshot"])
+
     def test_history(self):
         first = self.catalog()
         next_release = self.catalog(first, 'bundle-v1.0.1')

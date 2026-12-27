@@ -37,6 +37,7 @@ mod headless_run;
 mod host_controls;
 mod host_runtime;
 pub mod installed_source;
+pub mod oneshot;
 mod process_bus;
 pub use host_controls::HostControls;
 pub mod installed_bundle_refresh;

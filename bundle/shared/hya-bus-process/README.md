@@ -1,6 +1,6 @@
 # hya-bus process adapter (ProcessBus v2)
 
-The six JavaScript process plugins use the host's protocol v1 transport over stdin and stdout with full bidirectional `ProcessBus` v2 unified mount extensions. The adapter validates request envelopes, separates reverse replies by the absence of a method, binds per-call `host_capability` tokens via `AsyncLocalStorage`, and provides first-class helpers for unified mounts, symmetric `invokeNext`, `1..16` error fidelity, and dual byte+frame credit-windowed streaming.
+The seven JavaScript process plugins use the host's protocol v1 transport over stdin and stdout with full bidirectional `ProcessBus` v2 unified mount extensions. The adapter validates request envelopes, separates reverse replies by the absence of a method, binds per-call `host_capability` tokens via `AsyncLocalStorage`, and provides first-class helpers for unified mounts, symmetric `invokeNext`, `1..16` error fidelity, and dual byte+frame credit-windowed streaming.
 
 ## ProcessBus v2 API
 
@@ -22,7 +22,7 @@ Inbound handlers and streaming:
 
 Use `flushFrame` when a serial stream or shutdown requires a completed write. Return `true` from a request handler to close the reader. When awaiting a reverse capability or bus call, dispatch the asynchronous task and return immediately so the reader can consume the reply. Each direction has its own request IDs (`bus:<n>` is reserved for `ProcessBus` v2 reverse calls).
 
-Edit `process.ts` here. The Anthropic build imports this module directly. Each of the five source-only extras declares a generated `hya-bus.ts` asset so that an extracted package never imports files from its neighbors. Run these commands from the repository root.
+Edit `process.ts` here. The Anthropic build imports this module directly. Each of the seven source-only extras declares a generated `hya-bus.ts` asset so that an extracted package never imports files from its neighbors. Run these commands from the repository root.
 
 ```sh
 bun bundle/shared/hya-bus-process/sync.ts
@@ -31,4 +31,4 @@ bun run --cwd bundle/builtin/provider-anthropic build
 bun bundle/shared/hya-bus-process/smoke.ts
 ```
 
-To test trusted local archives, unpack the six packages into separate folders named `provider-anthropic`, `disk-inspector`, `jev-model-router`, `model-fallback`, `orchestrator`, and `token-summary`. Pass the parent directory to `smoke.ts`. It starts each process, checks initialization (including `mounts`), a notification and shutdown, interleaves a token-summary reverse request with an incoming request using the same ID, and exercises `ProcessBus` v2 `invoke`, `invokeNext`, `AsyncLocalStorage` concurrency, `BusRpcError` `1..16` status fidelity, dual byte+frame credit-windowed streaming, accepting or refusing a stream in `streamOpen`, and ending one direction.
+To test trusted local archives, unpack the seven packages into separate folders named `provider-anthropic`, `disk-inspector`, `jev-model-router`, `model-fallback`, `oneshot`, `orchestrator`, and `token-summary`. Pass the parent directory to `smoke.ts`. It starts each process, checks initialization (including `mounts`), a notification and shutdown, interleaves a token-summary reverse request with an incoming request using the same ID, and exercises `ProcessBus` v2 `invoke`, `invokeNext`, `AsyncLocalStorage` concurrency, `BusRpcError` `1..16` status fidelity, dual byte+frame credit-windowed streaming, accepting or refusing a stream in `streamOpen`, and ending one direction.
