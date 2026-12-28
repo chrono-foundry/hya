@@ -64,11 +64,13 @@ def exercise(hya, registry, root, server):
     (project / "stockfish").chmod(0o700)
     (config / "permissions.toml").write_text(
         f'schema_version = 1\ndefault_mode = "danger"\n[projects.{json.dumps(str(project))}]\ntrust = "all"\n')
-    def configure(repl):
+    def configure(repl, mode=None):
+        """Without a mode, an offline run offers the script tool alone."""
         server.script_tool = "repl-mode__run" if repl else "code-mode__run"
+        server.mode = mode
         (config / "config.toml").write_text(
             'schema_version = 3\ndefault_model = "chat/chat-model"\n'
-            f'[tools.code]\nrepl = {str(repl).lower()}\n')
+            f'[tools.code]\nrepl = {str(repl).lower()}\n' + (f'mode = "{mode}"\n' if mode else ""))
 
     configure(True)
     (config / "models.toml").write_text(
@@ -85,7 +87,7 @@ def exercise(hya, registry, root, server):
 
     def run(profile, active):
         server.calls = []
-        server.scripted = active
+        server.scripted = active and server.mode is None
         trace = root / "startup.jsonl"
         trace.unlink(missing_ok=True)
         env["HYA_STARTUP_TRACE_FILE"] = str(trace)
@@ -117,7 +119,9 @@ def exercise(hya, registry, root, server):
             assert timing.get("prefixResetsTotal") == 0 and timing.get("systemStable") and timing.get("toolsStable"), timing
         offered = {t["function"]["name"] for call in server.calls for t in call.get("tools", [])}
         scripts = {name for name in offered if name in ("repl-mode__run", "code-mode__run")}
-        assert scripts == ({server.script_tool} if active else set()) and ("bash" in offered) != active, offered
+        with_script = active and server.mode != "normal"
+        assert scripts == ({server.script_tool} if with_script else set()), offered
+        assert ("bash" in offered) == (not active or server.mode is not None), offered
         assert marker.exists() != active, (result.stdout[-500:], result.stderr[-500:])
 
     def check_receipts():
@@ -180,6 +184,12 @@ def exercise(hya, registry, root, server):
         else:
             for repl in (True, False):
                 configure(repl)
+                run(profile, True)
+                check_receipts()
+                (project / "starts").unlink(missing_ok=True)
+                check_job()
+            for repl, mode in ((True, "with_tools"), (False, "with_tools"), (True, "normal")):
+                configure(repl, mode)
                 run(profile, True)
                 check_receipts()
                 (project / "starts").unlink(missing_ok=True)

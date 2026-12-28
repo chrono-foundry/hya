@@ -271,7 +271,7 @@ Configure native TypeScript REPL Mode (`repl-mode__run`) and the optional Jev cl
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"normal"` | `"normal"` disables REPL Mode; `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. |
+| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"normal"` | `"normal"` disables REPL Mode; `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. An offline run (`hya exec --oneshot`) uses `"only"` when the field is not set. |
 | `tools.code.repl` | `bool` | `true` | `true` keeps variables for the later scripts of a session. `false` selects the traditional Code Mode: the tool is `code-mode__run` instead and every script starts empty. A change applies after a restart. |
 | `tools.code.judge.endpoint` | `string` | `"https://api.typesafe.ai/v1/systemone"` | Non-blank Jev request URL. |
 | `tools.code.judge.model` | `string` | `"jev-1.14.0"` | Non-blank Jev model ID. |

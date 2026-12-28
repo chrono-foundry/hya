@@ -144,12 +144,10 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     exclude_recovery: &HashSet<SessionId>,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
     let (process_model, mut settings) = tool_config;
-    // An offline run works through the script tool, whatever `tools.code.mode` says.
-    // `tools.code.repl` still selects REPL Mode or Code Mode.
-    let code_mode = if super::oneshot::active() {
-        config::CodeMode::Only
-    } else {
-        settings.code_mode()
+    // An offline run works through the script tool alone, unless `tools.code.mode` is set.
+    let code_mode = match settings.configured_code_mode() {
+        None if super::oneshot::active() => config::CodeMode::Only,
+        mode => mode.unwrap_or_default(),
     };
     let code_tool = code_mode.active_tool(settings.code_repl(), options.pure)?;
     let startup_providers = settings.startup_providers.take();

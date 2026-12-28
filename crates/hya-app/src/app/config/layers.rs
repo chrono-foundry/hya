@@ -107,7 +107,7 @@ toml_structs! {
     }
     struct CatalogScopesFile { directory_max: Option<usize>, project_max: Option<usize>, idle_ttl_secs: Option<u64> }
     struct ToolsConfig { code: CodeToolConfig }
-    struct CodeToolConfig { mode: CodeMode, repl: Option<bool>, judge: Option<CodeJudgeConfig> }
+    struct CodeToolConfig { mode: Option<CodeMode>, repl: Option<bool>, judge: Option<CodeJudgeConfig> }
     struct ContextFile { token_accounting: Option<TokenAccountingMode>, compact_max_context: Option<u32> }
 }
 
