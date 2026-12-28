@@ -43,7 +43,9 @@ use crate::plugin::protocol::{
 use hya_plugin_wire::PluginError;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Covers the cold start of the runtime: on a busy benchmark machine Bun alone can need
+/// more than 5 seconds, and a plugin that misses this limit is left out of the run.
+pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Reverse handler attached to a [`PluginClient`] for JS -> host `bus/*` requests.

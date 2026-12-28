@@ -327,6 +327,10 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         Ok(_) => {}
         Err(CoreError::BundleRefresh(errs)) => {
             for (bundle_id, error) in errs {
+                // An offline run has no log, and may not start without its bundle.
+                if super::oneshot::active() {
+                    eprintln!("hya: bundle {bundle_id} not loaded: {error}");
+                }
                 tracing::warn!(%bundle_id, %error, "initial bundle publication skipped a source");
             }
         }

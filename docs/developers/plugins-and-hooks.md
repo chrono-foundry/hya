@@ -238,7 +238,7 @@ Write one UTF-8 JSON object per line to `stdout` and send all diagnostic logs to
 
 | Method | Direction | Summary |
 | --- | --- | --- |
-| `initialize` | Host → Plugin | Handshake (`{ protocol_version: 1, host: { name, version } }`, 5 s timeout). Reply with `{ protocol_version: 1, plugin: { id, version, kind }, hooks, tools, apis?, providers? }`. |
+| `initialize` | Host → Plugin | Handshake (`{ protocol_version: 1, host: { name, version } }`, 60 s timeout). Reply with `{ protocol_version: 1, plugin: { id, version, kind }, hooks, tools, apis?, providers? }`. |
 | `shutdown` | Host → Plugin | Graceful drain request (`{}` → `{}`) before process exit. |
 | `event` | Host → Plugin | One-way notification (`{ envelope }`, no `id`) when subscribed to `{ name: "event" }` (256-slot buffer; `seq: 0` live deltas vs `seq > 0` durable commits). |
 
