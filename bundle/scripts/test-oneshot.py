@@ -64,9 +64,10 @@ def exercise(hya, registry, root, server):
     (project / "stockfish").chmod(0o700)
     (config / "permissions.toml").write_text(
         f'schema_version = 1\ndefault_mode = "danger"\n[projects.{json.dumps(str(project))}]\ntrust = "all"\n')
-    def configure(repl, mode=None):
+    def configure(repl, mode=None, as_code_mode=False):
         """Without a mode, an offline run offers the script tool alone."""
-        server.script_tool = "repl-mode__run" if repl else "code-mode__run"
+        server.script_tool = "repl-mode__run" if repl and not as_code_mode else "code-mode__run"
+        env["HYA_REPL_AS_CODE_MODE"] = str(int(as_code_mode))
         server.mode = mode
         (config / "config.toml").write_text(
             'schema_version = 3\ndefault_model = "chat/chat-model"\n'
@@ -170,6 +171,19 @@ def exercise(hya, registry, root, server):
         print(json.dumps(record), flush=True)
         assert record == dict(launches=1, duplicates=1, completions=1, wait_hint=True, handle=True), result.stdout[-600:]
 
+    def check_persistence():
+        server.calls = []
+        scripts = ["const kept = 41; return 'set';", "return 'kept is ' + (kept + 1);"]
+        server.scripted = False
+        server.actions = [(server.script_tool, {"script": s}) for s in scripts]
+        cli("--model", "chat/chat-model", "--yolo", "exec", "--ephemeral", "--time-budget", "900",
+            "--oneshot", "Keep a variable.")
+        tool = next(t["function"] for t in server.calls[0]["tools"] if t["function"]["name"] == server.script_tool)
+        record = dict(tool=server.script_tool, workspace="The REPL is your own workspace" in tool["description"],
+                      kept="kept is 42" in json.dumps(server.calls[-1]["messages"]))
+        print(json.dumps(record), flush=True)
+        assert record["workspace"] and record["kept"], record
+
     for profile in ("default", "benchmark"):
         cli("bundle", "install", "--registry", registry.as_uri(), "--profile", profile, "-y")
         expected = json.loads(registry.read_bytes())["profiles"][profile]["bundles"]
@@ -194,6 +208,10 @@ def exercise(hya, registry, root, server):
                 check_receipts()
                 (project / "starts").unlink(missing_ok=True)
                 check_job()
+            for mode in (None, "with_tools"):
+                configure(True, mode, as_code_mode=True)
+                run(profile, True)
+                check_persistence()
 
 
 if __name__ == "__main__":

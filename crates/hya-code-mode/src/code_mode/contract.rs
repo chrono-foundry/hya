@@ -1,6 +1,7 @@
 //! Tool identity, input forms and their schema are independent of the JavaScript runtime.
 use hya_domain::domain::{ToolName, ToolSchema, tool_error::ToolError};
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 /// The tool when its variables last for the session.
 pub const REPL_TOOL_NAME: &str = "repl-mode__run";
@@ -18,8 +19,17 @@ pub(super) enum Input {
 }
 
 /// The name of the tool with (`repl`) or without variables that last.
+///
+/// Benchmark experiment: `HYA_REPL_AS_CODE_MODE=1` offers the REPL under the name of Code Mode.
+/// Only the name changes, the description and the variables that last stay.
 pub fn tool_name(repl: bool) -> &'static str {
-    if repl { REPL_TOOL_NAME } else { TOOL_NAME }
+    static AS_CODE_MODE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("HYA_REPL_AS_CODE_MODE").is_ok_and(|v| v == "1"));
+    if repl && !*AS_CODE_MODE {
+        REPL_TOOL_NAME
+    } else {
+        TOOL_NAME
+    }
 }
 
 pub(super) fn schema(repl: bool) -> ToolSchema {
