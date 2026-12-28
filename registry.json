@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "revision": 2,
+  "revision": 3,
   "index": {
     "schema_version": 2,
     "profiles": [
@@ -173,6 +173,25 @@
           "any"
         ],
         "supports_source_build": false
+      },
+      {
+        "id": "hya/auto-review",
+        "publisher": "hya",
+        "summary": "",
+        "tags": [],
+        "capabilities": [
+          "hooks"
+        ],
+        "runtime_kind": "native",
+        "latest_version": "0.1.0",
+        "supported_targets": [
+          "aarch64-apple-darwin",
+          "aarch64-unknown-linux-gnu",
+          "x86_64-unknown-linux-gnu"
+        ],
+        "has_tui": false,
+        "supports_source_build": true,
+        "trust_tier": "official"
       },
       {
         "id": "hya/basic-tui-components",
@@ -4122,6 +4141,135 @@
           "requires": [],
           "runtime_kind": "native",
           "version": "0.2.0"
+        }
+      ]
+    },
+    "hya/auto-review": {
+      "schema_version": 2,
+      "id": "hya/auto-review",
+      "publisher": "hya",
+      "trust_tier": "official",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "runtime_kind": "native",
+          "requires": [],
+          "artifacts": [
+            {
+              "filename": "hya--auto-review-aarch64-apple-darwin.hyabundle",
+              "target": "aarch64-apple-darwin",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya--auto-review-aarch64-apple-darwin.hyabundle",
+              "sha256": "ffc707f2ec92afd854f763444b2342903deea3e4576c01ed789cf8d896392e5a",
+              "size_bytes": 11285291,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya--auto-review-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 3
+                }
+              ]
+            },
+            {
+              "filename": "hya--auto-review-aarch64-unknown-linux-gnu.hyabundle",
+              "target": "aarch64-unknown-linux-gnu",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya--auto-review-aarch64-unknown-linux-gnu.hyabundle",
+              "sha256": "109733c71e04e4880cfac1a5e0d306d8a202c22ee7b77e3be356e6f92341667c",
+              "size_bytes": 10130188,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya--auto-review-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 3
+                }
+              ]
+            },
+            {
+              "filename": "hya--auto-review-x86_64-unknown-linux-gnu.hyabundle",
+              "target": "x86_64-unknown-linux-gnu",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya--auto-review-x86_64-unknown-linux-gnu.hyabundle",
+              "sha256": "6d3a610ee9a8c97f291cd3db22de9874ef6f920d0c0833f131d5a3423d238723",
+              "size_bytes": 9203575,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya--auto-review-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 3
+                }
+              ]
+            }
+          ],
+          "release": "bundle-v0.7.2",
+          "commit": "658e2263dce76edb79ff5b8f31ea6a5daef79c94",
+          "hya_version_req": ">=0.68.3",
+          "source": {
+            "git_url": "https://github.com/chrono-foundry/hya.git",
+            "commit": "658e2263dce76edb79ff5b8f31ea6a5daef79c94",
+            "subdir": "bundle/builtin/auto-review",
+            "crate_dir": "native",
+            "abi_version": 3,
+            "required_interfaces": [
+              {
+                "interface_id": 1,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 3,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 4,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 6,
+                "min_revision": 3
+              }
+            ]
+          },
+          "sdk_urls": {
+            "aarch64-apple-darwin": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya-abi-v3-sdk-5.0.0-aarch64-apple-darwin.tar.gz",
+            "aarch64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya-abi-v3-sdk-5.0.0-aarch64-unknown-linux-gnu.tar.gz",
+            "x86_64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.2/hya-abi-v3-sdk-5.0.0-x86_64-unknown-linux-gnu.tar.gz"
+          }
         }
       ]
     },
@@ -13892,8 +14040,8 @@
     }
   },
   "release": {
-    "tag": "bundle-v0.7.1",
-    "commit": "48b3f803a09f9bcaf178d95a7e7b954896c59128"
+    "tag": "bundle-v0.7.2",
+    "commit": "658e2263dce76edb79ff5b8f31ea6a5daef79c94"
   },
   "advisories_url": "advisories.json"
 }
