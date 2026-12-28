@@ -7,7 +7,7 @@ pub use hya_bundle_iteration_driver::{
     DEFAULT_MAX_WALL_CLOCK_SECS, GateOutcome, IterationExecutor, IterationGate, SafetyCaps,
     render_transcript, skill_prompt_body, wrap_up_directive,
 };
-use hya_bus::CallError;
+use hya_bus::{CallContext, CallError, SessionId};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +21,25 @@ pub const LOOP_DRIVER_ID: &str = "loop";
 
 /// Stable name of the exported `hya.native.v3.bundle.Service`.
 pub const LOOP_SERVICE_ID: &str = "loop";
+
+/// A service task retains the session ID for mounted hooks, but only a live
+/// driver call has the session token required for exact capability discovery.
+#[derive(Clone, Copy)]
+pub(super) struct LoopHooks<'a> {
+    pub runtime: &'a CallContext<'a>,
+    pub session: SessionId,
+    pub exact_discovery: bool,
+}
+
+impl<'a> LoopHooks<'a> {
+    pub(super) fn driver(runtime: &'a CallContext<'a>, session: SessionId) -> Self {
+        Self {
+            runtime,
+            session,
+            exact_discovery: true,
+        }
+    }
+}
 
 /// Hook points `hya/loop` declares, as local names; other bundles implement
 /// them as `hya/loop:<name>`.

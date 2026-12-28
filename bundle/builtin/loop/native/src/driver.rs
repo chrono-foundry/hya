@@ -33,8 +33,8 @@ use crate::predicate::LoopPredicate;
 use crate::service::LoopService;
 use crate::types::{
     DEFAULT_LOOP_BUDGET, DEFAULT_MAX_WALL_CLOCK_SECS, HARD_MAX_ITERATIONS, IterationExecutor,
-    LOOP_BUNDLE_ID, LoopConfig, LoopPlanner, LoopShouldStopHook, LoopVerifier, SafetyCaps,
-    render_transcript, skill_prompt_body, validate_budget,
+    LOOP_BUNDLE_ID, LoopConfig, LoopHooks, LoopPlanner, LoopShouldStopHook, LoopVerifier,
+    SafetyCaps, render_transcript, skill_prompt_body, validate_budget,
 };
 
 /// [`IterationExecutor`] that runs each loop step in a fresh child session
@@ -169,13 +169,17 @@ struct LoopDriverConfigPayload {
 /// Native driver `hya/loop:loop`, behind `hya loop`.
 pub struct NativeLoopDriver {
     service: Arc<LoopService>,
+    exact_discovery: bool,
 }
 
 impl NativeLoopDriver {
     /// Create a driver backed by `service` for run health/metrics tracking.
     #[must_use]
     pub fn new(service: Arc<LoopService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            exact_discovery: true,
+        }
     }
 }
 
@@ -443,18 +447,20 @@ impl NativeLoopDriver {
         let planner_fallback: Arc<dyn LoopPlanner + 'a> = Arc::new(
             ModelLoopPlanner::new(runtime, evaluator_model).with_system_prompt(planner_prompt),
         );
-        let verifier: Arc<dyn LoopVerifier + 'a> = Arc::new(HookLoopVerifier::new(
+        let hooks = LoopHooks {
             runtime,
-            request.session,
-            verifier_fallback,
-        ));
-        let planner: Arc<dyn LoopPlanner + 'a> = Arc::new(HookLoopPlanner::new(
-            runtime,
-            request.session,
-            planner_fallback,
-        ));
-        let should_stop: Arc<dyn LoopShouldStopHook + 'a> =
-            Arc::new(RuntimeShouldStopHook::new(runtime, request.session));
+            session: request.session,
+            exact_discovery: self.exact_discovery,
+        };
+        let verifier = Arc::new(HookLoopVerifier {
+            hooks,
+            fallback: verifier_fallback,
+        });
+        let planner = Arc::new(HookLoopPlanner {
+            hooks,
+            fallback: planner_fallback,
+        });
+        let should_stop = Arc::new(RuntimeShouldStopHook { hooks });
 
         let _run_guard = self.service.enter_run();
         let _ = publish_extension(
@@ -536,7 +542,10 @@ impl LoopRunner {
     #[must_use]
     pub fn new(service: Arc<LoopService>) -> Self {
         Self {
-            driver: NativeLoopDriver::new(service),
+            driver: NativeLoopDriver {
+                service,
+                exact_discovery: false,
+            },
         }
     }
 }

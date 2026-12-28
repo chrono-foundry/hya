@@ -6,9 +6,9 @@ use hya_bus::status::{
     STATUS_DATA_LOSS, STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND,
     STATUS_RESOURCE_EXHAUSTED, STATUS_UNAVAILABLE,
 };
-use hya_bus::{CallContext, CallError, bus};
+use hya_bus::{CallError, bus};
 
-use crate::types::{EvidenceQuality, PlannerOutput, VerifierVerdict};
+use crate::types::{EvidenceQuality, LoopHooks, PlannerOutput, VerifierVerdict};
 
 fn spec(route: contract::Contract) -> bus::Spec {
     bus::Spec {
@@ -30,12 +30,13 @@ fn bad_request(error: contract::Error) -> CallError {
 // Delay serialization until we have one authorized provider. With no route,
 // a large transcript must still be eligible for its original fallback.
 async fn consult<T>(
-    runtime: &CallContext<'_>,
+    hooks: LoopHooks<'_>,
     route: contract::Contract,
     encode: impl FnOnce() -> Result<Vec<u8>, contract::Error>,
     decode: fn(&[u8]) -> Result<T, contract::Error>,
 ) -> Result<Option<T>, CallError> {
-    if !bus::available(runtime) {
+    let runtime = hooks.runtime;
+    if !hooks.exact_discovery || !bus::available(runtime) {
         return Ok(None);
     }
     // The host refuses discovery with UNAVAILABLE for a retired caller
@@ -56,12 +57,12 @@ async fn consult<T>(
 }
 
 pub(super) async fn verify(
-    runtime: &CallContext<'_>,
+    hooks: LoopHooks<'_>,
     target: &str,
     transcript: &str,
 ) -> Result<Option<VerifierVerdict>, CallError> {
     let reply = consult(
-        runtime,
+        hooks,
         contract::VERIFIER,
         || contract::Input::encode_parts(target, transcript),
         contract::Verdict::decode,
@@ -78,14 +79,14 @@ pub(super) async fn verify(
 }
 
 pub(super) async fn plan(
-    runtime: &CallContext<'_>,
+    hooks: LoopHooks<'_>,
     target: &str,
     history: &[String],
     last: &VerifierVerdict,
     notes: &str,
 ) -> Result<Option<PlannerOutput>, CallError> {
     let reply = consult(
-        runtime,
+        hooks,
         contract::PLANNER,
         || {
             let verdict = contract::VerdictRef {
@@ -111,12 +112,12 @@ pub(super) async fn plan(
 }
 
 pub(super) async fn should_stop(
-    runtime: &CallContext<'_>,
+    hooks: LoopHooks<'_>,
     target: &str,
     transcript: &str,
 ) -> Result<Option<contract::Stop>, CallError> {
     consult(
-        runtime,
+        hooks,
         contract::SHOULD_STOP,
         || contract::Input::encode_parts(target, transcript),
         contract::Stop::decode,

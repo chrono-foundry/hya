@@ -309,3 +309,42 @@ async fn unavailable_discovery_keeps_the_legacy_path() -> Result<(), CallError> 
     assert_eq!(stub.p_calls.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn session_run_uses_mounted_hooks_without_exact_discovery() -> Result<(), CallError> {
+    use hya_bundle_iteration_driver::session_runs::SessionRunner;
+
+    let host = TestHost::new(LOOP_BUNDLE_ID);
+    for satisfied in [false, true] {
+        script_worker(&host, SessionId::new())?;
+        script_hook(&host, json!({"stop": false}))?;
+        script_hook(
+            &host,
+            json!({
+                "score": if satisfied { 96 } else { 40 },
+                "satisfied": satisfied, "evidence_quality": "verified", "critical_gaps": []
+            }),
+        )?;
+        if !satisfied {
+            script_hook(&host, json!({"directive": "try again"}))?;
+        }
+    }
+    // The host rejects exact discovery for both the stop and verifier consults.
+    for _ in 0..2 {
+        host.script(directory::DISCOVER, Err(STATUS_PERMISSION_DENIED.into()))?;
+    }
+    let runner = LoopRunner::new(Arc::new(LoopService::new()));
+    let outcome = runner
+        .run(
+            &host.context(),
+            SessionId::new(),
+            json!({"target": "verify", "budget": 3}),
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(
+        outcome,
+        "achieved after 2 iteration(s): satisfied: score 96"
+    );
+    Ok(())
+}

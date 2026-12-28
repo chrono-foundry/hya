@@ -14,8 +14,8 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::types::{
-    EvidenceQuality, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput, VerdictWire,
-    VerifierVerdict,
+    EvidenceQuality, LoopHooks, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput,
+    VerdictWire, VerifierVerdict,
 };
 
 /// The bundle's verifier agent (`agents/hya-loop-verifier.md`).
@@ -321,9 +321,8 @@ impl LoopPlanner for ModelLoopPlanner<'_> {
 /// Session-scoped verifier: an authorized bus provider, then the
 /// `hya/loop:verifier` hook, then `fallback` (the verifier agent in production).
 pub struct HookLoopVerifier<'a> {
-    runtime: &'a CallContext<'a>,
-    session: SessionId,
-    fallback: Arc<dyn LoopVerifier + 'a>,
+    pub(super) hooks: LoopHooks<'a>,
+    pub(super) fallback: Arc<dyn LoopVerifier + 'a>,
 }
 
 impl<'a> HookLoopVerifier<'a> {
@@ -335,8 +334,7 @@ impl<'a> HookLoopVerifier<'a> {
         fallback: Arc<dyn LoopVerifier + 'a>,
     ) -> Self {
         Self {
-            runtime,
-            session,
+            hooks: LoopHooks::driver(runtime, session),
             fallback,
         }
     }
@@ -357,15 +355,15 @@ impl LoopVerifier for HookLoopVerifier<'_> {
         if let Some(verdict) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            result = crate::via_bus::verify(self.runtime, target, transcript) => result?,
+            result = crate::via_bus::verify(self.hooks, target, transcript) => result?,
         } {
             return Ok(verdict);
         }
         let hook_result = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            res = invoke_hook(self.runtime,
-                Some(self.session),
+            res = invoke_hook(self.hooks.runtime,
+                Some(self.hooks.session),
                 crate::types::VERIFIER_HOOK,
                 serde_json::json!({ "target": target, "transcript": transcript }),
             ) => res,
@@ -391,9 +389,8 @@ impl LoopVerifier for HookLoopVerifier<'_> {
 
 /// Session-scoped planner. Without a bus provider the legacy hook and model still apply.
 pub struct HookLoopPlanner<'a> {
-    runtime: &'a CallContext<'a>,
-    session: SessionId,
-    fallback: Arc<dyn LoopPlanner + 'a>,
+    pub(super) hooks: LoopHooks<'a>,
+    pub(super) fallback: Arc<dyn LoopPlanner + 'a>,
 }
 
 impl<'a> HookLoopPlanner<'a> {
@@ -405,8 +402,7 @@ impl<'a> HookLoopPlanner<'a> {
         fallback: Arc<dyn LoopPlanner + 'a>,
     ) -> Self {
         Self {
-            runtime,
-            session,
+            hooks: LoopHooks::driver(runtime, session),
             fallback,
         }
     }
@@ -429,7 +425,7 @@ impl LoopPlanner for HookLoopPlanner<'_> {
         if let Some(directive) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            result = crate::via_bus::plan(self.runtime, target, history, last, planner_notes) => result?,
+            result = crate::via_bus::plan(self.hooks, target, history, last, planner_notes) => result?,
         } {
             return Ok(directive);
         }
@@ -442,8 +438,8 @@ impl LoopPlanner for HookLoopPlanner<'_> {
         let hook_result = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            res = invoke_hook(self.runtime,
-                Some(self.session),
+            res = invoke_hook(self.hooks.runtime,
+                Some(self.hooks.session),
                 crate::types::PLANNER_HOOK,
                 serde_json::json!(input),
             ) => res,
@@ -478,15 +474,16 @@ impl LoopPlanner for HookLoopPlanner<'_> {
 
 /// A fail-open stop consult. Only an absent bus route permits the legacy hook.
 pub struct RuntimeShouldStopHook<'a> {
-    runtime: &'a CallContext<'a>,
-    session: SessionId,
+    pub(super) hooks: LoopHooks<'a>,
 }
 
 impl<'a> RuntimeShouldStopHook<'a> {
     /// Create a fail-open `hya/loop:should_stop` consult bound to `session`.
     #[must_use]
     pub fn new(runtime: &'a CallContext<'a>, session: SessionId) -> Self {
-        Self { runtime, session }
+        Self {
+            hooks: LoopHooks::driver(runtime, session),
+        }
     }
 }
 
@@ -495,7 +492,7 @@ impl LoopShouldStopHook for RuntimeShouldStopHook<'_> {
     async fn should_stop(&self, target: &str, transcript: &str) -> Option<String> {
         // The enclosing LoopGate cancels this consult with the full judgment.
         #[cfg(hya_bus)]
-        match crate::via_bus::should_stop(self.runtime, target, transcript).await {
+        match crate::via_bus::should_stop(self.hooks, target, transcript).await {
             Ok(Some(reply)) => return stop_reason(reply.stop, reply.reason),
             Ok(None) => {}
             Err(error) => {
@@ -504,8 +501,8 @@ impl LoopShouldStopHook for RuntimeShouldStopHook<'_> {
             }
         }
         match invoke_hook(
-            self.runtime,
-            Some(self.session),
+            self.hooks.runtime,
+            Some(self.hooks.session),
             crate::types::SHOULD_STOP_HOOK,
             serde_json::json!({ "target": target, "transcript": transcript }),
         )
