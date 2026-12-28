@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "revision": 1,
+  "revision": 2,
   "index": {
     "schema_version": 2,
     "profiles": [
@@ -160,17 +160,19 @@
       {
         "id": "hya/argus-example",
         "publisher": "hya",
-        "summary": "",
-        "tags": [],
+        "tags": [
+          "deprecated"
+        ],
+        "summary": "Removed together with hya/workflow.",
         "capabilities": [],
         "runtime_kind": "static",
         "latest_version": "0.1.1",
+        "has_tui": false,
+        "trust_tier": "official",
         "supported_targets": [
           "any"
         ],
-        "has_tui": false,
-        "supports_source_build": false,
-        "trust_tier": "official"
+        "supports_source_build": false
       },
       {
         "id": "hya/basic-tui-components",
@@ -285,7 +287,7 @@
         "tags": [],
         "capabilities": [],
         "runtime_kind": "static",
-        "latest_version": "0.1.2",
+        "latest_version": "0.1.3",
         "supported_targets": [
           "any"
         ],
@@ -557,23 +559,23 @@
       {
         "id": "hya/workflow",
         "publisher": "hya",
-        "summary": "",
-        "tags": [],
+        "tags": [
+          "deprecated"
+        ],
+        "summary": "Removed. Use agents.run in REPL Mode scripts for multi-stage agent work.",
         "capabilities": [
-          "tools",
-          "services",
-          "apis"
+          "tools"
         ],
         "runtime_kind": "native",
         "latest_version": "0.2.8",
+        "has_tui": false,
+        "trust_tier": "official",
         "supported_targets": [
           "aarch64-apple-darwin",
           "aarch64-unknown-linux-gnu",
           "x86_64-unknown-linux-gnu"
         ],
-        "has_tui": true,
-        "supports_source_build": true,
-        "trust_tier": "official"
+        "supports_source_build": true
       },
       {
         "id": "hya/workspace-files",
@@ -605,13 +607,12 @@
         "hya/coding-extras@0.2.10",
         "hya/multi-agent@0.2.9",
         "hya/network@0.2.8",
-        "hya/core-skills@0.1.2",
+        "hya/core-skills@0.1.3",
         "hya/core-commands@0.1.1",
         "hya/core-agents@0.1.2",
         "hya/agent-channels@0.2.8",
         "hya/goal@0.2.8",
         "hya/loop@0.2.8",
-        "hya/workflow@0.2.8",
         "hya/plan@0.2.8",
         "hya/basic-tui-components@0.1.2",
         "hya/compaction@0.2.9",
@@ -630,7 +631,7 @@
       "name": "minimal",
       "bundles": [
         "hya/core-agents@0.1.2",
-        "hya/core-skills@0.1.2",
+        "hya/core-skills@0.1.3",
         "hya/core-commands@0.1.1",
         "hya/basic-tui-components@0.1.2",
         "hya/provider-anthropic@0.4.5",
@@ -658,7 +659,7 @@
       "name": "tui",
       "bundles": [
         "hya/core-agents@0.1.2",
-        "hya/core-skills@0.1.2",
+        "hya/core-skills@0.1.3",
         "hya/core-commands@0.1.1",
         "hya/basic-tui-components@0.1.2"
       ]
@@ -1041,6 +1042,1001 @@
           "requires": [],
           "runtime_kind": "native",
           "version": "0.2.0"
+        }
+      ]
+    },
+    "hya/workflow": {
+      "schema_version": 2,
+      "id": "hya/workflow",
+      "publisher": "hya",
+      "trust_tier": "official",
+      "versions": [
+        {
+          "version": "0.2.8",
+          "runtime_kind": "native",
+          "requires": [],
+          "artifacts": [
+            {
+              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
+              "target": "aarch64-apple-darwin",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-aarch64-apple-darwin.hyabundle",
+              "sha256": "df02ad5aa4c9c664fceded83198208371d9d4a05a2c15ff9c03e3dd8ee678ffd",
+              "size_bytes": 19129920,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 16,
+                  "min_revision": 2
+                }
+              ]
+            },
+            {
+              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "target": "aarch64-unknown-linux-gnu",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "sha256": "0fb1dc40a0d88dcd19ae3013e099c6b732d9c8d4d7ea8c19ccf5dd7b6f98822b",
+              "size_bytes": 15823359,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 16,
+                  "min_revision": 2
+                }
+              ]
+            },
+            {
+              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "target": "x86_64-unknown-linux-gnu",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "sha256": "e42f269778bf33d045789c691452743b6b971a395efe188a65e98c4b88ac8bc7",
+              "size_bytes": 15614402,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 16,
+                  "min_revision": 2
+                }
+              ]
+            }
+          ],
+          "release": "bundle-v0.7.0",
+          "commit": "97829c126157f44595f3a5fd339085a1f2c30998",
+          "hya_version_req": ">=0.68.2",
+          "source": {
+            "git_url": "https://github.com/chrono-foundry/hya.git",
+            "commit": "97829c126157f44595f3a5fd339085a1f2c30998",
+            "subdir": "bundle/builtin/workflow",
+            "crate_dir": "native",
+            "abi_version": 3,
+            "required_interfaces": [
+              {
+                "interface_id": 1,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 6,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 4,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 10,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 13,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 16,
+                "min_revision": 2
+              }
+            ]
+          },
+          "sdk_urls": {
+            "aarch64-apple-darwin": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya-abi-v3-sdk-5.0.0-aarch64-apple-darwin.tar.gz",
+            "aarch64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya-abi-v3-sdk-5.0.0-aarch64-unknown-linux-gnu.tar.gz",
+            "x86_64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya-abi-v3-sdk-5.0.0-x86_64-unknown-linux-gnu.tar.gz"
+          }
+        },
+        {
+          "artifacts": [
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-aarch64-apple-darwin.hyabundle",
+              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "2d73efe3493b44013df500821bcc0ce0e322b36f908be2dcab662f6e2103d6ec",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "size_bytes": 16212721,
+              "target": "aarch64-apple-darwin"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "b3db529af5face9f8cb7f48307620b21ad4a229dea0dbec4794f22cf706c0e28",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 13576948,
+              "target": "aarch64-unknown-linux-gnu"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "e574722f6d5453bbe84da4c15f7483d29cc6875be522d64c69d5b7a9fd45ba98",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 13343258,
+              "target": "x86_64-unknown-linux-gnu"
+            }
+          ],
+          "hya_version_req": ">=0.67.3",
+          "published_at": "2026-12-19T20:28:18+00:00",
+          "requires": [],
+          "runtime_kind": "native",
+          "version": "0.2.7"
+        },
+        {
+          "artifacts": [
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-aarch64-apple-darwin.hyabundle",
+              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "eb41c47b29de337d6748261d835117bc43adfffb175b70308beaea3fb2f5f42d",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "size_bytes": 20997214,
+              "target": "aarch64-apple-darwin"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "138d9779f650f11cb16f8f82697ea29385eb1845a181dfea926bbc50415254b4",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 17509620,
+              "target": "aarch64-unknown-linux-gnu"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "da19be403010d74214ab71a689fa59791d1049e4035c2db43b5bdb76200768c8",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 18260003,
+              "target": "x86_64-unknown-linux-gnu"
+            }
+          ],
+          "published_at": "2026-12-18T02:04:08+00:00",
+          "requires": [],
+          "runtime_kind": "native",
+          "version": "0.2.5"
+        },
+        {
+          "artifacts": [
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-aarch64-apple-darwin.hyabundle",
+              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "9187069c78d302720ffff044a8e395cf4f25622ece0fa9fcdaef453ac4b96226",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "size_bytes": 20992921,
+              "target": "aarch64-apple-darwin"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "7a1cb92d54727486bf23f7cede64ae8b6fd34dc44d17dd7f86f5df63121ec9a7",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 17337496,
+              "target": "aarch64-unknown-linux-gnu"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "049144ad7221ff121e15e41b27c6b1b01a1f66013b44fb60a79ec3418e6cd4fa",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 18253003,
+              "target": "x86_64-unknown-linux-gnu"
+            }
+          ],
+          "published_at": "2026-12-16T15:26:53+00:00",
+          "requires": [],
+          "runtime_kind": "native",
+          "version": "0.2.4"
+        },
+        {
+          "artifacts": [
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-aarch64-apple-darwin.hyabundle",
+              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "34fba078b5211f8060a5f1ac448600a2dd46ba17a514f172c2e1647ade948096",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "size_bytes": 21408141,
+              "target": "aarch64-apple-darwin"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "3925f84d425b7059e399724cbe502aa9e3a5d35eeaed48e7d02d1e3a864c97c2",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 17929828,
+              "target": "aarch64-unknown-linux-gnu"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "90ac2f1433d4b049fb6547521598a17a0c64bd89070c2907129437f2df2eb82b",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 18671171,
+              "target": "x86_64-unknown-linux-gnu"
+            }
+          ],
+          "published_at": "2026-12-12T00:45:34+00:00",
+          "requires": [],
+          "runtime_kind": "native",
+          "version": "0.2.3"
+        },
+        {
+          "artifacts": [
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-aarch64-apple-darwin.hyabundle",
+              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "a83b9ea1f147b30032a51f75fec768afcd2076541c5f82bf67ffbe2fb993e58e",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "size_bytes": 21209678,
+              "target": "aarch64-apple-darwin"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "2eb8c33058243e754053d8581f5eae4f9b7419868fb7d534e51787df0f59f9fe",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 17729924,
+              "target": "aarch64-unknown-linux-gnu"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "2a4d6e1accf77d3c8f15226b3a3184451ba2643adf6fbf1052cd14f66db13e6b",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 18413179,
+              "target": "x86_64-unknown-linux-gnu"
+            }
+          ],
+          "published_at": "2026-12-11T04:16:10+00:00",
+          "requires": [],
+          "runtime_kind": "native",
+          "version": "0.2.2"
+        },
+        {
+          "artifacts": [
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-aarch64-apple-darwin.hyabundle",
+              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "36d9a74dbacc2c3cb34e738decdf77270f613aad213f4a706b0a03d7474588b9",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "size_bytes": 21048958,
+              "target": "aarch64-apple-darwin"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "78722853232f1a21e272b693a37d46ae3f8a302a23cf3ebc7a325d26be8408a8",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 22962192,
+              "target": "aarch64-unknown-linux-gnu"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "e198ccfcb1f22488a49cf462b680ee8d2ba82a7876e0bbcc753ed85c35d7ee02",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 25027135,
+              "target": "x86_64-unknown-linux-gnu"
+            }
+          ],
+          "published_at": "2026-12-08T02:44:56+00:00",
+          "requires": [],
+          "runtime_kind": "native",
+          "version": "0.2.1"
+        },
+        {
+          "artifacts": [
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-aarch64-apple-darwin.hyabundle",
+              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "ba05ec37a5353b44c2be74c0c9486eb19f9611a8016e2ddb4c2e1b439a11c080",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "size_bytes": 21147481,
+              "target": "aarch64-apple-darwin"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "617fe331e93863738d98960458b48680f44b34d73e7365bbeb90dac0a90ac0cb",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 23298716,
+              "target": "aarch64-unknown-linux-gnu"
+            },
+            {
+              "abi_major": 3,
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 7,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 10,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 13,
+                  "min_revision": 1
+                }
+              ],
+              "sha256": "e6bef94f84d4421958f38aeb2132672bf00714eb5a5554905e56f2468590a552",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "size_bytes": 25149403,
+              "target": "x86_64-unknown-linux-gnu"
+            }
+          ],
+          "published_at": "2026-12-03T20:35:51+00:00",
+          "requires": [],
+          "runtime_kind": "native",
+          "version": "0.2.0"
+        }
+      ]
+    },
+    "hya/argus-example": {
+      "schema_version": 2,
+      "id": "hya/argus-example",
+      "publisher": "hya",
+      "trust_tier": "official",
+      "versions": [
+        {
+          "version": "0.1.1",
+          "runtime_kind": "static",
+          "requires": [],
+          "artifacts": [
+            {
+              "filename": "hya--argus-example-any.hyabundle",
+              "target": "any",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--argus-example-any.hyabundle",
+              "sha256": "56da3cf693db09e6dd2fa8a73c6042ddedc385a62717e33886144c307b4605dc",
+              "size_bytes": 20085,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--argus-example-any.hyabundle.sigstore.json"
+            }
+          ],
+          "release": "bundle-v0.7.0",
+          "commit": "97829c126157f44595f3a5fd339085a1f2c30998",
+          "hya_version_req": ">=0.68.2"
+        },
+        {
+          "artifacts": [
+            {
+              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--argus-example-any.hyabundle",
+              "filename": "hya--argus-example-any.hyabundle",
+              "sha256": "5baca05c40b4426877da13c7a7680610f543838a7bfb702fa964c4546a980c24",
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--argus-example-any.hyabundle.sigstore.json",
+              "size_bytes": 18380,
+              "target": "any"
+            }
+          ],
+          "published_at": "2026-12-03T20:35:51+00:00",
+          "requires": [],
+          "runtime_kind": "static",
+          "version": "0.1.0"
         }
       ]
     },
@@ -3129,48 +4125,6 @@
         }
       ]
     },
-    "hya/argus-example": {
-      "schema_version": 2,
-      "id": "hya/argus-example",
-      "publisher": "hya",
-      "trust_tier": "official",
-      "versions": [
-        {
-          "version": "0.1.1",
-          "runtime_kind": "static",
-          "requires": [],
-          "artifacts": [
-            {
-              "filename": "hya--argus-example-any.hyabundle",
-              "target": "any",
-              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--argus-example-any.hyabundle",
-              "sha256": "56da3cf693db09e6dd2fa8a73c6042ddedc385a62717e33886144c307b4605dc",
-              "size_bytes": 20085,
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--argus-example-any.hyabundle.sigstore.json"
-            }
-          ],
-          "release": "bundle-v0.7.0",
-          "commit": "97829c126157f44595f3a5fd339085a1f2c30998",
-          "hya_version_req": ">=0.68.2"
-        },
-        {
-          "artifacts": [
-            {
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--argus-example-any.hyabundle",
-              "filename": "hya--argus-example-any.hyabundle",
-              "sha256": "5baca05c40b4426877da13c7a7680610f543838a7bfb702fa964c4546a980c24",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--argus-example-any.hyabundle.sigstore.json",
-              "size_bytes": 18380,
-              "target": "any"
-            }
-          ],
-          "published_at": "2026-12-03T20:35:51+00:00",
-          "requires": [],
-          "runtime_kind": "static",
-          "version": "0.1.0"
-        }
-      ]
-    },
     "hya/basic-tui-components": {
       "schema_version": 2,
       "id": "hya/basic-tui-components",
@@ -5133,6 +6087,24 @@
       "publisher": "hya",
       "trust_tier": "official",
       "versions": [
+        {
+          "version": "0.1.3",
+          "runtime_kind": "static",
+          "requires": [],
+          "artifacts": [
+            {
+              "filename": "hya--core-skills-any.hyabundle",
+              "target": "any",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.1/hya--core-skills-any.hyabundle",
+              "sha256": "e5263f0d6ba4415556613609f5554fca93223ecb120304f5b36c37cddb38bc10",
+              "size_bytes": 31749,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.1/hya--core-skills-any.hyabundle.sigstore.json"
+            }
+          ],
+          "release": "bundle-v0.7.1",
+          "commit": "48b3f803a09f9bcaf178d95a7e7b954896c59128",
+          "hya_version_req": ">=0.68.3"
+        },
         {
           "version": "0.1.2",
           "runtime_kind": "static",
@@ -12365,959 +13337,6 @@
         }
       ]
     },
-    "hya/workflow": {
-      "schema_version": 2,
-      "id": "hya/workflow",
-      "publisher": "hya",
-      "trust_tier": "official",
-      "versions": [
-        {
-          "version": "0.2.8",
-          "runtime_kind": "native",
-          "requires": [],
-          "artifacts": [
-            {
-              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
-              "target": "aarch64-apple-darwin",
-              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-aarch64-apple-darwin.hyabundle",
-              "sha256": "df02ad5aa4c9c664fceded83198208371d9d4a05a2c15ff9c03e3dd8ee678ffd",
-              "size_bytes": 19129920,
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
-              "abi_major": 3,
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 16,
-                  "min_revision": 2
-                }
-              ]
-            },
-            {
-              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "target": "aarch64-unknown-linux-gnu",
-              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "sha256": "0fb1dc40a0d88dcd19ae3013e099c6b732d9c8d4d7ea8c19ccf5dd7b6f98822b",
-              "size_bytes": 15823359,
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "abi_major": 3,
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 16,
-                  "min_revision": 2
-                }
-              ]
-            },
-            {
-              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "target": "x86_64-unknown-linux-gnu",
-              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "sha256": "e42f269778bf33d045789c691452743b6b971a395efe188a65e98c4b88ac8bc7",
-              "size_bytes": 15614402,
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "abi_major": 3,
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 16,
-                  "min_revision": 2
-                }
-              ]
-            }
-          ],
-          "release": "bundle-v0.7.0",
-          "commit": "97829c126157f44595f3a5fd339085a1f2c30998",
-          "hya_version_req": ">=0.68.2",
-          "source": {
-            "git_url": "https://github.com/chrono-foundry/hya.git",
-            "commit": "97829c126157f44595f3a5fd339085a1f2c30998",
-            "subdir": "bundle/builtin/workflow",
-            "crate_dir": "native",
-            "abi_version": 3,
-            "required_interfaces": [
-              {
-                "interface_id": 1,
-                "min_revision": 1
-              },
-              {
-                "interface_id": 6,
-                "min_revision": 1
-              },
-              {
-                "interface_id": 4,
-                "min_revision": 1
-              },
-              {
-                "interface_id": 10,
-                "min_revision": 1
-              },
-              {
-                "interface_id": 13,
-                "min_revision": 1
-              },
-              {
-                "interface_id": 16,
-                "min_revision": 2
-              }
-            ]
-          },
-          "sdk_urls": {
-            "aarch64-apple-darwin": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya-abi-v3-sdk-5.0.0-aarch64-apple-darwin.tar.gz",
-            "aarch64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya-abi-v3-sdk-5.0.0-aarch64-unknown-linux-gnu.tar.gz",
-            "x86_64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.0/hya-abi-v3-sdk-5.0.0-x86_64-unknown-linux-gnu.tar.gz"
-          }
-        },
-        {
-          "artifacts": [
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-aarch64-apple-darwin.hyabundle",
-              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "2d73efe3493b44013df500821bcc0ce0e322b36f908be2dcab662f6e2103d6ec",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
-              "size_bytes": 16212721,
-              "target": "aarch64-apple-darwin"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "b3db529af5face9f8cb7f48307620b21ad4a229dea0dbec4794f22cf706c0e28",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 13576948,
-              "target": "aarch64-unknown-linux-gnu"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "e574722f6d5453bbe84da4c15f7483d29cc6875be522d64c69d5b7a9fd45ba98",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.6.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 13343258,
-              "target": "x86_64-unknown-linux-gnu"
-            }
-          ],
-          "hya_version_req": ">=0.67.3",
-          "published_at": "2026-12-19T20:28:18+00:00",
-          "requires": [],
-          "runtime_kind": "native",
-          "version": "0.2.7"
-        },
-        {
-          "artifacts": [
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-aarch64-apple-darwin.hyabundle",
-              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "eb41c47b29de337d6748261d835117bc43adfffb175b70308beaea3fb2f5f42d",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
-              "size_bytes": 20997214,
-              "target": "aarch64-apple-darwin"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "138d9779f650f11cb16f8f82697ea29385eb1845a181dfea926bbc50415254b4",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 17509620,
-              "target": "aarch64-unknown-linux-gnu"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "da19be403010d74214ab71a689fa59791d1049e4035c2db43b5bdb76200768c8",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.9/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 18260003,
-              "target": "x86_64-unknown-linux-gnu"
-            }
-          ],
-          "published_at": "2026-12-18T02:04:08+00:00",
-          "requires": [],
-          "runtime_kind": "native",
-          "version": "0.2.5"
-        },
-        {
-          "artifacts": [
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-aarch64-apple-darwin.hyabundle",
-              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "9187069c78d302720ffff044a8e395cf4f25622ece0fa9fcdaef453ac4b96226",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
-              "size_bytes": 20992921,
-              "target": "aarch64-apple-darwin"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "7a1cb92d54727486bf23f7cede64ae8b6fd34dc44d17dd7f86f5df63121ec9a7",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 17337496,
-              "target": "aarch64-unknown-linux-gnu"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "049144ad7221ff121e15e41b27c6b1b01a1f66013b44fb60a79ec3418e6cd4fa",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.7/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 18253003,
-              "target": "x86_64-unknown-linux-gnu"
-            }
-          ],
-          "published_at": "2026-12-16T15:26:53+00:00",
-          "requires": [],
-          "runtime_kind": "native",
-          "version": "0.2.4"
-        },
-        {
-          "artifacts": [
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-aarch64-apple-darwin.hyabundle",
-              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "34fba078b5211f8060a5f1ac448600a2dd46ba17a514f172c2e1647ade948096",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
-              "size_bytes": 21408141,
-              "target": "aarch64-apple-darwin"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "3925f84d425b7059e399724cbe502aa9e3a5d35eeaed48e7d02d1e3a864c97c2",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 17929828,
-              "target": "aarch64-unknown-linux-gnu"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "90ac2f1433d4b049fb6547521598a17a0c64bd89070c2907129437f2df2eb82b",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.6/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 18671171,
-              "target": "x86_64-unknown-linux-gnu"
-            }
-          ],
-          "published_at": "2026-12-12T00:45:34+00:00",
-          "requires": [],
-          "runtime_kind": "native",
-          "version": "0.2.3"
-        },
-        {
-          "artifacts": [
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-aarch64-apple-darwin.hyabundle",
-              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "a83b9ea1f147b30032a51f75fec768afcd2076541c5f82bf67ffbe2fb993e58e",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
-              "size_bytes": 21209678,
-              "target": "aarch64-apple-darwin"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "2eb8c33058243e754053d8581f5eae4f9b7419868fb7d534e51787df0f59f9fe",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 17729924,
-              "target": "aarch64-unknown-linux-gnu"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "2a4d6e1accf77d3c8f15226b3a3184451ba2643adf6fbf1052cd14f66db13e6b",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.5/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 18413179,
-              "target": "x86_64-unknown-linux-gnu"
-            }
-          ],
-          "published_at": "2026-12-11T04:16:10+00:00",
-          "requires": [],
-          "runtime_kind": "native",
-          "version": "0.2.2"
-        },
-        {
-          "artifacts": [
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-aarch64-apple-darwin.hyabundle",
-              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "36d9a74dbacc2c3cb34e738decdf77270f613aad213f4a706b0a03d7474588b9",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
-              "size_bytes": 21048958,
-              "target": "aarch64-apple-darwin"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "78722853232f1a21e272b693a37d46ae3f8a302a23cf3ebc7a325d26be8408a8",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 22962192,
-              "target": "aarch64-unknown-linux-gnu"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "e198ccfcb1f22488a49cf462b680ee8d2ba82a7876e0bbcc753ed85c35d7ee02",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.5.1/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 25027135,
-              "target": "x86_64-unknown-linux-gnu"
-            }
-          ],
-          "published_at": "2026-12-08T02:44:56+00:00",
-          "requires": [],
-          "runtime_kind": "native",
-          "version": "0.2.1"
-        },
-        {
-          "artifacts": [
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-aarch64-apple-darwin.hyabundle",
-              "filename": "hya--workflow-aarch64-apple-darwin.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "ba05ec37a5353b44c2be74c0c9486eb19f9611a8016e2ddb4c2e1b439a11c080",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-aarch64-apple-darwin.hyabundle.sigstore.json",
-              "size_bytes": 21147481,
-              "target": "aarch64-apple-darwin"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-aarch64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "617fe331e93863738d98960458b48680f44b34d73e7365bbeb90dac0a90ac0cb",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 23298716,
-              "target": "aarch64-unknown-linux-gnu"
-            },
-            {
-              "abi_major": 3,
-              "download_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "filename": "hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
-              "required_interfaces": [
-                {
-                  "interface_id": 1,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 6,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 4,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 7,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 10,
-                  "min_revision": 1
-                },
-                {
-                  "interface_id": 13,
-                  "min_revision": 1
-                }
-              ],
-              "sha256": "e6bef94f84d4421958f38aeb2132672bf00714eb5a5554905e56f2468590a552",
-              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya-bundles/releases/download/v0.2.0/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
-              "size_bytes": 25149403,
-              "target": "x86_64-unknown-linux-gnu"
-            }
-          ],
-          "published_at": "2026-12-03T20:35:51+00:00",
-          "requires": [],
-          "runtime_kind": "native",
-          "version": "0.2.0"
-        }
-      ]
-    },
     "hya/workspace-files": {
       "schema_version": 2,
       "id": "hya/workspace-files",
@@ -13873,8 +13892,8 @@
     }
   },
   "release": {
-    "tag": "bundle-v0.7.0",
-    "commit": "97829c126157f44595f3a5fd339085a1f2c30998"
+    "tag": "bundle-v0.7.1",
+    "commit": "48b3f803a09f9bcaf178d95a7e7b954896c59128"
   },
   "advisories_url": "advisories.json"
 }
