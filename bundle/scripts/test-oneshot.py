@@ -33,9 +33,9 @@ class Provider(BaseHTTPRequestHandler):
                 if handle:
                     args = dict(args, ids=[handle[1]])
             if self.server.scripted:
-                # An offline run offers the Code Mode REPL instead of the tools themselves.
+                # An offline run offers one script tool instead of the tools themselves.
                 script = f"const r = await tools.{tool}({json.dumps(args)}); return r.output;"
-                tool, args = "code-mode__run", {"script": script}
+                tool, args = self.server.script_tool, {"script": script}
             delta["tool_calls"] = [{"index": 0, "type": "function", "id": f"local-{len(calls)}",
                                     "function": {"name": tool, "arguments": json.dumps(args)}}]
         else:
@@ -64,7 +64,13 @@ def exercise(hya, registry, root, server):
     (project / "stockfish").chmod(0o700)
     (config / "permissions.toml").write_text(
         f'schema_version = 1\ndefault_mode = "danger"\n[projects.{json.dumps(str(project))}]\ntrust = "all"\n')
-    (config / "config.toml").write_text('schema_version = 3\ndefault_model = "chat/chat-model"\n')
+    def configure(repl):
+        server.script_tool = "repl-mode__run" if repl else "code-mode__run"
+        (config / "config.toml").write_text(
+            'schema_version = 3\ndefault_model = "chat/chat-model"\n'
+            f'[tools.code]\nrepl = {str(repl).lower()}\n')
+
+    configure(True)
     (config / "models.toml").write_text(
         'schema_version = 1\n[providers.chat]\nkind = "openai-compatible"\n'
         f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
@@ -110,7 +116,8 @@ def exercise(hya, registry, root, server):
             timing = [event["oneshot_timing"] for event in events if "oneshot_timing" in event][-1]
             assert timing.get("prefixResetsTotal") == 0 and timing.get("systemStable") and timing.get("toolsStable"), timing
         offered = {t["function"]["name"] for call in server.calls for t in call.get("tools", [])}
-        assert ("code-mode__run" in offered) == active and ("bash" in offered) != active, offered
+        scripts = {name for name in offered if name in ("repl-mode__run", "code-mode__run")}
+        assert scripts == ({server.script_tool} if active else set()) and ("bash" in offered) != active, offered
         assert marker.exists() != active, (result.stdout[-500:], result.stderr[-500:])
 
     def check_receipts():
@@ -171,9 +178,12 @@ def exercise(hya, registry, root, server):
             assert "hya-extra/oneshot" in error.stderr and not server.calls
             print(json.dumps({"default_missing_package_rejected": True, "requests": 0}), flush=True)
         else:
-            run(profile, True)
-            check_receipts()
-            check_job()
+            for repl in (True, False):
+                configure(repl)
+                run(profile, True)
+                check_receipts()
+                (project / "starts").unlink(missing_ok=True)
+                check_job()
 
 
 if __name__ == "__main__":

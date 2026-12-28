@@ -63,7 +63,8 @@ export function offlineBudget(args: string[]): RunBudget | undefined {
   return new RunBudget(Number(seconds), undefined, Number(elapsed) + Math.floor(performance.now()));
 }
 
-const CODE_TOOL = "code-mode__run";
+// REPL Mode and Code Mode. A run offers one of them.
+const SCRIPT_TOOLS = ["repl-mode__run", "code-mode__run"];
 
 /** Add notes to the result of a script, also when the script failed. */
 function withNotes(result: Obj, notes: string[]): Obj {
@@ -190,7 +191,7 @@ export class Oneshot {
     }
     const { tool, call, input } = p;
     const active = budget && this.root && p.session === this.root && typeof tool === "string" && typeof call === "string";
-    const script = tool === CODE_TOOL;
+    const script = SCRIPT_TOOLS.includes(tool);
     if (method === "hook/tool.execute.before") {
       if (!active) return { outcome: "continue", input };
       if (script) {

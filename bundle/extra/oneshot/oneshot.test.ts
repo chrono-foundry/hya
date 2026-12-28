@@ -146,11 +146,11 @@ test("zero retroactive message mutation across turns, tool receipts, and complet
   });
 });
 
-test("notes about calls of a script reach the result of the script", () => {
+test.each(["repl-mode__run", "code-mode__run"])("notes about calls of a %s script reach the result of the script", tool => {
   let now = 0;
   const run = new Oneshot(new RunBudget(900, () => now));
   run.handle(chat, initial);
-  const script = { session: "s", tool: "code-mode__run", call: "outer", input: { script: "..." } };
+  const script = { session: "s", tool, call: "outer", input: { script: "..." } };
   expect(run.handle(before, script)).toEqual({ outcome: "continue", input: script.input });
   expect(run.handle(before, { ...script, tool: "bash", call: "x", input: { command: "stockfish" } })).toHaveProperty("outcome", "veto");
   const long = { ...script, tool: "bash", call: "a", input: { command: "make", timeout: 9999 } };
@@ -170,7 +170,7 @@ test("a script keeps the receipts of its own reads", () => {
   const run = new Oneshot(new RunBudget(900));
   run.handle(chat, { ...initial, request: { system: "", messages: [
     { role: "user", parts: [{ type: "text", text: "note must be exactly 9 bytes" }] }] } });
-  const script = { session: "s", tool: "code-mode__run", call: "outer", input: {} };
+  const script = { session: "s", tool: "repl-mode__run", call: "outer", input: {} };
   run.handle(before, script);
   const read = { session: "s", tool: "read", call: "r", input: { path: "note" } };
   run.handle(before, read);
