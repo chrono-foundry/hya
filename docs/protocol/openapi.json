@@ -7394,6 +7394,9 @@
           },
           "serverUpdateAvailable": {
             "type": "boolean"
+          },
+          "agentModelOverride": {
+            "type": "string"
           }
         }
       },
@@ -7584,6 +7587,9 @@
           },
           "instructions": {
             "$ref": "#/components/schemas/SessionInstructionsPatch"
+          },
+          "agentModelOverride": {
+            "type": "string"
           }
         }
       },

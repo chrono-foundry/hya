@@ -411,6 +411,14 @@ impl Sessions<'_> {
             }
             None => (None, None),
         };
+        let agent_model = match req
+            .agent_model_override
+            .filter(|_| model.is_some() || clear_model)
+        {
+            Some(m) if m.is_empty() => None,
+            Some(m) => Some(self.resolve_model_effort_ref(ModelRef::new(m))?.0),
+            None => model.clone(),
+        };
         if let Some(roots) = req.additional_roots {
             self.engine.set_additional_roots(s, roots.roots).await?;
         }
@@ -428,7 +436,9 @@ impl Sessions<'_> {
         if (model.is_some() || clear_model)
             && let Some(a) = self.proj_core(s).await?.session.agent.clone()
         {
-            self.engine.set_agent_model_override(s, a, model).await?;
+            self.engine
+                .set_agent_model_override(s, a, agent_model)
+                .await?;
         }
         if let Some(fb) = effort_fallback {
             self.engine.emit_effort_fallback(s, fb).await?;

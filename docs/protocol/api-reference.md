@@ -4328,6 +4328,7 @@ Projection summary of one session.
 | `reload_pending` (33) | `bool` | True when the session is pinned to an older generation (bundle, config, or server) and will upgrade on `/reload` or after interrupt + restart. |
 | `pinned_server_instance` (34) | `string` | Server instance id currently executing/owning this session; empty when idle/unpinned. |
 | `server_update_available` (35) | `bool` | True when a newer Tier 2 server binary generation is live. |
+| `agent_model_override` (36) | `optional string` | Stored model reference of the current agent, independent of the session model. Empty when the agent has no override; absent on older servers. |
 
 ### `SessionCost`
 
@@ -4451,6 +4452,7 @@ clears the existing roots. The same validation as for creation applies.
 | `archived` (7) | `optional bool` | Archive (`true`) or unarchive (`false`) a root session when set. Idempotent: archiving an archived session keeps its first `archived_at`. Archiving a subagent child session is `invalid_argument`; unarchiving one is a no-op. Archiving does not cancel a running turn. A new prompt, command, or shell turn unarchives the session implicitly. |
 | `additional_roots` (10) | `AdditionalRoots` | Replace the session's additional workspace roots when present; leave them unchanged when unset. |
 | `instructions` (9) | `SessionInstructionsPatch` | Replace client instructions starting with the next turn. Unset leaves them unchanged. |
+| `agent_model_override` (11) | `optional string` | When updating model, restore a separate model reference for the current agent instead of copying the session model. Empty clears its override. Ignored if model is absent. |
 
 ### `SessionInstructionsPatch`
 

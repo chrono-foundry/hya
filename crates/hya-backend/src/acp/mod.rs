@@ -466,6 +466,7 @@ struct SessionSnapshot {
     additional_roots: Vec<String>,
     permission_mode: String,
     model: Option<String>,
+    agent_model_override: Option<String>,
     instructions: Option<String>,
 }
 
@@ -475,6 +476,7 @@ impl SessionSnapshot {
             additional_roots: info.additional_roots.clone(),
             permission_mode: cfg.2.clone(),
             model: cfg.model_ref(),
+            agent_model_override: info.agent_model_override.clone(),
             instructions: info.instructions.clone(),
         }
     }
@@ -500,11 +502,12 @@ impl SessionSnapshot {
                 })
                 .await;
         }
-        if cfg.model_ref() != self.model {
+        if cfg.model_ref() != self.model || info.agent_model_override != self.agent_model_override {
             let _ = sdk
                 .update_session(pb::UpdateSessionRequest {
                     session: id.into(),
                     model: Some(self.model.unwrap_or_default()),
+                    agent_model_override: self.agent_model_override,
                     ..Default::default()
                 })
                 .await;
@@ -5301,6 +5304,28 @@ mod tests {
         // Config::follow with model: None clears the cached model_ref.
         cfg.follow(&info);
         assert_eq!(cfg.model_ref(), None);
+
+        // A previous agent switch can leave a stored override independent of the model.
+        lock(&recorded).clear();
+        let selected = pb::SessionInfo {
+            agent_model_override: Some("fake/selected".into()),
+            ..info.clone()
+        };
+        let snapshot = SessionSnapshot::capture(&selected, &cfg);
+        let changed = pb::SessionInfo {
+            agent_model_override: Some(String::new()),
+            ..info.clone()
+        };
+        snapshot.restore(&sdk, "s1", &changed, &cfg).await;
+        {
+            let calls = lock(&recorded);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].model.as_deref(), Some(""));
+            assert_eq!(
+                calls[0].agent_model_override.as_deref(),
+                Some("fake/selected")
+            );
+        }
 
         // Case 2: originally set model with effort variant -> restore sends original ref.
         lock(&recorded).clear();
