@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "revision": 3,
+  "revision": 4,
   "index": {
     "schema_version": 2,
     "profiles": [
@@ -387,7 +387,7 @@
           "apis"
         ],
         "runtime_kind": "native",
-        "latest_version": "0.2.8",
+        "latest_version": "0.2.9",
         "supported_targets": [
           "aarch64-apple-darwin",
           "aarch64-unknown-linux-gnu",
@@ -631,7 +631,7 @@
         "hya/core-agents@0.1.2",
         "hya/agent-channels@0.2.8",
         "hya/goal@0.2.8",
-        "hya/loop@0.2.8",
+        "hya/loop@0.2.9",
         "hya/plan@0.2.8",
         "hya/basic-tui-components@0.1.2",
         "hya/compaction@0.2.9",
@@ -7429,6 +7429,167 @@
       "trust_tier": "official",
       "versions": [
         {
+          "version": "0.2.9",
+          "runtime_kind": "native",
+          "requires": [],
+          "artifacts": [
+            {
+              "filename": "hya--loop-aarch64-apple-darwin.hyabundle",
+              "target": "aarch64-apple-darwin",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya--loop-aarch64-apple-darwin.hyabundle",
+              "sha256": "c4cf02f611e118af352272408f7799338d2dfde5fc5694de839b3d78b22c5481",
+              "size_bytes": 11870046,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya--loop-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 5,
+                  "min_revision": 1
+                }
+              ],
+              "optional_interfaces": [
+                {
+                  "interface_id": 16,
+                  "min_revision": 2
+                }
+              ]
+            },
+            {
+              "filename": "hya--loop-aarch64-unknown-linux-gnu.hyabundle",
+              "target": "aarch64-unknown-linux-gnu",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya--loop-aarch64-unknown-linux-gnu.hyabundle",
+              "sha256": "9d7f363a054c2f6f64c84d4409439b48dcda22224f788fe15a18f2a78b563f11",
+              "size_bytes": 10604405,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya--loop-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 5,
+                  "min_revision": 1
+                }
+              ],
+              "optional_interfaces": [
+                {
+                  "interface_id": 16,
+                  "min_revision": 2
+                }
+              ]
+            },
+            {
+              "filename": "hya--loop-x86_64-unknown-linux-gnu.hyabundle",
+              "target": "x86_64-unknown-linux-gnu",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya--loop-x86_64-unknown-linux-gnu.hyabundle",
+              "sha256": "fbdbc07e1f7ae765031fffcbeb1e578056e5efb49d7310040674e50be5118b97",
+              "size_bytes": 9703680,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya--loop-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 5,
+                  "min_revision": 1
+                }
+              ],
+              "optional_interfaces": [
+                {
+                  "interface_id": 16,
+                  "min_revision": 2
+                }
+              ]
+            }
+          ],
+          "release": "bundle-v0.7.3",
+          "commit": "2d734931686a10a65892da9f33974c71a3fe1643",
+          "hya_version_req": ">=0.68.3",
+          "source": {
+            "git_url": "https://github.com/chrono-foundry/hya.git",
+            "commit": "2d734931686a10a65892da9f33974c71a3fe1643",
+            "subdir": "bundle/builtin/loop",
+            "crate_dir": "native",
+            "abi_version": 3,
+            "required_interfaces": [
+              {
+                "interface_id": 1,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 6,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 3,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 4,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 5,
+                "min_revision": 1
+              }
+            ],
+            "optional_interfaces": [
+              {
+                "interface_id": 16,
+                "min_revision": 2
+              }
+            ]
+          },
+          "sdk_urls": {
+            "aarch64-apple-darwin": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya-abi-v3-sdk-5.0.0-aarch64-apple-darwin.tar.gz",
+            "aarch64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya-abi-v3-sdk-5.0.0-aarch64-unknown-linux-gnu.tar.gz",
+            "x86_64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.3/hya-abi-v3-sdk-5.0.0-x86_64-unknown-linux-gnu.tar.gz"
+          }
+        },
+        {
           "version": "0.2.8",
           "runtime_kind": "native",
           "requires": [],
@@ -14040,8 +14201,8 @@
     }
   },
   "release": {
-    "tag": "bundle-v0.7.2",
-    "commit": "658e2263dce76edb79ff5b8f31ea6a5daef79c94"
+    "tag": "bundle-v0.7.3",
+    "commit": "2d734931686a10a65892da9f33974c71a3fe1643"
   },
   "advisories_url": "advisories.json"
 }
