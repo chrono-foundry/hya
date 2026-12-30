@@ -484,7 +484,7 @@ pub trait HostRuntime: Send + Sync {
         fn append_extension_event(_s: SessionId, _b: &'a str, _k: &'a str, _p: Value, _c: Option<ActorClaim>) -> Envelope => unavailable("session store unavailable");
         fn read_projection(_s: SessionId) -> Arc<Projection> => unavailable("session store unavailable");
         fn session_metadata(_s: SessionId) -> Option<SessionSummaryMeta> => Ok(None);
-        fn find_sessions_with_extension(_b: &'a str, _k: &'a str) -> Vec<SessionId> => Ok(Vec::new());
+        fn find_sessions_with_extension(_b: &'a str, _k: &'a str, _off: usize, _lim: Option<usize>) -> Vec<SessionId> => Ok(Vec::new());
         fn append_batch(_b: AppendBatch) -> AppendedBatch => unavailable("batch append is unavailable");
         fn project_changes(_p: ProjectId, _since: i64, _lim: usize, _ex: Option<SessionId>) -> ProjectChanges => unavailable("project changes are unavailable");
         fn allowed_workspace_roots() -> Vec<PathBuf> => Ok(Vec::new());

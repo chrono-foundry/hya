@@ -190,7 +190,7 @@ impl StoreHostAdapter {
     store_delegate! {
         session_exists(s: SessionId) -> bool => |st| st.session_exists(s);
         read_projection(s: SessionId) -> Arc<Projection> => |st| st.read_projection_shared(s);
-        find_sessions_with_extension(b: &str, k: &str) -> Vec<SessionId> => |st| st.find_sessions_with_extension_event(b, k);
+        find_sessions_with_extension(b: &str, k: &str, offset: usize, limit: Option<usize>) -> Vec<SessionId> => |st| st.find_sessions_with_extension_event(b, k, offset, limit);
         release_claim(l: &BundleClaimLease) -> () => |st| async { st.release_bundle_claim(&lease_to_claim(l)).await };
         acquire_claim(r: BundleClaimRequest) -> BundleClaimLease => |st| async { st.acquire_bundle_claim(&r.bundle, &r.resource_key, &r.owner_id, (r.ttl_millis > 0).then_some(r.ttl_millis), Some(&r.metadata)).await.map(claim_to_lease) };
         renew_claim(l: &BundleClaimLease, ttl_ms: u64) -> BundleClaimLease => |st| async { st.renew_bundle_claim(&lease_to_claim(l), (ttl_ms > 0).then_some(ttl_ms), None).await.map(claim_to_lease) };

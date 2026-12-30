@@ -319,6 +319,8 @@ pub trait HostIndex: Send + Sync {
         &self,
         bundle: &str,
         kind: &str,
+        offset: usize,
+        limit: Option<usize>,
     ) -> Result<Vec<SessionId>, StoreError>;
     async fn project_file_changes(
         &self,

@@ -355,8 +355,11 @@ impl HostIndex for SessionStore {
         &self,
         bundle: &str,
         kind: &str,
+        offset: usize,
+        limit: Option<usize>,
     ) -> Result<Vec<SessionId>, StoreError> {
-        SessionStore::find_sessions_with_extension_event(self, bundle, kind).await
+        SessionStore::find_sessions_with_extension_event_page(self, bundle, kind, offset, limit)
+            .await
     }
     async fn project_file_changes(
         &self,

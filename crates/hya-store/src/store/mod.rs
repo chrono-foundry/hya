@@ -876,15 +876,37 @@ impl SessionStore {
         bundle: &str,
         kind: &str,
     ) -> Result<Vec<SessionId>, StoreError> {
+        self.find_sessions_with_extension_event_page(bundle, kind, 0, None)
+            .await
+    }
+
+    /// Find a paginated slice of distinct session ids (ordered by [`SessionId`])
+    /// whose event log contains an [`Event::Extension`] matching `(bundle, kind)`.
+    pub async fn find_sessions_with_extension_event_page(
+        &self,
+        bundle: &str,
+        kind: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<Vec<SessionId>, StoreError> {
         let require_durable_view = || match self.health() {
             StoreHealth::Healthy => Ok(()),
             StoreHealth::Degraded { reason } => Err(StoreError::StoreDegraded { reason }),
         };
         require_durable_view()?;
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let Ok(sql_offset) = i64::try_from(offset) else {
+            return Ok(Vec::new());
+        };
+        let sql_limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         self.run_read_bounded("find_sessions_with_extension", async |conn| {
-            let rows = sqlx::query(EXTENSION_SESSIONS)
+            let rows = sqlx::query(EXTENSION_SESSIONS_PAGE)
                 .bind(bundle)
                 .bind(kind)
+                .bind(sql_limit)
+                .bind(sql_offset)
                 .fetch_all(&mut *conn)
                 .await
                 .map_err(sqlite)?;
@@ -1713,12 +1735,14 @@ pub(crate) async fn file_store_test_lock() -> tokio::sync::MutexGuard<'static, (
     LOCK.lock().await
 }
 
-/// Sessions holding an `Event::Extension` of `(bundle, kind)`. The `GLOB`
-/// prefix (serde writes the tag first) skips JSON parsing of other events.
-const EXTENSION_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_log \
+/// Sessions holding an `Event::Extension` of `(bundle, kind)`, paginated in
+/// `SessionId` order. The `GLOB` prefix (serde writes the tag first) matches
+/// `idx_event_log_extension_sessions` and skips JSON parsing of other events.
+const EXTENSION_SESSIONS_PAGE: &str = "SELECT DISTINCT session_id FROM event_log \
      WHERE payload GLOB '{\"type\":\"extension\",*' \
        AND json_extract(payload, '$.bundle') = ? AND json_extract(payload, '$.kind') = ? \
-     ORDER BY session_id";
+     ORDER BY session_id \
+     LIMIT ? OFFSET ?";
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

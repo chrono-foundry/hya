@@ -590,3 +590,238 @@ fn stalled_filesystem_open_times_out_and_exits_runtime_promptly() {
     drop(rt);
     TEST_STALL_OPEN.store(false, std::sync::atomic::Ordering::Release);
 }
+
+#[tokio::test]
+async fn extension_session_lookup_uses_partial_expression_index() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {EXTENSION_SESSIONS_PAGE}"))
+        .bind("workflow")
+        .bind("run_started")
+        .bind(65_i64)
+        .bind(0_i64)
+        .fetch_all(store.read_pool_checked().unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH event_log USING")
+            && plan.contains("INDEX idx_event_log_extension_sessions"),
+        "expected indexed SEARCH using idx_event_log_extension_sessions, got:\n{plan}"
+    );
+    assert!(
+        !plan.contains("SCAN event_log"),
+        "expected no full SCAN on event_log, got:\n{plan}"
+    );
+}
+
+#[tokio::test]
+async fn extension_session_migration_builds_index_on_prepopulated_db() {
+    use super::migration_compat::STORE_MIGRATIONS;
+    use sqlx::Connection as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pre-v9.db");
+    let db_str = db.to_str().unwrap();
+
+    let mut expected = vec![SessionId::new(), SessionId::new(), SessionId::new()];
+    expected.sort();
+    let other_session = SessionId::new();
+
+    {
+        let mut conn = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        embedded_migrator(&STORE_MIGRATIONS[..8])
+            .await
+            .unwrap()
+            .run(&mut conn)
+            .await
+            .unwrap();
+        let insert_ev = |session: SessionId, event: Event| {
+            let payload = serde_json::to_string(&event).unwrap();
+            (session.storage_key(), payload)
+        };
+        for (idx, &session) in expected.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO session (id, agent, model, workdir, created_at, updated_at) \
+                 VALUES (?, 'build', 'fake', '/tmp', 1, 1)",
+            )
+            .bind(session.storage_key())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            // Insert two matching extension events for the same session to verify deduplication.
+            for rep in 0..2 {
+                let (key, payload) = insert_ev(
+                    session,
+                    Event::Extension {
+                        session,
+                        bundle: "workflow".into(),
+                        kind: "run_started".into(),
+                        payload: serde_json::json!({ "idx": idx, "rep": rep }),
+                    },
+                );
+                sqlx::query("INSERT INTO event_log (session_id, ts, payload) VALUES (?, 1, ?)")
+                    .bind(key)
+                    .bind(payload)
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+            }
+        }
+        sqlx::query(
+            "INSERT INTO session (id, agent, model, workdir, created_at, updated_at) \
+             VALUES (?, 'build', 'fake', '/tmp', 1, 1)",
+        )
+        .bind(other_session.storage_key())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let (key, payload) = insert_ev(
+            other_session,
+            Event::Extension {
+                session: other_session,
+                bundle: "workflow".into(),
+                kind: "other_kind".into(),
+                payload: serde_json::json!({}),
+            },
+        );
+        sqlx::query("INSERT INTO event_log (session_id, ts, payload) VALUES (?, 1, ?)")
+            .bind(key)
+            .bind(payload)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    let store = SessionStore::connect(db_str).await.unwrap();
+    assert_eq!(
+        store
+            .find_sessions_with_extension_event("workflow", "run_started")
+            .await
+            .unwrap(),
+        expected
+    );
+    let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {EXTENSION_SESSIONS_PAGE}"))
+        .bind("workflow")
+        .bind("run_started")
+        .bind(65_i64)
+        .bind(0_i64)
+        .fetch_all(store.read_pool_checked().unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH event_log USING")
+            && plan.contains("INDEX idx_event_log_extension_sessions")
+            && !plan.contains("SCAN event_log"),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn find_sessions_with_extension_event_page_matches_unpaginated_order_and_dedup() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let mut expected = Vec::with_capacity(135);
+    for i in 0..135 {
+        let session = SessionId::new();
+        expected.push(session);
+        let mut events = vec![
+            crate::events::project_session(session, None, "build", "fake", "/tmp"),
+            Event::Extension {
+                session,
+                bundle: "workflow".into(),
+                kind: "started".into(),
+                payload: serde_json::json!({ "n": i }),
+            },
+        ];
+        if i % 3 == 0 {
+            // Duplicate matching extension event in the same session.
+            events.push(Event::Extension {
+                session,
+                bundle: "workflow".into(),
+                kind: "started".into(),
+                payload: serde_json::json!({ "n": i, "dup": true }),
+            });
+        }
+        // Non-matching extension event in the same session.
+        events.push(Event::Extension {
+            session,
+            bundle: "workflow".into(),
+            kind: "finished".into(),
+            payload: serde_json::json!({}),
+        });
+        store.append_batch_ok(session, events).await;
+    }
+    // Session with a different bundle.
+    let other = SessionId::new();
+    store
+        .append_batch_ok(
+            other,
+            vec![Event::Extension {
+                session: other,
+                bundle: "other".into(),
+                kind: "started".into(),
+                payload: serde_json::json!({}),
+            }],
+        )
+        .await;
+
+    expected.sort();
+    let all = store
+        .find_sessions_with_extension_event("workflow", "started")
+        .await
+        .unwrap();
+    assert_eq!(all, expected);
+
+    // Multi-page, exact-boundary, and single-page traversals must match `all`.
+    for page_size in [10, 64, 135, 200] {
+        let mut collected = Vec::new();
+        let mut offset = 0;
+        loop {
+            let mut page = store
+                .find_sessions_with_extension_event_page(
+                    "workflow",
+                    "started",
+                    offset,
+                    Some(page_size + 1),
+                )
+                .await
+                .unwrap();
+            let has_more = page.len() > page_size;
+            page.truncate(page_size);
+            collected.extend(page);
+            if !has_more {
+                break;
+            }
+            offset += page_size;
+        }
+        assert_eq!(collected, expected, "page_size={page_size}");
+    }
+
+    // Edge cases: zero limit and out-of-range offset.
+    assert!(
+        store
+            .find_sessions_with_extension_event_page("workflow", "started", 0, Some(0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .find_sessions_with_extension_event_page("workflow", "started", 10_000, Some(64))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
