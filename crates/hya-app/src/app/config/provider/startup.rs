@@ -115,7 +115,9 @@ pub async fn resolve(
             provider: p.clone(),
             kinds: Arc::clone(kinds),
             implicit,
-            filtered_registry: !implicit && filtered_reg,
+            filtered_registry: !implicit && models.catalog.models_dev,
+            expired: false,
+            has_list: !cached.is_empty(),
         };
         if implicit && cached.is_empty() && p.models.is_empty() {
             if fetch {
@@ -123,8 +125,10 @@ pub async fn resolve(
             }
             continue;
         }
-        if !implicit && fetch && (cached.is_empty() || p.models.is_empty()) {
-            pending_discovery.push(pend);
+        let missing = !implicit && (cached.is_empty() || p.models.is_empty());
+        let expired = !missing && mc::is_provider_expired(&p.id, ttl);
+        if fetch && (missing || expired) {
+            pending_discovery.push(PendingCatalogDiscovery { expired, ..pend });
         }
         plans.push(plan_one(&p, &cred, &pr, &cached, None, kinds)?);
     }

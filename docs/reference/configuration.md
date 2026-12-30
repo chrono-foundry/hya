@@ -577,7 +577,7 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | --- | --- | --- | --- |
 | `catalog.models_dev` | `bool` | `true` | Sync model metadata from `models.dev`. |
 | `catalog.litellm` | `bool` | `true` | Use the LiteLLM price catalog as a last fallback. Set to `false` to disable it. |
-| `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours for the models.dev and LiteLLM catalogs. |
+| `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours for the models.dev and LiteLLM catalogs and for each provider's discovered model list. See [when Hya renews model lists](#model-list-renewal). |
 | `catalog.discover_local` | `bool` | `true` | Probe local Ollama and LM Studio endpoints automatically. |
 
 </div>
@@ -686,6 +686,17 @@ cost = { input = 0.55, output = 2.19, cache_read = 0.14 }
 </div>
 
 </div>
+
+<details class="guide-detail" id="model-list-renewal">
+<summary>When Hya renews model lists</summary>
+
+Hya caches the model list of each provider and starts with the cached list. When it is older than `catalog.refresh_ttl_hours`, the background server fetches a new one, at startup and then in an hourly check. This also applies to providers with a `models` list in `models.toml`; those models stay available. Chats and the model picker don't wait for the request, and the picker updates when it finishes. If the request fails, Hya keeps the cached list and tries again at the next check.
+
+A provider without a `models` list is also asked at each server start. If it refuses the credential then (HTTP 401 or 403), its cached models are removed until a later request succeeds.
+
+`hya model list` can print an expired list, because it doesn't wait for a new one. Use `hya model list --refresh` to fetch it now.
+
+</details>
 
 <details class="guide-detail">
 <summary>How Hya resolves model prices and cache costs</summary>

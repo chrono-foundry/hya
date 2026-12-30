@@ -12,10 +12,9 @@ use super::control::ApiError;
 use crate::app::auth;
 use crate::app::config::{
     ConfigEditError as CE, DiscoverMode as DM, DiscoveryResult, ModelEntryOverride,
-    PendingCatalogDiscovery, ProviderRebuild, SavedProviderKey, models_path,
-    provider_declarations_at, provider_model_references_at, rebuild_providers_at,
-    refresh_pending_catalogs, remove_model_entry, remove_provider_entry, require_endpoint,
-    set_model_entry, store_discovery, str_enum, unknown_kind, update_pending,
+    ProviderRebuild, SavedProviderKey, models_path, provider_declarations_at,
+    provider_model_references_at, rebuild_providers_at, remove_model_entry, remove_provider_entry,
+    require_endpoint, set_model_entry, store_discovery, str_enum, unknown_kind,
     upsert_provider_entry, validated_proxy,
 };
 use crate::app::provider_login::{AfterLogin, LoginError, LoginSnapshot, LoginStart};
@@ -25,7 +24,9 @@ type ApiRes<T> = Result<T, ApiError>;
 
 mod engine;
 mod publication;
+mod refresh;
 mod state;
+pub use refresh::CatalogRefresher;
 use state::{ModelsRev, ProviderState};
 pub use state::{ProviderCatalogHost, ProviderManager, PublishedProviders};
 
@@ -120,6 +121,7 @@ impl ProviderManager {
                 kinds: Arc::new(ArcSwap::from(kinds)),
                 lock: tokio::sync::Mutex::new(ModelsRev::read(&config_file).ok()),
                 config_file,
+                client_fetches: Default::default(),
                 logins: Default::default(),
             }),
         }
@@ -185,32 +187,6 @@ impl ProviderManager {
         .await
     }
 
-    pub async fn refresh_pending(
-        &self,
-        mut pending: Vec<PendingCatalogDiscovery>,
-    ) -> anyhow::Result<bool> {
-        if pending.is_empty() {
-            return Ok(false);
-        }
-        let _g = self.state.lock.lock().await;
-        update_pending(&self.state.config_file, &mut pending)?;
-        if pending.is_empty() {
-            return Ok(false);
-        }
-        let kinds = self.state.kinds.load_full();
-        for e in &mut pending {
-            e.kinds = Arc::clone(&kinds);
-        }
-        let s = self.state.host.snapshot();
-        let (router, catalog) =
-            refresh_pending_catalogs(pending, s.catalog.as_ref(), s.router.as_ref()).await?;
-        self.state.host.publish(PublishedProviders {
-            router: Arc::new(router),
-            catalog,
-        });
-        Ok(true)
-    }
-
     async fn rebuild(&self, id: &str, mode: DM) -> ApiRes<ProviderChange> {
         let r = self
             .build(
@@ -220,6 +196,13 @@ impl ProviderManager {
             )
             .await
             .map_err(fail)?;
+        if r.discovery.get(id).is_some_and(DiscoveryResult::ok) {
+            self.state
+                .client_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_owned(), std::time::SystemTime::now());
+        }
         self.state.host.publish(PublishedProviders {
             router: Arc::new(r.router),
             catalog: r.catalog,
