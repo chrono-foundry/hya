@@ -3,6 +3,7 @@
 ## Changes
 
 - **Send headers to remote MCP servers (#738).** Set `headers = { Authorization = "Bearer {env:DOCS_TOKEN}" }` under `[mcp.<name>]` to use a server that needs a token. `hya migrate` imports these headers from Claude and Codex, except literal values that can be secrets.
+- **Make several edits to one file in a single call (#740).** The built-in `edit` tool accepts `edits = [{ old, new }, ...]`. If one of them is ambiguous or overlaps another, the file stays unchanged. Single replacements work as before.
 
 ## Fixes
 
