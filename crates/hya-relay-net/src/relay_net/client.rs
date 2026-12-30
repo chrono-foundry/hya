@@ -819,7 +819,7 @@ async fn connect_ws(
             http::header::SEC_WEBSOCKET_PROTOCOL,
             http::HeaderValue::from_static(worker::PROTOCOL),
         );
-        if route == WsRoute::Host
+        if matches!(route, WsRoute::Host | WsRoute::Accept)
             && let Some(key) = &w.authorization
         {
             req.headers_mut()
@@ -1354,5 +1354,77 @@ async fn next_control(t: &mut HostControlTransport) -> Result<proxy_to_host::Fra
             Some(Err(e)) => return Err(CE::from_tx(e)),
             None => return Err(CE::Transport("control stream ended".into())),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::result_large_err)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    async fn capture_ws_authorization(
+        route: WsRoute,
+        authorization: Option<&str>,
+    ) -> (String, Option<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut captured = None;
+            let _ws =
+                tokio_tungstenite::accept_hdr_async(stream, |req: &Request, mut res: Response| {
+                    let path = req.uri().path().to_string();
+                    let auth = req
+                        .headers()
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    captured = Some((path, auth));
+                    res.headers_mut().insert(
+                        http::header::SEC_WEBSOCKET_PROTOCOL,
+                        http::HeaderValue::from_static(worker::PROTOCOL),
+                    );
+                    Ok(res)
+                })
+                .await
+                .unwrap();
+            captured.unwrap()
+        });
+
+        let addr = RelayAddress::new(false, "127.0.0.1", Some(port), "").unwrap();
+        let room = RoomId::from_ed25519(&[7u8; 32]);
+        let worker_route = worker::Route {
+            room,
+            authorization: authorization.map(|k| {
+                let mut h = http::HeaderValue::from_str(&format!("Bearer {k}")).unwrap();
+                h.set_sensitive(true);
+                h
+            }),
+        };
+        let cfg = ClientConfig::default();
+        let _sock = connect_ws(Some(&worker_route), &addr, None, route, &cfg)
+            .await
+            .unwrap();
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_ws_attaches_authorization_only_on_host_and_accept() {
+        let (host_path, host_auth) =
+            capture_ws_authorization(WsRoute::Host, Some("worker-secret")).await;
+        assert_eq!(host_path, "/hya.relay.v1/ws/host");
+        assert_eq!(host_auth.as_deref(), Some("Bearer worker-secret"));
+
+        let (accept_path, accept_auth) =
+            capture_ws_authorization(WsRoute::Accept, Some("worker-secret")).await;
+        assert_eq!(accept_path, "/hya.relay.v1/ws/accept");
+        assert_eq!(accept_auth.as_deref(), Some("Bearer worker-secret"));
+
+        let (open_path, open_auth) =
+            capture_ws_authorization(WsRoute::Open, Some("worker-secret")).await;
+        assert_eq!(open_path, "/hya.relay.v1/ws/open");
+        assert_eq!(open_auth, None);
     }
 }

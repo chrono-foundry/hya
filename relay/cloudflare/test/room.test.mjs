@@ -156,12 +156,62 @@ test("window, stale controls and half-open socket deadlines are enforced", async
   assert.equal(second.accept.readyState, 3);
 });
 
-test("host upgrade requires the operator credential and rejects browser origins", async () => {
-  const url = "https://test.invalid/hya.relay.v1/ws/host?r=" + "a".repeat(26);
+test("host and accept upgrades require the operator credential and reject browser origins", async () => {
+  const room = "a".repeat(26);
   const headers = { upgrade: "websocket", "sec-websocket-protocol": "hya.relay.v1.cf1" };
   const env = { REGISTRATION_KEY: "test" };
-  for (const additions of [{}, { authorization: "Bearer wrong" }, { authorization: "Bearer test", origin: "https://test.invalid" }]) {
-    const res = await worker.fetch(new Request(url, { headers: { ...headers, ...additions } }), env, {});
+  let forwarded = 0;
+  let lastHeaders = null;
+  const ctx = {
+    exports: {
+      Room: {
+        getByName(name) {
+          assert.equal(name, room);
+          return {
+            fetch(_url, init) {
+              forwarded += 1;
+              lastHeaders = init.headers;
+              return new Response("ok", { status: 200 });
+            },
+          };
+        },
+      },
+    },
+  };
+  for (const kind of ["host", "accept"]) {
+    const url = `https://test.invalid/hya.relay.v1/ws/${kind}?r=${room}`;
+    for (const additions of [{}, { authorization: "Bearer wrong" }, { authorization: "Bearer test", origin: "https://test.invalid" }]) {
+      const res = await worker.fetch(new Request(url, { headers: { ...headers, ...additions } }), env, ctx);
+      assert.equal(res.status, 404);
+    }
+  }
+  assert.equal(forwarded, 0);
+
+  // Unauthenticated /ws/accept floods must be rejected before reaching Room.fetch
+  // so they cannot occupy the 64-socket accept cap.
+  const acceptUrl = `https://test.invalid/hya.relay.v1/ws/accept?r=${room}`;
+  for (let i = 0; i < 64; i++) {
+    const res = await worker.fetch(new Request(acceptUrl, { headers }), env, ctx);
     assert.equal(res.status, 404);
   }
+  assert.equal(forwarded, 0);
+
+  // Authenticated /ws/host and /ws/accept reach Room.fetch with Authorization stripped.
+  for (const kind of ["host", "accept"]) {
+    const url = `https://test.invalid/hya.relay.v1/ws/${kind}?r=${room}`;
+    const res = await worker.fetch(
+      new Request(url, { headers: { ...headers, authorization: "Bearer test" } }),
+      env,
+      ctx,
+    );
+    assert.equal(res.status, 200);
+    assert.equal(lastHeaders.has("authorization"), false);
+  }
+  assert.equal(forwarded, 2);
+
+  // Client /ws/open remains accessible without the Worker registration key.
+  const openUrl = `https://test.invalid/hya.relay.v1/ws/open?r=${room}`;
+  const openRes = await worker.fetch(new Request(openUrl, { headers }), env, ctx);
+  assert.equal(openRes.status, 200);
+  assert.equal(forwarded, 3);
 });

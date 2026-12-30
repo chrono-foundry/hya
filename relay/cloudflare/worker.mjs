@@ -16,7 +16,7 @@ export default {
     if (!kind || !/^[a-z2-7]{26}$/.test(r ?? "") || req.method !== "GET" ||
         req.headers.get("Upgrade")?.toLowerCase() !== "websocket" ||
         req.headers.get("Sec-WebSocket-Protocol") !== CF1 || req.headers.has("Origin")) return deny();
-    if (kind === "host") {
+    if (kind === "host" || kind === "accept") {
       const auth = req.headers.get("Authorization");
       if (!env.REGISTRATION_KEY || !auth ||
           !crypto.subtle.timingSafeEqual(await hash(encode(auth)), await hash(encode("Bearer " + env.REGISTRATION_KEY)))) {
