@@ -1113,9 +1113,13 @@ fn map_oauth_err(err: crate::provider::OAuthError) -> PE {
         OE::NeedsLogin {
             provider,
             oauth_type,
+            account,
             reason,
         } => PE::AuthExpired {
-            hint: format!("{reason}. Re-login: hya auth login {provider} --oauth {oauth_type}"),
+            hint: format!(
+                "{reason}. Re-login: {}",
+                OE::login_command(&provider, &oauth_type, account)
+            ),
             provider,
         },
         OE::TypeMismatch {

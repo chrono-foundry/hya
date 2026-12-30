@@ -1075,6 +1075,9 @@ async fn oauth_exchange(req: &Request<'_>, form: Vec<p::FormField>, client_id: S
         )
         .await
         .unwrap();
+    if post.message.status != 200 {
+        return Response::status(STATUS_PERMISSION_DENIED);
+    }
     let public: Value =
         serde_json::from_slice(&bytes(&post, post.message.public_body.as_ref().unwrap())).unwrap();
     assert!(public.get("access_token").is_none());

@@ -43,6 +43,7 @@ fn needs_login(p: &str, ot: &str) -> OAuthError {
     OAuthError::NeedsLogin {
         provider: p.into(),
         oauth_type: ot.into(),
+        account: None,
         reason: "no saved credentials".into(),
     }
 }
@@ -131,7 +132,12 @@ pub(crate) async fn ensure_token_for(
         }
         Err(mut err) => {
             match &mut err {
-                OAuthError::NeedsLogin { provider, .. } => *provider = p.into(),
+                OAuthError::NeedsLogin {
+                    provider, account, ..
+                } => {
+                    *provider = p.into();
+                    *account = Some(account_id);
+                }
                 OAuthError::TypeMismatch { provider, .. }
                 | OAuthError::Entitlement { provider, .. } => {
                     *provider = p.into();

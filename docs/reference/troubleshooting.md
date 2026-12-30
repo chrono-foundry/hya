@@ -384,6 +384,7 @@ hya server stop --force --db "$DB" && hya server start --db "$DB"
 | **`hya/offline` echoes the prompt** | Choose a provider model in `/model`. If none appear, open `/key` and press `r` on the provider. For initial setup, see [Connect a model](../getting-started/connect-a-model.md). |
 | **`unknown provider for model`** | Validate `models.toml` and refresh the catalog. Check the exact `provider/model` ID in the output. |
 | **`401` authentication error** | Check that the credential belongs to the selected provider. Refresh it in `/key` or with `hya auth login <provider>`. |
+| **`auth expired for provider`** | The provider ended the saved sign-in, so Hya cannot renew it. Run the `hya auth login` command from the message, then send the prompt again. |
 
 ```sh
 hya config validate

@@ -52,11 +52,14 @@ pub trait LoginInteraction: Send + Sync + fmt::Debug {
 #[derive(Debug, Error)]
 pub enum OAuthError {
     #[error(
-        "OAuth credentials for provider '{provider}' require re-login ({reason}). Run: hya oauth login --provider {provider} --type {oauth_type}"
+        "OAuth credentials for provider '{provider}' require re-login ({reason}). Run: {}",
+        Self::login_command(provider, oauth_type, *account)
     )]
     NeedsLogin {
         provider: String,
         oauth_type: String,
+        /// The saved account to sign in to again.
+        account: Option<u32>,
         reason: String,
     },
     #[error(
@@ -84,10 +87,22 @@ pub enum OAuthError {
 }
 
 impl OAuthError {
+    /// The command that signs in again.
+    ///
+    /// * `account` - the saved account to renew.
+    pub fn login_command(provider: &str, oauth_type: &str, account: Option<u32>) -> String {
+        let mut command = format!("hya auth login {provider} --oauth {oauth_type}");
+        if let Some(id) = account {
+            command.push_str(&format!(" --account {id}"));
+        }
+        command
+    }
+
     pub fn needs_login(p: impl Into<String>, t: &str, r: impl Into<String>) -> Self {
         Self::NeedsLogin {
             provider: p.into(),
             oauth_type: t.into(),
+            account: None,
             reason: r.into(),
         }
     }

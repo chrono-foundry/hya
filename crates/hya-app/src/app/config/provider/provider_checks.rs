@@ -220,7 +220,16 @@ pub(in crate::app) async fn assert_discovery_and_refresh(
         assert_eq!(outcome.auth, expected_auth);
         assert_eq!(outcome.result, PCR::Unavailable);
         assert!(outcome.rows.is_none());
-        assert!(outcome.error.unwrap().contains(message));
+        let error = outcome.error.unwrap();
+        assert!(error.contains(message));
+        assert_eq!(
+            error.contains(&format!(
+                "hya auth login {} --oauth mock-claude-plan --account {account}",
+                provider.id
+            )),
+            expected_auth == PAS::AuthRequired,
+            "{error}"
+        );
     }
 
     (store, cred)

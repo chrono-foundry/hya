@@ -676,6 +676,8 @@ mod oauth {
         flow: Option<u64>,
         tokens: HashMap<u64, SecretString>,
         credential: Option<(u64, OAuthCredential)>,
+        /// The token endpoint's reason for refusing the refresh token for good.
+        grant_rejected: Option<&'static str>,
     }
 
     impl OpData {
@@ -727,6 +729,7 @@ mod oauth {
                 let mut pkt = Packet::new(p::PostResponse { status: u32::from(res.status), ..Default::default() });
                 if self.revoking { return Ok(pkt); }
                 let mut body: Value = serde_json::from_slice(res.body.as_bytes()).map_err(|_| STATUS_DATA_LOSS)?;
+                if matches!(res.status, 400 | 401) { lock(&self.data).grant_rejected = rejected_grant(&body); }
                 if let Some(obj) = body.as_object_mut() {
                     let (mut acct, mut exp) = (None, None);
                     for f in ["id_token", "access_token"] {
@@ -926,7 +929,24 @@ mod oauth {
                 login_hint: hints.and_then(|l| l.login_hint.clone()),
                 id_token_hint: hint_token,
             };
-            let mut reply = guard.call(oauth::START, req, &op).await?;
+            // Only a new sign-in replaces a refresh token the provider rejects.
+            let call_err = |e| {
+                if cred.is_some()
+                    && let Some(code) = lock(&op.data).grant_rejected
+                {
+                    OAuthError::needs_login(
+                        "",
+                        &self.facts.oauth_type,
+                        format!("the saved sign-in expired or was revoked ({code})"),
+                    )
+                } else {
+                    e
+                }
+            };
+            let mut reply = guard
+                .call(oauth::START, req, &op)
+                .await
+                .map_err(&call_err)?;
             let flow = reply.flow;
             loop {
                 let mut adv = p::AdvanceRequest {
@@ -1007,7 +1027,10 @@ mod oauth {
                         }
                     }
                 }
-                reply = guard.call(oauth::ADVANCE, adv, &op).await?;
+                reply = guard
+                    .call(oauth::ADVANCE, adv, &op)
+                    .await
+                    .map_err(&call_err)?;
             }
         }
 
@@ -1132,6 +1155,22 @@ mod oauth {
                 Ok(r)
             }
         }
+    }
+
+    /// The code in a token endpoint's error that only a new sign-in resolves.
+    fn rejected_grant(body: &Value) -> Option<&'static str> {
+        const CODES: [&str; 6] = [
+            "invalid_grant",
+            "invalid_refresh_token",
+            "refresh_token_expired",
+            "refresh_token_invalidated",
+            "refresh_token_reused",
+            "token_expired",
+        ];
+        let codes = [body.get("error"), body.pointer("/error/code")];
+        CODES
+            .into_iter()
+            .find(|code| codes.iter().flatten().any(|v| *v == code))
     }
 
     fn proto_err(e: impl std::fmt::Display) -> OAuthError {
