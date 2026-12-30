@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicUsize},
     time::SystemTime,
 };
 
@@ -30,6 +30,8 @@ pub trait ProviderCatalogHost: Send + Sync {
 pub(super) struct ModelsMeta {
     pub(super) len: u64,
     pub(super) modified: Option<SystemTime>,
+    #[cfg(unix)]
+    pub(super) change: (u64, u64, i64, i64),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -87,7 +89,7 @@ pub(super) struct ProviderState {
     pub(super) config_file: PathBuf,
     pub(super) kinds: Arc<ArcSwap<ProviderKinds>>,
     pub(super) lock: tokio::sync::Mutex<ProviderLockState>,
-    pub(super) reload_in_flight: AtomicBool,
+    pub(super) reload_blockers: AtomicUsize,
     /// When a client last had each list fetched. Written under `lock`.
     pub(super) client_fetches: Mutex<BTreeMap<String, SystemTime>>,
     pub(super) logins: ProviderLogins,

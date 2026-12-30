@@ -2250,7 +2250,6 @@ pub(crate) async fn prepare_rebuild_providers_at(
             };
         let outcome = if fetch {
             let d = discover(kinds, &p, &cred, Arc::clone(&pr)).await;
-            store_discovery(&p.id, &d).await;
             if let Some(rows) = &d.rows {
                 cached = rows.clone();
             } else if d.scope != cred.catalog_scope {
@@ -2306,6 +2305,9 @@ pub(crate) async fn rebuild_providers_at(
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderRebuild> {
     let prepared = prepare_rebuild_providers_at(path, ids, mode, kinds).await?;
+    for (id, result) in &prepared.discovery {
+        store_discovery(id, result).await;
+    }
     Ok(splice_provider_rebuild(prepared, cur, cur_router))
 }
 

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Context as _;
 use arc_swap::ArcSwap;
@@ -38,11 +38,24 @@ enum ModelsRevCheck {
     Changed(ModelsRev),
 }
 
-struct ReloadInFlightGuard<'a>(&'a AtomicBool);
+struct ReloadInFlightGuard<'a>(&'a AtomicUsize);
 
 impl Drop for ReloadInFlightGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl ModelsMeta {
+    fn from_file(m: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            change: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        }
     }
 }
 
@@ -50,42 +63,12 @@ impl ModelsRev {
     fn read_sync(config_file: &Path) -> anyhow::Result<Self> {
         let path = models_path(config_file)?;
         let meta = match std::fs::metadata(&path) {
-            Ok(m) => Some(ModelsMeta {
-                len: m.len(),
-                modified: m.modified().ok(),
-            }),
+            Ok(m) => Some(ModelsMeta::from_file(&m)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
         };
         let contents = if meta.is_some() {
             match std::fs::read_to_string(&path) {
-                Ok(t) => Some(t),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-            }
-        } else {
-            None
-        };
-        let meta = contents.is_some().then_some(meta).flatten();
-        Ok(Self {
-            path,
-            meta,
-            contents,
-        })
-    }
-
-    async fn read_async(config_file: &Path) -> anyhow::Result<Self> {
-        let path = models_path(config_file)?;
-        let meta = match tokio::fs::metadata(&path).await {
-            Ok(m) => Some(ModelsMeta {
-                len: m.len(),
-                modified: m.modified().ok(),
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
-        };
-        let contents = if meta.is_some() {
-            match tokio::fs::read_to_string(&path).await {
                 Ok(t) => Some(t),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
@@ -107,14 +90,14 @@ impl ModelsRev {
     ) -> anyhow::Result<ModelsRevCheck> {
         let path = models_path(config_file)?;
         let meta = match tokio::fs::metadata(&path).await {
-            Ok(m) => Some(ModelsMeta {
-                len: m.len(),
-                modified: m.modified().ok(),
-            }),
+            Ok(m) => Some(ModelsMeta::from_file(&m)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
         };
-        if prev.is_some_and(|cur| cur.path == path && cur.meta == meta) {
+        // A replacement or an in-place edit can preserve both length and mtime.
+        if (cfg!(unix) || meta.is_none())
+            && prev.is_some_and(|cur| cur.path == path && cur.meta == meta)
+        {
             return Ok(ModelsRevCheck::Unchanged);
         }
         let contents = if meta.is_some() {
@@ -218,7 +201,7 @@ impl ProviderManager {
                 lock: tokio::sync::Mutex::new(ProviderLockState::new(
                     ModelsRev::read_sync(&config_file).ok(),
                 )),
-                reload_in_flight: AtomicBool::new(false),
+                reload_blockers: AtomicUsize::new(0),
                 config_file,
                 client_fetches: Default::default(),
                 logins: Default::default(),
@@ -312,12 +295,16 @@ impl ProviderManager {
         };
         let guard = self.state.lock.lock().await;
         if !guard.is_provider_stale(id, start_rev) {
-            if prepared.discovery.get(id).is_some_and(DiscoveryResult::ok) {
-                self.state
-                    .client_fetches
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id.to_owned(), std::time::SystemTime::now());
+            // Publish the cache and the live routes under the same revision check.
+            if let Some(d) = prepared.discovery.get(id) {
+                store_discovery(id, d).await;
+                if d.ok() {
+                    self.state
+                        .client_fetches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id.to_owned(), std::time::SystemTime::now());
+                }
             }
             let s = self.state.host.snapshot();
             let r = splice_provider_rebuild(prepared, s.catalog.as_ref(), s.router.as_ref());
@@ -329,6 +316,14 @@ impl ProviderManager {
         Ok(change)
     }
 
+    // A single-provider rebuild cannot acknowledge the entire models file: it
+    // may contain external edits to other providers. Defer read-path reloads
+    // until the edit is published, failed or cancelled instead.
+    fn editing_models(&self) -> ReloadInFlightGuard<'_> {
+        self.state.reload_blockers.fetch_add(1, Ordering::AcqRel);
+        ReloadInFlightGuard(&self.state.reload_blockers)
+    }
+
     async fn mutate(
         &self,
         id: &str,
@@ -336,13 +331,11 @@ impl ProviderManager {
         writes_models: bool,
         f: impl FnOnce() -> ApiRes<bool>,
     ) -> ApiRes<ProviderChange> {
+        let _edit = writes_models.then(|| self.editing_models());
         let (kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             if f()? {
                 self.state.host.invalidate_catalog_inputs();
-            }
-            if writes_models {
-                guard.models_rev = ModelsRev::read_async(&self.state.config_file).await.ok();
             }
             let start_rev = guard.bump_provider(id);
             (self.state.kinds.load_full(), start_rev)
@@ -397,13 +390,13 @@ impl ProviderManager {
     pub async fn try_reload_catalog(&self) -> ApiRes<bool> {
         if self
             .state
-            .reload_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .reload_blockers
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return Ok(false);
         }
-        let _in_flight = ReloadInFlightGuard(&self.state.reload_in_flight);
+        let _in_flight = ReloadInFlightGuard(&self.state.reload_blockers);
         let (rev, start_rev, kinds) = {
             let Ok(mut guard) = self.state.lock.try_lock() else {
                 return Ok(false);
@@ -508,6 +501,7 @@ impl ProviderManager {
         key: Option<&str>,
         proxy: Option<&str>,
     ) -> ApiRes<ProviderChange> {
+        let _edit = self.editing_models();
         let (kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             let kinds = self.state.kinds.load_full();
@@ -525,7 +519,6 @@ impl ProviderManager {
             .await;
             self.state.host.invalidate_catalog_inputs();
             res.map_err(edit_err)?;
-            guard.models_rev = ModelsRev::read_async(&self.state.config_file).await.ok();
             let start_rev = guard.bump_provider(id);
             (kinds, start_rev)
         };
@@ -540,11 +533,11 @@ impl ProviderManager {
     ///
     /// * `id` - provider id.
     pub async fn remove_provider(&self, id: &str) -> ApiRes<(bool, Vec<String>)> {
+        let _edit = self.editing_models();
         let (removed, references, kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             let removed = remove_provider_entry(&self.state.config_file, id).map_err(edit_err)?;
             self.state.host.invalidate_catalog_inputs();
-            guard.models_rev = ModelsRev::read_async(&self.state.config_file).await.ok();
             let start_rev = guard.bump_provider(id);
             let kinds = self.state.kinds.load_full();
             let references =

@@ -950,6 +950,19 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
     assert!(model(&body, "newest").is_some(), "{body}");
     let body = ok(&app, Method::GET, "/v2/providers/slow", Value::Null).await;
     assert!(model(&body, "new").is_some(), "{body}");
+
+    // A client refresh that completes after removal must not recreate the cache.
+    let cache = files.cache_home.join("hya/models-discovered/gw.json");
+    assert!(cache.is_file());
+    let remove = async {
+        gw.wait_asked().await;
+        assert!(manager.remove_provider("gw").await.unwrap().0);
+        assert!(!cache.exists());
+        gw.answer.add_permits(1);
+    };
+    let (result, ()) = tokio::join!(manager.refresh_provider("gw"), remove);
+    result.unwrap();
+    assert!(!cache.exists());
 }
 
 #[tokio::test]
@@ -1853,6 +1866,18 @@ async fn stale_refresh_pending_does_not_overwrite_concurrent_mutation_or_removal
     assert!(
         model(&edited_after, "stale-alpha").is_none(),
         "stale discovery overwrote newer mutation: {edited_after}"
+    );
+    // A later local rebuild reads the disk cache; it must not resurrect stale results.
+    let rebuilt = ok(
+        &router,
+        Method::PUT,
+        "/v2/providers/edited/models",
+        json!({"modelId": "edited-again"}),
+    )
+    .await;
+    assert!(
+        model(&rebuilt["provider"], "stale-alpha").is_none(),
+        "{rebuilt}"
     );
 
     server.abort();
