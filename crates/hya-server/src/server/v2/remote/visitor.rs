@@ -83,6 +83,7 @@ impl Scope {
         st: &SharedState,
         p: &Principal,
         r: pb::HydrateTuiRequest,
+        include_compaction: bool,
     ) -> Result<pb::HydrateTuiResponse, V2Error> {
         let sessions = self
             .list(
@@ -160,6 +161,7 @@ impl Scope {
                     },
                     ..Default::default()
                 },
+                include_compaction,
             )
             .await?;
             let page = msgs.page.unwrap_or_default();
@@ -380,10 +382,14 @@ pub(super) async fn dispatch(
             return Ok(next.run(req).await);
         }
         ("POST", ["tui-hydrate"]) => {
-            return Ok(Json(scope.hydrate(st, &p, body(st, req).await?).await?).into_response());
+            let include_compaction = extra::include_compaction(req.headers());
+            let h = scope
+                .hydrate(st, &p, body(st, req).await?, include_compaction)
+                .await?;
+            return Ok(extra::message_response(Json(h)));
         }
         ("GET", ["bootstrap" | "location" | "models" | "agents"]) => {
-            let h = scope.hydrate(st, &p, Default::default()).await?;
+            let h = scope.hydrate(st, &p, Default::default(), false).await?;
             let b = h.bootstrap.unwrap_or_default();
             return Ok(match route[0] {
                 "location" => Json(h.location.unwrap_or_default()).into_response(),

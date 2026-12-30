@@ -29,3 +29,6 @@ pub use generated::hya::v2;
 /// Capability name advertised in `GetHealthResponse.capabilities` when the
 /// daemon implements `Turn.SteerTurn`.
 pub const CAPABILITY_STEERING: &str = "steering";
+
+/// HTTP clients send this header with value `1` to receive `MessageInfo.isCompaction`.
+pub const MESSAGE_COMPACTION_HEADER: &str = "x-hya-message-compaction";

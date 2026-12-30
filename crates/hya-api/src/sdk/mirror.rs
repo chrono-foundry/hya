@@ -132,6 +132,9 @@ impl SessionMirror {
             P::MessageStarted(s) => {
                 let m = self.msgs.entry(s.message.clone()).or_default();
                 (m.id, m.role) = (s.message.clone(), s.role);
+                if m.role == pb::Role::System as i32 {
+                    m.is_compaction.get_or_insert(false);
+                }
                 cp!(m, s; agent, model);
                 if m.session.is_empty() {
                     m.session.clone_from(&ev.session);
@@ -140,6 +143,13 @@ impl SessionMirror {
                     m.time_created.clone_from(&ev.time_recorded);
                 }
                 m.time_updated.clone_from(&ev.time_recorded);
+            }
+            P::CompactionApplied(c) => {
+                if let Some(m) = self.msgs.get_mut(&c.message)
+                    && m.role == pb::Role::System as i32
+                {
+                    m.is_compaction = Some(true);
+                }
             }
             P::MessageFinished(f) => {
                 if let Some(m) = self.msgs.get_mut(&f.message) {

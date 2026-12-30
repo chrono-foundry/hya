@@ -326,6 +326,39 @@ fn text_of(m: &SessionMirror) -> Vec<(String, String)> {
 }
 
 #[test]
+fn mirror_marks_only_the_compacted_system_message() {
+    let mut mirror = SessionMirror::default();
+    for (seq, id, role) in [
+        (1, "ordinary", pb::Role::System),
+        (2, "answer", pb::Role::Assistant),
+        (3, "summary", pb::Role::System),
+    ] {
+        mirror.apply(&frame(
+            seq,
+            P::MessageStarted(pb::MessageStarted {
+                message: id.into(),
+                role: role as i32,
+                ..Default::default()
+            }),
+        ));
+    }
+    mirror.apply(&frame(
+        4,
+        P::CompactionApplied(pb::CompactionApplied {
+            message: "summary".into(),
+            until_seq: 4,
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(mirror.message("summary").unwrap().is_compaction, Some(true));
+    assert_eq!(
+        mirror.message("ordinary").unwrap().is_compaction,
+        Some(false)
+    );
+    assert_eq!(mirror.message("answer").unwrap().is_compaction, None);
+}
+
+#[test]
 fn mirror_folds_lifecycle_parts_tool_calls_resync_and_revert() {
     let mut m = SessionMirror::default();
     m.apply(&frame_at(
@@ -1186,4 +1219,43 @@ async fn incomplete_interaction_pages_are_not_complete_snapshots() {
         assert!(result.is_err(), "incomplete page accepted: {cursor:?}");
         server.abort();
     }
+}
+
+#[test]
+fn message_info_is_compaction_json_round_trip() {
+    let default_msg = pb::MessageInfo {
+        id: "m1".into(),
+        role: pb::Role::System as i32,
+        ..Default::default()
+    };
+    let default_json = serde_json::to_value(&default_msg).unwrap();
+    assert!(
+        default_json.get("isCompaction").is_none(),
+        "absent is_compaction should be omitted in proto3 JSON: {default_json}"
+    );
+    let decoded_default: pb::MessageInfo = serde_json::from_value(default_json).unwrap();
+    assert_eq!(decoded_default.is_compaction, None);
+    let plain = pb::MessageInfo {
+        is_compaction: Some(false),
+        ..default_msg
+    };
+    let json = serde_json::to_value(plain).unwrap();
+    assert_eq!(json["isCompaction"], serde_json::json!(false));
+    assert_eq!(
+        serde_json::from_value::<pb::MessageInfo>(json)
+            .unwrap()
+            .is_compaction,
+        Some(false)
+    );
+
+    let compacted_msg = pb::MessageInfo {
+        id: "m2".into(),
+        role: pb::Role::System as i32,
+        is_compaction: Some(true),
+        ..Default::default()
+    };
+    let compacted_json = serde_json::to_value(&compacted_msg).unwrap();
+    assert_eq!(compacted_json["isCompaction"], serde_json::json!(true));
+    let decoded_compacted: pb::MessageInfo = serde_json::from_value(compacted_json).unwrap();
+    assert_eq!(decoded_compacted.is_compaction, Some(true));
 }

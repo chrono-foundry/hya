@@ -362,8 +362,9 @@ async fn pick_project_default<'a>(
 
 pub(super) async fn hydrate_tui(
     State(st): State<SharedState>,
+    headers: HeaderMap,
     Json(req): Json<pb::HydrateTuiRequest>,
-) -> V2Res<pb::HydrateTuiResponse> {
+) -> Result<Response, V2Error> {
     let known = catalog::validate_known_digests(&req.known_extensions)?;
     let requested = request_scope(&req.directory)?;
     let canonical_dir = if !req.remote
@@ -386,14 +387,14 @@ pub(super) async fn hydrate_tui(
             Some(p) => Some(project_info(&st, p, None).await?),
             None => None,
         };
-        return Ok(Json(pb::HydrateTuiResponse {
+        return Ok(extra::message_response(Json(pb::HydrateTuiResponse {
             location: Some(location_info(&st, canonical_dir.as_deref().map(Path::new))),
             trusted: false,
             active_project,
             trust,
             catalog_generation: st.server_generation(),
             ..Default::default()
-        }));
+        })));
     }
     let (active_model, project_created) = if !req.remote
         && req.ensure_project
@@ -567,8 +568,12 @@ pub(super) async fn hydrate_tui(
                 Some(p) => p,
                 None => st.proj(sid).await?,
             };
-            let (msgs, more, cur) =
-                extra::tail_messages(sid, &p.session.messages, req.tail_messages);
+            let (msgs, more, cur) = extra::tail_messages(
+                sid,
+                &p.session.messages,
+                req.tail_messages,
+                extra::include_compaction(&headers),
+            );
             (
                 msgs,
                 more,
@@ -591,7 +596,7 @@ pub(super) async fn hydrate_tui(
         },
         None => None,
     };
-    Ok(Json(pb::HydrateTuiResponse {
+    Ok(extra::message_response(Json(pb::HydrateTuiResponse {
         location: Some(loc),
         trusted: true,
         active_project,
@@ -616,7 +621,7 @@ pub(super) async fn hydrate_tui(
         bundles: bundles.unwrap_or_default(),
         catalog_generation: st.server_generation(),
         remote_visitor: false,
-    }))
+    })))
 }
 
 pub(super) async fn ingest_log(

@@ -88,6 +88,8 @@ async fn dispatch(
         .method(route.method)
         .uri(uri)
         .header("content-type", "application/json")
+        // This JSON is decoded in-process; gRPC clients tolerate unknown fields.
+        .header(hya_api::MESSAGE_COMPACTION_HEADER, "1")
         .header("content-length", HeaderValue::from(body.len()))
         .body(Body::from(body))
         .map_err(|e| Status::internal(format!("build request: {e}")))?;

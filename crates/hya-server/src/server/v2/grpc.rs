@@ -229,7 +229,7 @@ impl Binding {
         req: GrpcRequest<pb::ListMessagesRequest>,
     ) -> Result<GrpcResponse<pb::ListMessagesResponse>, Status> {
         self.admit_call(&Call::of(&req))?;
-        super::extra::list_messages_resp(&self.state, req.into_inner())
+        super::extra::list_messages_resp(&self.state, req.into_inner(), true)
             .await
             .map(GrpcResponse::new)
             .map_err(|e| e.grpc_status())

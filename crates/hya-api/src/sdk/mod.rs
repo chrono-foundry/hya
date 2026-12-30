@@ -67,6 +67,13 @@ impl Tx {
             None => format!("{}{p}", self.0),
         };
         let mut r = self.1.request(m, u);
+        // Older daemons ignore this header but reject unknown query fields.
+        if let Some((_, "messages")) = p
+            .strip_prefix("/v2/sessions/")
+            .and_then(|s| s.split_once('/'))
+        {
+            r = r.header(crate::MESSAGE_COMPACTION_HEADER, "1");
+        }
         if p.starts_with("/v2/remote/")
             && let Some(v) = &self.3
         {

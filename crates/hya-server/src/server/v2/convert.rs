@@ -224,6 +224,7 @@ pub(crate) fn message(m: &MessageProjection) -> pb::MessageInfo {
             .as_ref()
             .map(token_usage),
         round_usage: m.usage.as_ref().map(|u| token_usage(&u.last_round)),
+        is_compaction: (m.role == Role::System).then_some(m.context_seq > 0),
     }
 }
 
@@ -1558,6 +1559,112 @@ mod tests {
                 pid: 4242,
                 command: "sleep 30".into(),
             }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn message_sets_is_compaction_only_for_compacted_system_markers() -> anyhow::Result<()> {
+        let session = SessionId::new();
+        let user_id = MessageId::new();
+        let assistant_id = MessageId::new();
+        let plain_sys_id = MessageId::new();
+        let marker_id = MessageId::new();
+        let events = [
+            Event::MessageStarted {
+                session,
+                message: user_id,
+                role: Role::User,
+                agent: None,
+                model: None,
+            },
+            Event::MessageStarted {
+                session,
+                message: assistant_id,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+            Event::UsageRecorded {
+                session,
+                message: Some(assistant_id),
+                step: None,
+                model: hya_domain::domain::ModelRef::new("openai/gpt-5"),
+                purpose: hya_domain::domain::UsagePurpose::Turn,
+                tokens: hya_domain::domain::TokenUsage::default(),
+                cost: Some(0.0),
+            },
+            Event::MessageFinished {
+                session,
+                message: assistant_id,
+                role: Role::Assistant,
+                finish: hya_domain::domain::FinishReason::Stop,
+                tokens: None,
+                cause: None,
+            },
+            Event::MessageStarted {
+                session,
+                message: plain_sys_id,
+                role: Role::System,
+                agent: None,
+                model: None,
+            },
+            Event::MessageStarted {
+                session,
+                message: marker_id,
+                role: Role::System,
+                agent: None,
+                model: None,
+            },
+            Event::ContextCompacted {
+                session,
+                message: marker_id,
+                from_message: user_id,
+                to_message: assistant_id,
+                folded_count: 2,
+                input_tokens_est: 1000,
+                threshold: 800,
+                strategy: hya_domain::domain::CompactionStrategy::Rewrite,
+                step_cut: None,
+            },
+        ];
+        let envelopes: Vec<_> = events
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| Envelope {
+                seq: EventSeq((i + 1) as u64),
+                ts_millis: 1_700_000_000_000 + i as i64,
+                event,
+            })
+            .collect();
+        let proj = hya_domain::domain::Projection::from_events(&envelopes);
+
+        let by_id = |id: MessageId| -> anyhow::Result<pb::MessageInfo> {
+            proj.session
+                .messages
+                .iter()
+                .find(|m| m.id == id)
+                .map(message)
+                .ok_or_else(|| anyhow::anyhow!("missing message {id}"))
+        };
+
+        let user = by_id(user_id)?;
+        let assistant = by_id(assistant_id)?;
+        let plain_sys = by_id(plain_sys_id)?;
+        let marker = by_id(marker_id)?;
+
+        assert_eq!(user.is_compaction, None);
+        assert!(
+            assistant.is_compaction.is_none(),
+            "assistant message with non-zero context_seq must not be marked as compaction"
+        );
+        assert!(
+            plain_sys.is_compaction == Some(false),
+            "system message with context_seq == 0 must not be marked as compaction"
+        );
+        assert!(
+            marker.is_compaction == Some(true),
+            "system message updated by ContextCompacted must set is_compaction"
         );
         Ok(())
     }
