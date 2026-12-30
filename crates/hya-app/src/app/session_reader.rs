@@ -7,9 +7,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use hya_api::v2 as pb;
-use hya_domain::domain::{ProjectId, Projection, SessionId};
-use hya_session::store::SessionInfo;
+use hya_domain::domain::{CostTotal, ProjectId, Projection, SessionId};
 use hya_session::store::application::with_interactive_reads;
+use hya_session::store::{SessionInfo, SessionPlacement};
 
 use super::{
     control::{ApiError, CatalogUpdates, parse_project, parse_session},
@@ -44,6 +44,29 @@ pub trait SessionOwner: Send + Sync {
     async fn reconcile(&self, session: SessionId, status: &mut SessionStatus);
 }
 
+/// Parent-to-children adjacency map built from a preloaded `session_placements` snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct SessionTree {
+    children: HashMap<SessionId, Vec<SessionId>>,
+}
+
+impl SessionTree {
+    /// Build a parent-to-children adjacency map from `session_placements`.
+    #[must_use]
+    pub fn from_placements(placements: &HashMap<SessionId, SessionPlacement>) -> Self {
+        let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
+        for (&session, placement) in placements {
+            if let Some(parent) = placement.parent {
+                children.entry(parent).or_default().push(session);
+            }
+        }
+        for list in children.values_mut() {
+            list.sort_unstable();
+        }
+        Self { children }
+    }
+}
+
 /// Request-local read capabilities. Share the index only within one host.
 /// Neither the calling engine nor a peer resolver survives this borrow.
 pub struct SessionReader<'a> {
@@ -54,6 +77,7 @@ pub struct SessionReader<'a> {
     runs: SessionRuns<'a>,
     index: &'a SessionIndex,
     owner: Option<&'a dyn SessionOwner>,
+    skip_descendant_costs: bool,
 }
 
 impl<'a> SessionReader<'a> {
@@ -66,12 +90,20 @@ impl<'a> SessionReader<'a> {
             runs: s.runs.for_engine(s.engine),
             index,
             owner: None,
+            skip_descendant_costs: false,
         }
     }
 
     #[must_use]
     pub fn with_owner(mut self, owner: &'a dyn SessionOwner) -> Self {
         self.owner = Some(owner);
+        self
+    }
+
+    /// Skip descendant cost aggregation and keep `total_cost = own_cost`.
+    #[must_use]
+    pub fn without_descendant_costs(mut self) -> Self {
+        self.skip_descendant_costs = true;
         self
     }
 
@@ -100,17 +132,21 @@ impl<'a> SessionReader<'a> {
             root_bindings: HashMap::new(),
             outdated_by_root: HashMap::new(),
             root_perm_mode: HashMap::new(),
+            cost_mode: if self.skip_descendant_costs {
+                CostMode::OwnOnly
+            } else {
+                CostMode::PerSession
+            },
         })
     }
 
-    // A descendant can change its cost without changing the parent's
-    // projection, so these fields must be recomputed even on a cache hit.
-    async fn with_live_fields(
+    async fn with_live_status(
         &self,
         proj: &Projection,
         mut info: pb::SessionInfo,
-    ) -> Result<pb::SessionInfo, ApiError> {
-        info.total_cost = session_cost(self.engine.session_total_cost(proj).await?);
+        total_cost: Option<pb::SessionCost>,
+    ) -> pb::SessionInfo {
+        info.total_cost = total_cost;
         if let Some(id) = proj.session.id {
             let g = self.engine.session_generation_info(id);
             let mut status = SessionStatus {
@@ -131,7 +167,22 @@ impl<'a> SessionReader<'a> {
             info.pinned_server_instance = status.pinned_server_instance;
             info.server_update_available = status.server_update_available;
         }
-        Ok(info)
+        info
+    }
+
+    // A descendant can change its cost without changing the parent's
+    // projection, so these fields must be recomputed even on a cache hit.
+    async fn with_live_fields(
+        &self,
+        proj: &Projection,
+        info: pb::SessionInfo,
+    ) -> Result<pb::SessionInfo, ApiError> {
+        let total_cost = if self.skip_descendant_costs {
+            session_cost(proj.session.cost)
+        } else {
+            session_cost(self.engine.session_total_cost(proj).await?)
+        };
+        Ok(self.with_live_status(proj, info, total_cost).await)
     }
 
     /// Read a projection for a session that the caller has already admitted.
@@ -167,6 +218,24 @@ impl<'a> SessionReader<'a> {
                 (r, p)
             })
             .collect())
+    }
+
+    /// Like [`Self::placed`], also returning the full parent-to-children tree
+    /// built from the same `session_placements` snapshot for batch cost rollups.
+    pub async fn placed_with_tree(&self) -> Result<(Vec<PlacedRow>, SessionTree), ApiError> {
+        let mut rows = self.queries.list_sessions_in(None).await?;
+        // Placements include acknowledged writes, so read them after the list.
+        let mut placements = self.queries.session_placements().await?;
+        let tree = SessionTree::from_placements(&placements);
+        rows.reverse();
+        let placed = rows
+            .into_iter()
+            .map(|r| {
+                let p = placements.remove(&r.session);
+                (r, p)
+            })
+            .collect();
+        Ok((placed, tree))
     }
 
     /// Load the projections of `rows` in order.
@@ -245,6 +314,7 @@ impl<'a> SessionReader<'a> {
             };
             let rows = self.load(matched.drain(start..page_end)).await?;
             let mut ctx = self.batch().await?;
+            ctx.with_placements(&placements);
             let refs: Vec<_> = rows.iter().collect();
             Ok(pb::ListSessionsResponse {
                 sessions: ctx.render(&refs).await?,
@@ -285,6 +355,12 @@ async fn load_effort_prefs(
     Ok(prefs)
 }
 
+enum CostMode {
+    PerSession,
+    FromTree(SessionTree),
+    OwnOnly,
+}
+
 /// Reuse model bindings and preference reads across a single request.
 pub struct SessionBatch<'a> {
     reader: &'a SessionReader<'a>,
@@ -294,11 +370,35 @@ pub struct SessionBatch<'a> {
     outdated_by_root: HashMap<SessionId, bool>,
     root_perm_mode: HashMap<SessionId, String>,
     prefs: Arc<EffortPrefs>,
+    cost_mode: CostMode,
 }
 impl SessionBatch<'_> {
     /// Seed this batch with an already resolved binding for the active project.
     pub fn insert_binding(&mut self, p: Option<ProjectId>, w: String, b: TurnBinding) {
         self.bindings.insert((p, w), b);
+    }
+
+    /// Skip descendant cost aggregation and keep `total_cost = own_cost`.
+    #[must_use]
+    pub fn without_descendant_costs(mut self) -> Self {
+        self.cost_mode = CostMode::OwnOnly;
+        self
+    }
+
+    /// Attach a preloaded parent-to-children tree for batch descendant cost
+    /// resolution. Has no effect if descendant costs are skipped.
+    pub fn with_tree(&mut self, tree: SessionTree) {
+        if !matches!(self.cost_mode, CostMode::OwnOnly) {
+            self.cost_mode = CostMode::FromTree(tree);
+        }
+    }
+
+    /// Build and attach a parent-to-children tree from preloaded placements.
+    /// Has no effect if descendant costs are skipped.
+    pub fn with_placements(&mut self, placements: &HashMap<SessionId, SessionPlacement>) {
+        if !matches!(self.cost_mode, CostMode::OwnOnly) {
+            self.cost_mode = CostMode::FromTree(SessionTree::from_placements(placements));
+        }
     }
     async fn prewarm_bindings<'a>(
         &mut self,
@@ -426,16 +526,107 @@ impl SessionBatch<'_> {
         rows: &[&ScannedRow],
         infos: Vec<pb::SessionInfo>,
     ) -> Result<Vec<pb::SessionInfo>, ApiError> {
-        let mut pending = Vec::with_capacity(infos.len());
-        for ((_, proj), info) in rows.iter().zip(infos) {
-            pending.push(self.reader.with_live_fields(proj, info));
+        match &self.cost_mode {
+            CostMode::OwnOnly => {
+                let mut pending = Vec::with_capacity(infos.len());
+                for ((_, proj), info) in rows.iter().zip(infos) {
+                    let cost = session_cost(proj.session.cost);
+                    pending.push(self.reader.with_live_status(proj, info, cost));
+                }
+                Ok(futures::stream::iter(pending)
+                    .buffered(12)
+                    .collect::<Vec<_>>()
+                    .await)
+            }
+            CostMode::FromTree(tree) => {
+                let totals = self
+                    .resolve_batch_costs(
+                        tree,
+                        rows.iter().map(|(_, proj)| proj.as_ref()),
+                        rows.len(),
+                    )
+                    .await?;
+                let mut pending = Vec::with_capacity(infos.len());
+                for (((_, proj), info), total) in rows.iter().zip(infos).zip(totals) {
+                    pending.push(
+                        self.reader
+                            .with_live_status(proj, info, session_cost(total)),
+                    );
+                }
+                Ok(futures::stream::iter(pending)
+                    .buffered(12)
+                    .collect::<Vec<_>>()
+                    .await)
+            }
+            CostMode::PerSession => {
+                let mut pending = Vec::with_capacity(infos.len());
+                for ((_, proj), info) in rows.iter().zip(infos) {
+                    pending.push(self.reader.with_live_fields(proj, info));
+                }
+                futures::stream::iter(pending)
+                    .buffered(12)
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect()
+            }
         }
-        futures::stream::iter(pending)
+    }
+
+    async fn resolve_batch_costs<'p>(
+        &self,
+        tree: &SessionTree,
+        projections: impl IntoIterator<Item = &'p Projection> + Clone,
+        capacity: usize,
+    ) -> Result<Vec<CostTotal>, ApiError> {
+        let mut own_costs: HashMap<SessionId, CostTotal> = HashMap::with_capacity(capacity);
+        let mut reachable: HashSet<SessionId> = HashSet::with_capacity(capacity);
+        let mut stack: Vec<SessionId> = Vec::with_capacity(capacity);
+        for proj in projections.clone() {
+            if let Some(id) = proj.session.id {
+                own_costs.insert(id, proj.session.cost);
+                if reachable.insert(id) {
+                    stack.push(id);
+                }
+            }
+        }
+        let mut to_fetch: Vec<SessionId> = Vec::new();
+        while let Some(curr) = stack.pop() {
+            if let Some(kids) = tree.children.get(&curr) {
+                for &child in kids {
+                    if reachable.insert(child) {
+                        stack.push(child);
+                        if !own_costs.contains_key(&child) {
+                            to_fetch.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        if !to_fetch.is_empty() {
+            let queries = self.reader.queries;
+            let fetched = futures::stream::iter(to_fetch.into_iter().map(|id| async move {
+                let proj = queries.read_projection_core(id).await?;
+                Ok::<_, ApiError>((id, proj.session.cost))
+            }))
             .buffered(12)
             .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect()
+            .await;
+            for res in fetched {
+                let (id, cost) = res?;
+                own_costs.insert(id, cost);
+            }
+        }
+        let mut memo: HashMap<SessionId, CostTotal> = HashMap::with_capacity(reachable.len());
+        let mut totals = Vec::with_capacity(capacity);
+        for proj in projections {
+            let total = match proj.session.id {
+                Some(id) => resolve_subtree_cost(id, &tree.children, &own_costs, &mut memo),
+                None => proj.session.cost,
+            };
+            totals.push(total);
+        }
+        Ok(totals)
     }
 
     pub async fn render_one(
@@ -445,7 +636,21 @@ impl SessionBatch<'_> {
         times: (i64, i64),
     ) -> Result<pb::SessionInfo, ApiError> {
         let info = self.metadata(session, proj, times).await?;
-        self.reader.with_live_fields(proj, info).await
+        match &self.cost_mode {
+            CostMode::OwnOnly => Ok(self
+                .reader
+                .with_live_status(proj, info, session_cost(proj.session.cost))
+                .await),
+            CostMode::FromTree(tree) => {
+                let totals = self.resolve_batch_costs(tree, [proj], 1).await?;
+                let total = totals.into_iter().next().unwrap_or(proj.session.cost);
+                Ok(self
+                    .reader
+                    .with_live_status(proj, info, session_cost(total))
+                    .await)
+            }
+            CostMode::PerSession => self.reader.with_live_fields(proj, info).await,
+        }
     }
     async fn metadata(
         &mut self,
@@ -589,5 +794,163 @@ impl SessionBatch<'_> {
             m
         };
         Ok(info)
+    }
+}
+
+fn resolve_subtree_cost(
+    root: SessionId,
+    children: &HashMap<SessionId, Vec<SessionId>>,
+    own_costs: &HashMap<SessionId, CostTotal>,
+    memo: &mut HashMap<SessionId, CostTotal>,
+) -> CostTotal {
+    if let Some(&cost) = memo.get(&root) {
+        return cost;
+    }
+    // Iterative post-order DFS for acyclic trees; falls back to a cycle-safe
+    // reachable traversal if a corrupt parent cycle is encountered.
+    let mut stack: Vec<(SessionId, bool)> = vec![(root, false)];
+    let mut visiting: HashSet<SessionId> = HashSet::new();
+    let mut saw_cycle = false;
+    while let Some((node, expanded)) = stack.pop() {
+        if memo.contains_key(&node) {
+            continue;
+        }
+        if expanded {
+            visiting.remove(&node);
+            if !saw_cycle {
+                let mut total = own_costs.get(&node).copied().unwrap_or_default();
+                if let Some(kids) = children.get(&node) {
+                    for child in kids {
+                        if let Some(&child_cost) = memo.get(child) {
+                            total.merge(child_cost);
+                        }
+                    }
+                }
+                memo.insert(node, total);
+            }
+        } else if visiting.insert(node) {
+            stack.push((node, true));
+            if let Some(kids) = children.get(&node) {
+                for &child in kids {
+                    if memo.contains_key(&child) {
+                        continue;
+                    }
+                    if visiting.contains(&child) {
+                        saw_cycle = true;
+                    } else {
+                        stack.push((child, false));
+                    }
+                }
+            }
+        } else {
+            saw_cycle = true;
+        }
+    }
+    if !saw_cycle {
+        return memo.get(&root).copied().unwrap_or_default();
+    }
+    let mut visited = HashSet::from([root]);
+    let mut queue = vec![root];
+    let mut total = own_costs.get(&root).copied().unwrap_or_default();
+    while let Some(node) = queue.pop() {
+        if let Some(kids) = children.get(&node) {
+            for &child in kids {
+                if visited.insert(child) {
+                    total.merge(own_costs.get(&child).copied().unwrap_or_default());
+                    queue.push(child);
+                }
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_subtree_cost_aggregates_multilevel_and_partial() {
+        let (root, c1, c2, g1) = (
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+        );
+        let children = HashMap::from([(root, vec![c1, c2]), (c1, vec![g1])]);
+        let own_costs = HashMap::from([
+            (
+                root,
+                CostTotal {
+                    amount: Some(1.0),
+                    partial: false,
+                },
+            ),
+            (
+                c1,
+                CostTotal {
+                    amount: Some(2.0),
+                    partial: false,
+                },
+            ),
+            (
+                c2,
+                CostTotal {
+                    amount: None,
+                    partial: false,
+                },
+            ),
+            (
+                g1,
+                CostTotal {
+                    amount: None,
+                    partial: true,
+                },
+            ),
+        ]);
+        let mut memo = HashMap::new();
+        let root_total = resolve_subtree_cost(root, &children, &own_costs, &mut memo);
+        assert_eq!(root_total.amount, Some(3.0));
+        assert!(root_total.partial);
+
+        let c1_total = resolve_subtree_cost(c1, &children, &own_costs, &mut memo);
+        assert_eq!(c1_total.amount, Some(2.0));
+        assert!(c1_total.partial);
+
+        let c2_total = resolve_subtree_cost(c2, &children, &own_costs, &mut memo);
+        assert_eq!(c2_total, CostTotal::default());
+
+        let g1_total = resolve_subtree_cost(g1, &children, &own_costs, &mut memo);
+        assert_eq!(g1_total.amount, None);
+        assert!(g1_total.partial);
+    }
+
+    #[test]
+    fn resolve_subtree_cost_guards_against_cycles() {
+        let (a, b) = (SessionId::new(), SessionId::new());
+        let children = HashMap::from([(a, vec![b]), (b, vec![a])]);
+        let own_costs = HashMap::from([
+            (
+                a,
+                CostTotal {
+                    amount: Some(1.5),
+                    partial: false,
+                },
+            ),
+            (
+                b,
+                CostTotal {
+                    amount: Some(2.5),
+                    partial: true,
+                },
+            ),
+        ]);
+        let mut memo = HashMap::new();
+        let ta = resolve_subtree_cost(a, &children, &own_costs, &mut memo);
+        let tb = resolve_subtree_cost(b, &children, &own_costs, &mut memo);
+        assert_eq!(ta.amount, Some(4.0));
+        assert!(ta.partial);
+        assert_eq!(tb.amount, Some(4.0));
+        assert!(tb.partial);
     }
 }

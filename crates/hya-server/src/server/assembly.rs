@@ -1,5 +1,6 @@
 //! Connect the application engine to HTTP and gRPC and coordinate shutdown.
 use super::{AppState, AppStateBuilder, ShutdownReason};
+use crate::app::provider_control::CatalogRefresher;
 use crate::app::{
     BuiltSessionEngine, PermissionsManager, PreparedServer, ProjectScopeRefresh, ProviderManager,
     config, service_storage::ServiceStorage,
@@ -75,20 +76,29 @@ impl<S: RuntimeLifecycle> ServerRuntime<S> {
         &self.state
     }
 
+    /// Fetch the model lists that startup queued, then keep renewing expired
+    /// ones until the server drains. Nothing waits for these requests.
     pub fn spawn_provider_catalog_refresh(
         &mut self,
-        report_error: impl FnOnce(anyhow::Error) + Send + 'static,
+        report_error: impl Fn(anyhow::Error) + Send + Sync + 'static,
     ) {
         let pending = std::mem::take(&mut self.pending_discovery);
-        if pending.is_empty() {
-            return;
-        }
-        let (mgr, state) = (self.provider_manager(), self.state.clone());
+        let mut refresher = self.provider_manager().catalog_refresher(pending);
+        let state = self.state.clone();
+        // Only the pause ends early. Dropping a request could lose an OAuth
+        // token that the provider has already rotated.
         tokio::spawn(async move {
-            match mgr.refresh_pending(pending).await {
-                Ok(true) => state.notify_catalog_updated(),
-                Ok(false) => {}
-                Err(e) => report_error(e),
+            loop {
+                match refresher.refresh_due().await {
+                    Ok(true) => state.notify_catalog_updated(),
+                    Ok(false) => {}
+                    Err(e) => report_error(e),
+                }
+                tokio::select! {
+                    () = state.stop.cancelled() => break,
+                    () = state.drain_token.cancelled() => break,
+                    () = tokio::time::sleep(CatalogRefresher::INTERVAL) => {}
+                }
             }
         });
     }

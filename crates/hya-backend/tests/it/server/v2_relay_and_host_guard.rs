@@ -1419,3 +1419,197 @@ async fn editing_a_disabled_grant_does_not_open_a_room() {
     b.relay.shutdown().await;
     proxy.stop().await;
 }
+
+#[tokio::test]
+async fn visitor_list_hydrate_and_info_skip_descendant_projection_reads() {
+    use crate::journal::Journal;
+    use hya_api::sdk::Sdk;
+    use hya_backend::engine::{EventBus, SessionEngine};
+    use hya_backend::provider::ProviderRouter;
+    use hya_backend::relay_net::device::Device;
+    use hya_backend::tool::{PermissionPlane, PermissionPolicy};
+    use hya_domain::domain::{Event, SessionId, TokenUsage, UsagePurpose};
+    use hya_session::store::{GuardedAppend, ports::EventWriter as _};
+
+    let proxy = Relay::start().await;
+    let journal = Journal::default();
+    let dir = support::tempdir("visitor-skip-descendants");
+    let workdir = dir.to_string_lossy().into_owned();
+    let (perm, _asks) = PermissionPlane::new(PermissionPolicy::default());
+    let engine = Arc::new(SessionEngine::new(
+        journal.clone(),
+        Arc::new(ProviderRouter::new().with(Arc::new(crate::server::harness::TextProvider))),
+        support::test_runtime(support::hashline_tools()),
+        perm,
+        EventBus::default(),
+    ));
+    let relay = RelayHost::new(host_config(None));
+    let state = AppState::builder(
+        journal.clone(),
+        Arc::clone(&engine),
+        crate::server::harness::default_agent(dir.clone()),
+    )
+    .with_relay_host(relay.clone())
+    .build();
+    let server = build(state.clone());
+    relay.set_service(&server);
+    let (addr, _task) = serve_server(&server, std::future::pending()).await;
+    let sdk = Sdk::for_local_daemon(format!("http://{addr}"), "").unwrap();
+    sdk.set_remote_settings(&pb::RemoteSettings {
+        enabled: true,
+        relay_provider: "server".into(),
+        endpoint: proxy.url(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Seed parent -> child -> grandchild with distinct costs.
+    let (root, child, grandchild) = (SessionId::new(), SessionId::new(), SessionId::new());
+    let tokens = TokenUsage {
+        input: 10,
+        output: 5,
+        ..TokenUsage::default()
+    };
+    for (session, parent, cost) in [
+        (root, None, Some(0.10)),
+        (child, Some(root), Some(0.25)),
+        (grandchild, Some(child), Some(0.50)),
+    ] {
+        journal
+            .append_guarded(GuardedAppend {
+                events: vec![
+                    (
+                        session,
+                        crate::events::project_session(session, parent, "build", "fake", &workdir),
+                    ),
+                    (
+                        session,
+                        Event::UsageRecorded {
+                            session,
+                            message: None,
+                            step: None,
+                            model: "fake".into(),
+                            purpose: UsagePurpose::Title,
+                            tokens,
+                            cost,
+                        },
+                    ),
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    // Pair a remote visitor scoped to `root`.
+    let offer = sdk
+        .create_pairing(&pb::CreatePairingRequest {
+            role: pb::RemoteRole::Visitor as i32,
+            scope: Some(pb::RemoteScope {
+                resource: Some(pb::remote_scope::Resource::SessionId(root.to_string())),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let device = Device::new("Visitor".into()).unwrap();
+    let grant = device.claim(&offer.offer, |_| {}).await.unwrap();
+
+    async fn visitor_http(
+        device: &Device,
+        ticket: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> Value {
+        let stream = device.open(ticket).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let resp = sender.send_request(req(method, uri, body)).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // 1. Scope::list (GET /v2/sessions)
+    let _ = journal.take_read_sessions();
+    let desc_before = journal.descendant_queries();
+    let list = visitor_http(&device, &grant.ticket, "GET", "/v2/sessions", None).await;
+    assert_eq!(journal.descendant_queries(), desc_before);
+    let reads = journal.take_read_sessions();
+    assert!(
+        !reads.contains(&child),
+        "Scope::list must not read child projection"
+    );
+    assert!(
+        !reads.contains(&grandchild),
+        "Scope::list must not read grandchild projection"
+    );
+    let s = &list["sessions"][0];
+    assert_eq!(s["id"].as_str(), Some(root.to_string().as_str()));
+    assert_eq!(s["totalCost"], s["ownCost"]);
+    assert!((s["totalCost"]["amount"].as_f64().unwrap() - 0.10).abs() < 1e-9);
+
+    // 2. Scope::hydrate (POST /v2/tui-hydrate)
+    let _ = journal.take_read_sessions();
+    let desc_before = journal.descendant_queries();
+    let hydrated = visitor_http(
+        &device,
+        &grant.ticket,
+        "POST",
+        "/v2/tui-hydrate",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(journal.descendant_queries(), desc_before);
+    let reads = journal.take_read_sessions();
+    assert!(
+        !reads.contains(&child),
+        "Scope::hydrate must not read child projection"
+    );
+    assert!(
+        !reads.contains(&grandchild),
+        "Scope::hydrate must not read grandchild projection"
+    );
+    let s = &hydrated["sessions"][0];
+    assert_eq!(s["totalCost"], s["ownCost"]);
+    assert!((s["totalCost"]["amount"].as_f64().unwrap() - 0.10).abs() < 1e-9);
+    let init = &hydrated["initialSession"];
+    assert_eq!(init["totalCost"], init["ownCost"]);
+
+    // 3. Scope::info (GET /v2/sessions/{root})
+    let _ = journal.take_read_sessions();
+    let desc_before = journal.descendant_queries();
+    let info = visitor_http(
+        &device,
+        &grant.ticket,
+        "GET",
+        &format!("/v2/sessions/{root}"),
+        None,
+    )
+    .await;
+    assert_eq!(journal.descendant_queries(), desc_before);
+    let reads = journal.take_read_sessions();
+    assert!(
+        !reads.contains(&child),
+        "Scope::info must not read child projection"
+    );
+    assert!(
+        !reads.contains(&grandchild),
+        "Scope::info must not read grandchild projection"
+    );
+    assert_eq!(info["totalCost"], info["ownCost"]);
+    assert!((info["totalCost"]["amount"].as_f64().unwrap() - 0.10).abs() < 1e-9);
+
+    sdk.set_remote_settings(&pb::RemoteSettings::default())
+        .await
+        .unwrap();
+    relay.shutdown().await;
+    proxy.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

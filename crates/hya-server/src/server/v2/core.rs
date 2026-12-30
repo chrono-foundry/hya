@@ -423,7 +423,7 @@ pub(super) async fn hydrate_tui(
         catalog::command_listing(&st, &place, None),
         extra::all_interactions(&st),
         catalog::saved_rule_rows(&st),
-        reader.placed(),
+        reader.placed_with_tree(),
         catalog::tui_extension_rows(&st, &place, &known),
         catalog::bundle_summaries(&st, place.workdir()),
         reader.batch(),
@@ -432,10 +432,11 @@ pub(super) async fn hydrate_tui(
         agents,
         (commands, command_diagnostics),
         saved_rules,
-        placed,
+        (placed, session_tree),
         tui_extensions,
         mut info_ctx,
     ) = (agents?, cmds?, saved_rules?, placed?, tui_ext?, info_ctx?);
+    info_ctx.with_tree(session_tree);
     if let (Some(p), Some(w)) = (active_model.as_ref(), canonical_dir.as_deref())
         && let Ok(b) = place.bind(st.command_catalog()).await
     {
@@ -876,6 +877,15 @@ pub(crate) async fn get_session_info(
     Ok(st.reader().get(s).await?)
 }
 
+#[cfg(feature = "relay")]
+pub(super) async fn get_session_info_own_cost(
+    st: &ServerState,
+    id: &str,
+) -> Result<pb::SessionInfo, V2Error> {
+    let s = parse_session(id)?;
+    Ok(st.reader().without_descendant_costs().get(s).await?)
+}
+
 pub(super) async fn get_session(
     State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
@@ -899,6 +909,19 @@ pub(super) async fn list_sessions_filtered(
     allowed: Option<&HashSet<String>>,
 ) -> Result<pb::ListSessionsResponse, V2Error> {
     Ok(st.reader().list(req, allowed).await?)
+}
+
+#[cfg(feature = "relay")]
+pub(super) async fn list_sessions_filtered_own_cost(
+    st: &ServerState,
+    req: pb::ListSessionsRequest,
+    allowed: Option<&HashSet<String>>,
+) -> Result<pb::ListSessionsResponse, V2Error> {
+    Ok(st
+        .reader()
+        .without_descendant_costs()
+        .list(req, allowed)
+        .await?)
 }
 
 pub(super) async fn list_sessions(
