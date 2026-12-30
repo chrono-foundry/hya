@@ -168,7 +168,16 @@ async fn paginate<T, R, Fut: std::future::Future<Output = SdkRes<R>>>(
         cursor = n.next_cursor;
     }
 }
-async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
+#[derive(Clone, Default)]
+struct ModelCatalog {
+    request: u64,
+    models: Arc<[pb::ModelSummary]>,
+}
+
+async fn usable_models(sdk: &Sdk) -> Result<ModelCatalog> {
+    // Auth, configuration, and turn/watch requests can complete out of order.
+    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+    let request = NEXT_REQUEST.fetch_add(1, Relaxed);
     let mut models = paginate(
         |p| async move { sdk.list_models(&p).await },
         |r| (r.models, r.page),
@@ -180,7 +189,10 @@ async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
             Ok(AuthStatus::Credentialed | AuthStatus::NotApplicable)
         )
     });
-    Ok(models)
+    Ok(ModelCatalog {
+        request,
+        models: models.into(),
+    })
 }
 
 /// Terminal sign-in methods for the providers declared in `models.toml` that lack a
@@ -350,7 +362,7 @@ fn validate_initial_options(initial: &[InitialSessionConfigOption]) -> Result<()
 #[derive(Default)]
 struct Config(
     Vec<pb::PermissionModeSummary>,
-    Vec<pb::ModelSummary>,
+    ModelCatalog,
     String,
     String,
     String,
@@ -379,18 +391,19 @@ impl Config {
             }
         }
     }
-    fn set_models(&mut self, models: Vec<pb::ModelSummary>) -> bool {
-        if self.1 == models {
+    fn set_models(&mut self, catalog: ModelCatalog) -> bool {
+        if catalog.request < self.1.request {
             return false;
         }
-        self.1 = models;
-        true
+        let changed = self.1.models != catalog.models;
+        self.1 = catalog;
+        changed
     }
     fn needs_model_refresh(&self) -> bool {
         !self.3.is_empty() && self.cur().is_none()
     }
     fn cur(&self) -> Option<&pb::ModelSummary> {
-        self.1.iter().find(|m| m.id == self.3)
+        self.1.models.iter().find(|m| m.id == self.3)
     }
     fn model_ref(&self) -> Option<String> {
         (!self.3.is_empty())
@@ -409,7 +422,7 @@ impl Config {
         if self.cur().is_none() && !self.3.is_empty() {
             md.push(S::new(self.3.clone(), self.3.clone()));
         }
-        for m in &self.1 {
+        for m in self.1.models.iter() {
             let n = if m.display_name.is_empty() {
                 &m.id
             } else {
@@ -453,7 +466,7 @@ impl Config {
             "mode" if self.0.iter().any(|m| m.id == v) => req.permission_mode = Some(v.into()),
             "model" if v == self.3 => req.model = Some(mr(v, &self.4)),
             "model" => {
-                let m = self.1.iter().find(|m| m.id == v).ok_or_else(u)?;
+                let m = self.1.models.iter().find(|m| m.id == v).ok_or_else(u)?;
                 let carry = !m.reasoning_variants.is_empty() && !self.4.is_empty();
                 req.model = Some(mr(v, if carry { &self.4 } else { "" }));
             }
@@ -1283,7 +1296,7 @@ impl Agent {
             cursor = next.next_cursor;
         }
     }
-    async fn read_auth(&self) -> Result<(AuthStatusResponse, Vec<pb::ModelSummary>)> {
+    async fn read_auth(&self) -> Result<(AuthStatusResponse, ModelCatalog)> {
         let url = self.backend.live(true).await?;
         let sdk = Sdk::for_local_daemon(&url, "").map_err(Error::into_internal_error)?;
         let saved = async {
@@ -1300,7 +1313,7 @@ impl Agent {
             Ok::<_, Error>(r.into_inner().provider_ids)
         };
         let (models, saved) = tokio::try_join!(usable_models(&sdk), saved)?;
-        let mut status = auth_snapshot(&models, saved);
+        let mut status = auth_snapshot(&models.models, saved);
         // An explicit offline invocation needs no credentials, even if a daemon
         // shared with another client has credentialed models in its catalog.
         if self.model.as_deref() == Some("hya/offline") {
@@ -1308,7 +1321,7 @@ impl Agent {
         }
         Ok((status, models))
     }
-    fn sync_session_models(&self, c: &Editor, models: &[pb::ModelSummary]) {
+    fn sync_session_models(&self, c: &Editor, models: &ModelCatalog) {
         let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
         for s in sessions {
             if s.is_closed() {
@@ -1316,7 +1329,7 @@ impl Agent {
             }
             let opts = {
                 let mut cfg = lock(&s.config);
-                if !cfg.set_models(models.to_vec()) {
+                if !cfg.set_models(models.clone()) {
                     continue;
                 }
                 cfg.views().1
@@ -10119,6 +10132,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn late_model_lookup_cannot_undo_a_newer_auth_snapshot() {
+        let mut cfg = Config::default();
+        let pending = ModelCatalog {
+            request: 2,
+            models: Arc::from([pb::ModelSummary {
+                id: "removed/model".into(),
+                ..Default::default()
+            }]),
+        };
+        // Even an unchanged auth result supersedes every older in-flight lookup.
+        assert!(!cfg.set_models(ModelCatalog {
+            request: 3,
+            ..Default::default()
+        }));
+        assert!(!cfg.set_models(pending));
+        assert!(cfg.1.models.is_empty());
+    }
+
     #[tokio::test]
     async fn auth_status_and_refresh_auth_sync_open_session_model_catalogs() {
         use axum::{
@@ -10197,14 +10229,14 @@ mod tests {
         let open_session = steering_session(&agent, "S1", None);
         {
             let mut cfg = lock(&open_session.config);
-            cfg.1 = vec![base.clone()];
+            cfg.1.models = Arc::from([base.clone()]);
             cfg.2 = "default".into();
             cfg.3 = "local/base".into();
         }
         let closed_session = steering_session(&agent, "S2", None);
         {
             let mut cfg = lock(&closed_session.config);
-            cfg.1 = vec![base.clone()];
+            cfg.1.models = Arc::from([base.clone()]);
             cfg.2 = "default".into();
             cfg.3 = "local/base".into();
         }
@@ -10270,7 +10302,7 @@ mod tests {
             .map(|o| o["value"].as_str().unwrap())
             .collect();
         assert!(option_vals.contains(&"openai/gpt-5"), "{model_opt}");
-        assert_eq!(lock(&closed_session.config).1.len(), 1);
+        assert_eq!(lock(&closed_session.config).1.models.len(), 1);
 
         // Calling auth/status again with unchanged models emits no duplicate ConfigOptionUpdate.
         rpc_send(&editor, Some(3), "auth/status", json!({}));
@@ -10419,7 +10451,7 @@ mod tests {
         {
             // Session opened before openai/gpt-5 was authenticated.
             let mut cfg = lock(&session.config);
-            cfg.1 = vec![base.clone()];
+            cfg.1.models = Arc::from([base.clone()]);
             cfg.2 = "default".into();
             cfg.3 = "local/base".into();
         }
@@ -10464,7 +10496,7 @@ mod tests {
         assert_eq!(err["error"]["code"], -32602, "{err}");
 
         // Effort update refreshes stale model catalog when current model is missing from cache.
-        lock(&session.config).1 = vec![base];
+        lock(&session.config).1.models = Arc::from([base]);
         rpc_send(
             &editor,
             Some(4),
@@ -10534,7 +10566,7 @@ mod tests {
         let session = steering_session(&agent, "S", None);
         {
             let mut cfg = lock(&session.config);
-            cfg.1 = vec![base.clone()];
+            cfg.1.models = Arc::from([base.clone()]);
             cfg.2 = "default".into();
             cfg.3 = "local/base".into();
         }
@@ -10640,7 +10672,7 @@ mod tests {
             "watch_run must not abort when usable_models fails"
         );
         assert_eq!(
-            lock(&session.config).1.len(),
+            lock(&session.config).1.models.len(),
             2,
             "existing cached catalog must remain intact on refresh error"
         );
@@ -10698,7 +10730,7 @@ mod tests {
         {
             // Stale catalog lacks openai/gpt-5, which is already set as the session's active model.
             let mut cfg = lock(&session.config);
-            cfg.1 = vec![base];
+            cfg.1.models = Arc::from([base]);
             cfg.2 = "default".into();
             cfg.3 = "openai/gpt-5".into();
         }
