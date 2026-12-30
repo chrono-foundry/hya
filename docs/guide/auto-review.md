@@ -78,8 +78,8 @@ Reviews can incur additional model charges.
 ## How Auto decides
 
 1. **Local checks.** Auto can allow ordinary project edits without a model.
-   It also allows shell commands that only read, wherever the files are. Hya
-   parses the command and recognizes programs such as `ls`, `cat`, `grep`,
+   It also allows foreground `bash` commands that the host recognizes as
+   read-only. Background commands still need review. Hya recognizes `ls`, `cat`, `grep`,
    `find`, `sed -n` and `git log`, also in pipelines and with `2>/dev/null`.
    Commands that write, use the network, run another program, depend on
    shell variables or use an option that Hya does not know still need review. So do commands that read a credential
