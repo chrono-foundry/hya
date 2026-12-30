@@ -279,6 +279,7 @@ struct ScopedObserverEntry {
     admits_session_error: bool,
 }
 
+#[derive(Clone)]
 struct DeclaredPointDispatch {
     indices: Box<[usize]>,
     has_mount_resolution: bool,
@@ -290,7 +291,6 @@ struct HookDispatchTable {
     has_mount_resolution: [bool; HOOK_POINT_COUNT],
     legacy_observers: [Box<[usize]>; 2],
     scoped_observers: [Box<[ScopedObserverEntry]>; 2],
-    observes: [bool; 2],
     declared: HashMap<Box<str>, DeclaredPointDispatch>,
     has_scoped_hooks: bool,
     interaction_requested: Box<[usize]>,
@@ -306,7 +306,6 @@ fn empty_dispatch() -> Arc<HookDispatchTable> {
             has_mount_resolution: [false; HOOK_POINT_COUNT],
             legacy_observers: [Box::from([]), Box::from([])],
             scoped_observers: [Box::from([]), Box::from([])],
-            observes: [false, false],
             declared: HashMap::new(),
             has_scoped_hooks: false,
             interaction_requested: Box::from([]),
@@ -501,7 +500,7 @@ impl HookDispatchTable {
                 has_mount_resolution[i] = t.get(mp).is_some();
             }
             ordered_indices_for_with_table(entries, table, pt.name(), &mut mp_buf, |e| {
-                e.handles(pt)
+                e.admits(pt.name())
             })
             .into_boxed_slice()
         });
@@ -525,7 +524,7 @@ impl HookDispatchTable {
         let mut scoped_all = Vec::new();
         let mut scoped_live = Vec::new();
         for (idx, e) in entries.iter().enumerate() {
-            let Some(h) = &e.scoped_hook else {
+            let Some(_) = &e.scoped_hook else {
                 continue;
             };
             has_scoped_hooks = true;
@@ -538,37 +537,21 @@ impl HookDispatchTable {
                 && mount_allows_with_table(table, e, "session.idle", &mut mp_buf);
             let admits_session_error = e.admits("session.error")
                 && mount_allows_with_table(table, e, "session.error", &mut mp_buf);
-            let admits = |n: &str| match n {
-                "event" => admits_event,
-                "session.idle" => admits_session_idle,
-                "session.error" => admits_session_error,
-                other => {
-                    let mut tmp = String::new();
-                    e.admits(other) && mount_allows_with_table(table, e, other, &mut tmp)
-                }
+            let entry = ScopedObserverEntry {
+                entry_idx: idx,
+                admits_event,
+                admits_session_idle,
+                admits_session_error,
             };
-            if h.observes(&admits) {
-                let entry = ScopedObserverEntry {
-                    entry_idx: idx,
-                    admits_event,
-                    admits_session_idle,
-                    admits_session_error,
-                };
-                scoped_all.push(entry);
-                if e.live_events {
-                    scoped_live.push(entry);
-                }
+            scoped_all.push(entry);
+            if e.live_events {
+                scoped_live.push(entry);
             }
         }
         let scoped_observers = [
             scoped_all.into_boxed_slice(),
             scoped_live.into_boxed_slice(),
         ];
-        let observes = [
-            !legacy_observers[0].is_empty() || !scoped_observers[0].is_empty(),
-            !legacy_observers[1].is_empty() || !scoped_observers[1].is_empty(),
-        ];
-
         let mut declared = HashMap::new();
         for entry in entries {
             for pt in entry.hook.declared_points() {
@@ -581,7 +564,7 @@ impl HookDispatchTable {
                 });
                 let indices =
                     ordered_indices_for_with_table(entries, table, pt, &mut mp_buf, |e| {
-                        e.declares(pt)
+                        e.admits(pt)
                     })
                     .into_boxed_slice();
                 declared.insert(
@@ -623,7 +606,6 @@ impl HookDispatchTable {
             has_mount_resolution,
             legacy_observers,
             scoped_observers,
-            observes,
             declared,
             has_scoped_hooks,
             interaction_requested,
@@ -790,16 +772,49 @@ impl HookChain {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-    fn matching(&self, pt: HookPoint) -> impl Iterator<Item = &Arc<dyn NativeHook>> {
+    // Mount admission and order are fixed, but public hooks can change subscriptions.
+    fn subscribed(&self, pt: HookPoint) -> impl DoubleEndedIterator<Item = &usize> {
         self.dispatch.by_point[point_index(pt)]
             .iter()
-            .map(|&idx| &self.entries[idx].hook)
+            .filter(move |&&idx| self.entries[idx].handles(pt))
+    }
+    fn matching(&self, pt: HookPoint) -> impl Iterator<Item = &Arc<dyn NativeHook>> {
+        self.subscribed(pt).map(|&idx| &self.entries[idx].hook)
     }
     pub fn handles(&self, pt: HookPoint) -> bool {
-        !self.dispatch.by_point[point_index(pt)].is_empty()
+        self.subscribed(pt).next().is_some()
+    }
+    fn legacy(&self, live: usize) -> impl Iterator<Item = &usize> {
+        self.dispatch.legacy_observers[live]
+            .iter()
+            .filter(|&&idx| self.entries[idx].handles(HookPoint::EventObserve))
+    }
+    fn scoped_admits(&self, obs: &ScopedObserverEntry, n: &str) -> bool {
+        match n {
+            "event" => obs.admits_event,
+            "session.idle" => obs.admits_session_idle,
+            "session.error" => obs.admits_session_error,
+            other => {
+                let entry = &self.entries[obs.entry_idx];
+                entry.admits(other) && self.mount_allows(entry, other)
+            }
+        }
+    }
+    fn scoped_observers(
+        &self,
+        live: usize,
+    ) -> impl Iterator<Item = (&ScopedObserverEntry, &dyn ScopedHook)> {
+        self.dispatch.scoped_observers[live]
+            .iter()
+            .filter_map(|obs| {
+                let h = self.entries[obs.entry_idx].scoped_hook.as_deref()?;
+                h.observes(&|n| self.scoped_admits(obs, n))
+                    .then_some((obs, h))
+            })
     }
     pub fn observes(&self, live: bool) -> bool {
-        self.dispatch.observes[usize::from(live)]
+        self.legacy(usize::from(live)).next().is_some()
+            || self.scoped_observers(usize::from(live)).next().is_some()
     }
     pub fn dispatch_event(&self, env: &Envelope) {
         self.enqueue_scoped_events(env);
@@ -807,23 +822,15 @@ impl HookChain {
     }
     pub fn enqueue_scoped_events(&self, env: &Envelope) -> bool {
         let live_idx = usize::from(env.seq.0 == 0);
-        let legacy = !self.dispatch.legacy_observers[live_idx].is_empty();
-        for obs in &self.dispatch.scoped_observers[live_idx] {
-            let entry = &self.entries[obs.entry_idx];
-            if let Some(h) = &entry.scoped_hook {
-                h.observe(env, &|n| match n {
-                    "event" => obs.admits_event,
-                    "session.idle" => obs.admits_session_idle,
-                    "session.error" => obs.admits_session_error,
-                    other => entry.admits(other) && self.mount_allows(entry, other),
-                });
-            }
+        let legacy = self.legacy(live_idx).next().is_some();
+        for (obs, h) in self.scoped_observers(live_idx) {
+            h.observe(env, &|n| self.scoped_admits(obs, n));
         }
         legacy
     }
     pub fn dispatch_legacy_event(&self, env: &Envelope) {
         let live_idx = usize::from(env.seq.0 == 0);
-        for &idx in &self.dispatch.legacy_observers[live_idx] {
+        for &idx in self.legacy(live_idx) {
             self.entries[idx].hook.on_event(env);
         }
     }
@@ -840,7 +847,7 @@ impl HookChain {
         }
         let pt_idx = point_index(HookPoint::PermissionAsk);
         if self.dispatch.has_mount_resolution[pt_idx] {
-            for &idx in &self.dispatch.by_point[pt_idx] {
+            for &idx in self.subscribed(HookPoint::PermissionAsk) {
                 b.extend_from_slice(&self.entries[idx].hook.permission_identity()?);
             }
         } else {
@@ -986,7 +993,7 @@ impl HookChain {
         req: &mut crate::provider::CompletionRequest,
     ) -> chat_params::ChatParamsEdits {
         let mut st = ChatParamsState::new(req);
-        for &idx in &self.dispatch.by_point[point_index(HookPoint::ChatParams)] {
+        for &idx in self.subscribed(HookPoint::ChatParams) {
             let e = &self.entries[idx];
             if let Some(h) = e
                 .chat_params_hook
@@ -1032,7 +1039,7 @@ impl HookChain {
         wd: &Path,
     ) -> NativeToolBeforeOutcome {
         let mut shared = Arc::new(input);
-        for &idx in &self.dispatch.by_point[point_index(HookPoint::ToolExecuteBefore)] {
+        for &idx in self.subscribed(HookPoint::ToolExecuteBefore) {
             let e = &self.entries[idx];
             if let Some(hooks) = &e.tool_hooks {
                 for h in hooks.iter() {
@@ -1069,14 +1076,12 @@ impl HookChain {
         }
     }
     pub fn needs_before_effects(&self, n: &str, par: bool) -> bool {
-        self.dispatch.by_point[point_index(HookPoint::ToolExecuteBefore)]
-            .iter()
-            .any(|&idx| {
-                let e = &self.entries[idx];
-                e.tool_hooks
-                    .as_ref()
-                    .map_or(par, |hs| hs.iter().any(|h| h.needs_before_effects(n, par)))
-            })
+        self.subscribed(HookPoint::ToolExecuteBefore).any(|&idx| {
+            let e = &self.entries[idx];
+            e.tool_hooks
+                .as_ref()
+                .map_or(par, |hs| hs.iter().any(|h| h.needs_before_effects(n, par)))
+        })
     }
     pub fn has_tool_after(&self, n: &str, eff: Option<EffectClass>) -> bool {
         self.after_entries(n, eff, None).next().is_some()
@@ -1093,8 +1098,7 @@ impl HookChain {
         eff: Option<EffectClass>,
         notices: Option<bool>,
     ) -> impl Iterator<Item = AfterEntry<'a>> {
-        self.dispatch.by_point[point_index(HookPoint::ToolExecuteAfter)]
-            .iter()
+        self.subscribed(HookPoint::ToolExecuteAfter)
             .flat_map(move |&idx| {
                 let e = &self.entries[idx];
                 let explicit = e
@@ -1164,13 +1168,13 @@ impl HookChain {
     chain_dispatch! { fold_or pub async fn turn_stop(input: NativeTurnStopInput) [TurnStop, "turn.stop"]; }
     pub async fn session_close(&self, input: NativeSessionCloseInput) -> Result<(), HostError> {
         let pt_idx = point_index(HookPoint::SessionClose);
-        let indices = &self.dispatch.by_point[pt_idx];
+        let indices = self.subscribed(HookPoint::SessionClose);
         if self.dispatch.has_mount_resolution[pt_idx] {
             for &idx in indices {
                 self.entries[idx].hook.session_close(input.clone()).await?;
             }
         } else {
-            for &idx in indices.iter().rev() {
+            for &idx in indices.rev() {
                 self.entries[idx].hook.session_close(input.clone()).await?;
             }
         }
@@ -1186,11 +1190,28 @@ impl HookChain {
         }
         first.map_or(Ok(()), Err)
     }
+    fn declared_dispatch(&self, pt: &str) -> Option<std::borrow::Cow<'_, DeclaredPointDispatch>> {
+        if let Some(d) = self.dispatch.declared.get(pt) {
+            return Some(std::borrow::Cow::Borrowed(d));
+        }
+        if !self.entries.iter().any(|e| e.declares(pt)) {
+            return None;
+        }
+        // A point first declared after construction has no cached mount order.
+        let table = self.dispatch.authoritative_table.as_ref();
+        let mut buf = String::new();
+        Some(std::borrow::Cow::Owned(DeclaredPointDispatch {
+            has_mount_resolution: table
+                .is_some_and(|t| t.get(mount_point_key(&mut buf, pt)).is_some()),
+            indices: ordered_indices_for_with_table(&self.entries, table, pt, &mut buf, |e| {
+                e.admits(pt)
+            })
+            .into_boxed_slice(),
+        }))
+    }
     pub fn declares(&self, pt: &str) -> bool {
-        self.dispatch
-            .declared
-            .get(pt)
-            .is_some_and(|d| !d.indices.is_empty())
+        self.declared_dispatch(pt)
+            .is_some_and(|d| d.indices.iter().any(|&i| self.entries[i].declares(pt)))
     }
     #[cfg(test)]
     pub(crate) async fn invoke_declared(&self, pt: &str, input: Value) -> Option<Value> {
@@ -1202,9 +1223,10 @@ impl HookChain {
         pt: &str,
         input: Value,
     ) -> Option<Value> {
-        let d = self.dispatch.declared.get(pt)?;
+        let d = self.declared_dispatch(pt)?;
+        let indices = d.indices.iter().filter(|&&i| self.entries[i].declares(pt));
         if d.has_mount_resolution {
-            for &idx in &d.indices {
+            for &idx in indices {
                 if let Some(v) =
                     invoke_declared_entry(&self.entries[idx], session, pt, &input).await
                 {
@@ -1212,7 +1234,7 @@ impl HookChain {
                 }
             }
         } else {
-            for &idx in d.indices.iter().rev() {
+            for &idx in indices.rev() {
                 if let Some(v) =
                     invoke_declared_entry(&self.entries[idx], session, pt, &input).await
                 {
@@ -1942,6 +1964,66 @@ mod tests {
                     .push(format!("{}:declared:{point}", self.name));
                 Ok(None)
             })
+        }
+    }
+
+    #[test]
+    fn subscriptions_can_change_after_chain_construction() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        struct Toggle(AtomicBool, Vec<String>);
+        impl NativeHook for Toggle {
+            fn id(&self) -> &str {
+                "toggle"
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                if self.0.load(Relaxed) {
+                    &[HookPoint::EventObserve]
+                } else {
+                    &[]
+                }
+            }
+            fn declared_points(&self) -> &[String] {
+                if self.0.load(Relaxed) { &self.1 } else { &[] }
+            }
+        }
+        impl ScopedHook for Toggle {
+            fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool {
+                self.0.load(Relaxed) && admits("event")
+            }
+            fn observe(&self, _: &Envelope, _: &dyn Fn(&str) -> bool) {}
+            fn observe_interaction<'a>(
+                &'a self,
+                _: SessionId,
+                _: &'a str,
+                _: &'a Value,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+            fn invoke_declared<'a>(
+                &'a self,
+                _: Option<SessionId>,
+                _: &'a str,
+                _: Value,
+            ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        let hook = Arc::new(Toggle(AtomicBool::new(false), vec!["test:toggle".into()]));
+        let native = HookChain::new(vec![HookEntry::new(hook.clone())]);
+        let scoped = HookChain::new(vec![
+            HookEntry::new(hook.clone()).with_scoped_hook(hook.clone()),
+        ]);
+        for enabled in [true, false] {
+            hook.0.store(enabled, Relaxed);
+            assert_eq!(
+                (
+                    native.handles(HookPoint::EventObserve),
+                    native.observes(false),
+                    scoped.observes(false),
+                    native.declares("test:toggle")
+                ),
+                (enabled, enabled, enabled, enabled)
+            );
         }
     }
 
