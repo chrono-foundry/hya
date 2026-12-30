@@ -320,10 +320,24 @@ pub(crate) fn parse_expires_at(
         .map_err(|e| format!("invalid expires_at '{expires_at}': {e}"))
 }
 
+fn login_account_id(o: &OAuthCredential) -> Option<String> {
+    // ChatGPT login binds a registration to the ID-token subject. Refresh
+    // can supply a workspace routing ID instead; keep those roles separate.
+    if o.oauth_type == "chatgpt-plan"
+        && o.client_id.is_some()
+        && let Some(claims) = o.id_token.as_deref().and_then(decode_jwt_payload)
+        && let Some(subject) = claims
+            .get("sub")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        return Some(subject.to_owned());
+    }
+    o.account_id.clone()
+}
+
 pub(crate) fn account_identity(o: &OAuthCredential) -> Option<String> {
-    o.account_id
-        .clone()
-        .or_else(|| id_token_email(o.id_token.as_deref()?))
+    login_account_id(o).or_else(|| id_token_email(o.id_token.as_deref()?))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -529,7 +543,8 @@ fn same_email(old: &AC, new: &AC) -> bool {
         AC::SignedOut(a) => (&a.oauth_type, Some(&a.client_id), a.email.clone()),
         AC::Api { .. } => return false,
     };
-    *oauth_type == new.oauth_type
+    new.oauth_type == "chatgpt-plan"
+        && *oauth_type == new.oauth_type
         && client_id.is_some()
         && new.client_id.is_some()
         && old_email
@@ -1721,7 +1736,7 @@ impl AccountLogout<'_> {
                 Some(SignedOutAccount {
                     oauth_type: o.oauth_type.clone(),
                     client_id: o.client_id.clone()?,
-                    account_id: o.account_id.clone(),
+                    account_id: login_account_id(o),
                     email: o.id_token.as_deref().and_then(id_token_email),
                     label: existing_label,
                 })
@@ -1922,6 +1937,15 @@ mod tests {
         assert_eq!(save(&sign_in("f", "me@example.com"), ReplaceOrInsert), 1);
         assert_eq!(save(&sign_in("e", "me@example.com"), ReplaceOrInsert), 3);
         assert_eq!(ids(), [1, 2, 3]);
+
+        // Other flows need not assign the same identity to equal email addresses.
+        for (client, expected) in [("first", 1), ("second", 2)] {
+            let AC::OAuth(mut cred) = sign_in(client, "shared@example.com") else {
+                unreachable!()
+            };
+            cred.oauth_type = "custom".into();
+            assert_eq!(store.save("custom", &AC::OAuth(cred)).unwrap(), expected);
+        }
     }
 
     #[test]

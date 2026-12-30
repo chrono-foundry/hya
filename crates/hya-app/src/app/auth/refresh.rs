@@ -148,14 +148,17 @@ pub(crate) async fn ensure_token_for(
             err
         }
     };
-    match auth
-        .credential_for(p, Some(id_str.as_str()), true)?
-        .as_deref()
-        .map(|entry| unwrap_usable(entry.credential(), p, exp))
-        .transpose()?
-    {
-        Some(Ok(tok)) => Ok(tok),
-        Some(Err(cur)) if cur.access_token != oauth.access_token => {
+    let Some(current) = auth.credential_for(p, Some(id_str.as_str()), true)? else {
+        return Err(outcome);
+    };
+    match unwrap_usable(current.credential(), p, exp)? {
+        Ok(tok) => Ok(tok),
+        // A concurrent proactive renewal can extend the lifetime without
+        // changing the access token. Never replay a token rejected by the server.
+        Err(cur)
+            if cur.access_token != oauth.access_token
+                || (stale.is_none() && !current.expired(DEFAULT_SKEW)?) =>
+        {
             Ok(SecretString::new(cur.access_token.clone()))
         }
         _ => Err(outcome),

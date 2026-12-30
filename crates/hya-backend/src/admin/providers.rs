@@ -469,7 +469,11 @@ pub(super) async fn sync_running_backend(db: &str, id: &str, rebuild: bool) {
     let mut result = crate::relay::call(url, m.clone(), &path, body.clone()).await;
     // The backend serves no models after a failed request, and nothing else
     // asks again soon. One retry covers a brief network failure.
-    if result.as_ref().is_ok_and(|v| discovery_error(v).is_some()) {
+    if rebuild
+        && result.as_ref().is_ok_and(|v| {
+            v["discovery"]["result"] == "unavailable" && discovery_error(v).is_some()
+        })
+    {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         result = crate::relay::call(url, m, &path, body).await;
     }
