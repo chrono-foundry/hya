@@ -379,6 +379,16 @@ impl Config {
             }
         }
     }
+    fn set_models(&mut self, models: Vec<pb::ModelSummary>) -> bool {
+        if self.1 == models {
+            return false;
+        }
+        self.1 = models;
+        true
+    }
+    fn needs_model_refresh(&self) -> bool {
+        !self.3.is_empty() && self.cur().is_none()
+    }
     fn cur(&self) -> Option<&pb::ModelSummary> {
         self.1.iter().find(|m| m.id == self.3)
     }
@@ -1043,6 +1053,29 @@ impl Session {
         self.seen.fetch_max(ev.seq, Relaxed);
         Ok(())
     }
+    async fn refresh_missing_models(&self, c: &Editor) -> Result<()> {
+        if !lock(&self.config).needs_model_refresh() {
+            return Ok(());
+        }
+        let sdk = self.sdk();
+        let Ok(models) = usable_models(&sdk).await else {
+            return Ok(());
+        };
+        let opts = {
+            let mut cfg = lock(&self.config);
+            if !cfg.set_models(models) {
+                return Ok(());
+            }
+            cfg.views().1
+        };
+        if self.is_closed() {
+            return Ok(());
+        }
+        self.send(
+            c,
+            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(opts)),
+        )
+    }
     fn stop_notice(&self, c: &Editor, w: u8, s: &pb::ServerStopping) -> Result<()> {
         if matches!(s.reason.as_str(), "upgrade" | "handoff") {
             return Ok(());
@@ -1250,7 +1283,7 @@ impl Agent {
             cursor = next.next_cursor;
         }
     }
-    async fn read_auth(&self) -> Result<AuthStatusResponse> {
+    async fn read_auth(&self) -> Result<(AuthStatusResponse, Vec<pb::ModelSummary>)> {
         let url = self.backend.live(true).await?;
         let sdk = Sdk::for_local_daemon(&url, "").map_err(Error::into_internal_error)?;
         let saved = async {
@@ -1273,9 +1306,28 @@ impl Agent {
         if self.model.as_deref() == Some("hya/offline") {
             status.state = AuthState::NotRequired;
         }
-        Ok(status)
+        Ok((status, models))
     }
-    fn auth_status(self: &Arc<Self>, rp: Responder<AuthStatusResponse>) -> Result<()> {
+    fn sync_session_models(&self, c: &Editor, models: &[pb::ModelSummary]) {
+        let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
+        for s in sessions {
+            if s.is_closed() {
+                continue;
+            }
+            let opts = {
+                let mut cfg = lock(&s.config);
+                if !cfg.set_models(models.to_vec()) {
+                    continue;
+                }
+                cfg.views().1
+            };
+            let _ = s.send(
+                c,
+                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(opts)),
+            );
+        }
+    }
+    fn auth_status(self: &Arc<Self>, rp: Responder<AuthStatusResponse>, c: Editor) -> Result<()> {
         if let Err(e) = self.ready() {
             return rp.respond_with_error(e);
         }
@@ -1308,7 +1360,8 @@ impl Agent {
                 r = agent.read_auth() => r,
             };
             match res {
-                Ok(status) => {
+                Ok((status, models)) => {
+                    agent.sync_session_models(&c, &models);
                     let _ = rp.respond(status.clone());
                     *last = Some(status);
                 }
@@ -1323,7 +1376,8 @@ impl Agent {
         let res: Result<()> = async {
             self.ready()?;
             let mut last = self.last_auth.lock().await;
-            let status = self.read_auth().await?;
+            let (status, models) = self.read_auth().await?;
+            self.sync_session_models(c, &models);
             if last.as_ref() != Some(&status) {
                 c.send_notification(
                     AuthStatusUpdateNotification::new(status.state.clone())
@@ -2110,12 +2164,30 @@ impl Agent {
         } else {
             None
         };
+        let need_models = opt == Some("model")
+            || (opt == Some("effort") && {
+                let mut cfg = lock(&s.config);
+                if let Some(i) = &refi
+                    && i.last_seq >= s.wm()
+                {
+                    cfg.follow(i);
+                }
+                cfg.needs_model_refresh()
+            });
+        let fresh_models = if need_models {
+            Some(usable_models(&sdk).await?)
+        } else {
+            None
+        };
         let req = {
             let mut cfg = lock(&s.config);
             if let Some(i) = &refi
                 && i.last_seq >= s.wm()
             {
                 cfg.follow(i);
+            }
+            if let Some(models) = fresh_models {
+                cfg.set_models(models);
             }
             cfg.update(&s.id, opt.unwrap_or("mode"), &val)?
         };
@@ -2178,10 +2250,20 @@ async fn watch_run(
                     Err(_) => break false,
                     Ok(Some((next, evs))) => {
                         for ev in evs {
+                            let model_updated = matches!(
+                                &ev.payload,
+                                Some(P::SessionUpdated(u)) if u.model.is_some()
+                            );
                             if when_idle(&session, |t| t.observe_with_wants(&c, w, ev))
                                 .await
                                 .transpose()
                                 .is_err()
+                            {
+                                return;
+                            }
+                            if model_updated
+                                && let Some(t) = session.upgrade()
+                                && t.refresh_missing_models(&c).await.is_err()
                             {
                                 return;
                             }
@@ -2199,9 +2281,18 @@ async fn watch_run(
                         }
                     })
                     .await;
+                    if let Some(t) = session.upgrade()
+                        && t.refresh_missing_models(&c).await.is_err()
+                    {
+                        return;
+                    }
                 }
                 while let Some(Ok(fr)) = s.next().await {
                     let Some(ev) = ev_of(fr) else { break };
+                    let model_updated = matches!(
+                        &ev.payload,
+                        Some(P::SessionUpdated(u)) if u.model.is_some()
+                    );
                     let r = match &ev.payload {
                         Some(P::ServerStopping(st)) => session
                             .upgrade()
@@ -2211,6 +2302,12 @@ async fn watch_run(
                             .unwrap_or(Ok(())),
                     };
                     if r.is_err() {
+                        return;
+                    }
+                    if model_updated
+                        && let Some(t) = session.upgrade()
+                        && t.refresh_missing_models(&c).await.is_err()
+                    {
                         return;
                     }
                 }
@@ -3848,11 +3945,18 @@ impl<'a> Output<'a> {
         if !own {
             return Ok(());
         }
+        let model_updated = matches!(
+            &ev.payload,
+            Some(P::SessionUpdated(u)) if u.model.is_some()
+        );
         if !manual && self.3 != Phase::Active {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
-            return self
-                .0
-                .observe_event(&self.1, 0, ev, self.3 == Phase::Waiting);
+            self.0
+                .observe_event(&self.1, 0, ev, self.3 == Phase::Waiting)?;
+            if model_updated {
+                self.0.refresh_missing_models(&self.1).await?;
+            }
+            return Ok(());
         }
         if manual || self.18 {
             // The session mirror renders the messages: compaction does not own the
@@ -3860,6 +3964,9 @@ impl<'a> Output<'a> {
             self.0.observe(&self.1, ev.clone())?;
         } else {
             self.0.publish(&self.1, &ev)?;
+        }
+        if model_updated {
+            self.0.refresh_missing_models(&self.1).await?;
         }
         if let Some(P::TokensRecorded(t)) = &ev.payload
             && own
@@ -3869,6 +3976,7 @@ impl<'a> Output<'a> {
             if self.18 || self.15.contains(&t.message) {
                 record_turn_usage(&mut self.10, &t.message, t);
             }
+            self.0.refresh_missing_models(&self.1).await?;
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
             if let Some(u) = t.usage.as_ref().filter(|_| sz > 0) {
                 let used = u.input + u.cache_read + u.cache_write + u.output;
@@ -4588,7 +4696,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
         };
     }
     let b = agent_client_protocol::Agent.v1().name("hya");
-    let b = on!(b, a, |_r: AuthStatusRequest, rp, _| a.auth_status(rp));
+    let b = on!(b, a, |_r: AuthStatusRequest, rp, c| a.auth_status(rp, c));
     let b = on!(b, a, |r: InitializeRequest, rp, _| rp
         .respond_with_result(a.initialize(r).await));
     let b = on!(b, _a, |_r: AuthenticateRequest, rp, _| rp
@@ -9973,6 +10081,682 @@ mod tests {
         assert_eq!(err.code, agent_client_protocol::ErrorCode::from(-32011));
         assert_eq!(opens.load(Relaxed), 0);
         assert!(!old_stop.is_cancelled());
+    }
+
+    struct MockAuthSvc(Arc<Mutex<Vec<String>>>);
+
+    impl tonic::server::UnaryService<pb::ListProviderAuthRequest> for MockAuthSvc {
+        type Response = pb::ListProviderAuthResponse;
+        type Future = futures::future::BoxFuture<
+            'static,
+            std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+        >;
+
+        fn call(&mut self, _request: tonic::Request<pb::ListProviderAuthRequest>) -> Self::Future {
+            let providers = lock(&self.0).clone();
+            Box::pin(async move {
+                Ok(tonic::Response::new(pb::ListProviderAuthResponse {
+                    provider_ids: providers,
+                }))
+            })
+        }
+    }
+
+    fn test_model_summary(
+        id: &str,
+        display_name: &str,
+        auth: AuthStatus,
+        reasoning_variants: &[&str],
+        context_limit: u64,
+    ) -> pb::ModelSummary {
+        pb::ModelSummary {
+            id: id.into(),
+            display_name: display_name.into(),
+            auth: auth as i32,
+            reasoning_variants: reasoning_variants.iter().map(|s| (*s).into()).collect(),
+            context_limit,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_status_and_refresh_auth_sync_open_session_model_catalogs() {
+        use axum::{
+            Json, Router,
+            extract::State,
+            routing::{get, post},
+        };
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+        let claude = test_model_summary(
+            "anthropic/claude-4",
+            "Claude 4",
+            AuthStatus::Credentialed,
+            &["high"],
+            200_000,
+        );
+
+        let models = Arc::new(Mutex::new(vec![base.clone()]));
+        let providers = Arc::new(Mutex::new(Vec::<String>::new()));
+        type AuthState = (Arc<Mutex<Vec<pb::ModelSummary>>>, Arc<Mutex<Vec<String>>>);
+
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|| async {
+                    Json(pb::GetHealthResponse {
+                        ok: true,
+                        version: "0.68.0".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, _)): State<AuthState>| async move {
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                }),
+            )
+            .route(
+                "/hya.v2.Auth/ListProviderAuth",
+                post(
+                    |State((_, p)): State<AuthState>,
+                     req: axum::http::Request<axum::body::Body>| async move {
+                        let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                            pb::ListProviderAuthResponse,
+                            pb::ListProviderAuthRequest,
+                        >::default(
+                        ));
+                        grpc.unary(MockAuthSvc(p), req).await
+                    },
+                ),
+            )
+            .with_state((models.clone(), providers.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let open_session = steering_session(&agent, "S1", None);
+        {
+            let mut cfg = lock(&open_session.config);
+            cfg.1 = vec![base.clone()];
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        let closed_session = steering_session(&agent, "S2", None);
+        {
+            let mut cfg = lock(&closed_session.config);
+            cfg.1 = vec![base.clone()];
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        closed_session.close();
+        {
+            let mut sessions = lock(&agent.sessions);
+            sessions.insert(SessionId::new("S1"), open_session.clone());
+            sessions.insert(SessionId::new("S2"), closed_session.clone());
+        }
+
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": 1}),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Simulate user authenticating OpenAI after the sessions were opened.
+        *lock(&models) = vec![base.clone(), gpt5.clone()];
+        *lock(&providers) = vec!["openai".into()];
+
+        rpc_send(&editor, Some(2), "auth/status", json!({}));
+        let mut updates = Vec::new();
+        let reply = loop {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected frame from auth/status");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("id").and_then(Value::as_u64) == Some(2) {
+                break wire;
+            }
+            if wire["method"] == "session/update" {
+                updates.push(wire["params"].clone());
+            }
+        };
+        assert_eq!(reply["result"]["state"], "authenticated", "{reply}");
+        assert_eq!(
+            updates.len(),
+            1,
+            "only open session S1 should receive ConfigOptionUpdate: {updates:?}"
+        );
+        assert_eq!(updates[0]["sessionId"], "S1");
+        assert_eq!(
+            updates[0]["update"]["sessionUpdate"],
+            "config_option_update"
+        );
+        let model_opt = updates[0]["update"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap();
+        let option_vals: Vec<_> = model_opt["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert!(option_vals.contains(&"openai/gpt-5"), "{model_opt}");
+        assert_eq!(lock(&closed_session.config).1.len(), 1);
+
+        // Calling auth/status again with unchanged models emits no duplicate ConfigOptionUpdate.
+        rpc_send(&editor, Some(3), "auth/status", json!({}));
+        let mut dup_updates = Vec::new();
+        loop {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected frame from second auth/status");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("id").and_then(Value::as_u64) == Some(3) {
+                break;
+            }
+            if wire["method"] == "session/update" {
+                dup_updates.push(wire["params"].clone());
+            }
+        }
+        assert!(
+            dup_updates.is_empty(),
+            "unchanged model catalog must not emit duplicate update: {dup_updates:?}"
+        );
+
+        // refresh_auth syncs newly added models even when AuthStatusResponse itself is unchanged.
+        *lock(&models) = vec![base, gpt5, claude];
+        let (capture_cx, mut capture_peer) = capture_editor().await;
+        agent.refresh_auth(&capture_cx).await;
+        let refreshed = drain_session_updates(&mut capture_peer).await;
+        let cfg_updates: Vec<_> = refreshed
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "config_option_update")
+            .collect();
+        assert_eq!(cfg_updates.len(), 1, "{refreshed:?}");
+        let model_opt = cfg_updates[0]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap();
+        let option_vals: Vec<_> = model_opt["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert!(option_vals.contains(&"anthropic/claude-4"), "{model_opt}");
+
+        drop(editor);
+        let _ = task.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn set_config_option_refreshes_model_catalog_on_demand_and_rejects_unknown_models() {
+        use axum::{Json, Router, extract::State, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        let session_info = Arc::new(Mutex::new(pb::SessionInfo {
+            id: "S".into(),
+            permission_mode: "default".into(),
+            model: Some(pb::ModelRef {
+                provider_id: "local".into(),
+                model_id: "base".into(),
+                variant: String::new(),
+            }),
+            last_seq: 1,
+            ..Default::default()
+        }));
+        let patches: Arc<Mutex<Vec<pb::UpdateSessionRequest>>> = Arc::default();
+
+        type CfgState = (
+            Arc<Mutex<Vec<pb::ModelSummary>>>,
+            Arc<Mutex<pb::SessionInfo>>,
+            Arc<Mutex<Vec<pb::UpdateSessionRequest>>>,
+        );
+
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|| async {
+                    Json(pb::GetHealthResponse {
+                        ok: true,
+                        version: "0.68.0".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, _, _)): State<CfgState>| async move {
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                }),
+            )
+            .route(
+                "/v2/sessions/{id}",
+                get(
+                    |State((_, info, _)): State<CfgState>| async move { Json(lock(&info).clone()) },
+                )
+                .patch(
+                    |State((_, info, log)): State<CfgState>,
+                     Json(req): Json<pb::UpdateSessionRequest>| async move {
+                        lock(&log).push(req.clone());
+                        let mut cur = lock(&info);
+                        cur.last_seq += 1;
+                        if let Some(m) = req.model {
+                            let (id, variant) = m.split_once('#').unwrap_or((&m, ""));
+                            let (provider_id, model_id) = id.split_once('/').unwrap_or(("", id));
+                            cur.model = Some(pb::ModelRef {
+                                provider_id: provider_id.into(),
+                                model_id: model_id.into(),
+                                variant: variant.into(),
+                            });
+                        }
+                        Json(cur.clone())
+                    },
+                ),
+            )
+            .with_state((models.clone(), session_info.clone(), patches.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            // Session opened before openai/gpt-5 was authenticated.
+            let mut cfg = lock(&session.config);
+            cfg.1 = vec![base.clone()];
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": 1}),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Direct session/set_config_option succeeds for newly authenticated model without prior auth/status.
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "model", "value": "openai/gpt-5"}),
+        );
+        let reply = rpc_recv(&mut editor, 2).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        let opts = reply["result"]["configOptions"].as_array().unwrap();
+        assert!(
+            opts.iter().any(|o| o["id"] == "effort"),
+            "effort option should appear after switching to reasoning model: {reply}"
+        );
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5")
+        );
+
+        // Genuinely unknown models are still rejected with -32602.
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "model", "value": "missing/model"}),
+        );
+        let err = rpc_recv(&mut editor, 3).await;
+        assert_eq!(err["error"]["code"], -32602, "{err}");
+
+        // Effort update refreshes stale model catalog when current model is missing from cache.
+        lock(&session.config).1 = vec![base];
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "effort", "value": "high"}),
+        );
+        let eff_reply = rpc_recv(&mut editor, 4).await;
+        assert!(eff_reply.get("error").is_none(), "{eff_reply}");
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5#high")
+        );
+
+        drop(editor);
+        let _ = task.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_run_refreshes_missing_model_catalog_and_survives_catalog_error() {
+        use axum::{Json, Router, extract::State, response::IntoResponse, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+
+        let fail_models = Arc::new(AtomicBool::new(false));
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        type WatchState = (Arc<Mutex<Vec<pb::ModelSummary>>>, Arc<AtomicBool>);
+
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S/events",
+                get(|| async { Json(json!({"nextSeq": "0", "events": []})) }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, fail)): State<WatchState>| async move {
+                    if fail.load(Relaxed) {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                    .into_response()
+                }),
+            )
+            .with_state((models.clone(), fail_models.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            let mut cfg = lock(&session.config);
+            cfg.1 = vec![base.clone()];
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        let (editor, mut peer) = capture_editor().await;
+        let stop = CancellationToken::new();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<
+            std::result::Result<pb::StreamFrame, SdkError>,
+        >();
+        let stream: Live<'static> =
+            Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+        let watch = tokio::spawn(watch_run(
+            Arc::downgrade(&session),
+            stream,
+            editor,
+            0,
+            stop.clone(),
+        ));
+
+        // External model change to openai/gpt-5 triggers refresh and emits effort options.
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "1",
+                    "session": "S",
+                    "sessionUpdated": {"model": "openai/gpt-5"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_effort = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(TransportFrame::Single(frame))) =
+                tokio::time::timeout(Duration::from_millis(100), peer.rx.next()).await
+            {
+                let wire = serde_json::to_value(frame).unwrap();
+                if wire["method"] == "session/update"
+                    && wire["params"]["update"]["sessionUpdate"] == "config_option_update"
+                    && wire["params"]["update"]["configOptions"]
+                        .as_array()
+                        .is_some_and(|opts| opts.iter().any(|o| o["id"] == "effort"))
+                {
+                    saw_effort = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_effort,
+            "watch_run must emit ConfigOptionUpdate with effort options"
+        );
+        assert_eq!(
+            lock(&session.config).cur().map(|m| m.id.as_str()),
+            Some("openai/gpt-5")
+        );
+
+        // If list_models fails on a subsequent unknown model update, watch_run keeps streaming.
+        fail_models.store(true, Relaxed);
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "2",
+                    "session": "S",
+                    "sessionUpdated": {"model": "unknown/future"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "3",
+                    "session": "S",
+                    "sessionUpdated": {"title": "still-alive"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_title = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(TransportFrame::Single(frame))) =
+                tokio::time::timeout(Duration::from_millis(100), peer.rx.next()).await
+            {
+                let wire = serde_json::to_value(frame).unwrap();
+                if wire["method"] == "session/update"
+                    && wire["params"]["update"]["sessionUpdate"] == "session_info_update"
+                    && wire["params"]["update"]["title"] == "still-alive"
+                {
+                    saw_title = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_title,
+            "watch_run must not abort when usable_models fails"
+        );
+        assert_eq!(
+            lock(&session.config).1.len(),
+            2,
+            "existing cached catalog must remain intact on refresh error"
+        );
+
+        stop.cancel();
+        let _ = watch.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_turn_refreshes_missing_model_catalog_for_usage_update() {
+        use axum::{Json, Router, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        let models_route = models.clone();
+
+        let app = Router::new()
+            .route(
+                "/v2/models",
+                get(move || {
+                    let m = models_route.clone();
+                    async move {
+                        Json(pb::ListModelsResponse {
+                            models: lock(&m).clone(),
+                            page: None,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S",
+                get(|| async { Json(json!({"id": "S", "totalCost": {"amount": 0.42}})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            // Stale catalog lacks openai/gpt-5, which is already set as the session's active model.
+            let mut cfg = lock(&session.config);
+            cfg.1 = vec![base];
+            cfg.2 = "default".into();
+            cfg.3 = "openai/gpt-5".into();
+        }
+        let (editor, mut peer) = capture_editor().await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+
+        let start_user: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "1",
+            "session": "S",
+            "messageStarted": {"message": "U1", "role": "ROLE_USER"}
+        }))
+        .unwrap();
+        let start_asst: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "2",
+            "session": "S",
+            "messageStarted": {"message": "A1", "role": "ROLE_ASSISTANT"}
+        }))
+        .unwrap();
+        let tokens: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "3",
+            "session": "S",
+            "tokensRecorded": {
+                "message": "A1",
+                "usage": {"input": 100, "output": 50}
+            }
+        }))
+        .unwrap();
+
+        out.event(start_user).await.unwrap();
+        out.event(start_asst).await.unwrap();
+        out.event(tokens).await.unwrap();
+
+        let updates = drain_session_updates(&mut peer).await;
+        let Some(cfg_update) = updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "config_option_update")
+        else {
+            panic!("expected ConfigOptionUpdate from missing model refresh: {updates:?}");
+        };
+        assert!(
+            cfg_update["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["id"] == "effort"),
+            "{cfg_update}"
+        );
+        let Some(usage_update) = updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "usage_update")
+        else {
+            panic!("expected UsageUpdate after refreshing context_limit: {updates:?}");
+        };
+        assert_eq!(usage_update["size"], 200_000, "{usage_update}");
+        assert_eq!(usage_update["used"], 150, "{usage_update}");
+        assert_eq!(usage_update["cost"]["amount"], 0.42, "{usage_update}");
+
+        server.abort();
     }
 }
 
