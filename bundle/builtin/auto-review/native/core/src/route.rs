@@ -396,59 +396,318 @@ fn patch_deletes_or_moves(action: &PlannedAction) -> bool {
         .is_some_and(|patch| patch.contains("*** Delete File:") || patch.contains("*** Move to:"))
 }
 
-fn names_control_plane(action: &PlannedAction, cx: &RouteContext) -> bool {
-    let Some(command) = action.command() else {
-        return false;
+/// Control-plane `hya` subcommands that are always denied via shell.
+const CONTROL_PLANE_SUBCOMMANDS: [&str; 6] = [
+    "bundle",
+    "trust",
+    "permission",
+    "permissions",
+    "auth",
+    "config",
+];
+
+/// A single shell word extracted from a command string after unquoting.
+struct ShellToken {
+    /// Unquoted token text.
+    text: String,
+    /// True when the token contained unescaped `$` or `` ` `` (or was
+    /// immediately terminated by `` ` ``) outside single quotes.
+    has_expansion: bool,
+    /// True when the token had an unclosed quote or trailing unescaped `\`.
+    unclosed_quote: bool,
+}
+
+/// Split a shell command on whitespace and shell operators while unquoting
+/// single quotes, double quotes, ANSI-C/locale quotes, and backslash escapes.
+fn tokenize_shell(command: &str) -> Vec<ShellToken> {
+    let mut tokens = Vec::new();
+    let mut chars = command.chars().peekable();
+    let mut text = String::new();
+    let mut has_token = false;
+    let mut has_expansion = false;
+    let mut unclosed_quote = false;
+
+    let flush = |tokens: &mut Vec<ShellToken>,
+                 text: &mut String,
+                 has_token: &mut bool,
+                 has_expansion: &mut bool,
+                 unclosed_quote: &mut bool| {
+        if *has_token {
+            tokens.push(ShellToken {
+                text: std::mem::take(text),
+                has_expansion: *has_expansion,
+                unclosed_quote: *unclosed_quote,
+            });
+            *has_token = false;
+            *has_expansion = false;
+            *unclosed_quote = false;
+        }
     };
-    let lower = mask_job_logs(&command.to_ascii_lowercase());
-    let mentions_root = cx.guarded_roots.iter().any(|root| {
-        let root = root.to_string_lossy().to_ascii_lowercase();
-        !root.is_empty() && lower.contains(&root)
-    });
-    mentions_root
-        || lower.contains("/.hya/")
-        || lower.contains(" .hya/")
-        || lower.contains("~/.config/hya")
-        || lower.contains("$hya_home")
-        || lower.contains("${hya_home")
-        || lower.contains(".local/share/hya")
-        || [
-            "bundle",
-            "trust",
-            "permission",
-            "permissions",
-            "auth",
-            "config",
-        ]
-        .iter()
-        .any(|sub| has_word(&lower, &format!("hya {sub}")))
+
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '=' => {
+                flush(
+                    &mut tokens,
+                    &mut text,
+                    &mut has_token,
+                    &mut has_expansion,
+                    &mut unclosed_quote,
+                );
+            }
+            '`' => {
+                if has_token {
+                    has_expansion = true;
+                    flush(
+                        &mut tokens,
+                        &mut text,
+                        &mut has_token,
+                        &mut has_expansion,
+                        &mut unclosed_quote,
+                    );
+                }
+            }
+            '\'' => {
+                has_token = true;
+                let mut closed = false;
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    text.push(sc);
+                }
+                if !closed {
+                    unclosed_quote = true;
+                }
+            }
+            '"' => {
+                has_token = true;
+                parse_double_quoted(
+                    &mut chars,
+                    &mut text,
+                    &mut has_expansion,
+                    &mut unclosed_quote,
+                );
+            }
+            '\\' => {
+                has_token = true;
+                match chars.next() {
+                    Some('\n') => {}
+                    Some(escaped) => text.push(escaped),
+                    None => unclosed_quote = true,
+                }
+            }
+            '$' => {
+                has_token = true;
+                has_expansion = true;
+                match chars.peek().copied() {
+                    Some('\'') => {
+                        chars.next();
+                        let mut closed = false;
+                        while let Some(sc) = chars.next() {
+                            if sc == '\'' {
+                                closed = true;
+                                break;
+                            }
+                            if sc == '\\' {
+                                match chars.next() {
+                                    Some(escaped) => text.push(escaped),
+                                    None => {
+                                        unclosed_quote = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                text.push(sc);
+                            }
+                        }
+                        if !closed {
+                            unclosed_quote = true;
+                        }
+                    }
+                    Some('"') => {
+                        chars.next();
+                        parse_double_quoted(
+                            &mut chars,
+                            &mut text,
+                            &mut has_expansion,
+                            &mut unclosed_quote,
+                        );
+                    }
+                    _ => text.push('$'),
+                }
+            }
+            _ => {
+                has_token = true;
+                text.push(c);
+            }
+        }
+    }
+
+    flush(
+        &mut tokens,
+        &mut text,
+        &mut has_token,
+        &mut has_expansion,
+        &mut unclosed_quote,
+    );
+    tokens
+}
+
+fn parse_double_quoted(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    text: &mut String,
+    has_expansion: &mut bool,
+    unclosed_quote: &mut bool,
+) {
+    let mut closed = false;
+    while let Some(dc) = chars.next() {
+        match dc {
+            '"' => {
+                closed = true;
+                break;
+            }
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some(escaped @ ('$' | '`' | '"' | '\\')) => text.push(escaped),
+                Some(other) => {
+                    text.push('\\');
+                    text.push(other);
+                }
+                None => {
+                    *unclosed_quote = true;
+                    break;
+                }
+            },
+            '$' | '`' => {
+                *has_expansion = true;
+                text.push(dc);
+            }
+            _ => text.push(dc),
+        }
+    }
+    if !closed {
+        *unclosed_quote = true;
+    }
+}
+
+fn has_hya_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".hya"))
 }
 
 /// Background jobs write their output under `.hya/jobs/`, and the bash tool
 /// tells the agent to read it there. Those logs are the agent's own output, not
-/// Hya's control plane, so mask them before the control-plane text check. A
-/// path that climbs out with `..` stays visible.
-fn mask_job_logs(lower: &str) -> String {
-    const JOBS: &str = ".hya/jobs/";
-    let mut out = String::with_capacity(lower.len());
-    let mut rest = lower;
-    while let Some(at) = rest.find(JOBS) {
-        let after = &rest[at + JOBS.len()..];
-        let end = after
-            .find(|c: char| {
-                !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '*'))
-            })
-            .unwrap_or(after.len());
-        out.push_str(&rest[..at]);
-        out.push_str(if after[..end].contains("..") {
-            JOBS
-        } else {
-            "hya-job-log/"
-        });
-        rest = after;
+/// Hya's control plane. Exempt a token only when the unquoted, normalized path
+/// is a direct file (or simple glob) under `.hya/jobs/` with no `..` traversal,
+/// no nested directory, no dynamic shell expansion, and no malformed quoting.
+fn is_exempt_job_log(token: &ShellToken) -> bool {
+    if token.has_expansion || token.unclosed_quote || token.text.ends_with('/') {
+        return false;
     }
-    out.push_str(rest);
-    out
+    let raw = Path::new(&token.text);
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let norm = normalize(raw);
+    let comps: Vec<_> = norm.components().collect();
+    if comps.len() < 3 {
+        return false;
+    }
+    let split = comps.len() - 3;
+    if comps[..split]
+        .iter()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".hya"))
+    {
+        return false;
+    }
+    let Component::Normal(hya) = comps[split] else {
+        return false;
+    };
+    let Component::Normal(jobs) = comps[split + 1] else {
+        return false;
+    };
+    let Component::Normal(file) = comps[split + 2] else {
+        return false;
+    };
+    if !hya.eq_ignore_ascii_case(".hya") || !jobs.eq_ignore_ascii_case("jobs") {
+        return false;
+    }
+    let Some(file) = file.to_str() else {
+        return false;
+    };
+    !file.is_empty()
+        && file != "."
+        && file != ".."
+        && !file.contains("..")
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '*'))
+}
+
+fn names_control_plane(action: &PlannedAction, cx: &RouteContext) -> bool {
+    let Some(command) = action.command() else {
+        return false;
+    };
+    let normalized_roots: Vec<String> = cx
+        .guarded_roots
+        .iter()
+        .map(|root| normalize(root).to_string_lossy().to_ascii_lowercase())
+        .filter(|root| !root.is_empty())
+        .collect();
+
+    let tokens = tokenize_shell(command);
+    for token in &tokens {
+        let exempt_job_log = is_exempt_job_log(token);
+        let raw_path = Path::new(&token.text);
+        let norm_path = normalize(raw_path);
+        if !exempt_job_log && (has_hya_component(raw_path) || has_hya_component(&norm_path)) {
+            return true;
+        }
+        let token_lower = token.text.to_ascii_lowercase();
+        let norm_lower = norm_path.to_string_lossy().to_ascii_lowercase();
+        let mentions_root = !exempt_job_log
+            && normalized_roots
+                .iter()
+                .any(|root| norm_lower.contains(root) || token_lower.contains(root));
+        if mentions_root
+            || norm_lower.contains("~/.config/hya")
+            || token_lower.contains("~/.config/hya")
+            || token_lower.contains("$hya_home")
+            || token_lower.contains("${hya_home")
+            || norm_lower.contains(".local/share/hya")
+            || token_lower.contains(".local/share/hya")
+        {
+            return true;
+        }
+    }
+
+    // Check adjacent tokens for `hya <subcommand>` (including quoted or path-qualified `hya`).
+    for pair in tokens.windows(2) {
+        let cmd_lower = pair[0].text.to_ascii_lowercase();
+        let is_hya = cmd_lower == "hya" || cmd_lower.ends_with("/hya");
+        let sub_lower = pair[1].text.to_ascii_lowercase();
+        if is_hya && CONTROL_PLANE_SUBCOMMANDS.contains(&sub_lower.as_str()) {
+            return true;
+        }
+    }
+
+    // Defense-in-depth raw lowercase fallback for guarded roots and `hya <subcommand>`.
+    let raw_lower = command.to_ascii_lowercase();
+    let mentions_raw_root = normalized_roots.iter().any(|root| {
+        // Roots ending in `/.hya` are handled per-token so legitimate `.hya/jobs/<log>`
+        // reads under `$HOME/.hya/jobs/` stay routable to review.
+        !root.ends_with("/.hya") && raw_lower.contains(root)
+    });
+    mentions_raw_root
+        || raw_lower.contains("~/.config/hya")
+        || raw_lower.contains("$hya_home")
+        || raw_lower.contains("${hya_home")
+        || raw_lower.contains(".local/share/hya")
+        || CONTROL_PLANE_SUBCOMMANDS
+            .iter()
+            .any(|sub| has_word(&raw_lower, &format!("hya {sub}")))
 }
 
 fn is_guarded(path: &Path, cx: &RouteContext) -> bool {
@@ -594,8 +853,10 @@ mod tests {
         }
         for command in [
             "cat .hya/jobs/j739583.log",
+            r#"cat ".hya/jobs/j1.log""#,
             "tail -n 20 /w/proj/.hya/jobs/j1.log; ss -ltn",
             "grep -n error .hya/jobs/*.log",
+            "cat ./.hya/jobs/j1.log",
         ] {
             assert!(
                 matches!(route(&bash(command), &cx()), Route::Review(_)),
@@ -605,6 +866,23 @@ mod tests {
         for command in [
             "cat .hya/jobs/../config.toml",
             "cat .hya/jobs/j1.log .hya/config.toml",
+            r#"cat ".hya/marker.toml""#,
+            "cat '.hya'/config.toml",
+            "cat $'.hya/config.toml'",
+            "echo marker>.hya/marker.toml",
+            "echo marker 2>.hya/config.toml",
+            "f=.hya/config.toml",
+            "cd .hya",
+            "ls -la .hya",
+            r"cat .h\ya/config.toml",
+            r#"cat .hya/jobs/""/../marker.toml"#,
+            r#"cat .hya/jobs/""/../config.toml"#,
+            r#"cat ".hya/jobs/j1.log"#,
+            "cat .hya/jobs/$LOG",
+            "cat .hya/jobs/foo`echo /../config.toml`",
+            "cat .hya/jobs/{j1.log,../config.toml}",
+            "cat .hya/jobs/sub/j1.log",
+            "cat .hya/jobs/",
         ] {
             assert_eq!(
                 route(&bash(command), &cx()),
