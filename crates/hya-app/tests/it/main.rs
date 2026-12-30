@@ -1109,9 +1109,85 @@ async fn provider_edits_publish_to_an_independent_host() -> anyhow::Result<()> {
         &published.catalog
     ));
     assert!(fs::read_to_string(&path)?.contains("two"));
+    // Explicit reload after an external edit detects the change and publishes it.
+    let updated_toml = "schema_version = 1\n[catalog]\nmodels_dev = false\nlitellm = false\ndiscover_local = false\n\
+        [providers.lab]\nkind = 'openai'\nbase_url = 'https://lab.invalid/v1'\nmodels = ['one', 'two', 'three']\n";
+    fs::write(&path, updated_toml)?;
+    assert!(manager.reload_catalog().await.unwrap());
+    let reloaded = host.current.load_full();
+    assert!(!Arc::ptr_eq(&reloaded, &published));
+    assert!(
+        reloaded
+            .catalog
+            .models()
+            .iter()
+            .any(|m| m.model_id == "three")
+    );
+    // Unchanged file returns Ok(false) without replacing the snapshot.
+    assert!(!manager.reload_catalog().await.unwrap());
+    assert!(Arc::ptr_eq(&reloaded, &host.current.load_full()));
+    // Rewriting identical contents (metadata-only touch) returns Ok(false) without replacing the snapshot.
+    fs::write(&path, updated_toml)?;
+    assert!(!manager.reload_catalog().await.unwrap());
+    assert!(Arc::ptr_eq(&reloaded, &host.current.load_full()));
+    // Restoring the last fully loaded file must undo a partial publication.
+    manager
+        .set_model("lab", "four", &ModelEntryOverride::default())
+        .await
+        .unwrap();
+    let has_four = || {
+        host.current
+            .load()
+            .catalog
+            .models()
+            .iter()
+            .any(|m| m.model_id == "four")
+    };
+    assert!(has_four());
+    fs::write(&path, updated_toml)?;
+    assert!(manager.reload_catalog().await.unwrap());
+    assert!(!has_four());
+    // Preserving length and mtime must not hide an external edit.
+    let modified = fs::metadata(&path)?.modified()?;
+    let replaced = updated_toml.replace("three", "other");
+    fs::write(&path, &replaced)?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+    assert!(manager.reload_catalog().await.unwrap());
+    assert!(
+        host.current
+            .load()
+            .catalog
+            .models()
+            .iter()
+            .any(|m| m.model_id == "other")
+    );
+    // A partial publication for lab must not acknowledge another provider's edit.
+    fs::write(
+        &path,
+        format!(
+            "{replaced}\n[providers.peer]\nkind = 'openai'\nbase_url = 'https://peer.invalid/v1'\nmodels = ['peer-model']\n"
+        ),
+    )?;
+    manager
+        .set_model("lab", "four", &ModelEntryOverride::default())
+        .await
+        .unwrap();
+    assert!(manager.reload_catalog().await.unwrap());
+    let reloaded = host.current.load_full();
+    assert!(
+        reloaded
+            .catalog
+            .models()
+            .iter()
+            .any(|m| m.model_id == "peer-model")
+    );
+    // Invalid TOML returns an error without replacing the published snapshot.
     fs::write(&path, "invalid = [")?;
     assert!(manager.reload_catalog().await.is_err());
-    assert!(Arc::ptr_eq(&published, &host.current.load_full()));
+    assert!(Arc::ptr_eq(&reloaded, &host.current.load_full()));
     Ok(())
 }
 

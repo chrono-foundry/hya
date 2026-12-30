@@ -217,8 +217,15 @@ pub async fn store_provider_or_warn(
     }) else {
         return;
     };
-    let _ =
-        tokio::task::spawn_blocking(move || crate::app::files::atomic_replace(&path, &json)).await;
+    // A cancelled task may finish staging but must never publish after losing
+    // its caller's generation lock. Only rename in the awaiting task.
+    let staged = tokio::task::spawn_blocking(move || {
+        crate::app::files::stage_replace(&path, json.as_bytes(), None).map(|tmp| (tmp, path))
+    })
+    .await;
+    if let Ok(Ok((tmp, path))) = staged {
+        let _ = tmp.persist(path);
+    }
 }
 
 /// When each cached provider list was written, by provider ID.

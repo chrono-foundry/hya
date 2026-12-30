@@ -338,7 +338,7 @@ pub(crate) async fn tui_extension_rows(
 
 async fn reload_catalog(st: &ServerState) {
     if let Some(c) = &st.provider_control
-        && matches!(c.reload_catalog().await, Ok(true))
+        && matches!(c.try_reload_catalog().await, Ok(true))
     {
         st.notify_catalog_updated();
     }

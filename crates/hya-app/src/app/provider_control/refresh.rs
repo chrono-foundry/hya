@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use super::{ProviderManager, PublishedProviders};
+use super::{ModelsRev, ProviderManager, PublishedProviders};
 use crate::app::config::{
     PendingCatalogDiscovery, apply_pending_catalogs, expired_catalogs, fetch_pending_catalogs,
     update_pending,
@@ -37,28 +37,44 @@ impl CatalogRefresher {
             return Ok(false);
         }
         let state = &self.manager.state;
-        {
-            let _g = state.lock.lock().await;
-            update_pending(&state.config_file, &mut pending)?;
+        let _refresh = state.discoveries.subscribe();
+        let (start_rev, inputs) = {
+            let mut guard = state.lock.lock().await;
+            let inputs = ModelsRev::read_sync(&state.config_file)?;
+            update_pending(&state.config_file, &mut pending, inputs.captured())?;
+            if pending.is_empty() {
+                return Ok(false);
+            }
             let kinds = state.kinds.load_full();
+            guard.revision += 1;
+            let revision = guard.revision;
             for e in &mut pending {
                 e.kinds = Arc::clone(&kinds);
+                guard
+                    .background_revisions
+                    .insert(e.provider_id.clone(), revision);
             }
-        }
-        let started = SystemTime::now();
+            (revision, inputs)
+        };
+        let captured = &inputs;
         // Listing models takes the same lock. Never hold it during a request.
-        let mut fetched = fetch_pending_catalogs(pending).await;
-        let _g = state.lock.lock().await;
+        let mut fetched = fetch_pending_catalogs(pending, |id| async move {
+            let guard = state.lock.lock().await;
+            !guard.is_background_stale(&id, start_rev)
+                && ModelsRev::read_sync(&state.config_file)
+                    .is_ok_and(|now| captured.same_provider(&now, &id))
+        })
+        .await;
+        let guard = state.lock.lock().await;
         // Clients may have edited or deleted a provider in the meantime.
-        update_pending(&state.config_file, &mut fetched)?;
-        // A client had a list fetched meanwhile. That answer is newer.
-        let newer = self.manager.take_client_fetches();
+        let now = ModelsRev::read_sync(&state.config_file)?;
+        update_pending(&state.config_file, &mut fetched, now.captured())?;
+        // A client mutated a provider or published a full reload/bundle meanwhile.
         fetched.retain(|f| {
-            newer
-                .get(&f.entry.provider_id)
-                .is_none_or(|time| *time < started)
+            let id = &f.entry.provider_id;
+            !guard.is_background_stale(id, start_rev) && inputs.same_provider(&now, id)
         });
-        self.loaded.extend(newer);
+        self.loaded.extend(self.manager.take_client_fetches());
         let kinds = state.kinds.load_full();
         for f in &mut fetched {
             f.entry.kinds = Arc::clone(&kinds);

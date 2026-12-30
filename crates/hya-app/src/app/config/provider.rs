@@ -170,6 +170,12 @@ struct Plan {
     models: Vec<ProviderModel>,
     state: ProviderCatalogState,
 }
+pub(crate) struct PreparedProviderRebuild {
+    ids: Option<BTreeSet<String>>,
+    pub(crate) configured: BTreeSet<String>,
+    plans: Vec<Plan>,
+    pub(crate) discovery: BTreeMap<String, DiscoveryResult>,
+}
 struct DeclarativeAccount {
     label: String,
     base_url: Option<String>,
@@ -1548,6 +1554,16 @@ async fn discover(
     cred: &ProviderCred,
     pr: Arc<dyn Protocol>,
 ) -> DiscoveryResult {
+    discover_current(kinds, p, cred, pr, || std::future::ready(true)).await
+}
+
+async fn discover_current<F: std::future::Future<Output = bool>>(
+    kinds: &ProviderKinds,
+    p: &ParsedProvider,
+    cred: &ProviderCred,
+    pr: Arc<dyn Protocol>,
+    current: impl Fn() -> F,
+) -> DiscoveryResult {
     let mk = |auth, result, rows, error| DiscoveryResult {
         auth,
         result,
@@ -1579,6 +1595,11 @@ async fn discover(
                 return mk(status, PCR::Unavailable, None, Some(e.to_string()));
             }
         };
+        // The registry sync and reading the saved account can straddle an edit.
+        // Validate the captured inputs before either network operation.
+        if !current().await {
+            return mk(cred.status(), PCR::Unavailable, None, None);
+        }
         match resolve_saved_route(kinds, &auth, &p.id, Arc::clone(&entry), p.proxy.as_deref()).await
         {
             Ok((entry, route)) => (Some(entry), route),
@@ -1624,6 +1645,9 @@ async fn discover(
         scope: Some(scope.clone()),
         ..mk(auth, result, rows, error)
     };
+    if !current().await {
+        return mk(cred.status(), PCR::Unavailable, None, None);
+    }
     let ts = mc::now_ms();
     let fut = discover_raw(
         kinds,
@@ -1877,14 +1901,43 @@ pub fn parse() -> anyhow::Result<Option<ParsedConfig>> {
     parse_at(&active_config_path())
 }
 
+/// Bind preparation to the bytes checked by the provider manager. A missing
+/// file at capture time is distinct from a request to read the file now.
+pub(crate) struct CapturedModels<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) contents: Option<&'a str>,
+}
+
+impl CapturedModels<'_> {
+    fn parse(self, path: &Path) -> anyhow::Result<ModelsFile> {
+        ensure!(
+            self.path == path,
+            "models file path changed during provider refresh"
+        );
+        self.contents
+            .map_or_else(|| Ok(ModelsFile::default()), parse_models)
+            .with_context(|| format!("load {}", path.display()))
+    }
+}
+
 pub(crate) fn parse_at(path: &Path) -> anyhow::Result<Option<ParsedConfig>> {
+    parse_at_with_models(path, None)
+}
+
+fn parse_at_with_models(
+    path: &Path,
+    captured: Option<CapturedModels<'_>>,
+) -> anyhow::Result<Option<ParsedConfig>> {
     let report = super::layers::user_layers(path)?;
     let mpath = report.file.models_path(path, &report.provenance);
     let ppath = report.file.permissions_path(path, &report.provenance);
     let exists = path.try_exists()?
         || super::profile_path(path, report.file.profile.as_deref().unwrap_or("default"))?
             .try_exists()?
-        || mpath.try_exists()?
+        || match &captured {
+            Some(snapshot) => snapshot.contents.is_some(),
+            None => mpath.try_exists()?,
+        }
         || ppath.try_exists()?
         || report.file.permission_preset.is_some();
     if !exists {
@@ -1892,7 +1945,10 @@ pub(crate) fn parse_at(path: &Path) -> anyhow::Result<Option<ParsedConfig>> {
     }
     Ok(Some(ParsedConfig {
         path: path.to_owned(),
-        models: load_models_at(&mpath)?,
+        models: match captured {
+            Some(snapshot) => snapshot.parse(&mpath)?,
+            None => load_models_at(&mpath)?,
+        },
         permissions_store: Arc::new(PermissionsStore::with_preset(
             ppath,
             report.file.permission_preset.clone(),
@@ -1982,9 +2038,10 @@ fn splice(
 pub(crate) fn update_pending<T: AsMut<PendingCatalogDiscovery>>(
     cfg: &Path,
     pending: &mut Vec<T>,
+    captured: CapturedModels<'_>,
 ) -> anyhow::Result<()> {
     let report = super::layers::user_layers(cfg)?;
-    let mut models = load_models_at(&report.file.models_path(cfg, &report.provenance))?;
+    let mut models = captured.parse(&report.file.models_path(cfg, &report.provenance))?;
     let ids = pending
         .iter_mut()
         .map(|e| e.as_mut().provider_id.clone())
@@ -2073,15 +2130,19 @@ pub(crate) async fn expired_catalogs(
 }
 
 /// Ask the endpoints of queued providers for their models. Changes nothing.
-pub(crate) async fn fetch_pending_catalogs(
+pub(crate) async fn fetch_pending_catalogs<F: std::future::Future<Output = bool>>(
     pending: Vec<PendingCatalogDiscovery>,
+    current: impl Fn(String) -> F,
 ) -> Vec<FetchedCatalog> {
     let sem = tokio::sync::Semaphore::new(4);
     let mut fetched = futures::future::join_all(pending.into_iter().map(|entry| async {
         let _p = sem.acquire().await.ok();
         let answer = match try_prepare(&entry.provider, &entry.kinds) {
             Ok((cred, pr)) => {
-                let d = discover(&entry.kinds, &entry.provider, &cred, pr).await;
+                let d = discover_current(&entry.kinds, &entry.provider, &cred, pr, || {
+                    current(entry.provider_id.clone())
+                })
+                .await;
                 Some((cred, d))
             }
             Err(_) => None,
@@ -2171,7 +2232,7 @@ pub async fn refresh_pending_catalogs(
     cur: &Snap,
     cur_router: &dyn ModelRouting,
 ) -> anyhow::Result<Option<(ProviderRouter, Arc<Snap>)>> {
-    let fetched = fetch_pending_catalogs(pending).await;
+    let fetched = fetch_pending_catalogs(pending, |_| std::future::ready(true)).await;
     Ok(apply_pending_catalogs(fetched, cur, cur_router)
         .await?
         .published)
@@ -2187,16 +2248,61 @@ pub async fn rebuild_providers(
     rebuild_providers_at(&active_config_path(), ids, mode, cur, cur_router, kinds).await
 }
 
-pub(crate) async fn rebuild_providers_at(
+#[tokio::test]
+async fn discovery_plan_uses_the_captured_models_file_across_an_external_round_trip()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("config.toml");
+    let models = tmp.path().join("models.toml");
+    std::fs::write(&cfg, "schema_version = 3\n")?;
+    let original = r#"schema_version = 1
+[catalog]
+models_dev = false
+litellm = false
+discover_local = false
+[providers.snapshot_test]
+kind = "openai"
+base_url = "http://127.0.0.1:1/v1"
+models = ["original"]
+"#;
+    std::fs::write(&models, original)?;
+    let captured = std::fs::read_to_string(&models)?;
+    std::fs::write(
+        &models,
+        original
+            .replace(":1/v1", ":2/v1")
+            .replace("original", "intermediate"),
+    )?;
+    let plan = prepare_rebuild_providers_at(
+        &cfg,
+        Some(CapturedModels {
+            path: &models,
+            contents: Some(&captured),
+        }),
+        None,
+        DiscoverMode::Never,
+        &ProviderKinds::core(),
+        true,
+        || std::future::ready(true),
+    )
+    .await?;
+    std::fs::write(&models, original)?;
+    assert_eq!(captured, std::fs::read_to_string(&models)?);
+    assert_eq!(plan.plans[0].models[0].model_id, "original");
+    Ok(())
+}
+
+pub(crate) async fn prepare_rebuild_providers_at<F: std::future::Future<Output = bool>>(
     path: &Path,
+    captured: Option<CapturedModels<'_>>,
     ids: Option<&BTreeSet<String>>,
     mode: DiscoverMode,
-    cur: &Snap,
-    cur_router: &dyn ModelRouting,
     kinds: &ProviderKinds,
-) -> anyhow::Result<ProviderRebuild> {
+    read_path: bool,
+    current: impl Fn() -> F,
+) -> anyhow::Result<PreparedProviderRebuild> {
     let (mut selected, mut local, mut implicit_local) = (Vec::new(), false, BTreeSet::new());
-    if let Some(mut parsed) = parse_at(path)? {
+    if let Some(mut parsed) = parse_at_with_models(path, captured)? {
         (local, implicit_local) = prep_local(&mut parsed.models);
         selected = resolve_providers_filtered(
             &parsed.models,
@@ -2209,10 +2315,18 @@ pub(crate) async fn rebuild_providers_at(
             let catalog = &parsed.models.catalog;
             let sync_models_dev =
                 catalog.models_dev && (force || selected.iter().any(|p| !is_local(&p.id)));
-            let (reg, litellm) = tokio::join!(
-                mc::synced_registry(sync_models_dev, catalog.refresh_ttl_hours, force),
-                mc::synced_litellm(catalog.litellm, catalog.refresh_ttl_hours, force),
-            );
+            let (reg, litellm) = if read_path {
+                // Serve cached metadata without waiting on remote registry sync.
+                tokio::join!(
+                    mc::startup_registry(sync_models_dev, catalog.refresh_ttl_hours, None),
+                    mc::startup_litellm(catalog.litellm, catalog.refresh_ttl_hours),
+                )
+            } else {
+                tokio::join!(
+                    mc::synced_registry(sync_models_dev, catalog.refresh_ttl_hours, force),
+                    mc::synced_litellm(catalog.litellm, catalog.refresh_ttl_hours, force),
+                )
+            };
             let (reg, litellm) = (reg.map(Arc::new), litellm.map(Arc::new));
             for p in &mut selected {
                 p.registry.clone_from(&reg);
@@ -2225,11 +2339,6 @@ pub(crate) async fn rebuild_providers_at(
         .filter(|p| !implicit_local.contains(&p.id))
         .map(|p| p.id.clone())
         .collect();
-    let mut replaced = configured.clone();
-    match ids {
-        Some(ids) => replaced.extend(ids.iter().cloned()),
-        None => replaced.extend(cur.providers().iter().map(|s| s.provider_id.clone())),
-    }
     let mut plans = Vec::with_capacity(selected.len());
     let mut discovery = BTreeMap::new();
     for mut p in selected {
@@ -2250,8 +2359,7 @@ pub(crate) async fn rebuild_providers_at(
                 DiscoverMode::Never => false,
             };
         let outcome = if fetch {
-            let d = discover(kinds, &p, &cred, Arc::clone(&pr)).await;
-            store_discovery(&p.id, &d).await;
+            let d = discover_current(kinds, &p, &cred, Arc::clone(&pr), &current).await;
             if let Some(rows) = &d.rows {
                 cached = rows.clone();
             } else if d.scope != cred.catalog_scope {
@@ -2271,13 +2379,49 @@ pub(crate) async fn rebuild_providers_at(
             discovery.insert(p.id.clone(), d);
         }
     }
-    let (router, catalog) = splice(Some((cur, cur_router)), &replaced, plans, None);
-    Ok(ProviderRebuild {
-        router,
-        catalog,
+    Ok(PreparedProviderRebuild {
+        ids: ids.cloned(),
         configured,
+        plans,
         discovery,
     })
+}
+
+pub(crate) fn splice_provider_rebuild(
+    prepared: PreparedProviderRebuild,
+    cur: &Snap,
+    cur_router: &dyn ModelRouting,
+) -> ProviderRebuild {
+    let mut replaced = prepared.configured.clone();
+    match &prepared.ids {
+        Some(ids) => replaced.extend(ids.iter().cloned()),
+        None => replaced.extend(cur.providers().iter().map(|s| s.provider_id.clone())),
+    }
+    let (router, catalog) = splice(Some((cur, cur_router)), &replaced, prepared.plans, None);
+    ProviderRebuild {
+        router,
+        catalog,
+        configured: prepared.configured,
+        discovery: prepared.discovery,
+    }
+}
+
+pub(crate) async fn rebuild_providers_at(
+    path: &Path,
+    ids: Option<&BTreeSet<String>>,
+    mode: DiscoverMode,
+    cur: &Snap,
+    cur_router: &dyn ModelRouting,
+    kinds: &ProviderKinds,
+) -> anyhow::Result<ProviderRebuild> {
+    let prepared = prepare_rebuild_providers_at(path, None, ids, mode, kinds, false, || {
+        std::future::ready(true)
+    })
+    .await?;
+    for (id, result) in &prepared.discovery {
+        store_discovery(id, result).await;
+    }
+    Ok(splice_provider_rebuild(prepared, cur, cur_router))
 }
 
 pub(crate) struct ProbeAccountTarget {
