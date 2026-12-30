@@ -140,6 +140,22 @@ async fn skill_agnostic_paths_skip_skill_scans_and_session_bundle_apis_bind_once
     // 2. admit_session_scope_work: 0 skill scans.
     let lease = state.engine.admit_session_scope_work(sid).await?;
     assert_eq!(SKILL_SCANS.load(Ordering::SeqCst), 0);
+    // A session lease is not interchangeable with another session or a global call.
+    for session in [None, Some(hya_domain::domain::SessionId::new())] {
+        let call = BundleApiCall {
+            bundle: "test/ping".into(),
+            method: ApiMethod::Get,
+            session,
+            path: "/ping".into(),
+            query: BTreeMap::new(),
+            body: serde_json::Value::Null,
+        };
+        let result = state
+            .engine
+            .invoke_bundle_api_with_lease(call, &lease)
+            .await;
+        assert!(matches!(result, Err(BundleApiError::BadRequest(_))));
+    }
     drop(lease);
 
     // 3. ScopedTable::new via GET /v2/bus/mounts?session={sid}: 0 skill scans.

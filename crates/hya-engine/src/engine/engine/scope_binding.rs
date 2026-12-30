@@ -758,6 +758,12 @@ impl SessionEngine {
         call: BundleApiCall,
         work: &SessionScopeWorkLease,
     ) -> Result<BundleApiOutcome, BundleApiError> {
+        let session = call
+            .session
+            .filter(|&s| work.matches(&self.scope_invalidations, s))
+            .ok_or_else(|| {
+                BundleApiError::BadRequest("bundle API session does not match lease".into())
+            })?;
         let b = work.binding();
         let apis = b
             .bundle_apis(&call.bundle)
@@ -766,7 +772,7 @@ impl SessionEngine {
                 scope: call.scope(),
                 path: call.path.clone(),
             })?;
-        let _h = call.session.map(|s| self.scope_service_handoff(s, b));
+        let _h = self.scope_service_handoff(session, b);
         apis.invoke(call).await
     }
 
