@@ -530,7 +530,10 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         for (failures, expected, updated) in [
             (vec![StatusCode::SERVICE_UNAVAILABLE], 2, true),
             (vec![StatusCode::SERVICE_UNAVAILABLE; 2], 2, false),
+            (vec![StatusCode::REQUEST_TIMEOUT], 2, true),
+            (vec![StatusCode::TOO_MANY_REQUESTS], 2, true),
             (vec![StatusCode::UNAUTHORIZED], 1, false),
+            (vec![StatusCode::BAD_REQUEST; 2], 1, false),
         ] {
             *srv.failures.lock().map_err(|_| "fixture lock poisoned")? = failures;
             let before = srv.fetches.load(Ordering::SeqCst);
