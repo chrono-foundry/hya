@@ -58,7 +58,12 @@ impl ProviderLockState {
         }
     }
 
-    pub(super) fn bump_provider(&mut self, id: &str) -> u64 {
+    pub(super) fn bump_provider(&mut self, id: &str, writes_models: bool) -> u64 {
+        if writes_models {
+            // A partial edit invalidates the old baseline but cannot acknowledge
+            // the new file, which may include external edits to other providers.
+            self.models_rev = None;
+        }
         self.revision += 1;
         self.provider_revisions.insert(id.to_owned(), self.revision);
         self.revision

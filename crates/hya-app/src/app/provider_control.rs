@@ -316,10 +316,9 @@ impl ProviderManager {
         Ok(change)
     }
 
-    // A single-provider rebuild cannot acknowledge the entire models file: it
-    // may contain external edits to other providers. Defer read-path reloads
-    // until the edit is published, failed or cancelled instead.
-    fn editing_models(&self) -> ReloadInFlightGuard<'_> {
+    // A deferred full reload advances the global revision and would discard
+    // even an unrelated client refresh. Readers can use the current snapshot.
+    fn block_read_reloads(&self) -> ReloadInFlightGuard<'_> {
         self.state.reload_blockers.fetch_add(1, Ordering::AcqRel);
         ReloadInFlightGuard(&self.state.reload_blockers)
     }
@@ -331,13 +330,13 @@ impl ProviderManager {
         writes_models: bool,
         f: impl FnOnce() -> ApiRes<bool>,
     ) -> ApiRes<ProviderChange> {
-        let _edit = writes_models.then(|| self.editing_models());
+        let _edit = self.block_read_reloads();
         let (kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             if f()? {
                 self.state.host.invalidate_catalog_inputs();
             }
-            let start_rev = guard.bump_provider(id);
+            let start_rev = guard.bump_provider(id, writes_models);
             (self.state.kinds.load_full(), start_rev)
         };
         self.rebuild_provider_unlocked(id, mode, &kinds, start_rev)
@@ -388,6 +387,11 @@ impl ProviderManager {
     /// Non-blocking, coalesced reload check for read-only catalog routes.
     /// Skips waiting when another reload or mutation is active.
     pub async fn try_reload_catalog(&self) -> ApiRes<bool> {
+        // Check blockers and capture the revision under the same lock so a
+        // client cannot start a refresh between the two.
+        let Ok(mut guard) = self.state.lock.try_lock() else {
+            return Ok(false);
+        };
         if self
             .state
             .reload_blockers
@@ -397,10 +401,7 @@ impl ProviderManager {
             return Ok(false);
         }
         let _in_flight = ReloadInFlightGuard(&self.state.reload_blockers);
-        let (rev, start_rev, kinds) = {
-            let Ok(mut guard) = self.state.lock.try_lock() else {
-                return Ok(false);
-            };
+        let (rev, start_rev, kinds) =
             match ModelsRev::check_async(&self.state.config_file, guard.models_rev.as_ref())
                 .await
                 .map_err(fail)?
@@ -413,8 +414,8 @@ impl ProviderManager {
                     return Ok(false);
                 }
                 ModelsRevCheck::Changed(rev) => (rev, guard.revision, self.state.kinds.load_full()),
-            }
-        };
+            };
+        drop(guard);
         let prepared =
             prepare_rebuild_providers_at(&self.state.config_file, None, DM::Never, &kinds)
                 .await
@@ -501,7 +502,7 @@ impl ProviderManager {
         key: Option<&str>,
         proxy: Option<&str>,
     ) -> ApiRes<ProviderChange> {
-        let _edit = self.editing_models();
+        let _edit = self.block_read_reloads();
         let (kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             let kinds = self.state.kinds.load_full();
@@ -519,7 +520,7 @@ impl ProviderManager {
             .await;
             self.state.host.invalidate_catalog_inputs();
             res.map_err(edit_err)?;
-            let start_rev = guard.bump_provider(id);
+            let start_rev = guard.bump_provider(id, true);
             (kinds, start_rev)
         };
         self.rebuild_provider_unlocked(id, DM::ProviderUpsert, &kinds, start_rev)
@@ -533,12 +534,12 @@ impl ProviderManager {
     ///
     /// * `id` - provider id.
     pub async fn remove_provider(&self, id: &str) -> ApiRes<(bool, Vec<String>)> {
-        let _edit = self.editing_models();
+        let _edit = self.block_read_reloads();
         let (removed, references, kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             let removed = remove_provider_entry(&self.state.config_file, id).map_err(edit_err)?;
             self.state.host.invalidate_catalog_inputs();
-            let start_rev = guard.bump_provider(id);
+            let start_rev = guard.bump_provider(id, true);
             let kinds = self.state.kinds.load_full();
             let references =
                 provider_model_references_at(&self.state.config_file, id).map_err(fail)?;

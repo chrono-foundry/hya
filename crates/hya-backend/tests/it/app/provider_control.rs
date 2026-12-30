@@ -928,6 +928,11 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
     let pending = loaded.pending_discovery;
     assert_eq!(pending.len(), 2);
     let (app, _, manager) = app_with_manager(loaded.router, kinds).await;
+    // Leave a full-file reload pending for an unrelated provider edit.
+    manager
+        .set_model("slow", "extra", &Default::default())
+        .await
+        .unwrap();
     let mut refresher = manager.catalog_refresher(pending);
     let renewal = tokio::spawn(async move { refresher.refresh_due().await.unwrap() });
     gw.wait_asked().await;
@@ -939,10 +944,15 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
     let refresh = ok(&app, Method::POST, "/v2/providers/gw/refresh", Value::Null);
     let release = async {
         gw.wait_asked().await;
+        // A catalog read must not invalidate the in-flight client refresh.
+        ok(&app, Method::GET, "/v2/providers", Value::Null).await;
         gw.answer.add_permits(1);
     };
     let (body, ()) = tokio::join!(refresh, release);
     assert!(model(&body["provider"], "newest").is_some(), "{body}");
+    let cache = files.cache_home.join("hya/models-discovered/gw.json");
+    let cached: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(cached["models"][0]["id"], "newest");
     slow.answer.add_permits(1);
     assert!(renewal.await.unwrap());
 
@@ -952,7 +962,6 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
     assert!(model(&body, "new").is_some(), "{body}");
 
     // A client refresh that completes after removal must not recreate the cache.
-    let cache = files.cache_home.join("hya/models-discovered/gw.json");
     assert!(cache.is_file());
     let remove = async {
         gw.wait_asked().await;

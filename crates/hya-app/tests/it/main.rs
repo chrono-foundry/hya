@@ -921,6 +921,23 @@ async fn provider_edits_publish_to_an_independent_host() -> anyhow::Result<()> {
     fs::write(&path, updated_toml)?;
     assert!(!manager.reload_catalog().await.unwrap());
     assert!(Arc::ptr_eq(&reloaded, &host.current.load_full()));
+    // Restoring the last fully loaded file must undo a partial publication.
+    manager
+        .set_model("lab", "four", &ModelEntryOverride::default())
+        .await
+        .unwrap();
+    let has_four = || {
+        host.current
+            .load()
+            .catalog
+            .models()
+            .iter()
+            .any(|m| m.model_id == "four")
+    };
+    assert!(has_four());
+    fs::write(&path, updated_toml)?;
+    assert!(manager.reload_catalog().await.unwrap());
+    assert!(!has_four());
     // Preserving length and mtime must not hide an external edit.
     let modified = fs::metadata(&path)?.modified()?;
     let replaced = updated_toml.replace("three", "other");
