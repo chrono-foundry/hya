@@ -9551,7 +9551,7 @@ mod tests {
                 "agent": "hya-main",
                 "lastSeq": "500"
             });
-            let mut replay_msgs = json!({
+            let replay_msgs = json!({
                 "messages": [
                     {
                         "id": "U1",
@@ -9569,7 +9569,6 @@ mod tests {
                         "id": "SYS_COMPACT",
                         "session": "S",
                         "role": "ROLE_SYSTEM",
-                        "isCompaction": true,
                         "parts": [{"id": "p_cmp", "text": {"text": "Compacted summary text"}}]
                     },
                     {
@@ -9580,14 +9579,6 @@ mod tests {
                     }
                 ]
             });
-            if legacy {
-                replay_msgs["messages"][2]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("isCompaction");
-            } else {
-                replay_msgs["messages"][1]["isCompaction"] = json!(false);
-            }
             let event_calls = Arc::new(AtomicUsize::new(0));
             let event_calls_route = event_calls.clone();
             let info_get = info.clone();
@@ -9615,8 +9606,12 @@ mod tests {
                 )
                 .route(
                     "/v2/sessions/S/messages",
-                    get(move || {
-                        let msgs = replay_msgs.clone();
+                    get(move |headers: axum::http::HeaderMap| {
+                        let mut msgs = replay_msgs.clone();
+                        if !legacy && headers.get("x-hya-message-compaction").is_some_and(|v| v == "1") {
+                            msgs["messages"][1]["isCompaction"] = json!(false);
+                            msgs["messages"][2]["isCompaction"] = json!(true);
+                        }
                         async move { Json(msgs) }
                     }),
                 )

@@ -242,15 +242,30 @@ ep!(revoke_session_grant(st, path id as "grant", query req: pb::RevokeSessionGra
 
 const MAX_CACHED_SINGLE_MESSAGE_BYTES: usize = 64 * 1024;
 
-fn with_sid(sid: &str, m: &MessageProjection) -> pb::MessageInfo {
+pub(super) fn include_compaction(headers: &HeaderMap) -> bool {
+    headers
+        .get(hya_api::MESSAGE_COMPACTION_HEADER)
+        .is_some_and(|v| v == "1")
+}
+
+pub(super) fn message_response(value: impl IntoResponse) -> Response {
+    ([(header::VARY, hya_api::MESSAGE_COMPACTION_HEADER)], value).into_response()
+}
+
+fn with_sid(sid: &str, m: &MessageProjection, include_compaction: bool) -> pb::MessageInfo {
     let mut i = msg_info(m);
     i.session = sid.to_owned();
+    // Pre-marker protojson clients reject either boolean as an unknown field.
+    if !include_compaction {
+        i.is_compaction = None;
+    }
     i
 }
 pub(crate) fn tail_messages(
     session: SessionId,
     all: &[MessageProjection],
     limit: u32,
+    include_compaction: bool,
 ) -> (Vec<pb::MessageInfo>, bool, String) {
     let lim = if limit == 0 {
         50
@@ -258,7 +273,10 @@ pub(crate) fn tail_messages(
         limit.min(500) as usize
     };
     let (start, sid) = (all.len().saturating_sub(lim), session.to_string());
-    let msgs = all[start..].iter().map(|m| with_sid(&sid, m)).collect();
+    let msgs = all[start..]
+        .iter()
+        .map(|m| with_sid(&sid, m, include_compaction))
+        .collect();
     let cur = if start > 0 {
         hya_api::cursor::encode_offset(start as u64)
     } else {
@@ -332,12 +350,16 @@ fn message_slice<'a>(
 pub(crate) async fn list_messages_resp(
     st: &ServerState,
     req: pb::ListMessagesRequest,
+    include_compaction: bool,
 ) -> Result<pb::ListMessagesResponse, V2Error> {
     let s = parse_session(&req.session)?;
     let p = with_interactive_reads(st.require_proj_core(s)).await?;
     let sid = s.to_string();
     let (slice, page) = message_slice(&p.session.messages, &req)?;
-    let messages = slice.iter().map(|m| with_sid(&sid, m)).collect();
+    let messages = slice
+        .iter()
+        .map(|m| with_sid(&sid, m, include_compaction))
+        .collect();
     Ok(pb::ListMessagesResponse {
         messages,
         page: Some(page),
@@ -362,9 +384,12 @@ pub(super) async fn list_messages(
             .as_ref()
             .map_or_else(String::new, |pg| pg.cursor.clone()),
         limit: req.page.as_ref().map_or(0, |pg| pg.limit),
+        include_compaction: include_compaction(&headers),
     };
     if let Some((body, etag)) = st.message_cache.get_response(&key, &p) {
-        return Ok(super::json_etag_response(&headers, &etag, body));
+        return Ok(message_response(super::json_etag_response(
+            &headers, &etag, body,
+        )));
     }
     let (slice, page) = message_slice(&p.session.messages, &req)?;
 
@@ -381,7 +406,7 @@ pub(super) async fn list_messages(
             .iter()
             .map(|m| m.finish.is_some() || m.role != Role::Assistant)
             .collect();
-        let cached = st.message_cache.get_messages_batch(s, slice, &cacheable);
+        let cached = st.message_cache.get_messages_batch(&key, slice, &cacheable);
         let mut cap = 64usize;
         for hit in &cached {
             cap = cap.saturating_add(match hit {
@@ -399,17 +424,17 @@ pub(super) async fn list_messages(
             if let Some(bytes) = hit {
                 buf.extend_from_slice(&bytes);
             } else if can_cache {
-                let info = with_sid(&sid, m);
+                let info = with_sid(&sid, m, key.include_compaction);
                 let encoded = Bytes::from(
                     serde_json::to_vec(&info)
                         .map_err(|e| V2Error::internal(format!("encode message: {e}")))?,
                 );
                 buf.extend_from_slice(&encoded);
                 if encoded.len() <= MAX_CACHED_SINGLE_MESSAGE_BYTES {
-                    new_messages.push((m.id, m.clone(), encoded));
+                    new_messages.push((m.clone(), encoded));
                 }
             } else {
-                let info = with_sid(&sid, m);
+                let info = with_sid(&sid, m, key.include_compaction);
                 serde_json::to_writer(&mut buf, &info)
                     .map_err(|e| V2Error::internal(format!("encode message: {e}")))?;
             }
@@ -425,20 +450,17 @@ pub(super) async fn list_messages(
     out.hash(&mut etag_hasher);
     let etag = format!("\"m-{}-{:016x}\"", p.last_seq, etag_hasher.finish());
     let body = Bytes::from(out);
-    st.message_cache.put_response_and_messages(
-        s,
-        new_messages,
-        key,
-        &p,
-        etag.clone(),
-        body.clone(),
-    );
-    Ok(super::json_etag_response(&headers, &etag, body))
+    st.message_cache
+        .put_response_and_messages(new_messages, key, &p, etag.clone(), body.clone());
+    Ok(message_response(super::json_etag_response(
+        &headers, &etag, body,
+    )))
 }
 pub(super) async fn get_message(
     State(st): State<SharedState>,
     AxumPath((id, msg)): AxumPath<(String, String)>,
-) -> V2Res<pb::MessageInfo> {
+    headers: HeaderMap,
+) -> Result<Response, V2Error> {
     let s = parse_session(&id)?;
     let p = st.proj_core(s).await?;
     let row = p
@@ -447,7 +469,11 @@ pub(super) async fn get_message(
         .iter()
         .find(|m| m.id.to_string() == msg)
         .ok_or_else(|| V2Error::not_found(format!("message not found: {msg}")))?;
-    Ok(Json(with_sid(&s.to_string(), row)))
+    Ok(message_response(Json(with_sid(
+        &s.to_string(),
+        row,
+        include_compaction(&headers),
+    ))))
 }
 pub(super) async fn delete_message_part(
     State(st): State<SharedState>,

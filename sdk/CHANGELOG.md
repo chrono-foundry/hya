@@ -3,9 +3,14 @@
 - `MessageInfo.isCompaction` (`is_compaction`) marks system messages produced by
   context compaction (`ContextCompacted`) directly on message projections so
   clients do not need to replay raw session events to identify compaction
-  markers. It is explicitly false for other system messages and absent for
-  non-system messages and older servers. Rust consumers constructing `pb::MessageInfo` can use
-  `..Default::default()`.
+  markers. HTTP responses omit the field by default for strict older clients.
+  Send `X-Hya-Message-Compaction: 1` on `ListMessages`, `GetMessage` or
+  `HydrateTui` to opt in. The Rust SDK message lists and the TUI do this
+  automatically. gRPC needs no opt-in. When available, the field is explicitly
+  false for other system messages and absent for non-system messages. Older
+  daemons ignore the header and omit the field; ACP falls back to event replay
+  when it needs missing flags. Rust consumers constructing `pb::MessageInfo`
+  can use `..Default::default()`.
 
 - `SessionInfo.agentModelOverride` reports the current agent’s stored model
   independently of the session model. When setting `model` in `UpdateSession`,

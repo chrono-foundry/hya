@@ -865,49 +865,129 @@ async fn compaction_marker_list_messages_and_event_replay_benchmark() -> anyhow:
     let mut service = ServerRuntime::assemble(app, |b| b)?;
     let state = service.app_state();
 
-    let get_large = |path: String| {
+    // The pre-marker SDK's protojson decoder rejects every unknown MessageInfo
+    // key, even one whose value is false. Keep its field set frozen here.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    #[allow(dead_code, reason = "Only the legacy wire shape is under test")]
+    struct LegacyMessageInfo {
+        id: String,
+        session: String,
+        role: String,
+        agent: Option<String>,
+        model: Option<String>,
+        finish: Option<String>,
+        parts: Option<Vec<pb::PartInfo>>,
+        time_created: Option<String>,
+        time_updated: Option<String>,
+        finish_cause: Option<String>,
+        error: Option<pb::MessageError>,
+        usage: Option<pb::TokenUsage>,
+        round_usage: Option<pb::TokenUsage>,
+    }
+
+    let get_large = |path: String, opt_in: bool| {
         let state = state.clone();
         async move {
-            let req = Request::get(&path)
-                .header("host", "localhost")
-                .body(Body::empty())?;
-            let res = router(state).oneshot(req).await?;
-            let status = res.status();
-            let raw = to_bytes(res.into_body(), 16 * 1024 * 1024).await?;
+            let mut req = Request::get(&path).header("host", "localhost");
+            if opt_in {
+                req = req.header("x-hya-message-compaction", "1");
+            }
+            let res = router(state).oneshot(req.body(Body::empty())?).await?;
+            let (parts, body) = res.into_parts();
+            let raw = to_bytes(body, 16 * 1024 * 1024).await?;
             let bytes = raw.len();
             let json: serde_json::Value = serde_json::from_slice(&raw)?;
-            Ok::<_, anyhow::Error>((status, json, bytes))
+            Ok::<_, anyhow::Error>((parts, json, bytes))
         }
     };
 
-    // Warm the projection cache, then verify HTTP list_messages and get_message.
+    // Same URL exercises the response cache; a fresh page reuses encoded
+    // messages from the other representation without a response cache hit.
     let messages_path = format!("/v2/sessions/{session}/messages");
-    let (status, msgs_json, _) = get_large(messages_path.clone()).await?;
-    assert_eq!(status, StatusCode::OK);
-    let msgs = msgs_json["messages"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing messages array"))?;
-    let flag_for = |id: MessageId| -> bool {
-        msgs.iter()
-            .find(|m| m["id"] == id.to_string())
-            .and_then(|m| m.get("isCompaction"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    };
-    assert!(!flag_for(user_id));
-    assert!(!flag_for(assistant_id));
-    assert!(!flag_for(plain_sys_id));
-    assert!(flag_for(marker_id));
+    let (legacy, old, _) = get_large(messages_path.clone(), false).await?;
+    assert_eq!(legacy.status, StatusCode::OK);
+    let decoded: Vec<LegacyMessageInfo> = serde_json::from_value(old["messages"].clone())?;
+    assert_eq!(decoded.len(), 4);
+    let (current, new, _) = get_large(messages_path.clone(), true).await?;
+    assert_eq!(current.status, StatusCode::OK);
+    assert_ne!(legacy.headers["etag"], current.headers["etag"]);
+    for headers in [&legacy.headers, &current.headers] {
+        assert_eq!(headers["vary"], "x-hya-message-compaction");
+    }
+    let messages: pb::ListMessagesResponse = serde_json::from_value(new.clone())?;
+    for (id, flag) in [
+        (user_id, None),
+        (assistant_id, None),
+        (plain_sys_id, Some(false)),
+        (marker_id, Some(true)),
+    ] {
+        let msg = messages
+            .messages
+            .iter()
+            .find(|m| m.id == id.to_string())
+            .ok_or_else(|| anyhow::anyhow!("missing message {id}"))?;
+        assert_eq!(msg.is_compaction, flag);
+    }
+    let (_, tail, _) = get_large(format!("{messages_path}?tail=2"), false).await?;
+    assert_eq!(
+        serde_json::from_value::<Vec<LegacyMessageInfo>>(tail["messages"].clone())?.len(),
+        2
+    );
+    for (id, flag) in [(plain_sys_id, false), (marker_id, true)] {
+        let path = format!("{messages_path}/{id}");
+        let (status, single) = get(state, &path).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_value::<LegacyMessageInfo>(single)?.id,
+            id.to_string()
+        );
+        let (response, single, _) = get_large(path, true).await?;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(single["isCompaction"], flag);
+        assert!(serde_json::from_value::<LegacyMessageInfo>(single).is_err());
+    }
+    for opt_in in [false, true] {
+        let mut req = Request::post("/v2/tui-hydrate")
+            .header("host", "localhost")
+            .header("content-type", "application/json");
+        if opt_in {
+            req = req.header("x-hya-message-compaction", "1");
+        }
+        let body = serde_json::json!({"session": session.to_string(), "remote": true});
+        let res = router(state.clone())
+            .oneshot(req.body(Body::from(body.to_string()))?)
+            .await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        let hydrate: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 1024 * 1024).await?)?;
+        let expected = if opt_in { &new } else { &old };
+        assert_eq!(hydrate["initialMessages"], expected["messages"]);
+    }
 
-    let single_path = format!("/v2/sessions/{session}/messages/{marker_id}");
-    let (single_status, single_json, _) = get_large(single_path).await?;
-    assert_eq!(single_status, StatusCode::OK);
-    assert_eq!(single_json["isCompaction"], serde_json::json!(true));
+    // gRPC ListMessages is direct; GetMessage dispatches via in-process JSON.
+    let mut grpc = pb::messages_client::MessagesClient::new(V2Grpc::new(state.clone()));
+    let listed = grpc
+        .list_messages(pb::ListMessagesRequest {
+            session: session.to_string(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(listed, messages);
+    let single = grpc
+        .get_message(pb::GetMessageRequest {
+            session: session.to_string(),
+            message: marker_id.to_string(),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(single.is_compaction, Some(true));
 
     // Measure new path (list_messages only) vs old path (list_messages + list_events from sinceSeq=0).
     let t_new = Instant::now();
-    let (status, new_body, new_bytes) = get_large(messages_path.clone()).await?;
-    assert_eq!(status, StatusCode::OK);
+    let (response, new_body, new_bytes) = get_large(messages_path.clone(), true).await?;
+    assert_eq!(response.status, StatusCode::OK);
     let new_markers: Vec<_> = new_body["messages"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("missing messages"))?
@@ -919,15 +999,16 @@ async fn compaction_marker_list_messages_and_event_replay_benchmark() -> anyhow:
     assert_eq!(new_markers, vec![marker_id.to_string()]);
 
     let t_old = Instant::now();
-    let (status, _, mut old_bytes) = get_large(messages_path).await?;
-    assert_eq!(status, StatusCode::OK);
+    let (response, old_body, mut old_bytes) = get_large(messages_path, false).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(old_body, old);
     let mut old_reqs = 1usize;
     let mut since = 0u64;
     let mut old_markers = Vec::new();
     loop {
         let path = format!("/v2/sessions/{session}/events?sinceSeq={since}");
-        let (st, ev_body, b) = get_large(path).await?;
-        assert_eq!(st, StatusCode::OK);
+        let (response, ev_body, b) = get_large(path, false).await?;
+        assert_eq!(response.status, StatusCode::OK);
         old_reqs += 1;
         old_bytes += b;
         let next: u64 = ev_body["nextSeq"]

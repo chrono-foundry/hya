@@ -211,7 +211,9 @@ message PartInfo {
   }
 }
 
-// Projection snapshot of one message.
+// Projection snapshot of one message. HTTP clients must send
+// `X-Hya-Message-Compaction: 1` on `ListMessages`, `GetMessage` or `HydrateTui`
+// to receive `isCompaction`. gRPC needs no opt-in.
 message MessageInfo {
   // Message identifier.
   string id = 1;
@@ -252,7 +254,7 @@ message MessageInfo {
   TokenUsage round_usage = 13;
   // True when this system message is a context compaction summary marker
   // recorded by `ContextCompacted`. Explicitly false for other system messages;
-  // absent on non-system messages and older servers.
+  // absent on non-system messages, on older servers and by default over HTTP.
   optional bool is_compaction = 14;
 }
 

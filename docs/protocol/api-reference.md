@@ -3333,7 +3333,9 @@ One part of a message body.
 
 ### `MessageInfo`
 
-Projection snapshot of one message.
+Projection snapshot of one message. HTTP clients must send
+`X-Hya-Message-Compaction: 1` on `ListMessages`, `GetMessage` or `HydrateTui`
+to receive `isCompaction`. gRPC needs no opt-in.
 
 | Field | Type | Description |
 |---|---|---|
@@ -3350,7 +3352,7 @@ Projection snapshot of one message.
 | `error` (11) | `MessageError` | Why the turn that drove this assistant message failed; set only when the engine recorded an error for it (`finish` is then `FINISH_REASON_ERROR`). |
 | `usage` (12) | `TokenUsage` | Billed usage of the assistant message: the sum of its provider rounds (`TokensRecorded`), or the finish total for messages recorded before per-round usage. Unset when no usage was reported. |
 | `round_usage` (13) | `TokenUsage` | Usage of the message's latest provider round (the request `model` served last). Its `input + cache_read + cache_write` is the prompt that round sent: the session's context occupancy against the model's `ModelSummary.context_limit`. Unset without per-round usage. |
-| `is_compaction` (14) | `optional bool` | True when this system message is a context compaction summary marker recorded by `ContextCompacted`. Explicitly false for other system messages; absent on non-system messages and older servers. |
+| `is_compaction` (14) | `optional bool` | True when this system message is a context compaction summary marker recorded by `ContextCompacted`. Explicitly false for other system messages; absent on non-system messages, on older servers and by default over HTTP. |
 
 ### `MessageError`
 

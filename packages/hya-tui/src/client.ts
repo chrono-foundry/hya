@@ -163,7 +163,8 @@ export class HyaClient {
     if (!path.startsWith("/v2/") || path.startsWith("//")) throw new Error("API path must start with /v2/")
     const revision = this.backendRevision, targetBase = this.resolveBase(path, opts?.drain)
     const isGet = method === "GET", cacheKey = targetBase === this.base ? path : `${targetBase}\0${path}`, cached = isGet ? this.etags.get(cacheKey) : undefined
-    const res = await this.fetcher(`${targetBase}${path}`, { method, headers: { ...bridgeTokenHeaders(this.bridgeToken), ...(cached ? { "if-none-match": cached.etag } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(signal ? { signal } : {}) })
+    const readsMessages = path === "/v2/tui-hydrate" || (isGet && /^\/v2\/sessions\/[^/]+\/messages(?:[/?]|$)/.test(path))
+    const res = await this.fetcher(`${targetBase}${path}`, { method, headers: { ...bridgeTokenHeaders(this.bridgeToken), ...(readsMessages ? { "x-hya-message-compaction": "1" } : {}), ...(cached ? { "if-none-match": cached.etag } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(signal ? { signal } : {}) })
     this.checkBackend(revision)
     if (isGet && res.status === 304 && cached) { this.etags.delete(cacheKey); this.etags.set(cacheKey, cached); return cached.value as T }
     if (res.headers.get("content-type")?.includes("text/event-stream")) { await res.body?.cancel(); throw new Error("This endpoint streams events; open a session to view its live updates") }
