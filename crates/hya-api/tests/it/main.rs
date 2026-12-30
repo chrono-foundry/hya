@@ -1259,3 +1259,37 @@ fn message_info_is_compaction_json_round_trip() {
     let decoded_compacted: pb::MessageInfo = serde_json::from_value(compacted_json).unwrap();
     assert_eq!(decoded_compacted.is_compaction, Some(true));
 }
+
+/// Opening the system's trusted roots takes over 100 ms on macOS, so a client that can
+/// only speak plain HTTP must not do it. Any other scheme must still use them.
+#[test]
+fn only_plain_http_daemon_clients_skip_the_system_trust_store() {
+    const NAME: &str = "only_plain_http_daemon_clients_skip_the_system_trust_store";
+    if std::env::var_os("HYA_TEST_BROKEN_ROOTS").is_some() {
+        assert!(Sdk::for_local_daemon("http://127.0.0.1:1", "").is_ok());
+        assert!(hya_api::sdk::RemoteTarget::new("http://127.0.0.1:1", &"a".repeat(64)).is_ok());
+        assert!(Sdk::for_local_daemon("https://127.0.0.1:1", "").is_err());
+        return;
+    }
+    // A store whose only certificate is invalid fails every client that loads it.
+    let roots = std::env::temp_dir().join(format!("hya-broken-roots-{}.pem", std::process::id()));
+    std::fs::write(
+        &roots,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env("HYA_TEST_BROKEN_ROOTS", "1")
+        .env("SSL_CERT_FILE", &roots)
+        .env_remove("SSL_CERT_DIR")
+        .output()
+        .unwrap();
+    std::fs::remove_file(&roots).unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

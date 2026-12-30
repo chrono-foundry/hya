@@ -283,7 +283,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ### Streaming a turn with `Sdk` and `SessionMirror`
 
 `hya_api::sdk` provides three core types:
-- **`Sdk`** — Directory-scoped HTTP/SSE client (`Sdk::for_local_daemon` disables env proxies and sets a 5 s connect / 30 s call timeout while leaving `wait_turn`, `steer_turn`, `stream_session`, and `*_unbounded` bundle calls unbounded).
+- **`Sdk`** — Directory-scoped HTTP/SSE client (`Sdk::for_local_daemon` disables env proxies and sets a 5 s connect / 30 s call timeout while leaving `wait_turn`, `steer_turn`, `stream_session`, and `*_unbounded` bundle calls unbounded; it follows no redirects, and for an `http://` base it does not load the system's trusted roots).
 - **`Client`** — Low-level unscoped HTTP client (`Client::with_http_client(base_url, http)` lets you attach default headers like `x-hya-bridge-token`).
 - **`SessionMirror`** — Deterministic reducer that reconciles live `seq = 0` part deltas, durable `seq > 0` updates, `ExtensionEvent` frames, and `SessionInfo.extensions` snapshots without duplicating parts.
 

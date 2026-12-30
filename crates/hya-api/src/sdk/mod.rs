@@ -366,6 +366,17 @@ pub struct RemoteTarget {
     http: Http,
 }
 
+/// A client that talks to `base` only: no proxy and no redirect can lead it elsewhere.
+/// Over plain HTTP it therefore never opens TLS, and skips loading the system's trusted
+/// roots, which takes over 100 ms on macOS. Any other scheme keeps them.
+fn direct_http(base: &str) -> reqwest::ClientBuilder {
+    Http::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .tls_built_in_root_certs(!base.starts_with("http://"))
+}
+
 pub struct Sdk(String, Tx);
 
 impl Sdk {
@@ -375,14 +386,11 @@ impl Sdk {
     }
 
     pub fn for_local_daemon(base: impl Into<String>, dir: impl Into<String>) -> SRes<Self> {
-        let http = Http::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .build()?;
+        let base = base.into();
+        let http = direct_http(&base).build()?;
         Ok(Self(
             dir.into(),
-            Tx(base.into(), http, Some(Duration::from_secs(30)), None),
+            Tx(base, http, Some(Duration::from_secs(30)), None),
         ))
     }
 

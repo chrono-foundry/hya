@@ -1,4 +1,4 @@
-use super::{Http, Method, NB, RemoteTarget, SRes, Sdk, SdkError, Tx, api_err, enc, pb};
+use super::{Method, NB, RemoteTarget, SRes, Sdk, SdkError, Tx, api_err, direct_http, enc, pb};
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::{net::SocketAddr, time::Duration};
 
@@ -30,12 +30,7 @@ impl RemoteTarget {
         }
         let mut headers = HeaderMap::new();
         headers.insert("x-hya-bridge-token", secret(token)?);
-        let http = Http::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .default_headers(headers)
-            .build()?;
+        let http = direct_http(base).default_headers(headers).build()?;
         Ok(Self {
             base: format!("http://{addr}"),
             http,

@@ -266,18 +266,13 @@ async fn next_events(
     Ok((p.next_seq > since).then_some((p.next_seq, p.events)))
 }
 
-fn defaults_http() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .build()
-}
+const DEFAULTS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Whether the daemon at `url` has the session-defaults route. `hya acp` also accepts
 /// daemons from before it; those answer 404 for the path.
 async fn serves_session_defaults(url: &str) -> reqwest::Result<bool> {
-    let probe = defaults_http()?
+    let probe = crate::discovery::daemon_http()?
         .get(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
+        .timeout(DEFAULTS_TIMEOUT)
         .send()
         .await?;
     Ok(probe.status() != reqwest::StatusCode::NOT_FOUND)
@@ -286,9 +281,10 @@ async fn session_defaults(
     url: &str,
     req: &AcpSessionDefaultsRequest,
 ) -> Result<AcpSessionDefaultsResponse> {
-    let response = defaults_http()
+    let response = crate::discovery::daemon_http()
         .map_err(Error::into_internal_error)?
         .post(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
+        .timeout(DEFAULTS_TIMEOUT)
         .json(req)
         .send()
         .await
