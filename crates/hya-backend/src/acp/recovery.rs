@@ -54,16 +54,25 @@ async fn running_turn(s: &Session) -> Option<String> {
         .find(|m| m.role == Role::User as i32)
         .map(|m| m.id.clone());
     let sdk = s.sdk();
-    let message = match observed {
-        Some(id) => id,
-        None => latest_user_message(&sdk, &s.id).await?,
+    let running = async |message: &str| {
+        let info = sdk
+            .wait_turn(&s.id, message, Duration::from_millis(1))
+            .await
+            .ok()?;
+        (info.session == s.id && info.state() == TurnState::Running && !info.id.is_empty())
+            .then_some(info.id)
     };
-    let info = sdk
-        .wait_turn(&s.id, &message, Duration::from_millis(1))
-        .await
-        .ok()?;
-    (info.session == s.id && info.state() == TurnState::Running && !info.id.is_empty())
-        .then_some(info.id)
+    if let Some(message) = observed.as_deref()
+        && let Some(id) = running(message).await
+    {
+        return Some(id);
+    }
+    // A different client can start a turn before the idle watcher catches up.
+    let latest = latest_user_message(&sdk, &s.id).await?;
+    if observed.as_ref() == Some(&latest) {
+        return None;
+    }
+    running(&latest).await
 }
 
 pub(super) async fn cancelled_wait(s: &Session, client: &Editor, wants: u8) {
@@ -278,6 +287,14 @@ mod tests {
                     post(
                         |RoutePath((id, turn)): RoutePath<(String, String)>| async move {
                             assert_eq!(id, "S1");
+                            if turn == "U1" {
+                                return Json(pb::TurnInfo {
+                                    id: "T_OLD".into(),
+                                    session: "S1".into(),
+                                    state: TurnState::Cancelled as i32,
+                                    ..Default::default()
+                                });
+                            }
                             assert_eq!(turn, "U2");
                             Json(pb::TurnInfo {
                                 id: "T_RUNNING".into(),
@@ -290,6 +307,15 @@ mod tests {
                 );
         let (url, server) = serve(app).await;
         let session = mock_session(&url).await;
+        assert_eq!(running_turn(&session).await.as_deref(), Some("T_RUNNING"));
+        lock(&session.observed).0 = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "U1".into(),
+                role: Role::User as i32,
+                ..Default::default()
+            }],
+            10,
+        );
         assert_eq!(running_turn(&session).await.as_deref(), Some("T_RUNNING"));
         server.abort();
     }

@@ -1300,6 +1300,51 @@ async fn sessions_update_empty_model_clears_session_model_and_override() -> anyh
     assert!(replayed.session.model.is_none());
     assert!(replayed.session.agent_model_overrides.is_empty());
 
+    // Switching agents without a model leaves a distinct per-agent selection.
+    for (agent, model) in [
+        (Some("A"), Some("fake/original")),
+        (Some("B"), Some("")),
+        (Some("A"), None),
+    ] {
+        sessions
+            .update(
+                id,
+                pb::UpdateSessionRequest {
+                    agent: agent.map(str::to_owned),
+                    model: model.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let saved = reader.get(id).await.unwrap();
+    assert!(saved.model.is_none());
+    let original = hya_domain::domain::Projection::from_events(&journal.replay(id).await?);
+    assert_eq!(
+        original.session.agent_model_overrides["A"].as_str(),
+        "fake/original"
+    );
+    assert_eq!(saved.agent_model_override.as_deref(), Some("fake/original"));
+    for (model, agent_model_override) in [("fake/wrong", None), ("", saved.agent_model_override)] {
+        sessions
+            .update(
+                id,
+                pb::UpdateSessionRequest {
+                    model: Some(model.into()),
+                    agent_model_override,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let restored = hya_domain::domain::Projection::from_events(&journal.replay(id).await?);
+    assert_eq!(
+        restored.session.agent_model_overrides,
+        original.session.agent_model_overrides
+    );
+
     app.built.shutdown().await?;
     Ok(())
 }

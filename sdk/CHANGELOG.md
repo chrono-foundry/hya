@@ -1,5 +1,10 @@
 # 5.0.0 (major)
 
+- `SessionInfo.agentModelOverride` reports the current agent’s stored model
+  independently of the session model. When setting `model` in `UpdateSession`,
+  pass `agentModelOverride` to restore it separately, or an empty string to
+  clear it. Omitting the field keeps the existing model update behavior.
+
 - The Rust client adds `Sdk::stream_session_with_descendants` for optional
   descendant events and `Sdk::list_interactions_page` / `Sdk::list_all_interactions`
   for paginated pending requests. Existing callers need no changes.
