@@ -102,6 +102,7 @@ pub use writer_handoff::{DelegatedWriteTransport, HandoffQuiesceGuard};
 
 tokio::task_local! {
     static PROJECTION_READS: std::cell::Cell<usize>;
+    static DESCENDANT_QUERIES: std::cell::Cell<usize>;
 }
 
 /// Count projection reads in the supplied task scope, independently of other
@@ -112,6 +113,19 @@ pub async fn count_projection_reads<T>(check: impl std::future::Future<Output = 
         .scope(std::cell::Cell::new(0), async {
             let result = check.await;
             (result, PROJECTION_READS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+/// Count `list_descendant_sessions` recursive queries in the supplied task scope.
+#[doc(hidden)]
+pub async fn count_descendant_queries<T>(
+    check: impl std::future::Future<Output = T>,
+) -> (T, usize) {
+    DESCENDANT_QUERIES
+        .scope(std::cell::Cell::new(0), async {
+            let result = check.await;
+            (result, DESCENDANT_QUERIES.with(std::cell::Cell::get))
         })
         .await
 }
@@ -622,6 +636,7 @@ impl SessionStore {
         &self,
         root: SessionId,
     ) -> Result<Vec<(SessionId, SessionId)>, StoreError> {
+        let _ = DESCENDANT_QUERIES.try_with(|queries| queries.set(queries.get() + 1));
         let queued = self
             .write_queue
             .as_ref()

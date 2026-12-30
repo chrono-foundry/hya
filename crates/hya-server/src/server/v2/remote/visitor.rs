@@ -40,7 +40,7 @@ impl Scope {
     }
     async fn info(&self, st: &ServerState, id: &str) -> Result<pb::SessionInfo, V2Error> {
         self.check(st, id).await?;
-        let mut s = core::get_session_info(st, id).await?;
+        let mut s = core::get_session_info_own_cost(st, id).await?;
         self.redact(&mut s);
         Ok(s)
     }
@@ -62,7 +62,7 @@ impl Scope {
             }
             Self::Sessions(ids) => Some(ids),
         };
-        let mut result = core::list_sessions_filtered(st, r, ids).await?;
+        let mut result = core::list_sessions_filtered_own_cost(st, r, ids).await?;
         for s in &mut result.sessions {
             self.redact(s);
         }

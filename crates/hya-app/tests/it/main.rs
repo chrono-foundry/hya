@@ -820,6 +820,215 @@ async fn session_reads_combine_replay_and_only_the_current_owner() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn session_reader_batches_descendant_costs_and_supports_own_cost_mode() -> anyhow::Result<()>
+{
+    use hya_api::v2 as pb;
+    use hya_app::app::{
+        HostControls, PreparedServer,
+        runs::RunRegistry,
+        service_storage::ServiceStorage,
+        session_reader::{SessionIndex, SessionReader},
+        sessions::Sessions,
+    };
+    use hya_domain::domain::{
+        AgentName, Event, ModelRef, SessionId, SessionKind, TokenUsage, UsagePurpose,
+    };
+    use hya_session::store::{GuardedAppend, ports::EventWriter as _};
+    use std::collections::HashMap;
+
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let services = ServiceStorage::from(journal.clone());
+    let runs = RunRegistry::default();
+    let controls = HostControls::new(services.clone());
+    let sessions = Sessions {
+        engine: &engine,
+        storage: &services,
+        runs: &runs,
+        controls: &controls,
+    };
+    let dir = tempfile::tempdir()?;
+    let workdir = dir.path().to_string_lossy().into_owned();
+    let tokens = TokenUsage {
+        input: 10,
+        output: 5,
+        ..TokenUsage::default()
+    };
+
+    let (root, child_a, grand_a, child_b, flat) = (
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+    );
+    let append = |session: SessionId, event: Event| {
+        let j = journal.clone();
+        async move {
+            j.append_guarded(GuardedAppend {
+                events: vec![(session, event)],
+                ..Default::default()
+            })
+            .await?;
+            anyhow::Ok(())
+        }
+    };
+    for (session, parent, cost, archived) in [
+        (root, None, Some(0.10), false),
+        (child_a, Some(root), Some(0.20), false),
+        (grand_a, Some(child_a), None, false),
+        (child_b, Some(root), Some(0.40), true),
+        (flat, None, Some(0.15), false),
+    ] {
+        append(
+            session,
+            Event::SessionCreated {
+                session,
+                parent,
+                project: None,
+                kind: SessionKind::Project,
+                agent: AgentName::new("build"),
+                model: ModelRef::new("fake/model"),
+                workdir: workdir.clone(),
+            },
+        )
+        .await?;
+        append(
+            session,
+            Event::UsageRecorded {
+                session,
+                message: None,
+                step: None,
+                model: "fake/model".into(),
+                purpose: UsagePurpose::Title,
+                tokens,
+                cost,
+            },
+        )
+        .await?;
+        if archived {
+            append(
+                session,
+                Event::SessionArchived {
+                    session,
+                    archived: serde_json::Number::from(100),
+                },
+            )
+            .await?;
+        }
+    }
+
+    let index = SessionIndex::default();
+    let reader = SessionReader::new(&sessions, &index);
+
+    // Clear counters before listing active sessions (4 active: root, child_a, grand_a, flat;
+    // child_b is archived so it must be fetched once as an off-page descendant).
+    let _ = journal.take_read_sessions();
+    let desc_before = journal.descendant_queries();
+    let resp = reader
+        .list(
+            pb::ListSessionsRequest {
+                page: Some(pb::PageRequest {
+                    limit: 50,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(journal.descendant_queries(), desc_before);
+    let reads = journal.take_read_sessions();
+    let mut read_counts: HashMap<SessionId, usize> = HashMap::new();
+    for id in reads {
+        *read_counts.entry(id).or_default() += 1;
+    }
+    // Archived off-page descendant `child_b` is fetched once for batch cost resolution.
+    assert_eq!(read_counts.get(&child_b), Some(&1));
+
+    // Verify exact parity with SessionEngine::session_total_cost.
+    for info in &resp.sessions {
+        let sid: SessionId = info.id.parse()?;
+        let proj = engine.read_projection_shared(sid).await?;
+        let baseline = engine.session_total_cost(&proj).await?;
+        match (info.total_cost, baseline.amount) {
+            (Some(got), Some(exp)) => {
+                assert!(
+                    (got.amount - exp).abs() < 1e-12,
+                    "amount mismatch for session {sid}: {} vs {exp}",
+                    got.amount
+                );
+                assert_eq!(got.partial, baseline.partial, "partial mismatch for {sid}");
+            }
+            (None, None) => {}
+            other => panic!("total_cost presence mismatch for {sid}: {other:?}"),
+        }
+    }
+
+    // Re-rendering cached rows with `placed_with_tree` reads only the missing off-page
+    // descendant (`child_b`) once and never re-reads in-page descendants or runs CTE queries.
+    let (placed, tree) = reader.placed_with_tree().await.unwrap();
+    let active: Vec<_> = placed
+        .into_iter()
+        .filter(|(_, p)| !p.as_ref().is_some_and(|p| p.archived))
+        .map(|(r, _)| r)
+        .collect();
+    let loaded = reader.load(active).await.unwrap();
+    let refs: Vec<_> = loaded.iter().collect();
+    let mut batch = reader.batch().await.unwrap();
+    batch.with_tree(tree);
+    let _ = batch.render(&refs).await.unwrap();
+    let _ = journal.take_read_sessions();
+    let desc_before = journal.descendant_queries();
+    let rendered = batch.render(&refs).await.unwrap();
+    assert_eq!(journal.descendant_queries(), desc_before);
+    assert_eq!(journal.take_read_sessions(), vec![child_b]);
+    assert_eq!(rendered.len(), 4);
+
+    // Verify without_descendant_costs skips all descendant reads on list, info, and get.
+    let own_only = SessionReader::new(&sessions, &index).without_descendant_costs();
+    let _ = journal.take_read_sessions();
+    let desc_before = journal.descendant_queries();
+    let redacted_list = own_only
+        .list(
+            pb::ListSessionsRequest {
+                page: Some(pb::PageRequest {
+                    limit: 50,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(journal.descendant_queries(), desc_before);
+    let reads = journal.take_read_sessions();
+    assert!(
+        !reads.contains(&child_b),
+        "archived descendant must not be read"
+    );
+    for info in &redacted_list.sessions {
+        assert_eq!(info.total_cost, info.own_cost);
+    }
+
+    let _ = journal.take_read_sessions();
+    let desc_before = journal.descendant_queries();
+    let root_info = own_only.get(root).await.unwrap();
+    assert_eq!(journal.descendant_queries(), desc_before);
+    let reads = journal.take_read_sessions();
+    assert!(!reads.contains(&child_a));
+    assert!(!reads.contains(&grand_a));
+    assert!(!reads.contains(&child_b));
+    assert_eq!(root_info.total_cost, root_info.own_cost);
+
+    app.built.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_edits_publish_to_an_independent_host() -> anyhow::Result<()> {
     use arc_swap::ArcSwap;
     use hya_app::app::{

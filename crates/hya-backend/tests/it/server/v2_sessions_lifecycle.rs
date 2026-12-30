@@ -2030,3 +2030,414 @@ async fn v2_sessions_lifecycle_suite_4() {
     restart_prestart_cancel_failure_and_chained_restore().await;
     undo_after_interruption_drops_pending_restore().await;
 }
+
+#[tokio::test]
+async fn batch_descendant_costs_match_baseline_and_avoid_redundant_reads() {
+    use hya_domain::domain::{TokenUsage, UsagePurpose};
+    use hya_store::store::{
+        ExitDrainReport, StoreHealth, WRITE_TIMEOUT, WriteQueueConfig, count_descendant_queries,
+        count_projection_reads,
+    };
+    use sqlx::{Connection as _, SqliteConnection};
+    use std::collections::HashMap;
+
+    let dir_path = support::tempdir("batch-descendant-costs");
+    let dir = dir_path.to_string_lossy().into_owned();
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    let state = state_of(store.clone(), Arc::clone(&engine), &dir_path).build();
+    let tokens = TokenUsage {
+        input: 10,
+        output: 5,
+        ..TokenUsage::default()
+    };
+
+    // Flat session + 3-level subagent tree with an unpriced grandchild and an archived
+    // off-page branch (`child_b` -> `grand_b`) that must be fetched once via read_projection_core.
+    let (flat, root, child_a, grand_a1, grand_a2, child_b, grand_b) = (
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+    );
+    for (session, parent, cost, archived) in [
+        (flat, None, Some(0.15), false),
+        (root, None, Some(0.10), false),
+        (child_a, Some(root), Some(0.20), false),
+        (grand_a1, Some(child_a), Some(0.30), false),
+        (grand_a2, Some(child_a), None, false),
+        (child_b, Some(root), Some(0.40), true),
+        (grand_b, Some(child_b), Some(0.50), true),
+    ] {
+        store
+            .append_ok(
+                session,
+                &crate::events::project_session(session, parent, "build", "fake", &dir),
+            )
+            .await;
+        store
+            .append_ok(
+                session,
+                &Event::UsageRecorded {
+                    session,
+                    message: None,
+                    step: None,
+                    model: "fake".into(),
+                    purpose: UsagePurpose::Title,
+                    tokens,
+                    cost,
+                },
+            )
+            .await;
+        if archived {
+            store
+                .append_ok(
+                    session,
+                    &Event::SessionArchived {
+                        session,
+                        archived: serde_json::Number::from(100),
+                    },
+                )
+                .await;
+        }
+    }
+
+    let app = router(state);
+    // Warm metadata cache once so projection read assertions isolate per-request reads.
+    let _ = ok_get(&app, "/v2/sessions?page.limit=500").await;
+
+    // 1. GET /v2/sessions?page.limit=500: 5 active sessions in page + 2 off-page archived
+    // descendants (child_b, grand_b) => exactly 7 projection reads and 0 descendant CTE queries.
+    let ((list_resp, list_reads), list_desc) = count_descendant_queries(count_projection_reads(
+        ok_get(&app, "/v2/sessions?page.limit=500"),
+    ))
+    .await;
+    assert_eq!(
+        list_desc, 0,
+        "list_sessions must not invoke list_descendant_sessions"
+    );
+    assert_eq!(
+        list_reads, 7,
+        "list_sessions must read 5 rendered + 2 unique off-page descendants once each"
+    );
+
+    // 2. POST /v2/tui-hydrate: same 5 active + 2 off-page archived descendants => 7 reads, 0 CTEs.
+    let ((hydrate_resp, hydrate_reads), hydrate_desc) =
+        count_descendant_queries(count_projection_reads(ok_post(
+            &app,
+            "/v2/tui-hydrate",
+            json!({ "directory": dir, "resume_picker": true }),
+        )))
+        .await;
+    assert_eq!(
+        hydrate_desc, 0,
+        "hydrate_tui must not invoke list_descendant_sessions"
+    );
+    assert_eq!(
+        hydrate_reads, 7,
+        "hydrate_tui must read 5 rendered + 2 unique off-page descendants once each"
+    );
+
+    // 3. Exact parity with baseline SessionEngine::session_total_cost across both endpoints.
+    let check_parity =
+        |sessions: &[Value], expected: &HashMap<String, (Option<f64>, Option<f64>, bool)>| {
+            assert_eq!(sessions.len(), 5);
+            for s in sessions {
+                let id = s["id"].as_str().unwrap();
+                let (exp_own, exp_total, exp_partial) = expected[id];
+                let got_own = s["ownCost"]["amount"].as_f64();
+                let got_total = s["totalCost"]["amount"].as_f64();
+                let got_partial = s["totalCost"]["partial"].as_bool().unwrap_or(false);
+                match (got_own, exp_own) {
+                    (Some(a), Some(b)) => {
+                        assert!((a - b).abs() < 1e-9, "own_cost mismatch for {id}")
+                    }
+                    (None, None) => {}
+                    other => panic!("own_cost presence mismatch for {id}: {other:?}"),
+                }
+                match (got_total, exp_total) {
+                    (Some(a), Some(b)) => {
+                        assert!(
+                            (a - b).abs() < 1e-9,
+                            "total_cost mismatch for {id}: {a} vs {b}"
+                        );
+                        assert_eq!(got_partial, exp_partial, "partial mismatch for {id}");
+                    }
+                    (None, None) => {}
+                    other => panic!("total_cost presence mismatch for {id}: {other:?}"),
+                }
+            }
+        };
+    let mut expected = HashMap::new();
+    for sid in [flat, root, child_a, grand_a1, grand_a2] {
+        let proj = engine.read_projection_shared(sid).await.unwrap();
+        let total = engine.session_total_cost(&proj).await.unwrap();
+        expected.insert(
+            sid.to_string(),
+            (proj.session.cost.amount, total.amount, total.partial),
+        );
+    }
+    check_parity(list_resp["sessions"].as_array().unwrap(), &expected);
+    check_parity(hydrate_resp["sessions"].as_array().unwrap(), &expected);
+
+    // 4. Queued unpersisted child session: RAM-acknowledged SessionCreated + UsageRecorded
+    // must be included via session_placements with 0 list_descendant_sessions queries.
+    let qdir = support::tempdir("batch-queued-child");
+    let db_path = qdir.join("queued.db");
+    let qstore = SessionStore::connect_with_write_queue_config(
+        db_path.to_str().unwrap(),
+        WriteQueueConfig::default(),
+    )
+    .await
+    .unwrap();
+    let (qengine, _qasks) = engine_on(qstore.clone(), TextProvider, PermissionPolicy::default());
+    let qstate = state_of(qstore.clone(), Arc::clone(&qengine), &qdir).build();
+    let qapp = router(qstate);
+    let qroot = SessionId::new();
+    let qchild = SessionId::new();
+    let qdir_str = qdir.to_string_lossy().into_owned();
+    qstore
+        .append_ok(
+            qroot,
+            &crate::events::project_session(qroot, None, "build", "fake", &qdir_str),
+        )
+        .await;
+    qstore
+        .append_ok(
+            qroot,
+            &Event::UsageRecorded {
+                session: qroot,
+                message: None,
+                step: None,
+                model: "fake".into(),
+                purpose: UsagePurpose::Title,
+                tokens,
+                cost: Some(1.0),
+            },
+        )
+        .await;
+
+    // Hold a SQLite write lock so the child session remains acknowledged in RAM only.
+    let mut raw = SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    let mut held = raw.begin().await.unwrap();
+    let _ = sqlx::query("UPDATE session SET workdir = workdir WHERE 0 = 1")
+        .execute(&mut *held)
+        .await;
+    tokio::time::pause();
+    let res = tokio::time::timeout(
+        WRITE_TIMEOUT + Duration::from_millis(50),
+        qstore.append_event(
+            qchild,
+            &crate::events::project_session(qchild, Some(qroot), "build", "fake", &qdir_str),
+        ),
+    )
+    .await;
+    tokio::time::resume();
+    res.unwrap().unwrap();
+    qstore
+        .append_event(
+            qchild,
+            &Event::UsageRecorded {
+                session: qchild,
+                message: None,
+                step: None,
+                model: "fake".into(),
+                purpose: UsagePurpose::Title,
+                tokens,
+                cost: Some(2.5),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(qstore.health(), StoreHealth::Degraded { .. }));
+
+    let ((qresp, _), qdesc) = count_descendant_queries(count_projection_reads(ok_get(
+        &qapp,
+        "/v2/sessions?page.limit=50",
+    )))
+    .await;
+    assert_eq!(qdesc, 0);
+    let root_row = qresp["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"].as_str() == Some(&qroot.to_string()))
+        .expect("root session present");
+    assert!(
+        (root_row["totalCost"]["amount"].as_f64().unwrap() - 3.5).abs() < 1e-9,
+        "queued unpersisted child cost must be included in root total_cost: {root_row}"
+    );
+    held.rollback().await.unwrap();
+    let report = qstore.drain_for_exit(Duration::from_secs(5)).await;
+    assert!(matches!(report, ExitDrainReport::Recovered { .. }));
+    let _ = std::fs::remove_dir_all(&dir_path);
+    let _ = std::fs::remove_dir_all(&qdir);
+}
+
+#[tokio::test]
+#[ignore = "performance benchmark; run with --ignored --nocapture"]
+async fn bench_500_sessions_list_and_hydrate() {
+    use hya_domain::domain::{TokenUsage, UsagePurpose};
+    use hya_store::store::{count_descendant_queries, count_projection_reads};
+    use std::time::Instant;
+
+    let dir_path = std::env::temp_dir();
+    let dir = dir_path.to_string_lossy().into_owned();
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    let state = state_of(store.clone(), engine, &dir_path).build();
+    let tokens = TokenUsage {
+        input: 10,
+        output: 5,
+        ..TokenUsage::default()
+    };
+
+    // Build 50 3-level trees of 10 sessions each = 500 sessions:
+    // 1 root -> 3 children -> 2 grandchildren each.
+    let mut created = 0usize;
+    for t in 0..50usize {
+        let root = SessionId::new();
+        store
+            .append_ok(
+                root,
+                &crate::events::project_session(root, None, "build", "fake", &dir),
+            )
+            .await;
+        store
+            .append_ok(
+                root,
+                &Event::UsageRecorded {
+                    session: root,
+                    message: None,
+                    step: None,
+                    model: "fake".into(),
+                    purpose: UsagePurpose::Title,
+                    tokens,
+                    cost: Some(0.10),
+                },
+            )
+            .await;
+        created += 1;
+        for c in 0..3usize {
+            let child = SessionId::new();
+            store
+                .append_ok(
+                    child,
+                    &crate::events::project_session(child, Some(root), "build", "fake", &dir),
+                )
+                .await;
+            store
+                .append_ok(
+                    child,
+                    &Event::UsageRecorded {
+                        session: child,
+                        message: None,
+                        step: None,
+                        model: "fake".into(),
+                        purpose: UsagePurpose::Title,
+                        tokens,
+                        cost: Some(0.05),
+                    },
+                )
+                .await;
+            created += 1;
+            for g in 0..2usize {
+                let grand = SessionId::new();
+                store
+                    .append_ok(
+                        grand,
+                        &crate::events::project_session(grand, Some(child), "build", "fake", &dir),
+                    )
+                    .await;
+                store
+                    .append_ok(
+                        grand,
+                        &Event::UsageRecorded {
+                            session: grand,
+                            message: None,
+                            step: None,
+                            model: "fake".into(),
+                            purpose: UsagePurpose::Title,
+                            tokens,
+                            cost: if (t + c + g) % 7 == 0 {
+                                None
+                            } else {
+                                Some(0.02)
+                            },
+                        },
+                    )
+                    .await;
+                created += 1;
+            }
+        }
+    }
+    assert_eq!(created, 500);
+    let app = router(state);
+
+    // Warm up once
+    let _ = ok_get(&app, "/v2/sessions?page.limit=500").await;
+    let _ = ok_post(
+        &app,
+        "/v2/tui-hydrate",
+        json!({ "directory": dir, "resume_picker": true }),
+    )
+    .await;
+
+    let iterations = 15usize;
+    let mut list_ms = Vec::with_capacity(iterations);
+    let mut list_proj_reads = 0usize;
+    let mut list_desc_queries = 0usize;
+    for _ in 0..iterations {
+        let start = Instant::now();
+        let ((resp, proj_reads), desc_queries) = count_descendant_queries(count_projection_reads(
+            ok_get(&app, "/v2/sessions?page.limit=500"),
+        ))
+        .await;
+        list_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(resp["sessions"].as_array().unwrap().len(), 500);
+        list_proj_reads = proj_reads;
+        list_desc_queries = desc_queries;
+    }
+
+    let mut hydrate_ms = Vec::with_capacity(iterations);
+    let mut hydrate_proj_reads = 0usize;
+    let mut hydrate_desc_queries = 0usize;
+    for _ in 0..iterations {
+        let start = Instant::now();
+        let ((resp, proj_reads), desc_queries) =
+            count_descendant_queries(count_projection_reads(ok_post(
+                &app,
+                "/v2/tui-hydrate",
+                json!({ "directory": dir, "resume_picker": true }),
+            )))
+            .await;
+        hydrate_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(resp["sessions"].as_array().unwrap().len(), 500);
+        hydrate_proj_reads = proj_reads;
+        hydrate_desc_queries = desc_queries;
+    }
+
+    list_ms.sort_by(f64::total_cmp);
+    hydrate_ms.sort_by(f64::total_cmp);
+    let p50 = |v: &[f64]| v[v.len() / 2];
+    let p95 = |v: &[f64]| v[(v.len() * 95 / 100).min(v.len() - 1)];
+    eprintln!(
+        "BENCH list_sessions(500): p50={:.2}ms p95={:.2}ms proj_reads={} desc_queries={}",
+        p50(&list_ms),
+        p95(&list_ms),
+        list_proj_reads,
+        list_desc_queries,
+    );
+    eprintln!(
+        "BENCH hydrate_tui(500):   p50={:.2}ms p95={:.2}ms proj_reads={} desc_queries={}",
+        p50(&hydrate_ms),
+        p95(&hydrate_ms),
+        hydrate_proj_reads,
+        hydrate_desc_queries,
+    );
+}

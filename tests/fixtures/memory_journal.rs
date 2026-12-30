@@ -25,6 +25,8 @@ struct State {
     fail_recovery: bool,
     actions: Vec<Step>,
     projection_reads: usize,
+    read_sessions: Vec<SessionId>,
+    descendant_queries: usize,
 }
 
 #[derive(Clone, Default)]
@@ -77,6 +79,18 @@ impl Journal {
     /// Projections folded through [`ProjectionRead`] so far.
     pub fn projection_reads(&self) -> usize {
         self.0.lock().unwrap().projection_reads
+    }
+
+    /// Take the list of session IDs whose projections were read since the last call.
+    #[allow(dead_code)]
+    pub fn take_read_sessions(&self) -> Vec<SessionId> {
+        std::mem::take(&mut self.0.lock().unwrap().read_sessions)
+    }
+
+    /// Number of `list_descendant_sessions` queries executed so far.
+    #[allow(dead_code)]
+    pub fn descendant_queries(&self) -> usize {
+        self.0.lock().unwrap().descendant_queries
     }
 
     pub fn reject_next(&self) {
@@ -162,7 +176,11 @@ impl ProjectionRead for Journal {
         Ok(self.0.lock().unwrap().rows.contains_key(&s))
     }
     async fn read_projection_shared(&self, s: SessionId) -> Result<Arc<Projection>> {
-        self.0.lock().unwrap().projection_reads += 1;
+        {
+            let mut state = self.0.lock().unwrap();
+            state.projection_reads += 1;
+            state.read_sessions.push(s);
+        }
         Ok(Arc::new(Projection::from_events(&self.replay(s).await?)))
     }
 }
@@ -200,6 +218,28 @@ impl SessionLineage for Journal {
                 (Projection::from_events(rows).session.parent == Some(parent)).then_some(*id)
             })
             .collect())
+    }
+    async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>> {
+        self.0.lock().unwrap().descendant_queries += 1;
+        let mut tree = Vec::new();
+        let mut seen = HashSet::from([root]);
+        let mut next = 0;
+        let mut parent = root;
+        loop {
+            for child in self.list_child_sessions(parent).await? {
+                if seen.insert(child) {
+                    tree.push((child, parent));
+                }
+            }
+            let Some(&(s, _)) = tree.get(next) else {
+                return Ok(tree);
+            };
+            parent = s;
+            next += 1;
+        }
     }
 }
 
