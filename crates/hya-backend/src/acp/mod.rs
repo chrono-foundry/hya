@@ -359,7 +359,7 @@ fn validate_initial_options(initial: &[InitialSessionConfigOption]) -> Result<()
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Config(
     Vec<pb::PermissionModeSummary>,
     ModelCatalog,
@@ -1074,20 +1074,24 @@ impl Session {
         let Ok(models) = usable_models(&sdk).await else {
             return Ok(());
         };
-        let opts = {
-            let mut cfg = lock(&self.config);
-            if !cfg.set_models(models) {
-                return Ok(());
-            }
-            cfg.views().1
-        };
+        self.sync_models(models, |u| self.send(c, u))
+    }
+    fn sync_models(
+        &self,
+        models: ModelCatalog,
+        send: impl FnOnce(SessionUpdate) -> Result<()>,
+    ) -> Result<()> {
         if self.is_closed() {
             return Ok(());
         }
-        self.send(
-            c,
-            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(opts)),
-        )
+        // Keep catalog changes and their synchronous notifications in the same order.
+        let mut cfg = lock(&self.config);
+        if cfg.set_models(models) {
+            send(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                cfg.views().1,
+            )))?;
+        }
+        Ok(())
     }
     fn stop_notice(&self, c: &Editor, w: u8, s: &pb::ServerStopping) -> Result<()> {
         if matches!(s.reason.as_str(), "upgrade" | "handoff") {
@@ -1324,20 +1328,7 @@ impl Agent {
     fn sync_session_models(&self, c: &Editor, models: &ModelCatalog) {
         let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
         for s in sessions {
-            if s.is_closed() {
-                continue;
-            }
-            let opts = {
-                let mut cfg = lock(&s.config);
-                if !cfg.set_models(models.clone()) {
-                    continue;
-                }
-                cfg.views().1
-            };
-            let _ = s.send(
-                c,
-                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(opts)),
-            );
+            let _ = s.sync_models(models.clone(), |u| s.send(c, u));
         }
     }
     fn auth_status(self: &Arc<Self>, rp: Responder<AuthStatusResponse>, c: Editor) -> Result<()> {
@@ -2193,19 +2184,23 @@ impl Agent {
             None
         };
         let req = {
-            let mut cfg = lock(&s.config);
+            // A rejected request returns no options. Only commit the catalog on success.
+            let mut cfg = lock(&s.config).clone();
             if let Some(i) = &refi
                 && i.last_seq >= s.wm()
             {
                 cfg.follow(i);
             }
-            if let Some(models) = fresh_models {
-                cfg.set_models(models);
+            if let Some(models) = &fresh_models {
+                cfg.set_models(models.clone());
             }
             cfg.update(&s.id, opt.unwrap_or("mode"), &val)?
         };
         let info = ok(sdk.update_session(req).await)?;
         let mut cfg = lock(&s.config);
+        if let Some(models) = fresh_models {
+            cfg.set_models(models);
+        }
         let prev = cfg.2.clone();
         if info.last_seq >= s.wm() {
             cfg.follow(&info);
@@ -10152,6 +10147,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newer_auth_catalog_cannot_overtake_a_pending_watch_notification() {
+        let agent = steering_agent("http://127.0.0.1:1".into());
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (editor, mut peer) = capture_editor().await;
+        let model = |id| test_model_summary(id, id, AuthStatus::Credentialed, &[], 0);
+        let watch = ModelCatalog {
+            request: 2,
+            models: Arc::from([model("a/base"), model("b/new")]),
+        };
+        let auth = ModelCatalog {
+            request: 3,
+            models: Arc::from([model("a/base"), model("b/new"), model("c/latest")]),
+        };
+
+        session
+            .sync_models(watch, |update| {
+                // Schedule auth in the gap before enqueue if the config lock permits it.
+                if session.config.try_lock().is_ok() {
+                    agent.sync_session_models(&editor, &auth);
+                }
+                session.send(&editor, update)
+            })
+            .unwrap();
+        agent.sync_session_models(&editor, &auth);
+        let updates = drain_session_updates(&mut peer).await;
+        let sizes: Vec<_> = updates
+            .iter()
+            .map(|u| u["configOptions"][1]["options"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [2, 3]);
+    }
+
+    #[tokio::test]
     async fn auth_status_and_refresh_auth_sync_open_session_model_catalogs() {
         use axum::{
             Json, Router,
@@ -10259,6 +10288,16 @@ mod tests {
         // Simulate user authenticating OpenAI after the sessions were opened.
         *lock(&models) = vec![base.clone(), gpt5.clone()];
         *lock(&providers) = vec!["openai".into()];
+
+        // A rejected selection returns no options and must not consume the next auth update.
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/set_config_option",
+            json!({"sessionId": "S1", "configId": "model", "value": "missing/model"}),
+        );
+        let rejected = rpc_recv(&mut editor, 4).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
 
         rpc_send(&editor, Some(2), "auth/status", json!({}));
         let mut updates = Vec::new();
