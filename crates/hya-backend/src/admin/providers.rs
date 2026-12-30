@@ -58,6 +58,8 @@ pub(super) async fn load_catalog(
             config::resolve(config::parse()?.context("models.toml is missing")?, &kinds).await?;
         (res.router, res.catalog, kinds, Vec::new())
     };
+    // A usable list is shown as it is. The server renews it in the background.
+    pending.retain(|e| !e.expired);
     if let Some(ref r) = refreshed {
         pending.retain(|e| !r.contains(&e.provider_id));
     }
@@ -79,10 +81,11 @@ pub(super) async fn load_catalog(
             }
         }
         catalog = reb.catalog;
-    } else if !pending.is_empty() {
-        catalog = config::refresh_pending_catalogs(pending, catalog.as_ref(), &router)
-            .await?
-            .1;
+    } else if !pending.is_empty()
+        && let Some((_, fetched)) =
+            config::refresh_pending_catalogs(pending, catalog.as_ref(), &router).await?
+    {
+        catalog = fetched;
     }
     Ok(catalog)
 }

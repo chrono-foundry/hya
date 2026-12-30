@@ -13,11 +13,10 @@ use super::control::ApiError;
 use crate::app::auth;
 use crate::app::config::{
     ConfigEditError as CE, DiscoverMode as DM, DiscoveryResult, ModelEntryOverride,
-    PendingCatalogDiscovery, ProviderRebuild, SavedProviderKey, discover_pending_catalogs,
-    models_path, prepare_rebuild_providers_at, provider_declarations_at,
-    provider_model_references_at, rebuild_providers_at, remove_model_entry, remove_provider_entry,
-    require_endpoint, set_model_entry, splice_pending_catalogs, splice_provider_rebuild,
-    store_discovery, str_enum, unknown_kind, update_pending, upsert_provider_entry,
+    ProviderRebuild, SavedProviderKey, models_path, prepare_rebuild_providers_at,
+    provider_declarations_at, provider_model_references_at, rebuild_providers_at,
+    remove_model_entry, remove_provider_entry, require_endpoint, set_model_entry,
+    splice_provider_rebuild, store_discovery, str_enum, unknown_kind, upsert_provider_entry,
     validated_proxy,
 };
 use crate::app::provider_login::{AfterLogin, LoginError, LoginSnapshot, LoginStart};
@@ -27,7 +26,9 @@ type ApiRes<T> = Result<T, ApiError>;
 
 mod engine;
 mod publication;
+mod refresh;
 mod state;
+pub use refresh::CatalogRefresher;
 use state::{ModelsMeta, ModelsRev, ProviderLockState, ProviderState};
 pub use state::{ProviderCatalogHost, ProviderManager, PublishedProviders};
 
@@ -219,6 +220,7 @@ impl ProviderManager {
                 )),
                 reload_in_flight: AtomicBool::new(false),
                 config_file,
+                client_fetches: Default::default(),
                 logins: Default::default(),
             }),
         }
@@ -284,42 +286,6 @@ impl ProviderManager {
         .await
     }
 
-    pub async fn refresh_pending(
-        &self,
-        mut pending: Vec<PendingCatalogDiscovery>,
-    ) -> anyhow::Result<bool> {
-        if pending.is_empty() {
-            return Ok(false);
-        }
-        let start_rev = {
-            let guard = self.state.lock.lock().await;
-            update_pending(&self.state.config_file, &mut pending)?;
-            if pending.is_empty() {
-                return Ok(false);
-            }
-            let kinds = self.state.kinds.load_full();
-            for e in &mut pending {
-                e.kinds = Arc::clone(&kinds);
-            }
-            guard.revision
-        };
-        let prepared = discover_pending_catalogs(pending).await?;
-        let guard = self.state.lock.lock().await;
-        let s = self.state.host.snapshot();
-        let Some((router, catalog)) =
-            splice_pending_catalogs(prepared, s.catalog.as_ref(), s.router.as_ref(), |id| {
-                !guard.is_provider_stale(id, start_rev)
-            })
-        else {
-            return Ok(false);
-        };
-        self.state.host.publish(PublishedProviders {
-            router: Arc::new(router),
-            catalog,
-        });
-        Ok(true)
-    }
-
     async fn rebuild_provider_unlocked(
         &self,
         id: &str,
@@ -346,6 +312,13 @@ impl ProviderManager {
         };
         let guard = self.state.lock.lock().await;
         if !guard.is_provider_stale(id, start_rev) {
+            if prepared.discovery.get(id).is_some_and(DiscoveryResult::ok) {
+                self.state
+                    .client_fetches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_owned(), std::time::SystemTime::now());
+            }
             let s = self.state.host.snapshot();
             let r = splice_provider_rebuild(prepared, s.catalog.as_ref(), s.router.as_ref());
             self.state.host.publish(PublishedProviders {

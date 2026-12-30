@@ -3,10 +3,12 @@
 use crate::app::{provider_login::ProviderLogins, provider_registry::ProviderKinds};
 use crate::provider::{ModelRouting, ProviderCatalogSnapshot};
 use arc_swap::ArcSwap;
-use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
-use std::time::SystemTime;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::SystemTime,
+};
 
 /// Router and discovery catalog from one publication. Hold both through a rebuild.
 #[derive(Clone)]
@@ -86,5 +88,7 @@ pub(super) struct ProviderState {
     pub(super) kinds: Arc<ArcSwap<ProviderKinds>>,
     pub(super) lock: tokio::sync::Mutex<ProviderLockState>,
     pub(super) reload_in_flight: AtomicBool,
+    /// When a client last had each list fetched. Written under `lock`.
+    pub(super) client_fetches: Mutex<BTreeMap<String, SystemTime>>,
     pub(super) logins: ProviderLogins,
 }

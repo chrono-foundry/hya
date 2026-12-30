@@ -172,6 +172,18 @@ async fn app_with_kinds(
     engine_router: hya_backend::provider::ProviderRouter,
     kinds: Arc<hya_backend::app::provider_kinds::ProviderKinds>,
 ) -> (axum::Router, hya_backend::server::AppState) {
+    let (app, state, _) = app_with_manager(engine_router, kinds).await;
+    (app, state)
+}
+
+async fn app_with_manager(
+    engine_router: hya_backend::provider::ProviderRouter,
+    kinds: Arc<hya_backend::app::provider_kinds::ProviderKinds>,
+) -> (
+    axum::Router,
+    hya_backend::server::AppState,
+    Arc<hya_backend::app::ProviderManager>,
+) {
     let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
@@ -181,9 +193,13 @@ async fn app_with_kinds(
         permission,
         EventBus::default(),
     ));
+    let manager = Arc::new(hya_backend::app::ProviderManager::new(
+        Arc::clone(&engine),
+        kinds,
+    ));
     let state = hya_backend::server::AppState::builder(
         store.clone(),
-        Arc::clone(&engine),
+        engine,
         Arc::new(AgentSpec {
             name: AgentName::new("build"),
             model: ModelRef::new("hya/offline"),
@@ -192,11 +208,9 @@ async fn app_with_kinds(
             reasoning: None,
         }),
     )
-    .with_provider_control(Arc::new(hya_backend::app::ProviderManager::new(
-        engine, kinds,
-    )))
+    .with_provider_control(Arc::clone(&manager))
     .build();
-    (hya_backend::server::router(state.clone()), state)
+    (hya_backend::server::router(state.clone()), state, manager)
 }
 
 async fn send(app: &axum::Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -733,6 +747,277 @@ fn cached_row(id: &str) -> hya_backend::app::model_cache::CachedModel {
     }
 }
 
+fn age_cache(env: &Env, provider: &str, hours: u64) {
+    let path = env
+        .cache_home
+        .join(format!("hya/models-discovered/{provider}.json"));
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(hours * 3600))
+        .unwrap();
+}
+
+/// An endpoint that answers `/models` only when the test lets it.
+#[derive(Clone)]
+struct Gate {
+    asked: Arc<tokio::sync::Semaphore>,
+    answer: Arc<tokio::sync::Semaphore>,
+    reply: Arc<StdMutex<(StatusCode, Value)>>,
+}
+
+impl Gate {
+    async fn serve() -> (String, Self) {
+        let gate = Self {
+            asked: Arc::new(tokio::sync::Semaphore::new(0)),
+            answer: Arc::new(tokio::sync::Semaphore::new(0)),
+            reply: Arc::new(StdMutex::new((StatusCode::OK, Value::Null))),
+        };
+        gate.set(StatusCode::OK, "new");
+        let state = gate.clone();
+        let app = axum::Router::new().route(
+            "/v1/models",
+            get(move || {
+                let gate = state.clone();
+                async move {
+                    let (status, body) = gate.reply.lock().unwrap().clone();
+                    gate.asked.add_permits(1);
+                    gate.answer.acquire().await.unwrap().forget();
+                    (status, axum::Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/v1"), gate)
+    }
+
+    fn set(&self, status: StatusCode, id: &str) {
+        *self.reply.lock().unwrap() = (status, json!({"data": [{"id": id}]}));
+    }
+
+    async fn wait_asked(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.asked.acquire())
+            .await
+            .expect("the endpoint was not asked")
+            .unwrap()
+            .forget();
+    }
+}
+
+async fn seed_old_list(env: &Env, base_url: &str, providers: &[&str]) {
+    use hya_backend::app::model_cache::{CatalogScope, store_provider_or_warn};
+
+    let scope = CatalogScope::new("openai", base_url, &Default::default(), None);
+    for provider in providers {
+        store_provider_or_warn(provider, &scope, &[cached_row("old")]).await;
+        age_cache(env, provider, 25);
+    }
+}
+
+fn gateway_config(base_url: &str, providers: &[&str]) -> String {
+    let mut config = "schema_version = 3\n\n".to_owned();
+    for provider in providers {
+        config.push_str(&format!(
+            "[providers.{provider}]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"pinned\"]\n\n"
+        ));
+    }
+    config
+}
+
+#[tokio::test]
+async fn expired_list_is_renewed_without_blocking_catalog_requests() {
+    crate::common::isolate!(
+        expired_list_is_renewed_without_blocking_catalog_requests,
+        Some("app_provider_control_expired_list")
+    );
+    let _lock = env_lock().await;
+    let (base_url, gate) = Gate::serve().await;
+    let ids = ["gw", "edited", "retired"];
+    let files = env("expired-list", Some(&gateway_config(&base_url, &ids)));
+    seed_old_list(&files, &base_url, &ids).await;
+    let config = hya_backend::app::resolve_runtime(None, hya_backend::app::RuntimeFlags::default())
+        .await
+        .unwrap();
+    let store = SessionStore::connect_memory().await.unwrap();
+    let mut runtime = hya_backend::app::ServerEngine::build(store, config)
+        .await
+        .unwrap()
+        .assemble(|state| state)
+        .unwrap();
+    let router = hya_backend::server::router(runtime.app_state().clone());
+    let mut notices = runtime.app_state().subscribe_catalog_updates();
+    runtime.spawn_provider_catalog_refresh(|error| panic!("renewal: {error:#}"));
+    for _ in ids {
+        gate.wait_asked().await;
+    }
+
+    // All requests hang. Listing, deleting and editing must not wait for them.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let body = ok(&router, Method::GET, "/v2/providers/gw", Value::Null).await;
+        assert!(model(&body, "old").is_some(), "{body}");
+        let body = ok(&router, Method::GET, "/v2/models", Value::Null).await;
+        assert!(body.to_string().contains("gw/old"), "{body}");
+        ok(&router, Method::GET, "/v2/providers", Value::Null).await;
+        ok(
+            &router,
+            Method::DELETE,
+            "/v2/providers/retired",
+            Value::Null,
+        )
+        .await;
+        // Nothing listens on port 9, so this edit finishes on its own.
+        ok(
+            &router,
+            Method::PUT,
+            "/v2/providers/edited",
+            json!({"kind": "openai", "baseUrl": "http://127.0.0.1:9/v1"}),
+        )
+        .await;
+    })
+    .await
+    .expect("a catalog request waited for the endpoint");
+
+    while notices.try_recv().is_ok() {}
+    gate.answer.add_permits(ids.len());
+    tokio::time::timeout(Duration::from_secs(10), notices.recv())
+        .await
+        .expect("catalog notice deadline")
+        .unwrap();
+    let body = ok(&router, Method::GET, "/v2/providers/gw", Value::Null).await;
+    assert!(model(&body, "new").is_some(), "{body}");
+    assert!(model(&body, "pinned").is_some(), "{body}");
+    assert!(model(&body, "old").is_none(), "{body}");
+    // The old endpoint's answer must not reach a provider that moved away.
+    let body = ok(&router, Method::GET, "/v2/providers/edited", Value::Null).await;
+    assert!(model(&body, "new").is_none(), "{body}");
+    let (status, _) = send(&router, Method::GET, "/v2/providers/retired", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    runtime
+        .drain(hya_backend::server::ShutdownReason::Stop, || {})
+        .await;
+    runtime.finish_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn background_answer_does_not_replace_a_newer_client_refresh() {
+    crate::common::isolate!(
+        background_answer_does_not_replace_a_newer_client_refresh,
+        Some("app_provider_control_newer_refresh")
+    );
+    let _lock = env_lock().await;
+    let (gw_url, gw) = Gate::serve().await;
+    let (slow_url, slow) = Gate::serve().await;
+    let config = format!(
+        "{}[providers.slow]\nkind = \"openai\"\nbase_url = \"{slow_url}\"\nmodels = [\"pinned\"]\n",
+        gateway_config(&gw_url, &["gw"])
+    );
+    let files = env("newer-refresh", Some(&config));
+    seed_old_list(&files, &gw_url, &["gw"]).await;
+    seed_old_list(&files, &slow_url, &["slow"]).await;
+    let kinds = full_kinds();
+    let loaded = hya_backend::app::config::resolve(
+        hya_backend::app::config::parse().unwrap().unwrap(),
+        &kinds,
+    )
+    .await
+    .unwrap();
+    let pending = loaded.pending_discovery;
+    assert_eq!(pending.len(), 2);
+    let (app, _, manager) = app_with_manager(loaded.router, kinds).await;
+    let mut refresher = manager.catalog_refresher(pending);
+    let renewal = tokio::spawn(async move { refresher.refresh_due().await.unwrap() });
+    gw.wait_asked().await;
+    slow.wait_asked().await;
+
+    // The background job has the answer of `gw` but still waits for `slow`.
+    gw.answer.add_permits(1);
+    gw.set(StatusCode::OK, "newest");
+    let refresh = ok(&app, Method::POST, "/v2/providers/gw/refresh", Value::Null);
+    let release = async {
+        gw.wait_asked().await;
+        gw.answer.add_permits(1);
+    };
+    let (body, ()) = tokio::join!(refresh, release);
+    assert!(model(&body["provider"], "newest").is_some(), "{body}");
+    slow.answer.add_permits(1);
+    assert!(renewal.await.unwrap());
+
+    let body = ok(&app, Method::GET, "/v2/providers/gw", Value::Null).await;
+    assert!(model(&body, "newest").is_some(), "{body}");
+    let body = ok(&app, Method::GET, "/v2/providers/slow", Value::Null).await;
+    assert!(model(&body, "new").is_some(), "{body}");
+}
+
+#[tokio::test]
+async fn running_server_renews_lists_by_the_age_of_its_own_copy() {
+    crate::common::isolate!(
+        running_server_renews_lists_by_the_age_of_its_own_copy,
+        Some("app_provider_control_running_renewal")
+    );
+    let _lock = env_lock().await;
+    let (base_url, gate) = Gate::serve().await;
+    gate.answer.add_permits(100);
+    let files = env("running-renewal", Some(&gateway_config(&base_url, &["gw"])));
+    seed_old_list(&files, &base_url, &["gw"]).await;
+    let kinds = full_kinds();
+    let loaded = hya_backend::app::config::resolve(
+        hya_backend::app::config::parse().unwrap().unwrap(),
+        &kinds,
+    )
+    .await
+    .unwrap();
+    let (app, state, manager) = app_with_manager(loaded.router, kinds).await;
+    let mut refresher = manager.catalog_refresher(Vec::new());
+
+    // Servers of other profiles share the file. One renews it, another
+    // deletes it. This server still holds the old list.
+    age_cache(&files, "gw", 0);
+    std::fs::remove_file(files.cache_home.join("hya/models-discovered/gw.json")).unwrap();
+    // The credential is briefly unreadable.
+    let models = files.config.with_file_name("models.toml");
+    let config = std::fs::read_to_string(&models).unwrap();
+    let broken = config.replace("models = ", "api_key = \"{file:/missing-key}\"\nmodels = ");
+    std::fs::write(&models, broken).unwrap();
+    assert!(!refresher.refresh_due().await.unwrap());
+    let snapshot = state.engine.provider_snapshot();
+    assert!(
+        snapshot
+            .catalog()
+            .models()
+            .iter()
+            .any(|m| m.model_id == "old")
+    );
+    std::fs::write(&models, config).unwrap();
+    // A failed or refused request keeps the list, and the provider stays due.
+    for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::UNAUTHORIZED] {
+        gate.set(status, "unused");
+        assert!(!refresher.refresh_due().await.unwrap());
+        gate.wait_asked().await;
+        let snapshot = state.engine.provider_snapshot();
+        assert!(
+            snapshot
+                .catalog()
+                .models()
+                .iter()
+                .any(|m| m.model_id == "old"),
+            "{status}"
+        );
+    }
+    gate.set(StatusCode::OK, "new");
+    assert!(refresher.refresh_due().await.unwrap());
+    gate.wait_asked().await;
+    let body = ok(&app, Method::GET, "/v2/providers/gw", Value::Null).await;
+    assert!(model(&body, "new").is_some(), "{body}");
+
+    // Fresh now: no request until the list expires again.
+    assert!(!refresher.refresh_due().await.unwrap());
+    assert_eq!(gate.asked.available_permits(), 0);
+}
+
 #[tokio::test]
 async fn offline_account_switch_uses_the_active_accounts_catalog() {
     crate::common::isolate!(
@@ -977,6 +1262,25 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     assert_eq!(find("remote").source, S::Discovered);
     assert_eq!(find("pinned").source, S::Configured);
     assert!(loaded.pending_discovery.is_empty());
+
+    // Once the cached list expires, it is still served at once but queued for
+    // renewal, also when the config pins models.
+    age_cache(&_env_merge, "gateway", 25);
+    let loaded = hya_backend::app::config::resolve(
+        hya_backend::app::config::parse().unwrap().unwrap(),
+        &kinds,
+    )
+    .await
+    .unwrap();
+    assert!(
+        loaded
+            .catalog
+            .models()
+            .iter()
+            .any(|m| m.model_id == "remote")
+    );
+    assert_eq!(loaded.pending_discovery.len(), 1);
+    assert!(loaded.pending_discovery[0].expired);
     drop(_env_merge);
 
     // Pinned provider without cached rows starts immediately and queues discovery.
