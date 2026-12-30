@@ -326,6 +326,39 @@ fn text_of(m: &SessionMirror) -> Vec<(String, String)> {
 }
 
 #[test]
+fn mirror_marks_only_the_compacted_system_message() {
+    let mut mirror = SessionMirror::default();
+    for (seq, id, role) in [
+        (1, "ordinary", pb::Role::System),
+        (2, "answer", pb::Role::Assistant),
+        (3, "summary", pb::Role::System),
+    ] {
+        mirror.apply(&frame(
+            seq,
+            P::MessageStarted(pb::MessageStarted {
+                message: id.into(),
+                role: role as i32,
+                ..Default::default()
+            }),
+        ));
+    }
+    mirror.apply(&frame(
+        4,
+        P::CompactionApplied(pb::CompactionApplied {
+            message: "summary".into(),
+            until_seq: 4,
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(mirror.message("summary").unwrap().is_compaction, Some(true));
+    assert_eq!(
+        mirror.message("ordinary").unwrap().is_compaction,
+        Some(false)
+    );
+    assert_eq!(mirror.message("answer").unwrap().is_compaction, None);
+}
+
+#[test]
 fn mirror_folds_lifecycle_parts_tool_calls_resync_and_revert() {
     let mut m = SessionMirror::default();
     m.apply(&frame_at(

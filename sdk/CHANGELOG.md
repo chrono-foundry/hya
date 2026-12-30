@@ -6,9 +6,11 @@
   markers. HTTP responses omit the field by default for strict older clients.
   Send `X-Hya-Message-Compaction: 1` on `ListMessages`, `GetMessage` or
   `HydrateTui` to opt in. The Rust SDK message lists and the TUI do this
-  automatically. gRPC needs no opt-in. When available, the field is explicitly
-  false for other system messages and absent for non-system messages. Older
-  daemons ignore the header and omit the field; ACP falls back to event replay
+  automatically. The Rust `SessionMirror` also updates the marker when it
+  applies a streamed `CompactionApplied`. gRPC needs no opt-in. When available,
+  the field is explicitly false for other system messages and absent for
+  non-system messages. Older daemons ignore the header and omit the field;
+  ACP falls back to event replay
   when it needs missing flags. Rust consumers constructing `pb::MessageInfo`
   can use `..Default::default()`.
 
