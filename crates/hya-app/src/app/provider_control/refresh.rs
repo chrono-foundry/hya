@@ -41,7 +41,7 @@ impl CatalogRefresher {
         let (start_rev, inputs) = {
             let mut guard = state.lock.lock().await;
             let inputs = ModelsRev::read_sync(&state.config_file)?;
-            update_pending(&state.config_file, &mut pending)?;
+            update_pending(&state.config_file, &mut pending, inputs.captured())?;
             if pending.is_empty() {
                 return Ok(false);
             }
@@ -67,9 +67,9 @@ impl CatalogRefresher {
         .await;
         let guard = state.lock.lock().await;
         // Clients may have edited or deleted a provider in the meantime.
-        update_pending(&state.config_file, &mut fetched)?;
-        // A client mutated a provider or published a full reload/bundle meanwhile.
         let now = ModelsRev::read_sync(&state.config_file)?;
+        update_pending(&state.config_file, &mut fetched, now.captured())?;
+        // A client mutated a provider or published a full reload/bundle meanwhile.
         fetched.retain(|f| {
             let id = &f.entry.provider_id;
             !guard.is_background_stale(id, start_rev) && inputs.same_provider(&now, id)

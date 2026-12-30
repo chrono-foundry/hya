@@ -51,6 +51,13 @@ impl ModelsMeta {
 }
 
 impl ModelsRev {
+    fn captured(&self) -> crate::app::config::CapturedModels<'_> {
+        crate::app::config::CapturedModels {
+            path: &self.path,
+            contents: self.contents.as_deref(),
+        }
+    }
+
     fn read_sync(config_file: &Path) -> anyhow::Result<Self> {
         let path = models_path(config_file)?;
         let meta = match std::fs::metadata(&path) {
@@ -330,6 +337,7 @@ impl ProviderManager {
         let inputs = ModelsRev::read_sync(&self.state.config_file).map_err(fail)?;
         let prepared = prepare_rebuild_providers_at(
             &self.state.config_file,
+            Some(inputs.captured()),
             Some(&BTreeSet::from([id.to_owned()])),
             mode,
             kinds,
@@ -438,6 +446,7 @@ impl ProviderManager {
             };
             let prepared = prepare_rebuild_providers_at(
                 &self.state.config_file,
+                Some(rev.captured()),
                 None,
                 DM::Never,
                 &kinds,
@@ -492,6 +501,7 @@ impl ProviderManager {
         drop(guard);
         let prepared = prepare_rebuild_providers_at(
             &self.state.config_file,
+            Some(rev.captured()),
             None,
             DM::Never,
             &kinds,

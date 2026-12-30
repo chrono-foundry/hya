@@ -1901,14 +1901,43 @@ pub fn parse() -> anyhow::Result<Option<ParsedConfig>> {
     parse_at(&active_config_path())
 }
 
+/// Bind preparation to the bytes checked by the provider manager. A missing
+/// file at capture time is distinct from a request to read the file now.
+pub(crate) struct CapturedModels<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) contents: Option<&'a str>,
+}
+
+impl CapturedModels<'_> {
+    fn parse(self, path: &Path) -> anyhow::Result<ModelsFile> {
+        ensure!(
+            self.path == path,
+            "models file path changed during provider refresh"
+        );
+        self.contents
+            .map_or_else(|| Ok(ModelsFile::default()), parse_models)
+            .with_context(|| format!("load {}", path.display()))
+    }
+}
+
 pub(crate) fn parse_at(path: &Path) -> anyhow::Result<Option<ParsedConfig>> {
+    parse_at_with_models(path, None)
+}
+
+fn parse_at_with_models(
+    path: &Path,
+    captured: Option<CapturedModels<'_>>,
+) -> anyhow::Result<Option<ParsedConfig>> {
     let report = super::layers::user_layers(path)?;
     let mpath = report.file.models_path(path, &report.provenance);
     let ppath = report.file.permissions_path(path, &report.provenance);
     let exists = path.try_exists()?
         || super::profile_path(path, report.file.profile.as_deref().unwrap_or("default"))?
             .try_exists()?
-        || mpath.try_exists()?
+        || match &captured {
+            Some(snapshot) => snapshot.contents.is_some(),
+            None => mpath.try_exists()?,
+        }
         || ppath.try_exists()?
         || report.file.permission_preset.is_some();
     if !exists {
@@ -1916,7 +1945,10 @@ pub(crate) fn parse_at(path: &Path) -> anyhow::Result<Option<ParsedConfig>> {
     }
     Ok(Some(ParsedConfig {
         path: path.to_owned(),
-        models: load_models_at(&mpath)?,
+        models: match captured {
+            Some(snapshot) => snapshot.parse(&mpath)?,
+            None => load_models_at(&mpath)?,
+        },
         permissions_store: Arc::new(PermissionsStore::with_preset(
             ppath,
             report.file.permission_preset.clone(),
@@ -2006,9 +2038,10 @@ fn splice(
 pub(crate) fn update_pending<T: AsMut<PendingCatalogDiscovery>>(
     cfg: &Path,
     pending: &mut Vec<T>,
+    captured: CapturedModels<'_>,
 ) -> anyhow::Result<()> {
     let report = super::layers::user_layers(cfg)?;
-    let mut models = load_models_at(&report.file.models_path(cfg, &report.provenance))?;
+    let mut models = captured.parse(&report.file.models_path(cfg, &report.provenance))?;
     let ids = pending
         .iter_mut()
         .map(|e| e.as_mut().provider_id.clone())
@@ -2215,8 +2248,53 @@ pub async fn rebuild_providers(
     rebuild_providers_at(&active_config_path(), ids, mode, cur, cur_router, kinds).await
 }
 
+#[tokio::test]
+async fn discovery_plan_uses_the_captured_models_file_across_an_external_round_trip()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("config.toml");
+    let models = tmp.path().join("models.toml");
+    std::fs::write(&cfg, "schema_version = 3\n")?;
+    let original = r#"schema_version = 1
+[catalog]
+models_dev = false
+litellm = false
+discover_local = false
+[providers.snapshot_test]
+kind = "openai"
+base_url = "http://127.0.0.1:1/v1"
+models = ["original"]
+"#;
+    std::fs::write(&models, original)?;
+    let captured = std::fs::read_to_string(&models)?;
+    std::fs::write(
+        &models,
+        original
+            .replace(":1/v1", ":2/v1")
+            .replace("original", "intermediate"),
+    )?;
+    let plan = prepare_rebuild_providers_at(
+        &cfg,
+        Some(CapturedModels {
+            path: &models,
+            contents: Some(&captured),
+        }),
+        None,
+        DiscoverMode::Never,
+        &ProviderKinds::core(),
+        true,
+        || std::future::ready(true),
+    )
+    .await?;
+    std::fs::write(&models, original)?;
+    assert_eq!(captured, std::fs::read_to_string(&models)?);
+    assert_eq!(plan.plans[0].models[0].model_id, "original");
+    Ok(())
+}
+
 pub(crate) async fn prepare_rebuild_providers_at<F: std::future::Future<Output = bool>>(
     path: &Path,
+    captured: Option<CapturedModels<'_>>,
     ids: Option<&BTreeSet<String>>,
     mode: DiscoverMode,
     kinds: &ProviderKinds,
@@ -2224,7 +2302,7 @@ pub(crate) async fn prepare_rebuild_providers_at<F: std::future::Future<Output =
     current: impl Fn() -> F,
 ) -> anyhow::Result<PreparedProviderRebuild> {
     let (mut selected, mut local, mut implicit_local) = (Vec::new(), false, BTreeSet::new());
-    if let Some(mut parsed) = parse_at(path)? {
+    if let Some(mut parsed) = parse_at_with_models(path, captured)? {
         (local, implicit_local) = prep_local(&mut parsed.models);
         selected = resolve_providers_filtered(
             &parsed.models,
@@ -2336,9 +2414,10 @@ pub(crate) async fn rebuild_providers_at(
     cur_router: &dyn ModelRouting,
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderRebuild> {
-    let prepared =
-        prepare_rebuild_providers_at(path, ids, mode, kinds, false, || std::future::ready(true))
-            .await?;
+    let prepared = prepare_rebuild_providers_at(path, None, ids, mode, kinds, false, || {
+        std::future::ready(true)
+    })
+    .await?;
     for (id, result) in &prepared.discovery {
         store_discovery(id, result).await;
     }
