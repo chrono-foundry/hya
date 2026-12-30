@@ -101,8 +101,10 @@ pub(super) struct ProviderState {
     pub(super) config_file: PathBuf,
     pub(super) kinds: Arc<ArcSwap<ProviderKinds>>,
     pub(super) lock: tokio::sync::Mutex<ProviderLockState>,
-    // Independent discoveries share admission; full file reloads need exclusive access.
-    pub(super) reload: tokio::sync::RwLock<()>,
+    // A receiver lives for each in-flight edit or discovery. Waiting for the
+    // last one to drop must not queue a writer ahead of unrelated edits.
+    pub(super) discoveries: tokio::sync::watch::Sender<()>,
+    pub(super) read_reload: tokio::sync::Mutex<()>,
     /// When a client last had each list fetched. Written under `lock`.
     pub(super) client_fetches: Mutex<BTreeMap<String, SystemTime>>,
     pub(super) logins: ProviderLogins,

@@ -928,6 +928,56 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
     let pending = loaded.pending_discovery;
     assert_eq!(pending.len(), 2);
     let (app, _, manager) = app_with_manager(loaded.router, kinds).await;
+    // Queue a daemon reconcile behind the HTTP request. It must not queue a
+    // write lock ahead of unrelated mutations, even while the HTTP gate is shut.
+    let mut queued = manager.catalog_refresher(
+        pending
+            .iter()
+            .filter(|p| p.provider_id == "gw")
+            .cloned()
+            .collect(),
+    );
+    let held = tokio::spawn(async move { queued.refresh_due().await.unwrap() });
+    gw.wait_asked().await;
+    {
+        let mut reload = Box::pin(manager.reload_catalog());
+        assert!(futures::poll!(&mut reload).is_pending());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.set_model("slow", "local", &Default::default()),
+        )
+        .await
+        .expect("waiting daemon blocked edit")
+        .unwrap();
+    }
+    gw.answer.add_permits(1);
+    assert!(held.await.unwrap());
+
+    // Client starts first but publishes while a background response is pending.
+    // Another independent refresher consumes expired() notifications in between.
+    gw.set(StatusCode::OK, "client-published");
+    let client = manager.clone();
+    let edit = tokio::spawn(async move { client.refresh_provider("gw").await.unwrap() });
+    gw.wait_asked().await;
+    gw.set(StatusCode::OK, "background");
+    let mut lagging = manager.catalog_refresher(pending.clone());
+    let lag = tokio::spawn(async move { lagging.refresh_due().await.unwrap() });
+    gw.wait_asked().await;
+    gw.answer.add_permits(2);
+    slow.wait_asked().await;
+    edit.await.unwrap();
+    // No expired entries for this third refresher; it only observes timestamps.
+    age_cache(&files, "slow", 0);
+    let mut observer = manager.catalog_refresher(Vec::new());
+    assert!(!observer.refresh_due().await.unwrap());
+    slow.answer.add_permits(1);
+    assert!(lag.await.unwrap());
+    let body = ok(&app, Method::GET, "/v2/providers/gw", Value::Null).await;
+    assert!(
+        model(&body, "client-published").is_some(),
+        "publication lost: {body}"
+    );
+
     // Leave a full-file reload pending for an unrelated provider edit.
     manager
         .set_model("slow", "extra", &Default::default())
@@ -943,8 +993,8 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
     );
     let first = tokio::spawn(async move { older.refresh_due().await.unwrap() });
     gw.wait_asked().await;
-    slow.wait_asked().await;
     gw.answer.add_permits(1);
+    slow.wait_asked().await;
     gw.set(StatusCode::OK, "second");
     gw.answer.add_permits(1);
     assert!(newer.refresh_due().await.unwrap());
@@ -983,6 +1033,19 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
     assert!(model(&body, "newest").is_some(), "{body}");
     let body = ok(&app, Method::GET, "/v2/providers/slow", Value::Null).await;
     assert!(model(&body, "new").is_some(), "{body}");
+
+    // A direct CLI edit bypasses the manager's revision counter. A response
+    // captured for the old endpoint must not replace the current provider.
+    let path = files.config.with_file_name("models.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let external_edit = async {
+        gw.wait_asked().await;
+        std::fs::write(&path, original.replace(&gw_url, &slow_url)).unwrap();
+        gw.answer.add_permits(1);
+    };
+    let (result, ()) = tokio::join!(manager.refresh_provider("gw"), external_edit);
+    assert!(result.is_err(), "external endpoint change was missed");
+    std::fs::write(&path, original).unwrap();
 
     // A daemon file reload during an upsert must not lose its discovery.
     gw.set(StatusCode::OK, "upserted");

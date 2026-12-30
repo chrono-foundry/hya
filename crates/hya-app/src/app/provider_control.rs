@@ -75,6 +75,30 @@ impl ModelsRev {
         })
     }
 
+    // Direct CLI edits do not advance the daemon's in-memory revision. Compare
+    // the selected provider, not the whole file: other providers may change
+    // independently while discovery is running.
+    fn same_provider(&self, now: &Self, id: &str) -> bool {
+        if self.path != now.path {
+            return false;
+        }
+        if self.contents == now.contents {
+            return true;
+        }
+        let parse = |rev: &Self| {
+            rev.contents
+                .as_deref()
+                .unwrap_or_default()
+                .parse::<toml::Table>()
+        };
+        let (Ok(old), Ok(new)) = (parse(self), parse(now)) else {
+            return false;
+        };
+        old.get("catalog") == new.get("catalog")
+            && old.get("providers").and_then(|p| p.get(id))
+                == new.get("providers").and_then(|p| p.get(id))
+    }
+
     async fn check_async(
         config_file: &Path,
         prev: Option<&Self>,
@@ -112,6 +136,23 @@ impl ModelsRev {
             contents,
         }))
     }
+}
+
+#[test]
+fn discovery_preflight_rejects_external_edits_only_for_the_changed_provider() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let config = tmp.path().join("config.toml");
+    std::fs::write(&config, "schema_version = 3\n")?;
+    let models = tmp.path().join("models.toml");
+    let first = "schema_version = 1\n[providers.gw]\nbase_url = 'http://127.0.0.1:1'\n[providers.keep]\nkind = 'openai'";
+    std::fs::write(&models, first)?;
+    let before = ModelsRev::read_sync(&config)?;
+    std::fs::write(&models, first.replace(":1'", ":2'"))?;
+    let after = ModelsRev::read_sync(&config)?;
+    assert!(!before.same_provider(&after, "gw"));
+    assert!(before.same_provider(&after, "keep"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -210,7 +251,8 @@ impl ProviderManager {
                 lock: tokio::sync::Mutex::new(ProviderLockState::new(
                     ModelsRev::read_sync(&config_file).ok(),
                 )),
-                reload: tokio::sync::RwLock::new(()),
+                discoveries: tokio::sync::watch::channel(()).0,
+                read_reload: tokio::sync::Mutex::new(()),
                 config_file,
                 client_fetches: Default::default(),
                 logins: Default::default(),
@@ -285,6 +327,7 @@ impl ProviderManager {
         kinds: &ProviderKinds,
         start_rev: u64,
     ) -> ApiRes<ProviderChange> {
+        let inputs = ModelsRev::read_sync(&self.state.config_file).map_err(fail)?;
         let prepared = prepare_rebuild_providers_at(
             &self.state.config_file,
             Some(&BTreeSet::from([id.to_owned()])),
@@ -292,12 +335,10 @@ impl ProviderManager {
             kinds,
             false,
             || async {
-                !self
-                    .state
-                    .lock
-                    .lock()
-                    .await
-                    .is_provider_stale(id, start_rev)
+                let guard = self.state.lock.lock().await;
+                !guard.is_provider_stale(id, start_rev)
+                    && ModelsRev::read_sync(&self.state.config_file)
+                        .is_ok_and(|now| inputs.same_provider(&now, id))
             },
         )
         .await
@@ -311,8 +352,13 @@ impl ProviderManager {
                 model_count: u32::try_from(d.model_count()).unwrap_or(u32::MAX),
             }),
         };
-        let guard = self.state.lock.lock().await;
-        if guard.is_provider_stale(id, start_rev) {
+        let mut guard = self.state.lock.lock().await;
+        if guard.is_provider_stale(id, start_rev)
+            || !inputs.same_provider(
+                &ModelsRev::read_sync(&self.state.config_file).map_err(fail)?,
+                id,
+            )
+        {
             return Err(ApiError::failed_precondition(format!(
                 "provider update superseded: {id}"
             )));
@@ -321,6 +367,9 @@ impl ProviderManager {
         if let Some(d) = prepared.discovery.get(id) {
             store_discovery(id, d).await;
             if d.ok() {
+                // Even a refresher started after this request must not overwrite
+                // its publication. TTL notifications can be consumed by other refreshers.
+                guard.bump_provider(id, false);
                 self.state
                     .client_fetches
                     .lock()
@@ -344,7 +393,7 @@ impl ProviderManager {
         writes_models: bool,
         f: impl FnOnce() -> ApiRes<bool>,
     ) -> ApiRes<ProviderChange> {
-        let _edit = self.state.reload.read().await;
+        let _edit = self.state.discoveries.subscribe();
         let (kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             if f()? {
@@ -362,8 +411,11 @@ impl ProviderManager {
             let (rev, start_rev, kinds) = {
                 // Wait for active discoveries, but do not hold admission during registry HTTP.
                 // Any later discovery advances the revision and forces a fresh snapshot.
-                let _reload = self.state.reload.write().await;
+                self.state.discoveries.closed().await;
                 let mut guard = self.state.lock.lock().await;
+                if !self.state.discoveries.is_closed() {
+                    continue;
+                }
                 match ModelsRev::check_async(
                     &self.state.config_file,
                     guard.models_rev.as_ref(),
@@ -414,12 +466,15 @@ impl ProviderManager {
     /// Non-blocking, coalesced reload check for read-only catalog routes.
     /// Skips waiting when another reload or mutation is active.
     pub async fn try_reload_catalog(&self) -> ApiRes<bool> {
-        let Ok(_reload) = self.state.reload.try_write() else {
+        let Ok(_reload) = self.state.read_reload.try_lock() else {
             return Ok(false);
         };
         let Ok(mut guard) = self.state.lock.try_lock() else {
             return Ok(false);
         };
+        if !self.state.discoveries.is_closed() {
+            return Ok(false);
+        }
         let (rev, start_rev, kinds) =
             match ModelsRev::check_async(&self.state.config_file, guard.models_rev.as_ref(), true)
                 .await
@@ -527,7 +582,7 @@ impl ProviderManager {
         key: Option<&str>,
         proxy: Option<&str>,
     ) -> ApiRes<ProviderChange> {
-        let _edit = self.state.reload.read().await;
+        let _edit = self.state.discoveries.subscribe();
         let (kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             let kinds = self.state.kinds.load_full();
@@ -559,7 +614,7 @@ impl ProviderManager {
     ///
     /// * `id` - provider id.
     pub async fn remove_provider(&self, id: &str) -> ApiRes<(bool, Vec<String>)> {
-        let _edit = self.state.reload.read().await;
+        let _edit = self.state.discoveries.subscribe();
         let (removed, references, kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             let removed = remove_provider_entry(&self.state.config_file, id).map_err(edit_err)?;
