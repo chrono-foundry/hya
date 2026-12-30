@@ -699,6 +699,13 @@ async fn extension_session_migration_builds_index_on_prepopulated_db() {
             .execute(&mut conn)
             .await
             .unwrap();
+        // v8 accepts truncated payloads that still match the extension prefix.
+        sqlx::query("INSERT INTO event_log (session_id, ts, payload) VALUES (?, 1, ?)")
+            .bind(other_session.storage_key())
+            .bind(r#"{"type":"extension","bundle":"#)
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
 
     let store = SessionStore::connect(db_str).await.unwrap();

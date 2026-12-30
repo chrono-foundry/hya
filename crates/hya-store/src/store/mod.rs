@@ -1740,7 +1740,8 @@ pub(crate) async fn file_store_test_lock() -> tokio::sync::MutexGuard<'static, (
 /// `idx_event_log_extension_sessions` and skips JSON parsing of other events.
 const EXTENSION_SESSIONS_PAGE: &str = "SELECT DISTINCT session_id FROM event_log \
      WHERE payload GLOB '{\"type\":\"extension\",*' \
-       AND json_extract(payload, '$.bundle') = ? AND json_extract(payload, '$.kind') = ? \
+       AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.bundle') END = ? \
+       AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.kind') END = ? \
      ORDER BY session_id \
      LIMIT ? OFFSET ?";
 
