@@ -173,8 +173,7 @@ async fn references_patch_only_system_and_allow_external_reference_access() -> R
                         path: Some(target.into_bytes()),
                         identifier: None,
                     }),
-                    call: None,
-                    tool_input_truncated: false,
+                    ..Default::default()
                 },
             )),
             ..Default::default()

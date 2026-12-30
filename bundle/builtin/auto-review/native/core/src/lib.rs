@@ -17,7 +17,7 @@ pub mod route;
 pub mod screen;
 mod strict;
 
-pub use action::{PlannedAction, Role, TranscriptRow};
+pub use action::{FileRead, PlannedAction, Role, TranscriptRow};
 pub use assess::{Decision, ReviewRequest, Verdict};
 pub use breaker::{Breaker, BreakerInput, Trip};
 pub use route::{Category, Route, RouteContext, route};

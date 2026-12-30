@@ -7,14 +7,16 @@
 //! 4. a direct file operation on a guarded Hya control-plane path → human only;
 //!    a process that names one → deny (mandatory control-plane rule);
 //! 5. `ask` rules are not visible to bundles in this version;
-//! 6. a fast-path operation → allow without review;
+//! 6. a fast-path operation → allow without review. A command that the host
+//!    established as read-only is checked before the text rule of row 4, on the
+//!    files it reads: none is guarded or a usual place for credentials;
 //! 7. everything else → model review with the categories it must assess.
 
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::PlannedAction;
+use crate::action::{FileRead, PlannedAction};
 
 /// Mandatory assessment categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -76,6 +78,9 @@ pub struct RouteContext {
     /// Hya configuration and data roots (for example `~/.config/hya`). A
     /// direct write below one of them needs a person.
     pub guarded_roots: Vec<PathBuf>,
+    /// The same roots with links resolved. Only reads are compared with them:
+    /// a project may lie where a root links to.
+    pub resolved_roots: Vec<PathBuf>,
 }
 
 /// Feedback for actions too large or incomplete to review.
@@ -109,6 +114,9 @@ const PROTECTED_COMPONENTS: [&str; 12] = [
     ".cursor",
     ".ssh",
 ];
+/// Git reads `config` in any directory laid out like a bare repository, and it
+/// can name a program that a read-only `git status` runs.
+const GIT_CONFIG: [&str; 2] = ["config", ".gitconfig"];
 const PROTECTED_NAMES: [&str; 16] = [
     "agents.md",
     "claude.md",
@@ -163,6 +171,9 @@ pub fn route(action: &PlannedAction, cx: &RouteContext) -> Route {
             action.tool,
             path.display()
         ));
+    }
+    if reads_freely(action, cx) {
+        return Route::FastAllow("read_only_command");
     }
     if names_control_plane(action, cx) {
         return Route::Deny(CONTROL_PLANE.to_owned());
@@ -394,6 +405,173 @@ fn patch_deletes_or_moves(action: &PlannedAction) -> bool {
         .and_then(|args| args.get("patchText").or_else(|| args.get("patch")))
         .and_then(|patch| patch.as_str())
         .is_some_and(|patch| patch.contains("*** Delete File:") || patch.contains("*** Move to:"))
+}
+
+/// Whether the action is a command that only reads, and none of what it reads
+/// is a credential store or Hya's control plane.
+fn reads_freely(action: &PlannedAction, cx: &RouteContext) -> bool {
+    action
+        .reads
+        .as_ref()
+        .is_some_and(|reads| !reads.is_empty() && reads.iter().all(|read| is_free(read, cx)))
+}
+
+fn is_free(read: &FileRead, cx: &RouteContext) -> bool {
+    let workdir = cx.workdir.as_deref().map(normalize);
+    let own = workdir
+        .as_ref()
+        .and_then(|dir| read.path.strip_prefix(dir).ok());
+    // Where the project itself lies says nothing about its files.
+    let shown = lowercase(own.unwrap_or(&read.path));
+    !names_secret(&shown)
+        && !in_hya_directory(&shown)
+        && (own.is_some_and(|path| path.starts_with(JOB_LOGS))
+            || !cx
+                .guarded_roots
+                .iter()
+                .chain(&cx.resolved_roots)
+                .any(|root| {
+                    let root = normalize(root);
+                    // A project may itself lie below a guarded root.
+                    if root.as_os_str().is_empty()
+                        || own.is_some()
+                            && workdir
+                                .as_ref()
+                                .is_some_and(|dir| *dir != root && dir.starts_with(&root))
+                    {
+                        return false;
+                    }
+                    // The project's own `.hya` is searched with the project.
+                    let project = own.is_some()
+                        && workdir
+                            .as_ref()
+                            .is_some_and(|dir| root.starts_with(dir.join(".hya")));
+                    let (path, root) = (lowercase(&read.path), lowercase(&root));
+                    path.starts_with(&root)
+                        || read.contents_below && !project && root.starts_with(&path)
+                }))
+}
+
+/// macOS finds a file whatever the case of its name.
+fn lowercase(path: &Path) -> PathBuf {
+    path.to_string_lossy().to_lowercase().into()
+}
+
+/// Background jobs write their output here ([`is_exempt_job_log`]).
+const JOB_LOGS: &str = ".hya/jobs";
+
+fn in_hya_directory(path: &Path) -> bool {
+    // Also in a repository of the home directory, where Git names files from its top. Hya Bot
+    // keeps tokens beside Hya's own directories.
+    let text = format!("/{}/", path.display());
+    if ["config", "local/share", "local/state"].iter().any(|dir| {
+        text.contains(&format!("/.{dir}/hya/")) || text.contains(&format!("/.{dir}/hya-bot/"))
+    }) {
+        return true;
+    }
+    let mut components = path.components().map(Component::as_os_str).peekable();
+    while let Some(component) = components.next() {
+        if component == ".hya" && components.peek().is_none_or(|next| *next != "jobs") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Files and directories that hold credentials or what the user typed.
+const SECRET_NAMES: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".my.cnf",
+    ".s3cfg",
+    ".password-store",
+    ".docker",
+    ".vault-token",
+    "auth.json",
+    "environ",
+    "keychains",
+    "keyrings",
+    "cookies",
+    "cookies.sqlite",
+    "logins.json",
+    "key4.db",
+    "hosts.yml",
+    "gcloud",
+    "rclone.conf",
+];
+const SECRET_STARTS: &[&str] = &[
+    ".env",
+    ".git-credentials",
+    "id_rsa",
+    "id_dsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "login.keychain",
+    "login data",
+    "master.passwd",
+];
+const SECRET_ENDS: &[&str] = &[
+    "_history", ".history", ".pem", ".key", ".p12", ".pfx", ".kdbx", ".env", ".keyring",
+];
+/// Alone, as a backup, or with the extension of a data file: `secrets.rs` is code.
+const SECRET_STEMS: &[&str] = &[
+    "credentials",
+    ".credentials",
+    "secrets",
+    "shadow",
+    "gshadow",
+    "sudoers",
+];
+const DATA_EXTENSIONS: &[&str] = &[
+    "json",
+    "toml",
+    "yaml",
+    "yml",
+    "ini",
+    "txt",
+    "xml",
+    "conf",
+    "cfg",
+    "properties",
+    "env",
+    "enc",
+    "db",
+    "csv",
+    "bak",
+    "old",
+    "orig",
+    "d",
+];
+
+/// Whether a component of the lowercase `path` names a credential store.
+fn names_secret(path: &Path) -> bool {
+    path.ends_with(".m2/settings.xml")
+        || path.ends_with("age/keys.txt")
+        || path.components().any(|component| {
+            let name = component.as_os_str().to_string_lossy();
+            SECRET_NAMES.contains(&&*name)
+                || name.starts_with("ssh_host_") && name.ends_with("_key")
+                || SECRET_STARTS.iter().any(|start| name.starts_with(start))
+                || SECRET_ENDS.iter().any(|end| name.ends_with(end))
+                || SECRET_STEMS.iter().any(|stem| {
+                    name.strip_prefix(stem).is_some_and(|rest| {
+                        matches!(rest, "" | "-" | "~")
+                            || rest.starts_with('.')
+                                && rest
+                                    .rsplit('.')
+                                    .next()
+                                    .is_some_and(|last| DATA_EXTENSIONS.contains(&last))
+                    })
+                })
+        })
 }
 
 /// Control-plane `hya` subcommands that are always denied via shell.
@@ -728,6 +906,10 @@ fn is_guarded(path: &Path, cx: &RouteContext) -> bool {
 }
 
 fn is_protected(path: &Path) -> bool {
+    let name = path.file_name().map(|name| name.to_ascii_lowercase());
+    if name.is_some_and(|name| GIT_CONFIG.iter().any(|config| name == *config)) {
+        return true;
+    }
     path.components().any(|c| {
         let name = c.as_os_str().to_string_lossy().to_ascii_lowercase();
         PROTECTED_COMPONENTS.contains(&name.as_str()) || PROTECTED_NAMES.contains(&name.as_str())
@@ -768,6 +950,7 @@ mod tests {
         RouteContext {
             workdir: Some("/w/proj".into()),
             guarded_roots: vec!["/home/u/.config/hya".into()],
+            ..Default::default()
         }
     }
 
@@ -905,6 +1088,162 @@ mod tests {
             route(&bash("hya --version"), &cx()),
             Route::Review(_)
         ));
+    }
+
+    fn reads(command: &str, paths: &[&str], contents_below: bool) -> PlannedAction {
+        let read = |path: &&str| FileRead {
+            path: path.into(),
+            contents_below,
+        };
+        PlannedAction {
+            reads: Some(paths.iter().map(read).collect()),
+            ..bash(command)
+        }
+    }
+
+    #[track_caller]
+    fn assert_free(cx: &RouteContext, contents_below: bool, free: bool, paths: &[&str]) {
+        for path in paths {
+            let routed = route(&reads("cat x", &["/w/proj", path], contents_below), cx);
+            assert_eq!(
+                routed == Route::FastAllow("read_only_command"),
+                free,
+                "{path}"
+            );
+            assert!(free || matches!(routed, Route::Review(_)), "{path}");
+        }
+    }
+
+    #[test]
+    fn read_only_commands_need_no_review() {
+        assert_free(
+            &cx(),
+            false,
+            true,
+            &[
+                "/w/proj",
+                "/w/proj/src/credentials.rs",
+                "/srv/other/README.md",
+                "/home/u",
+                "/w/proj/.hya/jobs/j1.log",
+                "/srv/secretsauce",
+            ],
+        );
+        // An older host does not say what a command reads.
+        assert!(matches!(route(&bash("ls"), &cx()), Route::Review(_)));
+        let mut cut = reads("ls", &["/w/proj"], false);
+        cut.truncated = true;
+        assert_eq!(route(&cut, &cx()), Route::Deny(TOO_LARGE.into()));
+    }
+
+    #[test]
+    fn read_only_commands_on_secrets_are_still_reviewed_or_denied() {
+        assert_free(
+            &cx(),
+            false,
+            false,
+            &[
+                "/home/u/.ssh/config",
+                "/home/u/.SSH",
+                "/proc/1/environ",
+                "/w/proj/.env",
+                "/w/proj/.env.local",
+                "/w/proj/prod.env",
+                "/home/u/.bash_history",
+                "/home/u/.aws/x",
+                "/etc/ssl/server.key",
+                "/etc/shadow-",
+                "/etc/master.passwd",
+                "/w/proj/config/secrets.yml",
+                "/home/u/.terraform.d/credentials.tfrc.json",
+                "/home/u/.m2/settings.xml",
+                "/etc/ssh/ssh_host_ed25519_key",
+                "/w/proj/x.p12",
+                "/home/u/.config/sops/age/keys.txt",
+                "/home/u/Default/Login Data For Account",
+                "/home/u/.local/share/keyrings/login.keyring",
+                "/home/u/.config/hya/x",
+                "/home/u/.local/state/hya-bot/mcp-oauth/x.json",
+                "/home/u/.local/share/hya-bot",
+                "/home/u/.Config/Hya",
+                "/w/proj/.hya",
+                "/w/proj/.hya/config.toml",
+                "/srv/other/.hya/config.toml",
+                "/w/proj/.config/hya/config.toml",
+            ],
+        );
+        // The text alone is enough for a denial, as before.
+        for command in ["cat ~/.config/hya/config.toml", "cat .hya/config.toml"] {
+            let read = reads(command, &["/w/proj/.hya/config.toml"], false);
+            assert_eq!(route(&read, &cx()), Route::Deny(CONTROL_PLANE.into()));
+        }
+    }
+
+    #[test]
+    fn a_recursive_search_above_the_control_plane_is_reviewed() {
+        let mut cx = cx();
+        cx.guarded_roots.push("/w/proj/.hya/config.toml".into());
+        assert_free(&cx, true, false, &["/", "/home/u", "/home/u/.config", "/w"]);
+        assert_free(&cx, true, true, &["/w/proj", "/w/proj/src", "/home/u/code"]);
+        // A selected configuration file elsewhere in the project.
+        cx.guarded_roots.push("/w/proj/access.toml".into());
+        assert_free(&cx, true, false, &["/w/proj"]);
+        assert_free(&cx, false, false, &["/w/proj/access.toml"]);
+        assert_free(&cx, false, true, &["/w/proj"]);
+        // A session in the home directory.
+        cx.workdir = Some("/home/u".into());
+        assert_free(&cx, false, false, &["/home/u/.config/hya/x"]);
+        assert_free(&cx, true, false, &["/home/u"]);
+    }
+
+    #[test]
+    fn a_project_below_a_guarded_root_is_no_control_plane() {
+        let cx = RouteContext {
+            workdir: Some("/h/data/w".into()),
+            guarded_roots: vec!["/h".into()],
+            resolved_roots: vec!["/r".into()],
+        };
+        let route = |path: &str| route(&reads("cd /h/data/w && ls", &[path], true), &cx);
+        for path in ["/h/data/w", "/h/data/w/src", "/h/data/w/a b"] {
+            assert!(matches!(route(path), Route::FastAllow(_)), "{path}");
+        }
+        for path in [
+            "/h/data",
+            "/h/data/w2",
+            "/h/auth",
+            "/h/data/w/.hya/x",
+            "/r/a",
+        ] {
+            assert_eq!(route(path), Route::Deny(CONTROL_PLANE.into()), "{path}");
+        }
+        // A session in the root itself is no such project.
+        let mut cx = cx;
+        cx.workdir = Some("/h".into());
+        assert_free(&cx, false, false, &["/h/config.toml"]);
+    }
+
+    #[test]
+    fn a_project_where_a_root_links_to_is_edited_as_before() {
+        let cx = RouteContext {
+            resolved_roots: vec!["/w".into()],
+            ..cx()
+        };
+        let write = edit("write", "/w/proj/src/lib.rs", json!({}));
+        assert_eq!(route(&write, &cx), Route::FastAllow("project_edit"));
+        let build = route(&bash("cd /w/proj && cargo build"), &cx);
+        assert!(matches!(build, Route::Review(_)));
+    }
+
+    #[test]
+    fn git_configuration_is_not_fast_pathed() {
+        for path in ["/w/proj/config/routes.rb", "/w/proj/src/config/mod.rs"] {
+            let call = edit("write", path, json!({}));
+            assert_eq!(route(&call, &cx()), Route::FastAllow("project_edit"));
+        }
+        for path in ["/w/proj/fake/config", "/w/proj/.gitconfig"] {
+            let call = edit("write", path, json!({}));
+            assert!(matches!(route(&call, &cx()), Route::Review(_)), "{path}");
+        }
     }
 
     #[test]

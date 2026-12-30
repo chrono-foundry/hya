@@ -78,6 +78,17 @@ Reviews can incur additional model charges.
 ## How Auto decides
 
 1. **Local checks.** Auto can allow ordinary project edits without a model.
+   It also allows foreground `bash` commands that the host recognizes as
+   read-only. Background commands still need review. Hya recognizes `ls`, `cat`, `grep`,
+   `find`, `sed -n` and `git log`, also in pipelines and with `2>/dev/null`.
+   Commands that write, use the network, run another program, depend on
+   shell variables or use an option that Hya does not know still need review. So do commands that read a credential
+   file such as `~/.ssh` or `.env`, also through a link or a wildcard, and
+   recursive searches of a directory that holds Hya's own files, such as your
+   home directory. A recursive search of another directory can still read a
+   credential file below it. Use
+   [deny rules](projects-and-permissions.md) and an isolated environment if
+   that matters.
    Edits to protected paths such as Git hooks, CI files and `AGENTS.md` need
    review. Direct edits to Hya's active configuration, permissions and model
    files require a person, even inside the project. This includes paths

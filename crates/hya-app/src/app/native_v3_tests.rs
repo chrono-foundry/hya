@@ -2036,6 +2036,65 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
     f.loaded().shutdown().await;
 }
 
+#[tokio::test]
+async fn v3_permission_ask_says_what_a_foreground_command_reads() {
+    use crate::tool::PermissionToolCall;
+    use crate::tool::permission::{Action, Resource};
+    use hya_native_v3_wire::domain::ToolCallId;
+    let f = Fixture::build(vec![], false).await;
+    let entries = PeerSource::Eager(f.loaded())
+        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
+        .unwrap();
+    let hook = entries[0].hook();
+    let cases = [
+        (
+            "bash",
+            json!({"command": "git log | head"}),
+            "git log | head",
+            json!([[".", false, true]]),
+        ),
+        (
+            "bash",
+            json!({"command": "cd a && ls b*", "background": false}),
+            "cd a && ls b*",
+            json!([["a", false, false], ["a/b*", true, false]]),
+        ),
+        ("bash", json!({"command": "rm a"}), "rm a", Value::Null),
+        // The text may reach an interactive shell or another program.
+        (
+            "bash",
+            json!({"command": "ls", "background": true}),
+            "ls",
+            Value::Null,
+        ),
+        ("job", json!({"command": "ls"}), "ls", Value::Null),
+        ("bash", json!({"command": "rm a"}), "ls", Value::Null),
+    ];
+    for (tool, input, command, _) in &cases {
+        let call = PermissionToolCall {
+            call_id: ToolCallId::new(),
+            tool: (*tool).into(),
+            input: input.clone(),
+        };
+        let command = Resource::Command((*command).into());
+        hook.permission_ask_with_expiry(
+            Some(f.root),
+            Some("build"),
+            Some(&call),
+            Action::Bash,
+            &command,
+        )
+        .await
+        .unwrap();
+    }
+    let asks = recorded_permission_asks(&f, f.root).await;
+    assert_eq!(asks.len(), cases.len(), "{asks:?}");
+    for (ask, (tool, input, _, reads)) in asks.iter().zip(&cases) {
+        assert_eq!(ask["command_reads"], *reads, "{tool} {input}");
+    }
+    f.loaded().shutdown().await;
+}
+
 /// Makes every permission check a tool can trigger without the turn's own
 /// authorization: a subagent run, a nested tool call and a direct assert.
 struct DelegateProbe;

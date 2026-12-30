@@ -484,7 +484,7 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 
 <div id="abi-intercept" data-tab="Intercept">
 
-**Intercepts (`INTERCEPT` mode):** Handle `Hook.Intercept` unary RPCs (`Hook` revision `3`) when the host needs a synchronous decision:
+**Intercepts (`INTERCEPT` mode):** Handle `Hook.Intercept` unary RPCs (`Hook` revision `4`) when the host needs a synchronous decision:
 - `permission.ask` / `permission.approve` / `tool.visibility` (with `CALL`, `TURN`, or `SESSION` decision caching)
 - `tool.execute.before` (rewrite arguments, veto, or issue a turn-scoped grant) and `tool.execute.after` (stage extension events with optional `CommitObserver` receipts)
 - `chat.params` (patch `model`, `system`, `temperature`, `messages`, `tools`, etc. using `PARAMS_ONLY`, `LAST_MESSAGE`, or `FULL_HISTORY` views)
@@ -801,7 +801,7 @@ stream suppresses this fallback, and closing the last matching stream restarts i
 rejects the approval with feedback so the agent can continue its turn.
 
 <details class="guide-detail">
-<summary>Effective tool input and revision 3 fields</summary>
+<summary>Effective tool input and read-only commands (Hook revisions 3 and 4)</summary>
 
 From `Hook` revision `3`, `PermissionAskInput` (also nested in `PermissionApproveInput`)
 names the tool call that needs the permission in `call` (`call_id`, `tool`, and `arguments`).
@@ -811,6 +811,14 @@ named by its own call. For a subagent run a call starts (`task` action), `argume
 run request instead (`agent`, `prompt`, `description`, `model`, `effort`, `timeout_secs`),
 because one call can start several runs. Treat `arguments` as untrusted model output. Inputs
 larger than 64 KiB are not attached: `arguments` is absent and `tool_input_truncated` is set.
+
+From `Hook` revision `4`, `command_reads` is present when the host parsed a foreground
+`bash` command and established that it only reads. An absent field means unknown,
+including on older hosts. The host does not judge which files may be read. `paths` lists the files and
+directories that it names, with `cd` applied. Expand the wildcards of an entry with `glob` and
+treat the command as unknown if a match starts with `-`. Resolve links, and take an entry with
+`contents_below` as everything below that directory. If the directory lies in a Git repository,
+take the whole repository: `git log -p` in a subdirectory prints files from its top.
 `call` is absent for permission checks outside a tool call. `TURN` and `SESSION` decisions are
 reused only for the same action, resource, tool and input, whatever the `call_id`, and never
 when the input was truncated. `OBSERVE` rows on these points receive only `action` and

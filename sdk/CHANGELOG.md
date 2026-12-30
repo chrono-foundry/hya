@@ -25,6 +25,8 @@
 
 - CatalogReader revision 3 adds `permissions_file`, `models_file` and `additional_config_files` to `RuntimeContext`. The host resolves both paths using the active configuration layers. Require revision 3 to rely on these fields. Rust consumers constructing the message can use `..Default::default()` for unused fields.
 
+- Hook revision 4 adds `command_reads` to `PermissionAskInput`, also nested in `PermissionApproveInput`: the host parsed the command of a foreground `bash` call, established that it only reads, and lists the paths it names. An absent field means unknown and is what older hosts report. Rust consumers constructing the message can use `..Default::default()` for unused fields.
+
 - Reorganize the protocol, hya-bus, Native ABI and TUI extension guides. No API changes or migration required for this documentation update.
 - Document that a bundle needs no mount for a hook point that it declares for others to implement (`<bundle-id>:<point>`). Hosts 0.68.1 to 0.68.3 wrongly skip such a bundle.
 - `BundleSummary.state` can be `failed`: the server could not load the bundle, and `error` gives the reason. Hosts up to 0.68.4 report `active`. No field changes.

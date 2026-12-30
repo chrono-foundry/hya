@@ -231,7 +231,7 @@
     {
       "name": "hya.native.v3.bundle.Hook",
       "id": 102,
-      "revision": 3,
+      "revision": 4,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "Intercept", "id": 1, "revision": 1, "introduced_in": "0.55.0"},

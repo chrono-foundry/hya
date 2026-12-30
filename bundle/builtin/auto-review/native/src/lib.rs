@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use hya_auto_review_core::assess::{Decision, ReviewRequest, Verdict};
 use hya_auto_review_core::breaker::{Breaker, BreakerInput};
 use hya_auto_review_core::prompt::{self, Budgets, PRIMARY_EFFECT, ReviewInput};
-use hya_auto_review_core::{PlannedAction, Route, RouteContext, feedback, route, screen};
+use hya_auto_review_core::{FileRead, PlannedAction, Route, RouteContext, feedback, route, screen};
 use hya_bundle_native_v3::{bundle_config, decode_path};
 use hya_bus::conversion::{decode_body, json as attach_json};
 use hya_bus::dispatch::bundle::{hook, reducer as reducer_api};
@@ -27,6 +27,7 @@ use hya_bus::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod reads;
 mod reducer;
 mod transcript;
 
@@ -220,7 +221,11 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for AutoReview {
             return Ok(reply);
         };
         let action = planned_action(&request, input.permission.as_ref())?;
-        let outcome = review(cx, session, &action).await;
+        let reads = input
+            .permission
+            .as_ref()
+            .and_then(|ask| ask.command_reads.as_ref());
+        let outcome = review(cx, session, &action, reads).await;
         reply.message.decision_scope = b::DecisionScope::Call as i32;
         reply.message.outcome = outcome.map(|(decision, feedback)| {
             b::intercept_response::Outcome::PermissionApprove(w::PermissionOutcome {
@@ -259,11 +264,15 @@ async fn review(
     cx: &CallContext<'_>,
     session: SessionId,
     original: &PlannedAction,
+    command_reads: Option<&b::CommandReads>,
 ) -> Option<(w::PermissionDecision, Option<String>)> {
     use w::PermissionDecision::{AllowOnce, Reject};
     let started = Instant::now();
     let workdir = session_workdir(cx, session).await;
-    let (action, resolution_failed) = canonicalize_action(original, workdir.as_deref());
+    let (mut action, resolution_failed) = canonicalize_action(original, workdir.as_deref());
+    if let (Some(reads), Some(workdir)) = (command_reads, &workdir) {
+        action.reads = files_read(reads.clone(), &action, workdir).await;
+    }
     let action = &action;
     let (Ok((turn_key, transcript)), Ok((state, session_model))) = (
         transcript::read(cx, session).await,
@@ -314,6 +323,7 @@ async fn review(
     };
     let cx_route = RouteContext {
         workdir: workdir.clone(),
+        resolved_roots: closed_to_reads(&guarded_roots),
         guarded_roots,
     };
     let required = match route_canonicalized(original, action, &cx_route, resolution_failed) {
@@ -644,6 +654,7 @@ fn planned_action(
             .map(|bytes| decode_path(bytes).display().to_string()),
         arguments,
         truncated: ask.tool_input_truncated,
+        reads: None,
     })
 }
 
@@ -714,6 +725,38 @@ fn route_canonicalized(
         }
         (Route::FastAllow(_), other) | (other, Route::FastAllow(_)) => other,
     }
+}
+
+/// The files behind the paths of a read-only command.
+async fn files_read(
+    reads: b::CommandReads,
+    action: &PlannedAction,
+    workdir: &std::path::Path,
+) -> Option<Vec<FileRead>> {
+    let cwd = match action.arguments.as_ref()?.get("cwd") {
+        None | Some(Value::Null) => "",
+        Some(cwd) => cwd.as_str()?,
+    };
+    // The tool may expand these.
+    if cwd.starts_with(['~', '$']) {
+        return None;
+    }
+    // As the tool does: `..` leaves a link, not what it leads to.
+    let start = hya_auto_review_core::route::normalize(&workdir.join(cwd));
+    let resolve = tokio::task::spawn_blocking(move || {
+        let named = reads.paths.iter().map(|read| reads::Named {
+            path: &read.path,
+            glob: read.glob,
+            contents_below: read.contents_below,
+        });
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        reads::files(named, &start, home.as_deref())
+    });
+    // A slow file system must not cost more than a review.
+    tokio::time::timeout(Duration::from_secs(2), resolve)
+        .await
+        .ok()?
+        .ok()?
 }
 
 /// Resolve a relative path against the session's working directory, then
@@ -848,16 +891,38 @@ fn guarded_roots(context: w::RuntimeContext) -> Option<Vec<PathBuf>> {
     Some(roots)
 }
 
+/// What a read-only command may not read either: where the guarded roots link to, and the
+/// directories of Hya Bot, which lie beside Hya's.
+fn closed_to_reads(guarded_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let beside: Vec<_> = guarded_roots
+        .iter()
+        .filter(|root| root.ends_with("hya"))
+        .map(|root| root.with_file_name("hya-bot"))
+        .collect();
+    let resolved = guarded_roots.iter().chain(&beside);
+    let resolved: Vec<_> = resolved
+        .filter_map(|root| resolved_target(root).ok())
+        .collect();
+    beside.into_iter().chain(resolved).collect()
+}
+
 fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = "0.1.4");
+hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = "0.2.0");
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use hya_auto_review_core::Category::*;
+
+    #[test]
+    fn hya_bot_directories_beside_hyas_are_closed_to_reads() {
+        let closed = closed_to_reads(&["/xdg/state/hya".into(), "/work/hya.toml".into()]);
+        assert!(closed.contains(&"/xdg/state/hya-bot".into()));
+        assert!(!closed.contains(&"/work/hya-bot".into()));
+    }
 
     #[test]
     fn active_config_and_companions_are_human_only() -> Result<(), &'static str> {
@@ -877,6 +942,7 @@ mod tests {
         let context = RouteContext {
             guarded_roots: guarded_roots(runtime).ok_or("absolute configuration paths required")?,
             workdir: Some("/work/project".into()),
+            ..Default::default()
         };
         let edit = |name: &str| -> Result<PlannedAction, &'static str> {
             Ok(PlannedAction {
@@ -992,6 +1058,7 @@ mod tests {
             let cx = RouteContext {
                 workdir: Some(workdir.to_owned()),
                 guarded_roots: Vec::new(),
+                ..Default::default()
             };
             let write = |path: &str| {
                 let action = PlannedAction {
@@ -1028,6 +1095,7 @@ mod tests {
             let cx = RouteContext {
                 workdir: Some(workdir.clone()),
                 guarded_roots: vec![external_guarded.clone()],
+                ..Default::default()
             };
 
             // 1. Dangling symlink to .hya/config.toml (key reproduction check).
@@ -1105,6 +1173,7 @@ mod tests {
             let cx = RouteContext {
                 workdir: Some(workdir.clone()),
                 guarded_roots: Vec::new(),
+                ..Default::default()
             };
 
             // Direct symlink loop: a -> b, b -> a.
@@ -1155,6 +1224,7 @@ mod tests {
             let cx = RouteContext {
                 workdir: Some(workdir),
                 guarded_roots: Vec::new(),
+                ..Default::default()
             };
 
             // action.path == None, symlink path only in arguments["path"].
@@ -1246,6 +1316,7 @@ mod tests {
             let cx = RouteContext {
                 workdir: Some(real_cfg.clone()),
                 guarded_roots: roots,
+                ..Default::default()
             };
             let edit_real = PlannedAction {
                 tool: "write".into(),
