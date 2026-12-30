@@ -662,7 +662,16 @@ fn names_control_plane(action: &PlannedAction, cx: &RouteContext) -> bool {
         let exempt_job_log = is_exempt_job_log(token);
         let raw_path = Path::new(&token.text);
         let norm_path = normalize(raw_path);
-        if !exempt_job_log && (has_hya_component(raw_path) || has_hya_component(&norm_path)) {
+        // A quoted shell script or command substitution can be a single outer
+        // token. Its embedded relative paths are not components of that token.
+        if !exempt_job_log
+            && (has_hya_component(raw_path)
+                || has_hya_component(&norm_path)
+                || token
+                    .text
+                    .split_ascii_whitespace()
+                    .any(|word| has_hya_component(Path::new(word))))
+        {
             return true;
         }
         let token_lower = token.text.to_ascii_lowercase();
@@ -868,6 +877,8 @@ mod tests {
             "cat .hya/jobs/j1.log .hya/config.toml",
             r#"cat ".hya/marker.toml""#,
             "cat '.hya'/config.toml",
+            "sh -c 'cat .hya/config.toml'",
+            r#"echo "$(cat .hya/config.toml)""#,
             "cat $'.hya/config.toml'",
             "echo marker>.hya/marker.toml",
             "echo marker 2>.hya/config.toml",
