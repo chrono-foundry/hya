@@ -201,6 +201,9 @@ impl SessionEngine {
     pub async fn bind_scope_runtime(&self, scope: &CatalogScope, w: &Path) -> R<TurnBinding> {
         self.bind_scope_current(scope, w, true).await
     }
+    pub async fn bind_scope_catalog(&self, scope: &CatalogScope, w: &Path) -> R<TurnBinding> {
+        self.bind_scope_current(scope, w, false).await
+    }
     pub async fn bind_root_runtime(&self, w: &Path) -> R<TurnBinding> {
         self.bind_scope_runtime(&self.catalog_scope_for_directory(Some(w)).await?, w)
             .await
@@ -277,7 +280,7 @@ impl SessionEngine {
             &w,
             s,
             root,
-            BindOpts::new(BundleBind::Read, true, true),
+            BindOpts::new(BundleBind::Read, false, true),
         )
         .await
     }
@@ -586,7 +589,7 @@ impl SessionEngine {
         Ok(())
     }
     pub async fn admit_session_scope_work(&self, session: Sid) -> R<SessionScopeWorkLease> {
-        self.admit_scope_work(session, true).await
+        self.admit_scope_work(session, false).await
     }
 
     /// A capability executes against the same work binding, but cannot
@@ -734,28 +737,45 @@ impl SessionEngine {
         {
             return Err(BundleApiError::SessionNotFound(s));
         }
-        let work = match call.session {
-            Some(s) => Some(self.admit_session_scope_work(s).await?),
-            None => {
-                self.refresh_catalog_for_bundle_api().await;
-                None
-            }
-        };
-        let b = work.as_ref().map(SessionScopeWorkLease::binding);
+        if let Some(s) = call.session {
+            let work = self.admit_session_scope_work(s).await?;
+            return self.invoke_bundle_api_with_lease(call, &work).await;
+        }
+        self.refresh_catalog_for_bundle_api().await;
+        let apis =
+            self.runtime
+                .bundle_apis(&call.bundle)
+                .ok_or_else(|| BundleApiError::NotFound {
+                    bundle: call.bundle.clone(),
+                    scope: call.scope(),
+                    path: call.path.clone(),
+                })?;
+        apis.invoke(call).await
+    }
+
+    pub async fn invoke_bundle_api_with_lease(
+        &self,
+        call: BundleApiCall,
+        work: &SessionScopeWorkLease,
+    ) -> Result<BundleApiOutcome, BundleApiError> {
+        let session = call
+            .session
+            .filter(|&s| work.matches(&self.scope_invalidations, s))
+            .ok_or_else(|| {
+                BundleApiError::BadRequest("bundle API session does not match lease".into())
+            })?;
+        if work.cancellation().is_cancelled() {
+            return Err(E::Cancelled.into());
+        }
+        let b = work.binding();
         let apis = b
-            .map_or_else(
-                || self.runtime.bundle_apis(&call.bundle),
-                |b| b.bundle_apis(&call.bundle),
-            )
+            .bundle_apis(&call.bundle)
             .ok_or_else(|| BundleApiError::NotFound {
                 bundle: call.bundle.clone(),
                 scope: call.scope(),
                 path: call.path.clone(),
             })?;
-        let _h = call
-            .session
-            .zip(b)
-            .map(|(s, b)| self.scope_service_handoff(s, b));
+        let _h = self.scope_service_handoff(session, b);
         apis.invoke(call).await
     }
 

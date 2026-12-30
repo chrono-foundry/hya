@@ -8,6 +8,8 @@ pub mod journal;
 mod offline_catalogs;
 #[path = "../../../../tests/fixtures/private_home.rs"]
 mod private_home;
+mod skill_scan_bench;
+mod skill_scan_regression;
 
 use std::sync::Arc;
 
