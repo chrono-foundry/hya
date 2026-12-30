@@ -57,7 +57,13 @@ pub struct ProjectScopeRefresh {
 struct WatchedScopes {
     // None until the global paths (included in every watch) have been registered.
     generation: Option<u64>,
-    paths: HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>,
+    scopes: HashMap<ScopeKey, ScopeWatch>,
+    next_epoch: u64,
+}
+struct ScopeWatch {
+    paths: Vec<(PathBuf, WatchPath)>,
+    roots: Vec<PathBuf>,
+    epoch: u64,
 }
 struct ConfigPluginsState {
     applied: Option<String>,
@@ -82,7 +88,7 @@ struct ProjectSources {
     permissions_snapshot: Option<Arc<PermissionsFile>>,
     attempted: Option<[u8; 32]>,
     bundle_inputs: Option<[u8; 32]>,
-    bundle_input_generation: Option<u64>,
+    bundle_input_generation: Option<(u64, u64)>,
     plugins: ProjectPlugins,
     inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
@@ -473,12 +479,24 @@ impl ProjectScopeRefresh {
     }
     fn global_paths(&self) -> Vec<(PathBuf, WatchPath)> {
         let cfg = self.installed.config_file();
+        let profiles = cfg.with_file_name("profiles");
         let mut global = vec![
             (cfg.to_owned(), WatchPath::File),
-            (cfg.with_file_name("profiles"), WatchPath::Tree),
+            (profiles.clone(), WatchPath::Tree),
             (self.tool_priority.path().to_owned(), WatchPath::File),
             (super::config::user_bundle_config_root(cfg), WatchPath::Tree),
         ];
+        // The tree watch sees link replacements, not writes to their targets.
+        if let Ok(entries) = std::fs::read_dir(&profiles) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "toml")
+                    && let Ok(target) = std::fs::read_link(&path)
+                {
+                    global.push((profiles.join(target), WatchPath::File));
+                }
+            }
+        }
         global.extend(
             self.installed
                 .registry_files()
@@ -506,28 +524,29 @@ impl ProjectScopeRefresh {
         let generation = self.changes.generation();
         if force || watched.generation != generation {
             self.changes.set_paths(
-                self.global_paths()
-                    .into_iter()
-                    .chain(watched.paths.values().flatten().cloned()),
+                self.global_paths().into_iter().chain(
+                    watched
+                        .scopes
+                        .values()
+                        .flat_map(|s| s.paths.iter().cloned()),
+                ),
             );
             watched.generation = generation;
         }
         generation
     }
-    fn watched_generation(&self, scope: Option<(&ScopeKey, &[PathBuf])>) -> Option<u64> {
-        let mut watched = lock_unpoison(&self.watched_scopes);
+    fn watched_generation(&self, watched: &mut WatchedScopes) -> Option<u64> {
         watched.generation?;
-        if let Some((key, roots)) = scope {
-            let paths = watched.paths.get(key)?;
-            // A project can keep its key while its trusted roots change.
-            if !roots
-                .iter()
-                .all(|root| paths.contains(&(root_bundles_dir(root), WatchPath::Tree)))
-            {
-                return None;
-            }
+        self.sync_watches(watched, false)
+    }
+    fn watched_scope_generation(&self, key: &ScopeKey, roots: &[PathBuf]) -> Option<(u64, u64)> {
+        let mut watched = lock_unpoison(&self.watched_scopes);
+        let scope = watched.scopes.get(key)?;
+        if !roots.iter().all(|root| scope.roots.contains(root)) {
+            return None;
         }
-        self.sync_watches(&mut watched, false)
+        let epoch = scope.epoch;
+        Some((self.watched_generation(&mut watched)?, epoch))
     }
     pub fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
         self.changes.subscribe_notify()
@@ -643,7 +662,7 @@ impl ProjectScopeRefresh {
         explicit: bool,
     ) -> Result<(), CoreError> {
         let mut state = config.state.lock().await;
-        let input_gen = self.watched_generation(None);
+        let input_gen = self.watched_generation(&mut lock_unpoison(&self.watched_scopes));
         if !explicit && input_gen.is_some() && state.checked_generation == input_gen {
             return Ok(());
         }
@@ -740,7 +759,7 @@ impl ProjectScopeRefresh {
             (_, e) => e,
         };
         let bundles_enabled = !self.installed.builtin_selection().is_bare();
-        let input_gen = self.watched_generation(Some((&key, roots)));
+        let input_gen = self.watched_scope_generation(&key, roots);
         let permissions_unchanged = state
             .permissions_snapshot
             .as_ref()
@@ -1414,7 +1433,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
     }
     fn detach_scope(&self, key: &ScopeKey) -> Option<Box<dyn Send>> {
         let r = lock_unpoison(&self.scopes).remove(key);
-        lock_unpoison(&self.watched_scopes).paths.remove(key);
+        lock_unpoison(&self.watched_scopes).scopes.remove(key);
         let s = self.installed.source_cache().detach_scope(key);
         (r.is_some() || !s.is_empty()).then(|| Box::new((r, s)) as Box<dyn Send>)
     }
@@ -1452,13 +1471,30 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         }
         let (live, key) = (runtime.scope_keys(), scope.key());
         let mut watched = lock_unpoison(&self.watched_scopes);
-        let before = watched.paths.len();
-        watched.paths.retain(|k, _| live.contains(k) || *k == key);
-        let changed = watched.paths.get(&key) != Some(&desired);
+        let before = watched.scopes.len();
+        watched.scopes.retain(|k, _| live.contains(k) || *k == key);
+        let prev = watched.scopes.get(&key);
+        let changed = prev.is_none_or(|s| s.paths != desired);
         if changed {
-            watched.paths.insert(key, desired);
+            // A cancelled bind can switch roots and back without a file event
+            // or a scan. Only a continuous watch can reuse the previous scan.
+            let epoch = match prev {
+                Some(s) if s.roots == trusted => s.epoch,
+                _ => {
+                    watched.next_epoch += 1;
+                    watched.next_epoch
+                }
+            };
+            watched.scopes.insert(
+                key,
+                ScopeWatch {
+                    paths: desired,
+                    roots: trusted,
+                    epoch,
+                },
+            );
         }
-        let update = changed || watched.paths.len() != before;
+        let update = changed || watched.scopes.len() != before;
         self.sync_watches(&mut watched, update);
     }
     fn enforces_project_trust(&self) -> bool {
@@ -1608,6 +1644,90 @@ async fn unwatched_global_refresh_rereads_plugin_config() -> anyhow::Result<()> 
     std::fs::write(&config, "[plugins.invalid")?;
     assert!(refresh.refresh_if_changed(&runtime).await.is_err());
     assert_eq!(refresh.config_plugin_reads.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn global_refresh_tracks_symlinked_profile_target() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir()?;
+    let profiles = tmp.path().join("profiles");
+    let external = tempfile::tempdir()?;
+    let target = external.path().join("settings.toml");
+    std::fs::create_dir(&profiles)?;
+    std::fs::write(&target, "")?;
+    std::os::unix::fs::symlink(&target, profiles.join("default.toml"))?;
+    let runtime = Arc::new(RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    ));
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(tmp.path().join("config.toml")),
+    ))
+    .with_config_plugins(Arc::new(RuntimeReconciler::new(runtime.clone())), false)?;
+    refresh.watch_global();
+    let before = refresh.input_generation();
+    refresh.refresh_if_changed(&runtime).await?;
+    refresh.refresh_if_changed(&runtime).await?;
+    let reads = refresh.config_plugin_reads.load(Ordering::Relaxed);
+    // FSEvents may deliver the fixture's creation after watch_global.
+    if before == refresh.input_generation() {
+        assert_eq!(reads, 1);
+    }
+
+    let notify = refresh.subscribe_notify();
+    let changed = notify.notified();
+    std::fs::write(&target, "[broken")?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), changed).await?;
+    assert!(refresh.refresh_if_changed(&runtime).await.is_err());
+    assert_eq!(
+        refresh.config_plugin_reads.load(Ordering::Relaxed),
+        reads + 1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_refresh_after_watch_returns_to_previous_root() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    use hya_domain::domain::ProjectId;
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().canonicalize()?;
+    let a = dir.join("a");
+    let b = dir.join("b");
+    let mut permissions = String::from("schema_version = 1\n");
+    for root in [&a, &b] {
+        std::fs::create_dir_all(root.join(".hya"))?;
+        permissions.push_str(&format!("[projects.{root:?}]\ntrust = \"all\"\n"));
+    }
+    std::fs::write(dir.join("permissions.toml"), permissions)?;
+    let runtime = RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    );
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(dir.join("config.toml")),
+    ));
+    let id = ProjectId::new();
+    let scope = |root: &Path| CatalogScope::Project {
+        id,
+        roots: vec![root.to_owned()],
+    };
+    refresh.watch_scope(&runtime, &scope(&a), &a);
+    refresh.refresh_scope(&runtime, &scope(&a)).await?;
+    // Binding B was cancelled after registration but before refresh_scope.
+    refresh.watch_scope(&runtime, &scope(&b), &b);
+    std::fs::write(a.join(".hya/config.toml"), "[broken")?;
+    refresh.watch_scope(&runtime, &scope(&a), &a);
+    assert!(refresh.refresh_scope(&runtime, &scope(&a)).await.is_err());
     Ok(())
 }
 
