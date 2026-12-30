@@ -1150,6 +1150,7 @@ struct Agent {
     /// The daemon found at startup serves the session-defaults route.
     options: bool,
     client: OnceLock<ClientCapabilities>,
+    init_lock: tokio::sync::Mutex<()>,
     last_auth: tokio::sync::Mutex<Option<AuthStatusResponse>>,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
     session_gates: Mutex<HashMap<SessionId, Arc<SessionGate>>>,
@@ -1339,10 +1340,11 @@ impl Agent {
         }
     }
     async fn initialize(&self, req: InitializeRequest) -> Result<InitializeResponse> {
+        let _init = self.init_lock.lock().await;
+        if self.client.get().is_some() {
+            return Err(Error::invalid_request());
+        }
         let terminal_auth = req.client_capabilities.auth.terminal;
-        self.client
-            .set(req.client_capabilities)
-            .map_err(|_| Error::invalid_request())?;
         let s = SessionCapabilities::new()
             .list(SessionListCapabilities::new())
             .additional_directories(SessionAdditionalDirectoriesCapabilities::new())
@@ -1369,15 +1371,18 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let response = InitializeResponse::new(ProtocolVersion::V1)
+        let mut response = InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(info)
             .agent_capabilities(caps)
             .auth_methods(methods);
         if self.backend.supports_steering().await {
             let mut meta = serde_json::Map::new();
             meta.insert("steering".into(), json!({"supported": true}));
-            return Ok(response.meta(meta));
+            response = response.meta(meta);
         }
+        self.client
+            .set(req.client_capabilities)
+            .map_err(|_| Error::invalid_request())?;
         Ok(response)
     }
     async fn prompt(
@@ -5317,6 +5322,184 @@ mod tests {
         assert_eq!(wants(json!({ "configOptions": { "boolean": {} } })), 0);
         assert_eq!(wants(json!({ "notices": {} })), 4);
         assert_eq!(wants(json!({ "compaction": {} })), 2);
+    }
+
+    fn terminal_auth_init_request() -> InitializeRequest {
+        let caps: ClientCapabilities =
+            serde_json::from_value(json!({ "auth": { "terminal": true } })).unwrap();
+        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps)
+    }
+
+    #[tokio::test]
+    async fn initialize_defers_client_commit_until_terminal_auth_succeeds() {
+        use std::sync::atomic::AtomicUsize;
+        use tonic::codec::ProstCodec;
+        use tonic::server::Grpc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let router = axum::Router::new().route(
+            "/hya.v2.Catalog/ListProviders",
+            axum::routing::post(move |req: axum::extract::Request| {
+                let count = count.clone();
+                async move {
+                    let svc =
+                        tower::service_fn(move |_req: tonic::Request<pb::ListProvidersRequest>| {
+                            let count = count.clone();
+                            async move {
+                                let attempt = count.fetch_add(1, Relaxed);
+                                if attempt == 0 {
+                                    Err(tonic::Status::unavailable("daemon starting"))
+                                } else {
+                                    Ok(tonic::Response::new(pb::ListProvidersResponse::default()))
+                                }
+                            }
+                        });
+                    Grpc::new(ProstCodec::default())
+                        .unary(svc, req)
+                        .await
+                        .map(axum::body::Body::new)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await;
+        });
+        let _guard = stop.drop_guard();
+
+        let agent = Agent {
+            backend: Arc::new(Backend {
+                url: Mutex::new(url),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let first = agent.initialize(terminal_auth_init_request()).await;
+        assert!(first.is_err());
+        assert_eq!(
+            agent.ready().unwrap_err().code,
+            Error::invalid_request().code
+        );
+
+        agent
+            .initialize(terminal_auth_init_request())
+            .await
+            .unwrap();
+        assert!(agent.ready().unwrap().auth.terminal);
+
+        let duplicate = agent
+            .initialize(terminal_auth_init_request())
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.code, Error::invalid_request().code);
+        assert_eq!(attempts.load(Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn initialize_serializes_concurrent_calls_and_recovers_from_cancellation() {
+        use std::sync::atomic::AtomicUsize;
+        use tonic::codec::ProstCodec;
+        use tonic::server::Grpc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let count = attempts.clone();
+        let on_enter = entered.clone();
+        let on_release = release.clone();
+        let router = axum::Router::new().route(
+            "/hya.v2.Catalog/ListProviders",
+            axum::routing::post(move |req: axum::extract::Request| {
+                let count = count.clone();
+                let on_enter = on_enter.clone();
+                let on_release = on_release.clone();
+                async move {
+                    let svc =
+                        tower::service_fn(move |_req: tonic::Request<pb::ListProvidersRequest>| {
+                            let count = count.clone();
+                            let on_enter = on_enter.clone();
+                            let on_release = on_release.clone();
+                            async move {
+                                let attempt = count.fetch_add(1, Relaxed);
+                                if attempt < 2 {
+                                    on_enter.notify_one();
+                                    on_release.notified().await;
+                                }
+                                Ok::<_, tonic::Status>(tonic::Response::new(
+                                    pb::ListProvidersResponse::default(),
+                                ))
+                            }
+                        });
+                    Grpc::new(ProstCodec::default())
+                        .unary(svc, req)
+                        .await
+                        .map(axum::body::Body::new)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await;
+        });
+        let _guard = stop.drop_guard();
+
+        let agent = Arc::new(Agent {
+            backend: Arc::new(Backend {
+                url: Mutex::new(url),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // Cancelling an in-flight initialize drops the lock and leaves client unset.
+        let cancelled = {
+            let a = agent.clone();
+            tokio::spawn(async move { a.initialize(terminal_auth_init_request()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(
+            agent.ready().unwrap_err().code,
+            Error::invalid_request().code
+        );
+
+        // Two concurrent initialize calls serialize: the first succeeds, the second
+        // sees the committed OnceLock without repeating ListProviders.
+        let first = {
+            let a = agent.clone();
+            tokio::spawn(async move { a.initialize(terminal_auth_init_request()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let second = {
+            let a = agent.clone();
+            tokio::spawn(async move { a.initialize(terminal_auth_init_request()).await })
+        };
+        tokio::task::yield_now().await;
+        release.notify_waiters();
+
+        let (r1, r2) = tokio::join!(first, second);
+        r1.unwrap().unwrap();
+        assert_eq!(r2.unwrap().unwrap_err().code, Error::invalid_request().code);
+        assert!(agent.ready().unwrap().auth.terminal);
+        assert_eq!(attempts.load(Relaxed), 2);
     }
 
     #[tokio::test]
