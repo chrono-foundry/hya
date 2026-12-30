@@ -250,6 +250,9 @@ message MessageInfo {
   // round sent: the session's context occupancy against the model's
   // `ModelSummary.context_limit`. Unset without per-round usage.
   TokenUsage round_usage = 13;
+  // True when this system message is a context compaction summary marker
+  // recorded by `ContextCompacted`.
+  bool is_compaction = 14;
 }
 
 // Recorded failure of the turn behind an assistant message.

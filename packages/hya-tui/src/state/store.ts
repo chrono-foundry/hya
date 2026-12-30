@@ -1039,7 +1039,7 @@ function reconcileMessage(prev: MessageInfo | undefined, next: MessageInfo): Mes
       else { sharedParts[i] = n; partsSame = false }
     }
   }
-  const scalarSame = prev.role === next.role && prev.agent === next.agent && prev.model === next.model && prev.finish === next.finish && prev.finishCause === next.finishCause && prev.error?.code === next.error?.code && prev.error?.message === next.error?.message && sameUsage(prev.usage, next.usage) && sameUsage(prev.roundUsage, next.roundUsage)
+  const scalarSame = prev.role === next.role && prev.agent === next.agent && prev.model === next.model && prev.finish === next.finish && prev.finishCause === next.finishCause && prev.isCompaction === next.isCompaction && prev.error?.code === next.error?.code && prev.error?.message === next.error?.message && sameUsage(prev.usage, next.usage) && sameUsage(prev.roundUsage, next.roundUsage)
   if (scalarSame && partsSame) return prev
   return anyReused && sharedParts ? { ...next, parts: sharedParts } : next
 }

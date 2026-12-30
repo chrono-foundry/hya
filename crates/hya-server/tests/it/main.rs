@@ -735,3 +735,231 @@ async fn check_local_only_transport(state: &AppState) -> anyhow::Result<()> {
     assert_eq!(error.code(), tonic::Code::PermissionDenied);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_marker_list_messages_and_event_replay_benchmark() -> anyhow::Result<()> {
+    use hya_domain::domain::{
+        AgentName, CompactionStrategy, Envelope, Event, EventSeq, FinishReason, MessageId,
+        ModelRef, PartId, Role, SessionId, SessionKind,
+    };
+    use std::time::Instant;
+
+    let runtime = offline_runtime(None, Arc::new(ProviderKinds::core()), Default::default())
+        .with_flags(RuntimeFlags {
+            pure: true,
+            bare: true,
+            ..Default::default()
+        });
+    let session = SessionId::new();
+    let user_id = MessageId::new();
+    let assistant_id = MessageId::new();
+    let assistant_part = PartId::new();
+    let plain_sys_id = MessageId::new();
+    let marker_id = MessageId::new();
+    let marker_part = PartId::new();
+
+    let mut events = Vec::with_capacity(5016);
+    events.push(Event::SessionCreated {
+        session,
+        project: None,
+        parent: None,
+        workdir: "/tmp".into(),
+        agent: AgentName::new("hya-main"),
+        model: ModelRef::new("openai/gpt-5"),
+        kind: SessionKind::default(),
+    });
+    events.push(Event::MessageStarted {
+        session,
+        message: user_id,
+        role: Role::User,
+        agent: None,
+        model: None,
+    });
+    events.push(Event::MessageStarted {
+        session,
+        message: assistant_id,
+        role: Role::Assistant,
+        agent: None,
+        model: None,
+    });
+    events.push(Event::TextStart {
+        session,
+        message: assistant_id,
+        part: assistant_part,
+    });
+    for i in 0..5000u32 {
+        events.push(Event::TextDelta {
+            session,
+            message: assistant_id,
+            part: assistant_part,
+            delta: format!("tok{i} "),
+        });
+    }
+    events.push(Event::TextEnd {
+        session,
+        message: assistant_id,
+        part: assistant_part,
+    });
+    events.push(Event::MessageFinished {
+        session,
+        message: assistant_id,
+        role: Role::Assistant,
+        finish: FinishReason::Stop,
+        tokens: None,
+        cause: None,
+    });
+    events.push(Event::MessageStarted {
+        session,
+        message: plain_sys_id,
+        role: Role::System,
+        agent: None,
+        model: None,
+    });
+    events.push(Event::MessageStarted {
+        session,
+        message: marker_id,
+        role: Role::System,
+        agent: None,
+        model: None,
+    });
+    events.push(Event::TextStart {
+        session,
+        message: marker_id,
+        part: marker_part,
+    });
+    events.push(Event::TextDelta {
+        session,
+        message: marker_id,
+        part: marker_part,
+        delta: "Compacted summary".into(),
+    });
+    events.push(Event::TextEnd {
+        session,
+        message: marker_id,
+        part: marker_part,
+    });
+    events.push(Event::ContextCompacted {
+        session,
+        message: marker_id,
+        strategy: CompactionStrategy::Rewrite,
+        from_message: user_id,
+        to_message: assistant_id,
+        folded_count: 2,
+        input_tokens_est: 20_000,
+        threshold: 16_000,
+        step_cut: None,
+    });
+
+    let envelopes: Vec<_> = events
+        .into_iter()
+        .enumerate()
+        .map(|(i, event)| Envelope {
+            seq: EventSeq((i + 1) as u64),
+            ts_millis: 1_700_000_000_000 + i as i64,
+            event,
+        })
+        .collect();
+    let event_count = envelopes.len();
+    let journal = Journal::from_replay(session, envelopes);
+    let app = PreparedServer::build(journal, runtime).await?;
+    let mut service = ServerRuntime::assemble(app, |b| b)?;
+    let state = service.app_state();
+
+    let get_large = |path: String| {
+        let state = state.clone();
+        async move {
+            let req = Request::get(&path)
+                .header("host", "localhost")
+                .body(Body::empty())?;
+            let res = router(state).oneshot(req).await?;
+            let status = res.status();
+            let raw = to_bytes(res.into_body(), 16 * 1024 * 1024).await?;
+            let bytes = raw.len();
+            let json: serde_json::Value = serde_json::from_slice(&raw)?;
+            Ok::<_, anyhow::Error>((status, json, bytes))
+        }
+    };
+
+    // Warm the projection cache, then verify HTTP list_messages and get_message.
+    let messages_path = format!("/v2/sessions/{session}/messages");
+    let (status, msgs_json, _) = get_large(messages_path.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let msgs = msgs_json["messages"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing messages array"))?;
+    let flag_for = |id: MessageId| -> bool {
+        msgs.iter()
+            .find(|m| m["id"] == id.to_string())
+            .and_then(|m| m.get("isCompaction"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    assert!(!flag_for(user_id));
+    assert!(!flag_for(assistant_id));
+    assert!(!flag_for(plain_sys_id));
+    assert!(flag_for(marker_id));
+
+    let single_path = format!("/v2/sessions/{session}/messages/{marker_id}");
+    let (single_status, single_json, _) = get_large(single_path).await?;
+    assert_eq!(single_status, StatusCode::OK);
+    assert_eq!(single_json["isCompaction"], serde_json::json!(true));
+
+    // Measure new path (list_messages only) vs old path (list_messages + list_events from sinceSeq=0).
+    let t_new = Instant::now();
+    let (status, new_body, new_bytes) = get_large(messages_path.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let new_markers: Vec<_> = new_body["messages"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing messages"))?
+        .iter()
+        .filter(|m| m.get("isCompaction") == Some(&serde_json::json!(true)))
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    let new_elapsed = t_new.elapsed();
+    assert_eq!(new_markers, vec![marker_id.to_string()]);
+
+    let t_old = Instant::now();
+    let (status, _, mut old_bytes) = get_large(messages_path).await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut old_reqs = 1usize;
+    let mut since = 0u64;
+    let mut old_markers = Vec::new();
+    loop {
+        let path = format!("/v2/sessions/{session}/events?sinceSeq={since}");
+        let (st, ev_body, b) = get_large(path).await?;
+        assert_eq!(st, StatusCode::OK);
+        old_reqs += 1;
+        old_bytes += b;
+        let next: u64 = ev_body["nextSeq"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if let Some(arr) = ev_body["events"].as_array() {
+            for ev in arr {
+                if let Some(id) = ev
+                    .get("compactionApplied")
+                    .and_then(|c| c.get("message"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    old_markers.push(id.to_owned());
+                }
+            }
+        }
+        if next <= since {
+            break;
+        }
+        since = next;
+    }
+    let old_elapsed = t_old.elapsed();
+    assert_eq!(old_markers, vec![marker_id.to_string()]);
+    assert_eq!(old_reqs, 3);
+
+    eprintln!(
+        "compaction_marker_benchmark (events={event_count}): new=1 req ({new_bytes} B) in {:?}, old={old_reqs} reqs ({old_bytes} B) in {:?}",
+        new_elapsed, old_elapsed
+    );
+
+    service.drain(ShutdownReason::Stop, || {}).await;
+    service.finish_shutdown().await?;
+    Ok(())
+}

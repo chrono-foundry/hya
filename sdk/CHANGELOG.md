@@ -1,5 +1,11 @@
 # 5.0.0 (major)
 
+- `MessageInfo.isCompaction` (`is_compaction`) marks system messages produced by
+  context compaction (`ContextCompacted`) directly on message projections so
+  clients do not need to replay raw session events to identify compaction
+  markers. Rust consumers constructing `pb::MessageInfo` can use
+  `..Default::default()`.
+
 - `SessionInfo.agentModelOverride` reports the current agent’s stored model
   independently of the session model. When setting `model` in `UpdateSession`,
   pass `agentModelOverride` to restore it separately, or an empty string to

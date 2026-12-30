@@ -5583,6 +5583,9 @@
           },
           "roundUsage": {
             "$ref": "#/components/schemas/TokenUsage"
+          },
+          "isCompaction": {
+            "type": "boolean"
           }
         }
       },
