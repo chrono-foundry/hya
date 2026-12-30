@@ -3,6 +3,9 @@
 use crate::app::{provider_login::ProviderLogins, provider_registry::ProviderKinds};
 use crate::provider::{ModelRouting, ProviderCatalogSnapshot};
 use arc_swap::ArcSwap;
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
 use std::{path::PathBuf, sync::Arc};
 
 /// Router and discovery catalog from one publication. Hold both through a rebuild.
@@ -22,7 +25,55 @@ pub trait ProviderCatalogHost: Send + Sync {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct ModelsRev(pub(super) PathBuf, pub(super) Option<String>);
+pub(super) struct ModelsMeta {
+    pub(super) len: u64,
+    pub(super) modified: Option<SystemTime>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ModelsRev {
+    pub(super) path: PathBuf,
+    pub(super) meta: Option<ModelsMeta>,
+    pub(super) contents: Option<String>,
+}
+
+pub(super) struct ProviderLockState {
+    pub(super) models_rev: Option<ModelsRev>,
+    pub(super) revision: u64,
+    pub(super) global_revision: u64,
+    pub(super) provider_revisions: BTreeMap<String, u64>,
+}
+
+impl ProviderLockState {
+    pub(super) fn new(models_rev: Option<ModelsRev>) -> Self {
+        Self {
+            models_rev,
+            revision: 0,
+            global_revision: 0,
+            provider_revisions: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn bump_provider(&mut self, id: &str) -> u64 {
+        self.revision += 1;
+        self.provider_revisions.insert(id.to_owned(), self.revision);
+        self.revision
+    }
+
+    pub(super) fn bump_global(&mut self) -> u64 {
+        self.revision += 1;
+        self.global_revision = self.revision;
+        self.revision
+    }
+
+    pub(super) fn is_provider_stale(&self, id: &str, start_rev: u64) -> bool {
+        self.global_revision > start_rev
+            || self
+                .provider_revisions
+                .get(id)
+                .is_some_and(|&rev| rev > start_rev)
+    }
+}
 
 #[derive(Clone)]
 pub struct ProviderManager {
@@ -33,6 +84,7 @@ pub(super) struct ProviderState {
     pub(super) host: Arc<dyn ProviderCatalogHost>,
     pub(super) config_file: PathBuf,
     pub(super) kinds: Arc<ArcSwap<ProviderKinds>>,
-    pub(super) lock: tokio::sync::Mutex<Option<ModelsRev>>,
+    pub(super) lock: tokio::sync::Mutex<ProviderLockState>,
+    pub(super) reload_in_flight: AtomicBool,
     pub(super) logins: ProviderLogins,
 }

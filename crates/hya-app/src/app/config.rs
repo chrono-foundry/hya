@@ -40,9 +40,10 @@ pub use provider::{
 };
 pub use provider::{ParsedConfig, PendingCatalogDiscovery, parse, validate_models_file};
 pub(crate) use provider::{
-    discover_raw, merged_provider_accounts, parse_at, rebuild_providers_at, require_endpoint,
-    resolve_probe_target, unavailable_bundles as unavailable_provider_bundles, update_pending,
-    validated_proxy,
+    discover_pending_catalogs, discover_raw, merged_provider_accounts, parse_at,
+    prepare_rebuild_providers_at, rebuild_providers_at, require_endpoint, resolve_probe_target,
+    splice_pending_catalogs, splice_provider_rebuild,
+    unavailable_bundles as unavailable_provider_bundles, update_pending, validated_proxy,
 };
 pub use schema::validate_tui_file;
 pub use toml_input::read_opt;

@@ -144,6 +144,16 @@ struct Plan {
     models: Vec<ProviderModel>,
     state: ProviderCatalogState,
 }
+pub(crate) struct PreparedPendingRefresh {
+    replaced: BTreeSet<String>,
+    plans: Vec<Plan>,
+}
+pub(crate) struct PreparedProviderRebuild {
+    ids: Option<BTreeSet<String>>,
+    pub(crate) configured: BTreeSet<String>,
+    plans: Vec<Plan>,
+    pub(crate) discovery: BTreeMap<String, DiscoveryResult>,
+}
 struct DeclarativeAccount {
     label: String,
     base_url: Option<String>,
@@ -1978,11 +1988,9 @@ pub(crate) fn update_pending(
     Ok(())
 }
 
-pub async fn refresh_pending_catalogs(
+pub(crate) async fn discover_pending_catalogs(
     pending: Vec<PendingCatalogDiscovery>,
-    cur: &Snap,
-    cur_router: &dyn ModelRouting,
-) -> anyhow::Result<(ProviderRouter, Arc<Snap>)> {
+) -> anyhow::Result<PreparedPendingRefresh> {
     let replaced: BTreeSet<_> = pending.iter().map(|e| e.provider_id.clone()).collect();
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let (mut prep, mut plans) = (
@@ -2035,7 +2043,40 @@ pub async fn refresh_pending_catalogs(
             &e.kinds,
         )?);
     }
-    Ok(splice(Some((cur, cur_router)), &replaced, plans, None))
+    Ok(PreparedPendingRefresh { replaced, plans })
+}
+
+pub(crate) fn splice_pending_catalogs(
+    mut prepared: PreparedPendingRefresh,
+    cur: &Snap,
+    cur_router: &dyn ModelRouting,
+    keep: impl Fn(&str) -> bool,
+) -> Option<(ProviderRouter, Arc<Snap>)> {
+    prepared.replaced.retain(|id| keep(id));
+    prepared.plans.retain(|p| keep(&p.state.provider_id));
+    if prepared.replaced.is_empty() {
+        return None;
+    }
+    Some(splice(
+        Some((cur, cur_router)),
+        &prepared.replaced,
+        prepared.plans,
+        None,
+    ))
+}
+
+pub async fn refresh_pending_catalogs(
+    pending: Vec<PendingCatalogDiscovery>,
+    cur: &Snap,
+    cur_router: &dyn ModelRouting,
+) -> anyhow::Result<(ProviderRouter, Arc<Snap>)> {
+    let prepared = discover_pending_catalogs(pending).await?;
+    Ok(splice(
+        Some((cur, cur_router)),
+        &prepared.replaced,
+        prepared.plans,
+        None,
+    ))
 }
 
 pub async fn rebuild_providers(
@@ -2048,14 +2089,12 @@ pub async fn rebuild_providers(
     rebuild_providers_at(&active_config_path(), ids, mode, cur, cur_router, kinds).await
 }
 
-pub(crate) async fn rebuild_providers_at(
+pub(crate) async fn prepare_rebuild_providers_at(
     path: &Path,
     ids: Option<&BTreeSet<String>>,
     mode: DiscoverMode,
-    cur: &Snap,
-    cur_router: &dyn ModelRouting,
     kinds: &ProviderKinds,
-) -> anyhow::Result<ProviderRebuild> {
+) -> anyhow::Result<PreparedProviderRebuild> {
     let (mut selected, mut local, mut implicit_local) = (Vec::new(), false, BTreeSet::new());
     if let Some(mut parsed) = parse_at(path)? {
         (local, implicit_local) = prep_local(&mut parsed.models);
@@ -2086,11 +2125,6 @@ pub(crate) async fn rebuild_providers_at(
         .filter(|p| !implicit_local.contains(&p.id))
         .map(|p| p.id.clone())
         .collect();
-    let mut replaced = configured.clone();
-    match ids {
-        Some(ids) => replaced.extend(ids.iter().cloned()),
-        None => replaced.extend(cur.providers().iter().map(|s| s.provider_id.clone())),
-    }
     let mut plans = Vec::with_capacity(selected.len());
     let mut discovery = BTreeMap::new();
     for mut p in selected {
@@ -2132,13 +2166,43 @@ pub(crate) async fn rebuild_providers_at(
             discovery.insert(p.id.clone(), d);
         }
     }
-    let (router, catalog) = splice(Some((cur, cur_router)), &replaced, plans, None);
-    Ok(ProviderRebuild {
-        router,
-        catalog,
+    Ok(PreparedProviderRebuild {
+        ids: ids.cloned(),
         configured,
+        plans,
         discovery,
     })
+}
+
+pub(crate) fn splice_provider_rebuild(
+    prepared: PreparedProviderRebuild,
+    cur: &Snap,
+    cur_router: &dyn ModelRouting,
+) -> ProviderRebuild {
+    let mut replaced = prepared.configured.clone();
+    match &prepared.ids {
+        Some(ids) => replaced.extend(ids.iter().cloned()),
+        None => replaced.extend(cur.providers().iter().map(|s| s.provider_id.clone())),
+    }
+    let (router, catalog) = splice(Some((cur, cur_router)), &replaced, prepared.plans, None);
+    ProviderRebuild {
+        router,
+        catalog,
+        configured: prepared.configured,
+        discovery: prepared.discovery,
+    }
+}
+
+pub(crate) async fn rebuild_providers_at(
+    path: &Path,
+    ids: Option<&BTreeSet<String>>,
+    mode: DiscoverMode,
+    cur: &Snap,
+    cur_router: &dyn ModelRouting,
+    kinds: &ProviderKinds,
+) -> anyhow::Result<ProviderRebuild> {
+    let prepared = prepare_rebuild_providers_at(path, ids, mode, kinds).await?;
+    Ok(splice_provider_rebuild(prepared, cur, cur_router))
 }
 
 pub(crate) struct ProbeAccountTarget {
