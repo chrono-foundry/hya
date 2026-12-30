@@ -279,17 +279,47 @@ struct ScopedObserverEntry {
     admits_session_error: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Subscription {
+    idx: usize,
+    initial: bool,
+}
+
+// Match before the first callback, even when a callback changes another hook's
+// subscription. Borrow the unchanged prefix and only collect a dynamic suffix.
+fn snapshot(
+    candidates: &[Subscription],
+    enabled: impl Fn(usize) -> bool,
+) -> impl DoubleEndedIterator<Item = &usize> {
+    let mut prefix = candidates.len();
+    let mut changed = Vec::new();
+    for (pos, candidate) in candidates.iter().enumerate() {
+        let active = enabled(candidate.idx);
+        if active != candidate.initial {
+            prefix = prefix.min(pos);
+        }
+        if pos >= prefix && active {
+            changed.push(&candidate.idx);
+        }
+    }
+    candidates[..prefix]
+        .iter()
+        .filter(|c| c.initial)
+        .map(|c| &c.idx)
+        .chain(changed)
+}
+
 #[derive(Clone)]
 struct DeclaredPointDispatch {
-    indices: Box<[usize]>,
+    indices: Box<[Subscription]>,
     has_mount_resolution: bool,
 }
 
 struct HookDispatchTable {
     authoritative_table: Option<Arc<crate::mount_table::BusMountTable>>,
-    by_point: [Box<[usize]>; HOOK_POINT_COUNT],
+    by_point: [Box<[Subscription]>; HOOK_POINT_COUNT],
     has_mount_resolution: [bool; HOOK_POINT_COUNT],
-    legacy_observers: [Box<[usize]>; 2],
+    legacy_observers: [Box<[Subscription]>; 2],
     scoped_observers: [Box<[ScopedObserverEntry]>; 2],
     declared: HashMap<Box<str>, DeclaredPointDispatch>,
     has_scoped_hooks: bool,
@@ -493,7 +523,7 @@ impl HookDispatchTable {
         let mut mp_buf = String::with_capacity(48);
 
         let mut has_mount_resolution = [false; HOOK_POINT_COUNT];
-        let by_point: [Box<[usize]>; HOOK_POINT_COUNT] = std::array::from_fn(|i| {
+        let by_point: [Box<[Subscription]>; HOOK_POINT_COUNT] = std::array::from_fn(|i| {
             let pt = HookPoint::ALL[i];
             if let Some(t) = table {
                 let mp = mount_point_key(&mut mp_buf, pt.name());
@@ -502,21 +532,26 @@ impl HookDispatchTable {
             ordered_indices_for_with_table(entries, table, pt.name(), &mut mp_buf, |e| {
                 e.admits(pt.name())
             })
-            .into_boxed_slice()
+            .into_iter()
+            .map(|idx| Subscription {
+                idx,
+                initial: entries[idx].handles(pt),
+            })
+            .collect()
         });
 
-        let legacy_all: Box<[usize]> = by_point[point_index(HookPoint::EventObserve)]
+        let legacy_all: Box<[Subscription]> = by_point[point_index(HookPoint::EventObserve)]
             .iter()
             .copied()
-            .filter(|&idx| {
-                let e = &entries[idx];
+            .filter(|c| {
+                let e = &entries[c.idx];
                 e.scoped_hook.is_none() && e.events
             })
             .collect();
-        let legacy_live: Box<[usize]> = legacy_all
+        let legacy_live: Box<[Subscription]> = legacy_all
             .iter()
             .copied()
-            .filter(|&idx| entries[idx].live_events)
+            .filter(|c| entries[c.idx].live_events)
             .collect();
         let legacy_observers = [legacy_all, legacy_live];
 
@@ -566,7 +601,12 @@ impl HookDispatchTable {
                     ordered_indices_for_with_table(entries, table, pt, &mut mp_buf, |e| {
                         e.admits(pt)
                     })
-                    .into_boxed_slice();
+                    .into_iter()
+                    .map(|idx| Subscription {
+                        idx,
+                        initial: entries[idx].declares(pt),
+                    })
+                    .collect();
                 declared.insert(
                     Box::from(pt.as_str()),
                     DeclaredPointDispatch {
@@ -774,9 +814,9 @@ impl HookChain {
     }
     // Mount admission and order are fixed, but public hooks can change subscriptions.
     fn subscribed(&self, pt: HookPoint) -> impl DoubleEndedIterator<Item = &usize> {
-        self.dispatch.by_point[point_index(pt)]
-            .iter()
-            .filter(move |&&idx| self.entries[idx].handles(pt))
+        snapshot(&self.dispatch.by_point[point_index(pt)], move |idx| {
+            self.entries[idx].handles(pt)
+        })
     }
     fn matching(&self, pt: HookPoint) -> impl Iterator<Item = &Arc<dyn NativeHook>> {
         self.subscribed(pt).map(|&idx| &self.entries[idx].hook)
@@ -785,9 +825,9 @@ impl HookChain {
         self.subscribed(pt).next().is_some()
     }
     fn legacy(&self, live: usize) -> impl Iterator<Item = &usize> {
-        self.dispatch.legacy_observers[live]
-            .iter()
-            .filter(|&&idx| self.entries[idx].handles(HookPoint::EventObserve))
+        snapshot(&self.dispatch.legacy_observers[live], |idx| {
+            self.entries[idx].handles(HookPoint::EventObserve)
+        })
     }
     fn scoped_admits(&self, obs: &ScopedObserverEntry, n: &str) -> bool {
         match n {
@@ -1206,12 +1246,17 @@ impl HookChain {
             indices: ordered_indices_for_with_table(&self.entries, table, pt, &mut buf, |e| {
                 e.admits(pt)
             })
-            .into_boxed_slice(),
+            .into_iter()
+            .map(|idx| Subscription {
+                idx,
+                initial: self.entries[idx].declares(pt),
+            })
+            .collect(),
         }))
     }
     pub fn declares(&self, pt: &str) -> bool {
         self.declared_dispatch(pt)
-            .is_some_and(|d| d.indices.iter().any(|&i| self.entries[i].declares(pt)))
+            .is_some_and(|d| d.indices.iter().any(|c| self.entries[c.idx].declares(pt)))
     }
     #[cfg(test)]
     pub(crate) async fn invoke_declared(&self, pt: &str, input: Value) -> Option<Value> {
@@ -1224,7 +1269,7 @@ impl HookChain {
         input: Value,
     ) -> Option<Value> {
         let d = self.declared_dispatch(pt)?;
-        let indices = d.indices.iter().filter(|&&i| self.entries[i].declares(pt));
+        let indices = snapshot(&d.indices, |i| self.entries[i].declares(pt));
         if d.has_mount_resolution {
             for &idx in indices {
                 if let Some(v) =
@@ -1965,6 +2010,61 @@ mod tests {
                 Ok(None)
             })
         }
+    }
+
+    #[test]
+    fn legacy_dispatch_snapshots_subscriptions_before_callbacks() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        struct Listener {
+            name: &'static str,
+            enabled: Arc<AtomicBool>,
+            calls: Arc<Mutex<Vec<(&'static str, u64)>>>,
+        }
+        impl NativeHook for Listener {
+            fn id(&self) -> &str {
+                self.name
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                if self.name == "A" || self.enabled.load(Relaxed) {
+                    &[HookPoint::EventObserve]
+                } else {
+                    &[]
+                }
+            }
+            fn on_event(&self, env: &Envelope) {
+                self.calls.lock().unwrap().push((self.name, env.seq.0));
+                if self.name == "A" {
+                    self.enabled.store(false, Relaxed);
+                }
+            }
+        }
+        let enabled = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let chain = HookChain::new(
+            ["A", "B"]
+                .into_iter()
+                .map(|name| {
+                    HookEntry::new(Arc::new(Listener {
+                        name,
+                        enabled: enabled.clone(),
+                        calls: calls.clone(),
+                    }))
+                })
+                .collect(),
+        );
+        for seq in [1, 2] {
+            chain.dispatch_legacy_event(&Envelope {
+                seq: hya_domain::domain::EventSeq(seq),
+                ts_millis: 0,
+                event: hya_domain::domain::Event::TextDelta {
+                    session: SessionId::new(),
+                    message: MessageId::new(),
+                    part: hya_domain::domain::PartId::new(),
+                    delta: String::new(),
+                },
+            });
+        }
+        assert_eq!(*calls.lock().unwrap(), [("A", 1), ("B", 1), ("A", 2)]);
     }
 
     #[test]
