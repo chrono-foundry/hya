@@ -7,7 +7,8 @@
 //! settled review is journaled as an `auto-review/review_recorded` extension
 //! event; the reducer folds those events into the per-turn circuit breaker.
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hya_auto_review_core::assess::{Decision, ReviewRequest, Verdict};
@@ -41,6 +42,9 @@ pub const REVIEW_RECORDED: &str = "review_recorded";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_OUTPUT_TOKENS: u32 = 4_096;
+const MAX_SYMLINK_HOPS: usize = 40;
+const UNRESOLVABLE_PATH: &str = "auto review could not resolve this target path safely (for example, \
+a symlink loop or unreadable directory), so it was rejected.";
 
 struct AutoReview {
     reducers: Reducers<AutoReviewReducer>,
@@ -215,8 +219,7 @@ async fn review(
     use w::PermissionDecision::{AllowOnce, Reject};
     let started = Instant::now();
     let workdir = session_workdir(cx, session).await;
-    let mut action = action.clone();
-    action.path = action.path.map(|raw| canonical(&raw, workdir.as_deref()));
+    let (action, resolution_failed) = canonicalize_action(action, workdir.as_deref());
     let action = &action;
     let (Ok((turn_key, transcript)), Ok((state, session_model))) = (
         transcript::read(cx, session).await,
@@ -269,7 +272,7 @@ async fn review(
         workdir: workdir.clone(),
         guarded_roots,
     };
-    let required = match route(action, &cx_route) {
+    let required = match route_canonicalized(action, &cx_route, resolution_failed) {
         Route::Deny(text) => {
             record["route"] = json!("deny");
             append(cx, session, record).await;
@@ -599,22 +602,117 @@ fn planned_action(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolveError {
+    Loop,
+    Other,
+}
+
+/// Extract the candidate file path using the same fallback order as
+/// `hya_auto_review_core::route::route`.
+fn candidate_path(action: &PlannedAction) -> Option<&str> {
+    action
+        .path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            (action.resource_kind == "path" && !action.resource.is_empty())
+                .then_some(action.resource.as_str())
+        })
+        .or_else(|| {
+            let args = action.arguments.as_ref()?;
+            ["path", "filePath", "file_path"]
+                .iter()
+                .find_map(|key| args.get(*key).and_then(Value::as_str))
+                .filter(|path| !path.is_empty())
+        })
+}
+
+/// Canonicalize the action's target path (including `resource` and argument
+/// fallbacks when `action.path` is unset). Returns `(action, resolution_failed)`.
+fn canonicalize_action(action: &PlannedAction, workdir: Option<&Path>) -> (PlannedAction, bool) {
+    let mut action = action.clone();
+    let Some(raw) = candidate_path(&action).map(str::to_owned) else {
+        return (action, false);
+    };
+    match canonical(&raw, workdir) {
+        Ok(resolved) => {
+            action.path = Some(resolved);
+            (action, false)
+        }
+        Err(_) => (action, true),
+    }
+}
+
+/// Route an already-canonicalized action, failing closed if path resolution
+/// failed so `Route::FastAllow` is never granted on an unresolvable target.
+fn route_canonicalized(
+    action: &PlannedAction,
+    cx: &RouteContext,
+    resolution_failed: bool,
+) -> Route {
+    match route(action, cx) {
+        Route::FastAllow(_) if resolution_failed => Route::Deny(UNRESOLVABLE_PATH.to_owned()),
+        other => other,
+    }
+}
+
 /// Resolve a relative path against the session's working directory, then
-/// resolve links where the path (or its parent, for new files) exists.
-fn canonical(raw: &str, workdir: Option<&std::path::Path>) -> String {
+/// recursively resolve existing and dangling symlinks and missing ancestors.
+fn canonical(raw: &str, workdir: Option<&Path>) -> Result<String, ResolveError> {
     let path = PathBuf::from(raw);
     let path = match workdir {
         Some(base) if path.is_relative() => base.join(path),
         _ => path,
     };
-    resolved_target(&path).unwrap_or(path).display().to_string()
+    resolved_target(&path).map(|resolved| resolved.display().to_string())
 }
 
-fn resolved_target(path: &std::path::Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path).ok().or_else(|| {
-        let parent = std::fs::canonicalize(path.parent()?).ok()?;
-        Some(parent.join(path.file_name()?))
-    })
+fn resolved_target(path: &Path) -> Result<PathBuf, ResolveError> {
+    resolve_path_bounded(path, MAX_SYMLINK_HOPS)
+        .map(|resolved| hya_auto_review_core::route::normalize(&resolved))
+}
+
+fn resolve_path_bounded(path: &Path, hops: usize) -> Result<PathBuf, ResolveError> {
+    let missing = |k| matches!(k, ErrorKind::NotFound | ErrorKind::NotADirectory);
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => Ok(canonical),
+        Err(err) if missing(err.kind()) => {
+            let Some(Component::Normal(name)) = path.components().next_back() else {
+                return Err(ResolveError::Other);
+            };
+            let parent = path.parent().ok_or(ResolveError::Other)?;
+            // Strip any trailing slash so `symlink_metadata` inspects the link
+            // itself rather than following it on POSIX platforms.
+            let clean = parent.join(name);
+            match std::fs::symlink_metadata(&clean) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let remaining = hops.checked_sub(1).ok_or(ResolveError::Loop)?;
+                    let target = std::fs::read_link(&clean).map_err(|_| ResolveError::Other)?;
+                    let canonical_parent = resolve_path_bounded(parent, remaining)?;
+                    resolve_path_bounded(&canonical_parent.join(target), remaining)
+                }
+                Err(err) if missing(err.kind()) => {
+                    Ok(resolve_path_bounded(parent, hops)?.join(name))
+                }
+                _ => Err(ResolveError::Other),
+            }
+        }
+        Err(err) if is_symlink_loop(&err) => Err(ResolveError::Loop),
+        Err(_) => Err(ResolveError::Other),
+    }
+}
+
+fn is_symlink_loop(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 async fn session_workdir(cx: &CallContext<'_>, session: SessionId) -> Option<PathBuf> {
@@ -664,20 +762,27 @@ fn guarded_roots(context: w::RuntimeContext) -> Option<Vec<PathBuf>> {
         if !path.is_absolute() {
             return None;
         }
-        if let Some(resolved) = resolved_target(&path) {
+        if let Ok(resolved) = resolved_target(&path) {
             roots.push(resolved);
         }
         roots.push(path);
     }
-    roots.extend(env("HYA_HOME"));
-    roots.extend(env("XDG_CONFIG_HOME").map(|p| p.join("hya")));
-    roots.extend(env("XDG_DATA_HOME").map(|p| p.join("hya")));
-    roots.extend(env("XDG_STATE_HOME").map(|p| p.join("hya")));
+    let mut env_roots = Vec::new();
+    env_roots.extend(env("HYA_HOME"));
+    env_roots.extend(env("XDG_CONFIG_HOME").map(|p| p.join("hya")));
+    env_roots.extend(env("XDG_DATA_HOME").map(|p| p.join("hya")));
+    env_roots.extend(env("XDG_STATE_HOME").map(|p| p.join("hya")));
     if let Some(home) = home {
-        roots.push(home.join(".config/hya"));
-        roots.push(home.join(".local/share/hya"));
-        roots.push(home.join(".local/state/hya"));
-        roots.push(home.join(".hya"));
+        env_roots.push(home.join(".config/hya"));
+        env_roots.push(home.join(".local/share/hya"));
+        env_roots.push(home.join(".local/state/hya"));
+        env_roots.push(home.join(".hya"));
+    }
+    for path in env_roots {
+        if let Ok(resolved) = resolved_target(&path) {
+            roots.push(resolved);
+        }
+        roots.push(path);
     }
     roots.sort();
     roots.dedup();
@@ -688,7 +793,7 @@ fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = "0.1.2");
+hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = "0.1.3");
 
 #[cfg(test)]
 mod tests {
@@ -714,12 +819,17 @@ mod tests {
             guarded_roots: guarded_roots(runtime).ok_or("absolute configuration paths required")?,
             workdir: Some("/work/project".into()),
         };
-        let edit = |name: &str| PlannedAction {
-            tool: "edit".into(),
-            action: "edit".into(),
-            path: Some(canonical(name, context.workdir.as_deref())),
-            arguments: Some(json!({"path": name, "old": "a", "new": "b"})),
-            ..Default::default()
+        let edit = |name: &str| -> Result<PlannedAction, &'static str> {
+            Ok(PlannedAction {
+                tool: "edit".into(),
+                action: "edit".into(),
+                path: Some(
+                    canonical(name, context.workdir.as_deref())
+                        .map_err(|_| "canonicalization failed")?,
+                ),
+                arguments: Some(json!({"path": name, "old": "a", "new": "b"})),
+                ..Default::default()
+            })
         };
         for name in [
             "project.toml",
@@ -731,15 +841,313 @@ mod tests {
             "bundles/hya/auto-review.toml",
         ] {
             assert!(
-                matches!(route(&edit(name), &context), Route::HumanOnly(_)),
+                matches!(route(&edit(name)?, &context), Route::HumanOnly(_)),
                 "{name}"
             );
         }
         assert_eq!(
-            route(&edit("other.toml"), &context),
+            route(&edit("other.toml")?, &context),
             Route::FastAllow("project_edit")
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    mod symlink_tests {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::*;
+
+        struct TempDir {
+            path: PathBuf,
+        }
+
+        impl TempDir {
+            fn new(prefix: &str) -> std::io::Result<Self> {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "hya-auto-review-{prefix}-{}-{id}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&dir)?;
+                Ok(Self {
+                    path: std::fs::canonicalize(&dir)?,
+                })
+            }
+
+            fn path(&self) -> &Path {
+                &self.path
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn edit_action(resolved: String) -> PlannedAction {
+            PlannedAction {
+                tool: "write".into(),
+                action: "write".into(),
+                path: Some(resolved),
+                arguments: Some(json!({"path": "ignored", "content": "x"})),
+                ..Default::default()
+            }
+        }
+
+        fn route_with_canonicalization(action: &PlannedAction, cx: &RouteContext) -> Route {
+            let (prepared, failed) = canonicalize_action(action, cx.workdir.as_deref());
+            route_canonicalized(&prepared, cx, failed)
+        }
+
+        #[test]
+        fn dangling_and_nested_symlinks_to_guarded_and_protected_targets() -> std::io::Result<()> {
+            let tmp = TempDir::new("dangling")?;
+            let workdir = tmp.path().join("project");
+            std::fs::create_dir_all(workdir.join(".hya"))?;
+            std::fs::create_dir_all(workdir.join(".github"))?;
+            std::fs::create_dir_all(workdir.join("src"))?;
+            let external_guarded = tmp.path().join("guarded-hya");
+            std::fs::create_dir_all(&external_guarded)?;
+
+            let cx = RouteContext {
+                workdir: Some(workdir.clone()),
+                guarded_roots: vec![external_guarded.clone()],
+            };
+
+            // 1. Dangling symlink to .hya/config.toml (key reproduction check).
+            symlink(".hya/config.toml", workdir.join("canary-link"))?;
+            let resolved = canonical("canary-link", Some(&workdir))
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            assert!(matches!(
+                route(&edit_action(resolved), &cx),
+                Route::HumanOnly(_)
+            ));
+
+            // 2. Multi-level missing path under a symlinked .hya directory.
+            symlink(".hya", workdir.join("dir-link"))?;
+            let nested = canonical("dir-link/newsub/canary.toml", Some(&workdir))
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            assert!(matches!(
+                route(&edit_action(nested), &cx),
+                Route::HumanOnly(_)
+            ));
+
+            // 3. Multi-level missing path under a symlinked .github directory.
+            symlink(".github", workdir.join("gh-link"))?;
+            let gh_nested = canonical("gh-link/workflows/evil.yml", Some(&workdir))
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            assert!(matches!(
+                route(&edit_action(gh_nested), &cx),
+                Route::Review(_)
+            ));
+
+            // 4. Dangling symlink pointing outside workdir to a guarded root.
+            symlink(
+                external_guarded.join("permissions.toml"),
+                workdir.join("escape-link"),
+            )?;
+            let escaped = canonical("escape-link", Some(&workdir))
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            assert!(matches!(
+                route(&edit_action(escaped), &cx),
+                Route::HumanOnly(_)
+            ));
+
+            // 5. Dangling directory symlink with nested missing path.
+            symlink(".hya/missing-dir", workdir.join("dangling-dir-link"))?;
+            let dangling_nested = canonical("dangling-dir-link/deep/file.toml", Some(&workdir))
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            assert!(matches!(
+                route(&edit_action(dangling_nested), &cx),
+                Route::HumanOnly(_)
+            ));
+
+            // 6. Relative symlink inside a subdirectory resolves relative to
+            //    the symlink's canonical parent, not workdir.
+            symlink("../.hya/config.toml", workdir.join("src/rel-link"))?;
+            let rel = canonical("src/rel-link", Some(&workdir))
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            assert!(matches!(route(&edit_action(rel), &cx), Route::HumanOnly(_)));
+
+            // 7. Positive control: symlink whose target stays inside workdir
+            //    without touching guarded or protected paths still fast-allows.
+            symlink("src/new_module.rs", workdir.join("safe-link"))?;
+            let safe = canonical("safe-link", Some(&workdir))
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            assert_eq!(
+                route(&edit_action(safe), &cx),
+                Route::FastAllow("project_edit")
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn symlink_loops_and_unreadable_dirs_fail_closed() -> std::io::Result<()> {
+            let tmp = TempDir::new("fail-closed")?;
+            let workdir = tmp.path().join("project");
+            std::fs::create_dir_all(&workdir)?;
+            let cx = RouteContext {
+                workdir: Some(workdir.clone()),
+                guarded_roots: Vec::new(),
+            };
+
+            // Direct symlink loop: a -> b, b -> a.
+            symlink("b", workdir.join("a"))?;
+            symlink("a", workdir.join("b"))?;
+            assert_eq!(canonical("a", Some(&workdir)), Err(ResolveError::Loop));
+            let loop_action = PlannedAction {
+                tool: "write".into(),
+                action: "write".into(),
+                path: Some("a".into()),
+                arguments: Some(json!({"path": "a", "content": "x"})),
+                ..Default::default()
+            };
+            assert!(matches!(
+                route_with_canonicalization(&loop_action, &cx),
+                Route::Deny(_) | Route::Review(_)
+            ));
+
+            // Unreadable intermediate directory (skip permission check if
+            // running with root privileges where mode 000 is still readable).
+            let locked = workdir.join("locked");
+            std::fs::create_dir_all(&locked)?;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+            let blocked_result = canonical("locked/nested/file.txt", Some(&workdir));
+            let locked_action = PlannedAction {
+                tool: "write".into(),
+                action: "write".into(),
+                path: Some("locked/nested/file.txt".into()),
+                arguments: Some(json!({"path": "locked/nested/file.txt", "content": "x"})),
+                ..Default::default()
+            };
+            let locked_route = route_with_canonicalization(&locked_action, &cx);
+            // Restore permissions before assertions so Drop cleans up cleanly.
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+            if blocked_result.is_err() {
+                assert!(matches!(locked_route, Route::Deny(_) | Route::Review(_)));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn fallback_arguments_and_resource_paths_are_canonicalized() -> std::io::Result<()> {
+            let tmp = TempDir::new("fallback")?;
+            let workdir = tmp.path().join("project");
+            std::fs::create_dir_all(workdir.join(".hya"))?;
+            symlink(".hya/config.toml", workdir.join("arg-link"))?;
+            symlink(".hya", workdir.join("res-dir-link"))?;
+            let cx = RouteContext {
+                workdir: Some(workdir),
+                guarded_roots: Vec::new(),
+            };
+
+            // action.path == None, symlink path only in arguments["path"].
+            let from_args = PlannedAction {
+                tool: "write".into(),
+                action: "write".into(),
+                path: None,
+                arguments: Some(json!({"path": "arg-link", "content": "x"})),
+                ..Default::default()
+            };
+            assert!(matches!(
+                route_with_canonicalization(&from_args, &cx),
+                Route::HumanOnly(_)
+            ));
+
+            // action.path == None, symlink path only in arguments["file_path"].
+            let from_file_path = PlannedAction {
+                tool: "write".into(),
+                action: "write".into(),
+                path: None,
+                arguments: Some(
+                    json!({"file_path": "res-dir-link/newsub/config.toml", "content": "x"}),
+                ),
+                ..Default::default()
+            };
+            assert!(matches!(
+                route_with_canonicalization(&from_file_path, &cx),
+                Route::HumanOnly(_)
+            ));
+
+            // action.path == None, symlink path in action.resource with resource_kind == "path".
+            let from_resource = PlannedAction {
+                tool: "edit".into(),
+                action: "edit".into(),
+                resource_kind: "path".into(),
+                resource: "res-dir-link/newsub/config.toml".into(),
+                path: None,
+                arguments: Some(json!({"old": "a", "new": "b"})),
+                ..Default::default()
+            };
+            assert!(matches!(
+                route_with_canonicalization(&from_resource, &cx),
+                Route::HumanOnly(_)
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn guarded_roots_resolves_nonexistent_paths_under_symlinked_dirs() -> std::io::Result<()> {
+            let tmp = TempDir::new("guarded")?;
+            let real_cfg = tmp.path().join("real-config");
+            std::fs::create_dir_all(&real_cfg)?;
+            let link_cfg = tmp.path().join("link-config");
+            symlink(&real_cfg, &link_cfg)?;
+
+            let runtime = w::RuntimeContext {
+                config_file: link_cfg
+                    .join("nested/config.toml")
+                    .to_string_lossy()
+                    .as_bytes()
+                    .to_vec(),
+                permissions_file: link_cfg
+                    .join("nested/permissions.toml")
+                    .to_string_lossy()
+                    .as_bytes()
+                    .to_vec(),
+                models_file: link_cfg
+                    .join("nested/models.toml")
+                    .to_string_lossy()
+                    .as_bytes()
+                    .to_vec(),
+                additional_config_files: vec![
+                    link_cfg
+                        .join("nested/profiles/ci.toml")
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                ],
+                ..Default::default()
+            };
+            let roots = guarded_roots(runtime)
+                .ok_or_else(|| std::io::Error::other("guarded_roots returned None"))?;
+            let expected = real_cfg.join("nested/config.toml");
+            assert!(
+                roots.contains(&expected),
+                "expected {} in {roots:?}",
+                expected.display()
+            );
+            let cx = RouteContext {
+                workdir: Some(real_cfg.clone()),
+                guarded_roots: roots,
+            };
+            let edit_real = PlannedAction {
+                tool: "write".into(),
+                action: "write".into(),
+                path: Some("nested/config.toml".into()),
+                arguments: Some(json!({"path": "nested/config.toml", "content": "x"})),
+                ..Default::default()
+            };
+            assert!(matches!(
+                route_with_canonicalization(&edit_real, &cx),
+                Route::HumanOnly(_)
+            ));
+            Ok(())
+        }
     }
 
     #[test]
