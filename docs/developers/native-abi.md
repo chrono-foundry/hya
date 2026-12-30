@@ -811,6 +811,13 @@ named by its own call. For a subagent run a call starts (`task` action), `argume
 run request instead (`agent`, `prompt`, `description`, `model`, `effort`, `timeout_secs`),
 because one call can start several runs. Treat `arguments` as untrusted model output. Inputs
 larger than 64 KiB are not attached: `arguments` is absent and `tool_input_truncated` is set.
+`command_reads` is present when the host parsed the command of a foreground `bash` call and
+established that it only reads. An absent field means unknown, also from hosts that do not
+know it. The host does not judge which files may be read. `paths` lists the files and
+directories that it names, with `cd` applied. Expand the wildcards of an entry with `glob` and
+treat the command as unknown if a match starts with `-`. Resolve links, and take an entry with
+`contents_below` as everything below that directory. If the directory lies in a Git repository,
+take the whole repository: `git log -p` in a subdirectory prints files from its top.
 `call` is absent for permission checks outside a tool call. `TURN` and `SESSION` decisions are
 reused only for the same action, resource, tool and input, whatever the `call_id`, and never
 when the input was truncated. `OBSERVE` rows on these points receive only `action` and

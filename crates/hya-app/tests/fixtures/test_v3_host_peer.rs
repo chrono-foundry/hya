@@ -1342,6 +1342,13 @@ async fn intercept(mut req: Request<'_>, observer: &Observer) -> Response {
                     "tool": ask.call.as_ref().map(|c| &c.tool),
                     "input": input,
                     "truncated": ask.tool_input_truncated,
+                    "command_reads": ask.command_reads.as_ref().map(|reads| {
+                        reads
+                            .paths
+                            .iter()
+                            .map(|r| serde_json::json!([r.path, r.glob, r.contents_below]))
+                            .collect::<Vec<_>>()
+                    }),
                 }));
             }
             if ask

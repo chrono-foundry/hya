@@ -129,8 +129,14 @@ pub(super) fn analyze(src: &str) -> Analysis {
     }
 }
 
+/// The syntax tree of `src`, or `None` when it is unanalyzable.
+pub(super) fn checked(src: &str) -> Option<ast::Program> {
+    let (_, program) = Walker::default().checked(src).ok()?;
+    Some(program)
+}
+
 /// Extglob off, as `bash -c` starts; `shopt` is outside the subset.
-fn options() -> ParserOptions {
+pub(super) fn options() -> ParserOptions {
     ParserOptions {
         enable_extended_globbing: false,
         ..ParserOptions::default()
@@ -203,7 +209,10 @@ fn subscript_assignment(text: &str) -> bool {
 
 /// The part of a word that Bash may brace-expand: from its first unquoted `{`
 /// to its last `}`, when that holds a `,` or `..`.
-fn brace_expansion<'a>(value: &'a str, pieces: &[WordPieceWithSource]) -> Option<&'a str> {
+pub(super) fn brace_expansion<'a>(
+    value: &'a str,
+    pieces: &[WordPieceWithSource],
+) -> Option<&'a str> {
     let open = pieces.iter().find_map(|p| match &p.piece {
         WordPiece::Text(t) => t.find('{').map(|i| p.start_index + i),
         _ => None,
@@ -632,8 +641,8 @@ impl Walker {
         Ok(())
     }
 
-    /// Walks the top-level script and returns the literal units.
-    fn top(&mut self, src: &str) -> Scan<Option<Vec<String>>> {
+    /// Parses and walks the top-level script.
+    fn checked(&mut self, src: &str) -> Scan<(Vec<Token>, ast::Program)> {
         // Control bytes other than blanks and line ends edit the line when
         // `job` input reaches an interactive shell.
         if src.len() > MAX_SHELL_BYTES
@@ -645,6 +654,12 @@ impl Walker {
         }
         let (tokens, program) = self.parse(src, 0)?;
         self.program(&program, true, 0)?;
+        Ok((tokens, program))
+    }
+
+    /// Walks the top-level script and returns the literal units.
+    fn top(&mut self, src: &str) -> Scan<Option<Vec<String>>> {
+        let (tokens, program) = self.checked(src)?;
         Ok(literal_units(src, &tokens, &program))
     }
 

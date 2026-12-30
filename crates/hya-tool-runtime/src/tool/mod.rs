@@ -74,11 +74,11 @@ pub use nested::{
     NextToolError,
 };
 pub use permission::{
-    Action, AskOutcome, AskRequest, Decision, GrantScope, Invocation, InvocationDecision, Mode,
-    ParsedRule, PermissionError, PermissionInterceptor, PermissionModel, PermissionPlane,
-    PermissionPolicy, PermissionRuleError, PermissionRuleSpec, PermissionToolCall, ProjectTrust,
-    ProjectTrustStatus, RememberScope, Resource, ToolPermission, external_directory_grant_matches,
-    format_rule_for_grant, glob_match,
+    Action, AskOutcome, AskRequest, CommandRead, Decision, GrantScope, Invocation,
+    InvocationDecision, Mode, ParsedRule, PermissionError, PermissionInterceptor, PermissionModel,
+    PermissionPlane, PermissionPolicy, PermissionRuleError, PermissionRuleSpec, PermissionToolCall,
+    ProjectTrust, ProjectTrustStatus, RememberScope, Resource, ToolPermission, command_reads,
+    external_directory_grant_matches, format_rule_for_grant, glob_match,
 };
 pub use post_write::{PostWriteNormalizer, PostWriteOutcome, PostWritePlane};
 pub use project_scope::ProjectScope;

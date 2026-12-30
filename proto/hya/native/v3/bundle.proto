@@ -261,6 +261,22 @@ message PermissionAskInput {
   // The tool call that needs the permission, absent for checks outside a tool call. `arguments` is the effective JSON input (untrusted model output, after tool.execute.before rewrites), omitted above 64 KiB.
   ToolInvocation call = 3;
   bool tool_input_truncated = 4;
+  // Present when the host parsed the shell command of a foreground `bash` call and established that it only reads. Absent means unknown.
+  CommandReads command_reads = 5;
+}
+
+message CommandReads {
+  // The files and directories that the command names, with `cd` applied.
+  repeated CommandRead paths = 1;
+}
+
+message CommandRead {
+  // Absolute, below the home directory (`~` or `~/...`), or relative to the directory in which the command starts.
+  string path = 1;
+  // The shell expands the wildcards in `path`. A match that starts with `-` may be an option: treat the command as unknown then.
+  bool glob = 2;
+  // The command may print the contents of everything below `path`. If `path` lies in a Git repository, that can be the whole repository.
+  bool contents_below = 3;
 }
 
 message TurnAdmitInput {

@@ -189,6 +189,42 @@ with tempfile.TemporaryDirectory() as scratch, support["model_server"](model) as
     assert reviews == [off, off, ("reviewer", "high", None), low, low], reviews
     print("ok Auto respects the pinned reviewer, screening, escalation and nested tool decisions")
 
+    # Commands that only read run without the reviewer, also outside the project
+    # and from a script. What writes or names a credential file is still reviewed.
+    outside = root / "outside"
+    outside.mkdir()
+    (outside / "notes.txt").write_text("alpha\nbeta\n")
+    (project / ".env").write_text("KEY=1\n")
+    commands[:] = [
+        ("bash", {"command": f"cd {outside} && cat notes.txt 2>/dev/null | grep -c a"}),
+        ("repl-mode__run", {"script": 'return await tools.bash({command:"ls | wc -l"})'}),
+        ("bash", {"command": "ls && printf ok > listed"}),
+        ("bash", {"command": "cat .env"}),
+        ("bash", {"command": f"cd {outside} && cat n*/key"}),
+    ]
+    (project / ".ssh").mkdir()
+    (project / ".ssh/key").write_text("KEY=2\n")
+    (outside / "nearby").symlink_to(project / ".ssh")
+    critical = json.dumps(dict(detail, risk_level="critical"))
+    answers[:] = [screen_pass, "YES", critical, "YES", critical, "YES", critical]
+    reviews.clear()
+    output = cli("exec", "--ephemeral", "--permission-mode", "Auto", "--json", "Look around.")
+    events = [json.loads(line)["event"] for line in output.splitlines()]
+    records = [e["payload"] for e in events if e.get("kind") == "review_recorded"]
+    assert [(r["tool"], r["route"], r.get("rule"), r.get("verdict")) for r in records] == [
+        ("bash", "fast_path", "read_only_command", None),
+        ("repl-mode__run", "review", None, "allow"),
+        ("bash", "fast_path", "read_only_command", None),
+        ("bash", "review", None, "deny"),
+        ("bash", "review", None, "deny"),
+        ("bash", "review", None, "deny"),
+    ], records
+    first = next(e for e in events if e["type"] == "tool_result")
+    assert "2" in json.dumps(first["output"]), first
+    assert not answers and len(reviews) == 7, (answers, reviews)
+    assert not (project / "listed").exists()
+    print("ok Auto runs read-only commands without a review")
+
     # Approval failures must not run the action or silently switch providers.
     commands[:] = [("bash", {"command": "printf ok > malformed"})]
     answers[:] = ["invalid", "{}", "{}"]

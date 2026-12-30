@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::engine::hooks::*;
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
-use crate::tool::{Action, AskOutcome, Decision, PermissionToolCall, Resource, glob_match};
+use crate::tool::{
+    Action, AskOutcome, Decision, PermissionToolCall, Resource, command_reads, glob_match,
+};
 use crate::tool_loader::{
     Attachment, EventStager, Slab, v3_event_kind, wire_finish_cause, wire_model_ref,
 };
@@ -792,7 +794,33 @@ fn perm_input(action: &Action, res: &Resource) -> b::PermissionAskInput {
         }),
         call: None,
         tool_input_truncated: false,
+        command_reads: None,
     }
+}
+
+/// What `call` reads if it runs exactly the command of `perm` in the foreground, and that only
+/// reads. A background job may type the command into an interactive shell.
+fn call_reads(perm: &b::PermissionAskInput, call: &PermissionToolCall) -> Option<b::CommandReads> {
+    let command = perm.resource.as_ref().and_then(|r| r.identifier.as_deref());
+    let runs_it = call.tool == "bash"
+        && perm
+            .action
+            .as_ref()
+            .is_some_and(|a| a.name == Action::Bash.as_str())
+        && call
+            .input
+            .get("background")
+            .is_none_or(|b| b == &Value::Bool(false))
+        && call.input.get("command").and_then(Value::as_str) == command;
+    let paths = command_reads(command.filter(|_| runs_it)?)?
+        .into_iter()
+        .map(|read| b::CommandRead {
+            path: read.path,
+            glob: read.glob,
+            contents_below: read.contents_below,
+        })
+        .collect();
+    Some(b::CommandReads { paths })
 }
 
 const MAX_PERMISSION_TOOL_INPUT_BYTES: usize = 64 * 1024;
@@ -811,6 +839,9 @@ fn attach_tool_call(
         let slab = Slab::new(ffi::MEDIA_JSON, json.into_boxed_slice());
         Some(pkt.attach(Attachment::Slab(slab)).map_err(hook_err)?)
     };
+    if !perm.tool_input_truncated {
+        perm.command_reads = call_reads(perm, c);
+    }
     perm.call = Some(w::ToolInvocation {
         call_id: c.call_id.to_string(),
         tool: c.tool.clone(),

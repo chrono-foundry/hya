@@ -1,5 +1,7 @@
 //! The action under review and the transcript rows that give it context.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -26,6 +28,19 @@ pub struct PlannedAction {
     /// The host truncated or omitted the arguments.
     #[serde(default)]
     pub truncated: bool,
+    /// What a shell command reads, when the host parsed it and established that
+    /// it does nothing else. `None` means unknown.
+    #[serde(skip)]
+    pub reads: Option<Vec<FileRead>>,
+}
+
+/// A file or directory that a command reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRead {
+    /// Absolute and without `.` or `..`.
+    pub path: PathBuf,
+    /// Also the contents of everything below it.
+    pub contents_below: bool,
 }
 
 impl PlannedAction {
