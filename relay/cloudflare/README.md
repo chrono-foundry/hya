@@ -31,7 +31,8 @@ The health response declares `hya.relay.v1.cf1`. It only tests the edge.
 Keep the key in your secret manager, transfer it privately to trusted hosts
 and remove the temporary copies after provisioning. Use a dedicated key
 per deployment. To rotate, deploy a fresh secret and update every host.
-Existing control sockets can remain active until closed.
+Existing control sockets can remain active until closed, though new accept
+upgrades require the rotated key.
 
 ```sh
 hya remote enable --provider cloudflare --url "https://$HYA_RELAY_DOMAIN" \
@@ -40,14 +41,14 @@ hya remote diagnose
 hya remote pair --qr --require-confirmation
 ```
 
-Only host upgrades require the registration key. A client uses the pairing
-URL and then its own device credential. Never give clients the Worker key.
-Omitting `HYA_RELAY_DOMAIN` selects the workers.dev hostname. Cloudflare
-terminates outer HTTPS. Hya requires its own hybrid TLS 1.3 session inside
-Noise end to end and refuses incompatible peers. The Worker can observe
+Only host control and accept upgrades require the registration key. A client
+uses the pairing URL and then its own device credential. Never give clients
+the Worker key. Omitting `HYA_RELAY_DOMAIN` selects the workers.dev hostname.
+Cloudflare terminates outer HTTPS. Hya requires its own hybrid TLS 1.3 session
+inside Noise end to end and refuses incompatible peers. The Worker can observe
 addresses, timing, opaque room IDs, stream IDs, framing and traffic volume.
 Avoid request-body logging. Limit upgrade rates and set usage alerts in
-the account, especially for unauthenticated Open and Accept attempts.
+the account, especially for unauthenticated Open attempts.
 Use host-side grants to revoke access. Deleting a Worker only stops routing.
 
 ## Test
