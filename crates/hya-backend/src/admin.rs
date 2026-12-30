@@ -1514,7 +1514,10 @@ pub(crate) async fn cmd_auth(
                     } else if let Some(ot) = &s.oauth_type {
                         print!("  expires={}", s.expires_at.as_deref().unwrap_or("?"));
                         if s.expired {
-                            print!("  EXPIRED (re-login: hya auth login {id} --oauth {ot})");
+                            print!(
+                                "  EXPIRED (re-login: hya auth login {id} --oauth {ot} --account {})",
+                                s.account
+                            );
                         }
                     }
                     println!();

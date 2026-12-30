@@ -1119,9 +1119,13 @@ fn map_oauth_err(err: crate::provider::OAuthError) -> PE {
         OE::NeedsLogin {
             provider,
             oauth_type,
+            account,
             reason,
         } => PE::AuthExpired {
-            hint: format!("{reason}. Re-login: hya auth login {provider} --oauth {oauth_type}"),
+            hint: format!(
+                "{reason}. Re-login: {}",
+                OE::login_command(&provider, &oauth_type, account)
+            ),
             provider,
         },
         OE::TypeMismatch {
@@ -1722,13 +1726,21 @@ async fn discover_current<F: std::future::Future<Output = bool>>(
             Some("no model-list adapter for this provider kind".into()),
         ),
         PDO::Failed { error } => {
-            let r = if matches!(
-                error,
-                CF::Decode | CF::Schema | CF::BodyTooLarge | CF::PaginationLimit
-            ) {
-                PCR::Invalid
-            } else {
-                PCR::Unavailable
+            // The CLI can retry an unavailable catalog, not an invalid request.
+            let r = match error {
+                CF::Transport
+                | CF::Timeout
+                | CF::HttpStatus {
+                    status: 408 | 429 | 500..=599,
+                } => PCR::Unavailable,
+                CF::InvalidUrl
+                | CF::UnsafeUrl
+                | CF::Redirect
+                | CF::HttpStatus { .. }
+                | CF::Decode
+                | CF::Schema
+                | CF::BodyTooLarge
+                | CF::PaginationLimit => PCR::Invalid,
             };
             mk_scoped(cred.status(), r, None, Some(error.to_string()))
         }

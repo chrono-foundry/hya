@@ -704,7 +704,7 @@ Start with [Connect a model](../getting-started/connect-a-model.md) for a guided
 
 | Command | Description |
 | --- | --- |
-| `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <MODEL_ID>] [--base-url <URL>]` | Sign in via OAuth (e.g. `hya auth login anthropic --oauth claude-plan` with `hya/provider-anthropic`, or `hya auth login chatgpt --oauth chatgpt-plan` with `hya/openai-oauth`). `hya auth login --help` lists the OAuth types the enabled bundles provide. |
+| `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <MODEL_ID>] [--base-url <URL>]` | Sign in via OAuth (e.g. `hya auth login anthropic --oauth claude-plan` with `hya/provider-anthropic`, or `hya auth login chatgpt --oauth chatgpt-plan` with `hya/openai-oauth`). Signing in again with the same account renews it. For `chatgpt-plan`, Hya recognizes the account by its email address. If several saved accounts match, it renews the active one; choose another with `--account <ID>`. `--new` adds a separate account. `hya auth login --help` lists the OAuth types the enabled bundles provide. |
 
 For manual process-provider OAuth login, use `--no-browser` and paste `code#state` or the full callback URL containing the code and matching state.
 

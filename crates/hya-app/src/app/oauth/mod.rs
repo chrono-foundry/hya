@@ -513,6 +513,134 @@ mod tests {
         (kinds, opts)
     }
 
+    struct Renewal {
+        store: Arc<JsonFileCredentialStore>,
+        concurrent: bool,
+    }
+
+    impl ProviderAuthFlow for Renewal {
+        fn oauth_type(&self) -> &'static str {
+            "chatgpt-plan"
+        }
+        fn default_base_url(&self) -> &'static str {
+            "https://fixture.invalid/v1"
+        }
+        fn default_model(&self) -> &'static str {
+            "fixture"
+        }
+        fn login(
+            &self,
+            _: OAuthLoginRequest,
+            _: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
+            use base64::Engine as _;
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"sub":"fixture-account"}"#);
+            let mut c = DummyFlow.credential("fixture-account");
+            c.oauth_type = self.oauth_type().into();
+            c.client_id = Some("fixture-client".into());
+            c.id_token = Some(format!("h.{claims}.s"));
+            c.expires_at = "2000-01-01T00:00:00Z".into();
+            Box::pin(async move { Ok(c) })
+        }
+        fn refresh<'a>(
+            &'a self,
+            cred: &'a OAuthCredential,
+            _: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async move {
+                let mut next = cred.clone();
+                next.expires_at = "2099-01-01T00:00:00Z".into();
+                next.refresh_token = "fixture-rotated".into();
+                if self.concurrent {
+                    self.store.save_refresh_for("demo", Some(1), cred, next)?;
+                    return Err(OAuthError::NeedsLogin {
+                        provider: "demo".into(),
+                        oauth_type: self.oauth_type().into(),
+                        account: None,
+                        reason: "invalid_grant".into(),
+                    });
+                }
+                // Native refresh may populate the routing account from the access
+                // token, distinct from the registered login's ID-token subject.
+                next.account_id = Some("acct_123".into());
+                Ok(next)
+            })
+        }
+    }
+
+    async fn renewal_fixture(
+        dir: &Path,
+        concurrent: bool,
+    ) -> (ProviderKinds, OAuthLoginOptions, Arc<Renewal>) {
+        let (_, mut opts) = login_fixture(dir, "demo");
+        let mut kinds = ProviderKinds::core();
+        let flow = Arc::new(Renewal {
+            store: Arc::new(JsonFileCredentialStore::new(
+                crate::app::auth::auth_file_in(dir),
+            )),
+            concurrent,
+        });
+        kinds
+            .register(
+                "test",
+                ProviderKindEntry {
+                    protocol: Arc::new(DummyFlow),
+                    auth_flow: Some(flow.clone()),
+                },
+            )
+            .unwrap();
+        opts.oauth_type = flow.oauth_type().into();
+        assert_eq!(login(opts.clone(), &kinds).await.unwrap().account, 1);
+        (kinds, opts, flow)
+    }
+
+    #[tokio::test]
+    async fn registered_relogin_after_refresh_matches_the_original_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kinds, mut opts, flow) = renewal_fixture(dir.path(), false).await;
+        let auth = crate::app::auth::cached_auth(dir.path());
+        crate::app::auth::refresh::ensure_token(&auth, "demo", flow.as_ref(), None)
+            .await
+            .unwrap();
+        opts.account = Some(1);
+        assert_eq!(login(opts.clone(), &kinds).await.unwrap().account, 1);
+        // The routing ID alone is not evidence that a different login subject matches.
+        use base64::Engine as _;
+        let mut other = flow.store.load("demo").unwrap().unwrap();
+        let AuthCredential::OAuth(ref mut cred) = other else {
+            unreachable!()
+        };
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"other"}"#);
+        cred.id_token = Some(format!("h.{claims}.s"));
+        flow.store.save("demo", &other).unwrap();
+        let err = login(opts, &kinds).await.unwrap_err();
+        assert!(err.to_string().contains("nothing was saved"));
+        assert_eq!(flow.store.load("demo").unwrap().unwrap(), other);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_can_retain_access_except_after_rejection() {
+        for stale in [None, Some("fixture-access")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, _, flow) = renewal_fixture(dir.path(), true).await;
+            let auth = crate::app::auth::cached_auth(dir.path());
+            let result =
+                crate::app::auth::refresh::ensure_token(&auth, "demo", flow.as_ref(), stale).await;
+            if stale.is_some() {
+                assert!(matches!(
+                    result,
+                    Err(OAuthError::NeedsLogin {
+                        account: Some(1),
+                        ..
+                    })
+                ));
+            } else {
+                assert_eq!(result.unwrap().expose_secret(), "fixture-access");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn login_endpoint_inheritance_fallback_preview_and_summary() {
         // 1. Saved account endpoint & headers drive models preview.

@@ -217,6 +217,20 @@ impl OAuthHttpClient for OAuthHttp {
             "https://example.invalid/token" if form == [("code".into(), "fixture-code".into())] => {
                 json!({"access_token": ACCESS_JWT, "refresh_token": "refresh", "id_token": ID_JWT})
             }
+            "https://example.invalid/token"
+                if let Some((_, error)) = form
+                    .iter()
+                    .find(|(k, v)| k == "refresh_token" && v != "refresh") =>
+            {
+                let error = match error.strip_prefix("nested:") {
+                    Some(code) => json!({ "code": code }),
+                    None => json!(error),
+                };
+                return Ok(OAuthHttpResponse {
+                    status: 400,
+                    body: json!({ "error": error }).to_string(),
+                });
+            }
             "https://example.invalid/token" => {
                 assert_eq!(
                     form,
@@ -269,8 +283,30 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() -> a
     assert_eq!(cred.refresh_token, "refresh");
     assert_eq!(cred.client_id.as_deref(), Some("issued-client"));
     std::fs::remove_file(&host_id).unwrap();
-    assert_eq!(flow.refresh(&cred, http).await.unwrap(), cred);
+    assert_eq!(flow.refresh(&cred, http.clone()).await.unwrap(), cred);
     assert!(!host_id.exists());
+
+    // Only a rejected grant asks for a new sign-in.
+    for (refresh_token, needs_login) in [
+        ("invalid_grant", true),
+        ("nested:refresh_token_reused", true),
+        ("invalid_request", false),
+    ] {
+        let mut rejected = cred.clone();
+        rejected.refresh_token = refresh_token.into();
+        let err = flow.refresh(&rejected, http.clone()).await.unwrap_err();
+        match err {
+            OAuthError::NeedsLogin {
+                oauth_type, reason, ..
+            } if needs_login => {
+                assert_eq!(oauth_type, "fixture-oauth");
+                let code = refresh_token.trim_start_matches("nested:");
+                assert!(reason.contains(code), "{reason}");
+            }
+            OAuthError::Protocol(_) if !needs_login => {}
+            other => panic!("{refresh_token}: {other:?}"),
+        }
+    }
     Ok(())
 }
 
