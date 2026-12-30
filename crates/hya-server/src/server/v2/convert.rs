@@ -224,7 +224,7 @@ pub(crate) fn message(m: &MessageProjection) -> pb::MessageInfo {
             .as_ref()
             .map(token_usage),
         round_usage: m.usage.as_ref().map(|u| token_usage(&u.last_round)),
-        is_compaction: m.role == Role::System && m.context_seq > 0,
+        is_compaction: (m.role == Role::System).then_some(m.context_seq > 0),
     }
 }
 
@@ -1653,17 +1653,17 @@ mod tests {
         let plain_sys = by_id(plain_sys_id)?;
         let marker = by_id(marker_id)?;
 
-        assert!(!user.is_compaction);
+        assert_eq!(user.is_compaction, None);
         assert!(
-            !assistant.is_compaction,
+            assistant.is_compaction.is_none(),
             "assistant message with non-zero context_seq must not be marked as compaction"
         );
         assert!(
-            !plain_sys.is_compaction,
+            plain_sys.is_compaction == Some(false),
             "system message with context_seq == 0 must not be marked as compaction"
         );
         assert!(
-            marker.is_compaction,
+            marker.is_compaction == Some(true),
             "system message updated by ContextCompacted must set is_compaction"
         );
         Ok(())

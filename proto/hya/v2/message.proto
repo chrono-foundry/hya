@@ -251,8 +251,9 @@ message MessageInfo {
   // `ModelSummary.context_limit`. Unset without per-round usage.
   TokenUsage round_usage = 13;
   // True when this system message is a context compaction summary marker
-  // recorded by `ContextCompacted`.
-  bool is_compaction = 14;
+  // recorded by `ContextCompacted`. Explicitly false for other system messages;
+  // absent on non-system messages and older servers.
+  optional bool is_compaction = 14;
 }
 
 // Recorded failure of the turn behind an assistant message.

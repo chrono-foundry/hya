@@ -1198,19 +1198,31 @@ fn message_info_is_compaction_json_round_trip() {
     let default_json = serde_json::to_value(&default_msg).unwrap();
     assert!(
         default_json.get("isCompaction").is_none(),
-        "false is_compaction should be omitted in proto3 JSON: {default_json}"
+        "absent is_compaction should be omitted in proto3 JSON: {default_json}"
     );
     let decoded_default: pb::MessageInfo = serde_json::from_value(default_json).unwrap();
-    assert!(!decoded_default.is_compaction);
+    assert_eq!(decoded_default.is_compaction, None);
+    let plain = pb::MessageInfo {
+        is_compaction: Some(false),
+        ..default_msg
+    };
+    let json = serde_json::to_value(plain).unwrap();
+    assert_eq!(json["isCompaction"], serde_json::json!(false));
+    assert_eq!(
+        serde_json::from_value::<pb::MessageInfo>(json)
+            .unwrap()
+            .is_compaction,
+        Some(false)
+    );
 
     let compacted_msg = pb::MessageInfo {
         id: "m2".into(),
         role: pb::Role::System as i32,
-        is_compaction: true,
+        is_compaction: Some(true),
         ..Default::default()
     };
     let compacted_json = serde_json::to_value(&compacted_msg).unwrap();
     assert_eq!(compacted_json["isCompaction"], serde_json::json!(true));
     let decoded_compacted: pb::MessageInfo = serde_json::from_value(compacted_json).unwrap();
-    assert!(decoded_compacted.is_compaction);
+    assert_eq!(decoded_compacted.is_compaction, Some(true));
 }

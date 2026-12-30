@@ -1836,11 +1836,33 @@ impl Agent {
                     |r| (r.messages, r.page),
                 )
                 .await?;
+                // Older daemons omit the marker even on system messages. Only
+                // those daemons need event replay for compaction-aware editors.
+                let mut legacy_markers = HashSet::new();
+                if wants & 2 != 0
+                    && msgs
+                        .iter()
+                        .any(|m| m.role == Role::System as i32 && m.is_compaction.is_none())
+                {
+                    let mut since = 0;
+                    while let Some((next, events)) = ok(next_events(&sdk, &id, since).await)? {
+                        since = next;
+                        legacy_markers.extend(events.into_iter().filter_map(|event| {
+                            match event.payload {
+                                Some(P::CompactionApplied(c)) => Some(c.message),
+                                _ => None,
+                            }
+                        }));
+                    }
+                }
                 for m in &msgs {
                     if m.role == Role::User as i32 {
                         replayed_users.insert(m.id.clone());
                     }
-                    if wants & 2 != 0 && m.is_compaction {
+                    if wants & 2 != 0
+                        && m.is_compaction
+                            .unwrap_or_else(|| legacy_markers.contains(&m.id))
+                    {
                         replay.push(completed_compaction(m.id.clone().into(), Some(m)));
                     } else {
                         replay.extend(u.message(m));
@@ -9514,6 +9536,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_load_only_replays_events_for_legacy_compaction_markers() {
+        use axum::{Json, Router, routing::get};
+        use std::sync::atomic::AtomicUsize;
+
+        for (advertises_compaction, legacy) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let workdir = std::env::temp_dir().to_string_lossy().into_owned();
+            let info = json!({
+                "id": "S",
+                "title": "compacted",
+                "workdir": workdir,
+                "agent": "hya-main",
+                "lastSeq": "500"
+            });
+            let mut replay_msgs = json!({
+                "messages": [
+                    {
+                        "id": "U1",
+                        "session": "S",
+                        "role": "ROLE_USER",
+                        "parts": [{"id": "p1", "text": {"text": "old question"}}]
+                    },
+                    {
+                        "id": "SYS_PLAIN",
+                        "session": "S",
+                        "role": "ROLE_SYSTEM",
+                        "parts": [{"id": "p_sys", "text": {"text": "plain notice"}}]
+                    },
+                    {
+                        "id": "SYS_COMPACT",
+                        "session": "S",
+                        "role": "ROLE_SYSTEM",
+                        "isCompaction": true,
+                        "parts": [{"id": "p_cmp", "text": {"text": "Compacted summary text"}}]
+                    },
+                    {
+                        "id": "U2",
+                        "session": "S",
+                        "role": "ROLE_USER",
+                        "parts": [{"id": "p2", "text": {"text": "follow-up"}}]
+                    }
+                ]
+            });
+            if legacy {
+                replay_msgs["messages"][2]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("isCompaction");
+            } else {
+                replay_msgs["messages"][1]["isCompaction"] = json!(false);
+            }
+            let event_calls = Arc::new(AtomicUsize::new(0));
+            let event_calls_route = event_calls.clone();
+            let info_get = info.clone();
+            let info_patch = info.clone();
+            let app = Router::new()
+                .route(
+                    "/v2/sessions/S",
+                    get(move || {
+                        let info = info_get.clone();
+                        async move { Json(info) }
+                    })
+                    .patch(move || {
+                        let info = info_patch.clone();
+                        async move { Json(info) }
+                    }),
+                )
+                .route(
+                    "/v2/permission-modes",
+                    get(|| async { Json(json!({"modes": []})) }),
+                )
+                .route("/v2/models", get(|| async { Json(json!({"models": []})) }))
+                .route(
+                    "/v2/commands",
+                    get(|| async { Json(json!({"commands": []})) }),
+                )
+                .route(
+                    "/v2/sessions/S/messages",
+                    get(move || {
+                        let msgs = replay_msgs.clone();
+                        async move { Json(msgs) }
+                    }),
+                )
+                .route(
+                    "/v2/sessions/S/todo",
+                    get(|| async { Json(json!({"items": []})) }),
+                )
+                .route(
+                    "/v2/sessions/S/events",
+                    get(move || {
+                        let calls = event_calls_route.clone();
+                        async move {
+                            calls.fetch_add(1, Relaxed);
+                            Json(json!({"nextSeq": "500", "events": [{"seq":"500", "session":"S", "compactionApplied":{"message":"SYS_COMPACT"}}]}))
+                        }
+                    }),
+                )
+                .route(
+                    "/v2/sessions/S/events/stream",
+                    get(|| async {
+                        format!(
+                            "data: {}\n\n",
+                            json!({"event": {"seq": "501", "session": "S", "sessionUpdated": {"title": "done"}}})
+                        )
+                    }),
+                )
+                .route(
+                    "/hya.v2.Mcp/OpenMcpSession",
+                    axum::routing::post(|| async {
+                        (
+                            [("content-type", "application/grpc"), ("grpc-status", "0")],
+                            vec![0u8; 5],
+                        )
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (mut editor, _task) = start_rpc(agent).await;
+
+            let init_params = if advertises_compaction {
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "session": { "compaction": {} }
+                    }
+                })
+            } else {
+                json!({ "protocolVersion": 1 })
+            };
+            rpc_send(&editor, Some(1), "initialize", init_params);
+            let _ = rpc_recv(&mut editor, 1).await;
+
+            rpc_send(
+                &editor,
+                Some(2),
+                "session/load",
+                json!({
+                    "sessionId": "S",
+                    "cwd": workdir,
+                    "mcpServers": []
+                }),
+            );
+
+            let mut compactions = Vec::new();
+            let mut loaded = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(TransportFrame::Single(frame)) = editor.rx.next().await {
+                    let wire = serde_json::to_value(frame).unwrap();
+                    if wire.get("id") == Some(&json!(2)) {
+                        assert!(wire.get("result").is_some(), "{wire}");
+                        loaded = true;
+                        break;
+                    }
+                    if wire.get("method") != Some(&json!("session/update")) {
+                        continue;
+                    }
+                    let update = &wire["params"]["update"];
+                    if update["sessionUpdate"] == "compaction_update" {
+                        compactions.push(update.clone());
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(loaded);
+            assert_eq!(
+                event_calls.load(Relaxed),
+                if advertises_compaction && legacy {
+                    2
+                } else {
+                    0
+                },
+                "unexpected list_events count (advertises_compaction={advertises_compaction}, legacy={legacy})"
+            );
+            if advertises_compaction {
+                assert_eq!(compactions.len(), 1, "{compactions:?}");
+                assert_eq!(compactions[0]["compactionId"], "SYS_COMPACT");
+                assert_eq!(compactions[0]["status"], "completed");
+                assert_eq!(
+                    compactions[0]["summary"],
+                    json!([{"type": "text", "text": "Compacted summary text"}])
+                );
+            } else {
+                assert!(
+                    compactions.is_empty(),
+                    "clients without compaction capability must not receive compaction_update: {compactions:?}"
+                );
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn load_session_deduplicates_seeded_user_prompts_during_catchup_and_streams_later_turns()
     {
         use axum::{Json, Router, extract::Query, routing::get};
@@ -9960,189 +10179,6 @@ mod tests {
         assert_eq!(err.code, agent_client_protocol::ErrorCode::from(-32011));
         assert_eq!(opens.load(Relaxed), 0);
         assert!(!old_stop.is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn session_load_replays_compaction_markers_from_messages_without_listing_events() {
-        use axum::{Json, Router, routing::get};
-        use std::sync::atomic::AtomicUsize;
-
-        for advertises_compaction in [true, false] {
-            let workdir = std::env::temp_dir().to_string_lossy().into_owned();
-            let info = json!({
-                "id": "S",
-                "title": "compacted",
-                "workdir": workdir,
-                "agent": "hya-main",
-                "lastSeq": "500"
-            });
-            let replay_msgs = json!({
-                "messages": [
-                    {
-                        "id": "U1",
-                        "session": "S",
-                        "role": "ROLE_USER",
-                        "parts": [{"id": "p1", "text": {"text": "old question"}}]
-                    },
-                    {
-                        "id": "SYS_PLAIN",
-                        "session": "S",
-                        "role": "ROLE_SYSTEM",
-                        "parts": [{"id": "p_sys", "text": {"text": "plain notice"}}]
-                    },
-                    {
-                        "id": "SYS_COMPACT",
-                        "session": "S",
-                        "role": "ROLE_SYSTEM",
-                        "isCompaction": true,
-                        "parts": [{"id": "p_cmp", "text": {"text": "Compacted summary text"}}]
-                    },
-                    {
-                        "id": "U2",
-                        "session": "S",
-                        "role": "ROLE_USER",
-                        "parts": [{"id": "p2", "text": {"text": "follow-up"}}]
-                    }
-                ]
-            });
-            let event_calls = Arc::new(AtomicUsize::new(0));
-            let event_calls_route = event_calls.clone();
-            let info_get = info.clone();
-            let info_patch = info.clone();
-            let app = Router::new()
-                .route(
-                    "/v2/sessions/S",
-                    get(move || {
-                        let info = info_get.clone();
-                        async move { Json(info) }
-                    })
-                    .patch(move || {
-                        let info = info_patch.clone();
-                        async move { Json(info) }
-                    }),
-                )
-                .route(
-                    "/v2/permission-modes",
-                    get(|| async { Json(json!({"modes": []})) }),
-                )
-                .route("/v2/models", get(|| async { Json(json!({"models": []})) }))
-                .route(
-                    "/v2/commands",
-                    get(|| async { Json(json!({"commands": []})) }),
-                )
-                .route(
-                    "/v2/sessions/S/messages",
-                    get(move || {
-                        let msgs = replay_msgs.clone();
-                        async move { Json(msgs) }
-                    }),
-                )
-                .route(
-                    "/v2/sessions/S/todo",
-                    get(|| async { Json(json!({"items": []})) }),
-                )
-                .route(
-                    "/v2/sessions/S/events",
-                    get(move || {
-                        let calls = event_calls_route.clone();
-                        async move {
-                            calls.fetch_add(1, Relaxed);
-                            Json(json!({"nextSeq": "500", "events": []}))
-                        }
-                    }),
-                )
-                .route(
-                    "/v2/sessions/S/events/stream",
-                    get(|| async {
-                        format!(
-                            "data: {}\n\n",
-                            json!({"event": {"seq": "501", "session": "S", "sessionUpdated": {"title": "done"}}})
-                        )
-                    }),
-                )
-                .route(
-                    "/hya.v2.Mcp/OpenMcpSession",
-                    axum::routing::post(|| async {
-                        (
-                            [("content-type", "application/grpc"), ("grpc-status", "0")],
-                            vec![0u8; 5],
-                        )
-                    }),
-                );
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let (mut editor, _task) = start_rpc(agent).await;
-
-            let init_params = if advertises_compaction {
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "session": { "compaction": {} }
-                    }
-                })
-            } else {
-                json!({ "protocolVersion": 1 })
-            };
-            rpc_send(&editor, Some(1), "initialize", init_params);
-            let _ = rpc_recv(&mut editor, 1).await;
-
-            rpc_send(
-                &editor,
-                Some(2),
-                "session/load",
-                json!({
-                    "sessionId": "S",
-                    "cwd": workdir,
-                    "mcpServers": []
-                }),
-            );
-
-            let mut compactions = Vec::new();
-            let mut loaded = false;
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while let Some(TransportFrame::Single(frame)) = editor.rx.next().await {
-                    let wire = serde_json::to_value(frame).unwrap();
-                    if wire.get("id") == Some(&json!(2)) {
-                        assert!(wire.get("result").is_some(), "{wire}");
-                        loaded = true;
-                        break;
-                    }
-                    if wire.get("method") != Some(&json!("session/update")) {
-                        continue;
-                    }
-                    let update = &wire["params"]["update"];
-                    if update["sessionUpdate"] == "compaction_update" {
-                        compactions.push(update.clone());
-                    }
-                }
-            })
-            .await
-            .unwrap();
-
-            assert!(loaded);
-            assert_eq!(
-                event_calls.load(Relaxed),
-                0,
-                "session/load must not call list_events (advertises_compaction={advertises_compaction})"
-            );
-            if advertises_compaction {
-                assert_eq!(compactions.len(), 1, "{compactions:?}");
-                assert_eq!(compactions[0]["compactionId"], "SYS_COMPACT");
-                assert_eq!(compactions[0]["status"], "completed");
-                assert_eq!(
-                    compactions[0]["summary"],
-                    json!([{"type": "text", "text": "Compacted summary text"}])
-                );
-            } else {
-                assert!(
-                    compactions.is_empty(),
-                    "clients without compaction capability must not receive compaction_update: {compactions:?}"
-                );
-            }
-            server.abort();
-        }
     }
 }
 
