@@ -168,7 +168,16 @@ async fn paginate<T, R, Fut: std::future::Future<Output = SdkRes<R>>>(
         cursor = n.next_cursor;
     }
 }
-async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
+#[derive(Clone, Default)]
+struct ModelCatalog {
+    request: u64,
+    models: Arc<[pb::ModelSummary]>,
+}
+
+async fn usable_models(sdk: &Sdk) -> Result<ModelCatalog> {
+    // Auth, configuration, and turn/watch requests can complete out of order.
+    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+    let request = NEXT_REQUEST.fetch_add(1, Relaxed);
     let mut models = paginate(
         |p| async move { sdk.list_models(&p).await },
         |r| (r.models, r.page),
@@ -180,7 +189,10 @@ async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
             Ok(AuthStatus::Credentialed | AuthStatus::NotApplicable)
         )
     });
-    Ok(models)
+    Ok(ModelCatalog {
+        request,
+        models: models.into(),
+    })
 }
 
 /// Terminal sign-in methods for the providers declared in `models.toml` that lack a
@@ -347,10 +359,10 @@ fn validate_initial_options(initial: &[InitialSessionConfigOption]) -> Result<()
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Config(
     Vec<pb::PermissionModeSummary>,
-    Vec<pb::ModelSummary>,
+    ModelCatalog,
     String,
     String,
     String,
@@ -379,8 +391,19 @@ impl Config {
             }
         }
     }
+    fn set_models(&mut self, catalog: ModelCatalog) -> bool {
+        if catalog.request < self.1.request {
+            return false;
+        }
+        let changed = self.1.models != catalog.models;
+        self.1 = catalog;
+        changed
+    }
+    fn needs_model_refresh(&self) -> bool {
+        !self.3.is_empty() && self.cur().is_none()
+    }
     fn cur(&self) -> Option<&pb::ModelSummary> {
-        self.1.iter().find(|m| m.id == self.3)
+        self.1.models.iter().find(|m| m.id == self.3)
     }
     fn model_ref(&self) -> Option<String> {
         (!self.3.is_empty())
@@ -399,7 +422,7 @@ impl Config {
         if self.cur().is_none() && !self.3.is_empty() {
             md.push(S::new(self.3.clone(), self.3.clone()));
         }
-        for m in &self.1 {
+        for m in self.1.models.iter() {
             let n = if m.display_name.is_empty() {
                 &m.id
             } else {
@@ -443,7 +466,7 @@ impl Config {
             "mode" if self.0.iter().any(|m| m.id == v) => req.permission_mode = Some(v.into()),
             "model" if v == self.3 => req.model = Some(mr(v, &self.4)),
             "model" => {
-                let m = self.1.iter().find(|m| m.id == v).ok_or_else(u)?;
+                let m = self.1.models.iter().find(|m| m.id == v).ok_or_else(u)?;
                 let carry = !m.reasoning_variants.is_empty() && !self.4.is_empty();
                 req.model = Some(mr(v, if carry { &self.4 } else { "" }));
             }
@@ -1043,6 +1066,40 @@ impl Session {
         self.seen.fetch_max(ev.seq, Relaxed);
         Ok(())
     }
+    async fn refresh_missing_models(&self, c: &Editor) -> Result<()> {
+        if !lock(&self.config).needs_model_refresh() {
+            return Ok(());
+        }
+        let sdk = self.sdk();
+        let Ok(models) = usable_models(&sdk).await else {
+            return Ok(());
+        };
+        self.sync_models(models, |u| self.send(c, u))
+    }
+    fn sync_models(
+        &self,
+        models: ModelCatalog,
+        send: impl FnOnce(SessionUpdate) -> Result<()>,
+    ) -> Result<()> {
+        // A replacement closes the previous session under this same lock.
+        let _active = lock(&self.active);
+        if self.closed.load(Relaxed) {
+            return Ok(());
+        }
+        // Keep catalog changes and their synchronous notifications in the same order.
+        let mut cfg = lock(&self.config);
+        if cfg.set_models(models) {
+            send(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                cfg.views().1,
+            )))?;
+        }
+        Ok(())
+    }
+    fn with_config_options<T>(&self, respond: impl FnOnce(Vec<SessionConfigOption>) -> T) -> T {
+        // Read the latest options and enqueue the reply atomically with respect to auth updates.
+        let config = lock(&self.config);
+        respond(config.views().1)
+    }
     fn stop_notice(&self, c: &Editor, w: u8, s: &pb::ServerStopping) -> Result<()> {
         if matches!(s.reason.as_str(), "upgrade" | "handoff") {
             return Ok(());
@@ -1183,6 +1240,19 @@ impl Agent {
         F: FnOnce(Arc<Self>, CancellationToken) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<R>> + Send,
     {
+        self.spawn_cancellable_then(rp, f, |rp, response| rp.respond(response))
+    }
+    fn spawn_cancellable_then<R, T, F, Fut>(
+        self: &Arc<Self>,
+        rp: Responder<R>,
+        f: F,
+        respond: impl FnOnce(Responder<R>, T) -> Result<()> + Send + 'static,
+    ) -> Result<()>
+    where
+        R: agent_client_protocol::JsonRpcResponse + Send + 'static,
+        F: FnOnce(Arc<Self>, CancellationToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send,
+    {
         let agent = self.clone();
         let cancel = self.shutdown.child_token();
         self.work.spawn(async move {
@@ -1197,7 +1267,10 @@ impl Agent {
                 }
                 r = run => r,
             };
-            let _ = rp.respond_with_result(res);
+            let _ = match res {
+                Ok(value) => respond(rp, value),
+                Err(error) => rp.respond_with_error(error),
+            };
         });
         Ok(())
     }
@@ -1251,7 +1324,7 @@ impl Agent {
             cursor = next.next_cursor;
         }
     }
-    async fn read_auth(&self) -> Result<AuthStatusResponse> {
+    async fn read_auth(&self) -> Result<(AuthStatusResponse, ModelCatalog)> {
         let url = self.backend.live(true).await?;
         let sdk = Sdk::for_local_daemon(&url, "").map_err(Error::into_internal_error)?;
         let saved = async {
@@ -1268,15 +1341,21 @@ impl Agent {
             Ok::<_, Error>(r.into_inner().provider_ids)
         };
         let (models, saved) = tokio::try_join!(usable_models(&sdk), saved)?;
-        let mut status = auth_snapshot(&models, saved);
+        let mut status = auth_snapshot(&models.models, saved);
         // An explicit offline invocation needs no credentials, even if a daemon
         // shared with another client has credentialed models in its catalog.
         if self.model.as_deref() == Some("hya/offline") {
             status.state = AuthState::NotRequired;
         }
-        Ok(status)
+        Ok((status, models))
     }
-    fn auth_status(self: &Arc<Self>, rp: Responder<AuthStatusResponse>) -> Result<()> {
+    fn sync_session_models(&self, c: &Editor, models: &ModelCatalog) {
+        let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
+        for s in sessions {
+            let _ = s.sync_models(models.clone(), |u| s.send(c, u));
+        }
+    }
+    fn auth_status(self: &Arc<Self>, rp: Responder<AuthStatusResponse>, c: Editor) -> Result<()> {
         if let Err(e) = self.ready() {
             return rp.respond_with_error(e);
         }
@@ -1309,7 +1388,8 @@ impl Agent {
                 r = agent.read_auth() => r,
             };
             match res {
-                Ok(status) => {
+                Ok((status, models)) => {
+                    agent.sync_session_models(&c, &models);
                     let _ = rp.respond(status.clone());
                     *last = Some(status);
                 }
@@ -1324,7 +1404,8 @@ impl Agent {
         let res: Result<()> = async {
             self.ready()?;
             let mut last = self.last_auth.lock().await;
-            let status = self.read_auth().await?;
+            let (status, models) = self.read_auth().await?;
+            self.sync_session_models(c, &models);
             if last.as_ref() != Some(&status) {
                 c.send_notification(
                     AuthStatusUpdateNotification::new(status.state.clone())
@@ -2106,7 +2187,7 @@ impl Agent {
         opt: Option<&str>,
         val: SessionConfigOptionValue,
         c: &Editor,
-    ) -> Result<Vec<SessionConfigOption>> {
+    ) -> Result<Arc<Session>> {
         let s = self.opened_root(id).await?;
         s.rebind(true, false).await?;
         let sdk = s.sdk();
@@ -2115,22 +2196,43 @@ impl Agent {
         } else {
             None
         };
+        let need_models = opt == Some("model")
+            || (opt == Some("effort") && {
+                let mut cfg = lock(&s.config);
+                if let Some(i) = &refi
+                    && i.last_seq >= s.wm()
+                {
+                    cfg.follow(i);
+                }
+                cfg.needs_model_refresh()
+            });
+        let fresh_models = if need_models {
+            Some(usable_models(&sdk).await?)
+        } else {
+            None
+        };
         let req = {
-            let mut cfg = lock(&s.config);
+            // A rejected request returns no options. Only commit the catalog on success.
+            let mut cfg = lock(&s.config).clone();
             if let Some(i) = &refi
                 && i.last_seq >= s.wm()
             {
                 cfg.follow(i);
             }
+            if let Some(models) = &fresh_models {
+                cfg.set_models(models.clone());
+            }
             cfg.update(&s.id, opt.unwrap_or("mode"), &val)?
         };
         let info = ok(sdk.update_session(req).await)?;
         let mut cfg = lock(&s.config);
+        if let Some(models) = fresh_models {
+            cfg.set_models(models);
+        }
         let prev = cfg.2.clone();
         if info.last_seq >= s.wm() {
             cfg.follow(&info);
         }
-        let opts = cfg.views().1;
         if cfg.2 != prev && opt.is_some() {
             s.send(
                 c,
@@ -2140,10 +2242,11 @@ impl Agent {
         if opt.is_none() {
             s.send(
                 c,
-                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(opts.clone())),
+                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(cfg.views().1)),
             )?;
         }
-        Ok(opts)
+        drop(cfg);
+        Ok(s)
     }
 }
 
@@ -2183,10 +2286,20 @@ async fn watch_run(
                     Err(_) => break false,
                     Ok(Some((next, evs))) => {
                         for ev in evs {
+                            let model_updated = matches!(
+                                &ev.payload,
+                                Some(P::SessionUpdated(u)) if u.model.is_some()
+                            );
                             if when_idle(&session, |t| t.observe_with_wants(&c, w, ev))
                                 .await
                                 .transpose()
                                 .is_err()
+                            {
+                                return;
+                            }
+                            if model_updated
+                                && let Some(t) = session.upgrade()
+                                && t.refresh_missing_models(&c).await.is_err()
                             {
                                 return;
                             }
@@ -2204,9 +2317,18 @@ async fn watch_run(
                         }
                     })
                     .await;
+                    if let Some(t) = session.upgrade()
+                        && t.refresh_missing_models(&c).await.is_err()
+                    {
+                        return;
+                    }
                 }
                 while let Some(Ok(fr)) = s.next().await {
                     let Some(ev) = ev_of(fr) else { break };
+                    let model_updated = matches!(
+                        &ev.payload,
+                        Some(P::SessionUpdated(u)) if u.model.is_some()
+                    );
                     let r = match &ev.payload {
                         Some(P::ServerStopping(st)) => session
                             .upgrade()
@@ -2216,6 +2338,12 @@ async fn watch_run(
                             .unwrap_or(Ok(())),
                     };
                     if r.is_err() {
+                        return;
+                    }
+                    if model_updated
+                        && let Some(t) = session.upgrade()
+                        && t.refresh_missing_models(&c).await.is_err()
+                    {
                         return;
                     }
                 }
@@ -3853,11 +3981,18 @@ impl<'a> Output<'a> {
         if !own {
             return Ok(());
         }
+        let model_updated = matches!(
+            &ev.payload,
+            Some(P::SessionUpdated(u)) if u.model.is_some()
+        );
         if !manual && self.3 != Phase::Active {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
-            return self
-                .0
-                .observe_event(&self.1, 0, ev, self.3 == Phase::Waiting);
+            self.0
+                .observe_event(&self.1, 0, ev, self.3 == Phase::Waiting)?;
+            if model_updated {
+                self.0.refresh_missing_models(&self.1).await?;
+            }
+            return Ok(());
         }
         if manual || self.18 {
             // The session mirror renders the messages: compaction does not own the
@@ -3865,6 +4000,9 @@ impl<'a> Output<'a> {
             self.0.observe(&self.1, ev.clone())?;
         } else {
             self.0.publish(&self.1, &ev)?;
+        }
+        if model_updated {
+            self.0.refresh_missing_models(&self.1).await?;
         }
         if let Some(P::TokensRecorded(t)) = &ev.payload
             && own
@@ -3874,6 +4012,7 @@ impl<'a> Output<'a> {
             if self.18 || self.15.contains(&t.message) {
                 record_turn_usage(&mut self.10, &t.message, t);
             }
+            self.0.refresh_missing_models(&self.1).await?;
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
             if let Some(u) = t.usage.as_ref().filter(|_| sz > 0) {
                 let used = u.input + u.cache_read + u.cache_write + u.output;
@@ -4593,7 +4732,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
         };
     }
     let b = agent_client_protocol::Agent.v1().name("hya");
-    let b = on!(b, a, |_r: AuthStatusRequest, rp, _| a.auth_status(rp));
+    let b = on!(b, a, |_r: AuthStatusRequest, rp, c| a.auth_status(rp, c));
     let b = on!(b, a, |r: InitializeRequest, rp, _| rp
         .respond_with_result(a.initialize(r).await));
     let b = on!(b, _a, |_r: AuthenticateRequest, rp, _| rp
@@ -4689,12 +4828,21 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
             return rp.respond_with_error(e);
         }
         let mut gate = a.reserve_session_gate(&r.session_id);
-        a.spawn_cancellable(rp, move |a, cancel| async move {
-            gate.acquire(&cancel).await?;
-            a.configure(&r.session_id, Some(&r.config_id.0), r.value, &c)
-                .await
-                .map(SetSessionConfigOptionResponse::new)
-        })
+        a.spawn_cancellable_then(
+            rp,
+            move |a, cancel| async move {
+                gate.acquire(&cancel).await?;
+                let session = a
+                    .configure(&r.session_id, Some(&r.config_id.0), r.value, &c)
+                    .await?;
+                Ok((gate, session))
+            },
+            |rp, (_gate, session)| {
+                session.with_config_options(|options| {
+                    rp.respond(SetSessionConfigOptionResponse::new(options))
+                })
+            },
+        )
     });
     let b = on!(b, a, |r: PromptRequest, rp, c| {
         let mut ticket = a.reserve_session_gate(&r.session_id);
@@ -10156,6 +10304,786 @@ mod tests {
         assert_eq!(err.code, agent_client_protocol::ErrorCode::from(-32011));
         assert_eq!(opens.load(Relaxed), 0);
         assert!(!old_stop.is_cancelled());
+    }
+
+    struct MockAuthSvc(Arc<Mutex<Vec<String>>>);
+
+    impl tonic::server::UnaryService<pb::ListProviderAuthRequest> for MockAuthSvc {
+        type Response = pb::ListProviderAuthResponse;
+        type Future = futures::future::BoxFuture<
+            'static,
+            std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+        >;
+
+        fn call(&mut self, _request: tonic::Request<pb::ListProviderAuthRequest>) -> Self::Future {
+            let providers = lock(&self.0).clone();
+            Box::pin(async move {
+                Ok(tonic::Response::new(pb::ListProviderAuthResponse {
+                    provider_ids: providers,
+                }))
+            })
+        }
+    }
+
+    fn test_model_summary(
+        id: &str,
+        display_name: &str,
+        auth: AuthStatus,
+        reasoning_variants: &[&str],
+        context_limit: u64,
+    ) -> pb::ModelSummary {
+        pb::ModelSummary {
+            id: id.into(),
+            display_name: display_name.into(),
+            auth: auth as i32,
+            reasoning_variants: reasoning_variants.iter().map(|s| (*s).into()).collect(),
+            context_limit,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn late_model_lookup_cannot_undo_a_newer_auth_snapshot() {
+        let mut cfg = Config::default();
+        let pending = ModelCatalog {
+            request: 2,
+            models: Arc::from([pb::ModelSummary {
+                id: "removed/model".into(),
+                ..Default::default()
+            }]),
+        };
+        // Even an unchanged auth result supersedes every older in-flight lookup.
+        assert!(!cfg.set_models(ModelCatalog {
+            request: 3,
+            ..Default::default()
+        }));
+        assert!(!cfg.set_models(pending));
+        assert!(cfg.1.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn newer_auth_catalog_cannot_overtake_a_pending_watch_notification() {
+        let agent = steering_agent("http://127.0.0.1:1".into());
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (editor, mut peer) = capture_editor().await;
+        let model = |id| test_model_summary(id, id, AuthStatus::Credentialed, &[], 0);
+        let watch = ModelCatalog {
+            request: 2,
+            models: Arc::from([model("a/base"), model("b/new")]),
+        };
+        let auth = ModelCatalog {
+            request: 3,
+            models: Arc::from([model("a/base"), model("b/new"), model("c/latest")]),
+        };
+
+        session
+            .sync_models(watch, |update| {
+                // A replacement can close this session before the old notification
+                // is enqueued if publication has already released the active lock.
+                assert!(
+                    session.active.try_lock().is_err(),
+                    "replacement can overtake publication"
+                );
+                // Schedule auth in the gap before enqueue if the config lock permits it.
+                if session.config.try_lock().is_ok() {
+                    agent.sync_session_models(&editor, &auth);
+                }
+                session.send(&editor, update)
+            })
+            .unwrap();
+        agent.sync_session_models(&editor, &auth);
+        let updates = drain_session_updates(&mut peer).await;
+        let sizes: Vec<_> = updates
+            .iter()
+            .map(|u| u["configOptions"][1]["options"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [2, 3]);
+    }
+
+    #[tokio::test]
+    async fn auth_status_and_refresh_auth_sync_open_session_model_catalogs() {
+        use axum::{
+            Json, Router,
+            extract::State,
+            routing::{get, post},
+        };
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+        let claude = test_model_summary(
+            "anthropic/claude-4",
+            "Claude 4",
+            AuthStatus::Credentialed,
+            &["high"],
+            200_000,
+        );
+
+        let models = Arc::new(Mutex::new(vec![base.clone()]));
+        let providers = Arc::new(Mutex::new(Vec::<String>::new()));
+        type AuthState = (Arc<Mutex<Vec<pb::ModelSummary>>>, Arc<Mutex<Vec<String>>>);
+
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|| async {
+                    Json(pb::GetHealthResponse {
+                        ok: true,
+                        version: "0.68.0".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, _)): State<AuthState>| async move {
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                }),
+            )
+            .route(
+                "/hya.v2.Auth/ListProviderAuth",
+                post(
+                    |State((_, p)): State<AuthState>,
+                     req: axum::http::Request<axum::body::Body>| async move {
+                        let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                            pb::ListProviderAuthResponse,
+                            pb::ListProviderAuthRequest,
+                        >::default(
+                        ));
+                        grpc.unary(MockAuthSvc(p), req).await
+                    },
+                ),
+            )
+            .with_state((models.clone(), providers.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let open_session = steering_session(&agent, "S1", None);
+        {
+            let mut cfg = lock(&open_session.config);
+            cfg.1.models = Arc::from([base.clone()]);
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        let closed_session = steering_session(&agent, "S2", None);
+        {
+            let mut cfg = lock(&closed_session.config);
+            cfg.1.models = Arc::from([base.clone()]);
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        closed_session.close();
+        {
+            let mut sessions = lock(&agent.sessions);
+            sessions.insert(SessionId::new("S1"), open_session.clone());
+            sessions.insert(SessionId::new("S2"), closed_session.clone());
+        }
+
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": 1}),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Simulate user authenticating OpenAI after the sessions were opened.
+        *lock(&models) = vec![base.clone(), gpt5.clone()];
+        *lock(&providers) = vec!["openai".into()];
+
+        // A rejected selection returns no options and must not consume the next auth update.
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/set_config_option",
+            json!({"sessionId": "S1", "configId": "model", "value": "missing/model"}),
+        );
+        let rejected = rpc_recv(&mut editor, 4).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+
+        rpc_send(&editor, Some(2), "auth/status", json!({}));
+        let mut updates = Vec::new();
+        let reply = loop {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected frame from auth/status");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("id").and_then(Value::as_u64) == Some(2) {
+                break wire;
+            }
+            if wire["method"] == "session/update" {
+                updates.push(wire["params"].clone());
+            }
+        };
+        assert_eq!(reply["result"]["state"], "authenticated", "{reply}");
+        assert_eq!(
+            updates.len(),
+            1,
+            "only open session S1 should receive ConfigOptionUpdate: {updates:?}"
+        );
+        assert_eq!(updates[0]["sessionId"], "S1");
+        assert_eq!(
+            updates[0]["update"]["sessionUpdate"],
+            "config_option_update"
+        );
+        let model_opt = updates[0]["update"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap();
+        let option_vals: Vec<_> = model_opt["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert!(option_vals.contains(&"openai/gpt-5"), "{model_opt}");
+        assert_eq!(lock(&closed_session.config).1.models.len(), 1);
+
+        // Calling auth/status again with unchanged models emits no duplicate ConfigOptionUpdate.
+        rpc_send(&editor, Some(3), "auth/status", json!({}));
+        let mut dup_updates = Vec::new();
+        loop {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected frame from second auth/status");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("id").and_then(Value::as_u64) == Some(3) {
+                break;
+            }
+            if wire["method"] == "session/update" {
+                dup_updates.push(wire["params"].clone());
+            }
+        }
+        assert!(
+            dup_updates.is_empty(),
+            "unchanged model catalog must not emit duplicate update: {dup_updates:?}"
+        );
+
+        // refresh_auth syncs newly added models even when AuthStatusResponse itself is unchanged.
+        *lock(&models) = vec![base, gpt5, claude];
+        let (capture_cx, mut capture_peer) = capture_editor().await;
+        agent.refresh_auth(&capture_cx).await;
+        let refreshed = drain_session_updates(&mut capture_peer).await;
+        let cfg_updates: Vec<_> = refreshed
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "config_option_update")
+            .collect();
+        assert_eq!(cfg_updates.len(), 1, "{refreshed:?}");
+        let model_opt = cfg_updates[0]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap();
+        let option_vals: Vec<_> = model_opt["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert!(option_vals.contains(&"anthropic/claude-4"), "{model_opt}");
+
+        drop(editor);
+        let _ = task.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn set_config_option_refreshes_model_catalog_on_demand_and_rejects_unknown_models() {
+        use axum::{Json, Router, extract::State, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        let session_info = Arc::new(Mutex::new(pb::SessionInfo {
+            id: "S".into(),
+            permission_mode: "default".into(),
+            model: Some(pb::ModelRef {
+                provider_id: "local".into(),
+                model_id: "base".into(),
+                variant: String::new(),
+            }),
+            last_seq: 1,
+            ..Default::default()
+        }));
+        let patches: Arc<Mutex<Vec<pb::UpdateSessionRequest>>> = Arc::default();
+
+        type CfgState = (
+            Arc<Mutex<Vec<pb::ModelSummary>>>,
+            Arc<Mutex<pb::SessionInfo>>,
+            Arc<Mutex<Vec<pb::UpdateSessionRequest>>>,
+        );
+
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|| async {
+                    Json(pb::GetHealthResponse {
+                        ok: true,
+                        version: "0.68.0".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, _, _)): State<CfgState>| async move {
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                }),
+            )
+            .route(
+                "/v2/sessions/{id}",
+                get(
+                    |State((_, info, _)): State<CfgState>| async move { Json(lock(&info).clone()) },
+                )
+                .patch(
+                    |State((_, info, log)): State<CfgState>,
+                     Json(req): Json<pb::UpdateSessionRequest>| async move {
+                        lock(&log).push(req.clone());
+                        let mut cur = lock(&info);
+                        cur.last_seq += 1;
+                        if let Some(m) = req.model {
+                            let (id, variant) = m.split_once('#').unwrap_or((&m, ""));
+                            let (provider_id, model_id) = id.split_once('/').unwrap_or(("", id));
+                            cur.model = Some(pb::ModelRef {
+                                provider_id: provider_id.into(),
+                                model_id: model_id.into(),
+                                variant: variant.into(),
+                            });
+                        }
+                        Json(cur.clone())
+                    },
+                ),
+            )
+            .with_state((models.clone(), session_info.clone(), patches.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            // Session opened before openai/gpt-5 was authenticated.
+            let mut cfg = lock(&session.config);
+            cfg.1.models = Arc::from([base.clone()]);
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": 1}),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Direct session/set_config_option succeeds for newly authenticated model without prior auth/status.
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "model", "value": "openai/gpt-5"}),
+        );
+        let reply = rpc_recv(&mut editor, 2).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        let opts = reply["result"]["configOptions"].as_array().unwrap();
+        assert!(
+            opts.iter().any(|o| o["id"] == "effort"),
+            "effort option should appear after switching to reasoning model: {reply}"
+        );
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5")
+        );
+
+        // Simulate auth publishing a new model just before the response is enqueued.
+        let (client, mut peer) = capture_editor().await;
+        let configured = agent
+            .configure(
+                &SessionId::new("S"),
+                Some("model"),
+                SessionConfigOptionValue::value_id("openai/gpt-5"),
+                &client,
+            )
+            .await
+            .unwrap();
+        let respond = |options: Vec<SessionConfigOption>| {
+            if session.config.try_lock().is_ok() {
+                let mut catalog = lock(&session.config).1.clone();
+                let mut next = catalog.models.to_vec();
+                next.push(test_model_summary(
+                    "local/new",
+                    "New",
+                    AuthStatus::NotApplicable,
+                    &[],
+                    0,
+                ));
+                catalog.models = next.into();
+                agent.sync_session_models(&client, &catalog);
+            }
+            let opts = serde_json::to_value(options).unwrap();
+            opts[1]["options"].as_array().unwrap().len()
+        };
+        let count = configured.with_config_options(respond);
+        assert!(
+            drain_session_updates(&mut peer).await.is_empty(),
+            "auth update overtook the response"
+        );
+        assert_eq!(count, 2);
+
+        // Genuinely unknown models are still rejected with -32602.
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "model", "value": "missing/model"}),
+        );
+        let err = rpc_recv(&mut editor, 3).await;
+        assert_eq!(err["error"]["code"], -32602, "{err}");
+
+        // Effort update refreshes stale model catalog when current model is missing from cache.
+        lock(&session.config).1.models = Arc::from([base]);
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "effort", "value": "high"}),
+        );
+        let eff_reply = rpc_recv(&mut editor, 4).await;
+        assert!(eff_reply.get("error").is_none(), "{eff_reply}");
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5#high")
+        );
+
+        drop(editor);
+        let _ = task.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_run_refreshes_missing_model_catalog_and_survives_catalog_error() {
+        use axum::{Json, Router, extract::State, response::IntoResponse, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+
+        let fail_models = Arc::new(AtomicBool::new(false));
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        type WatchState = (Arc<Mutex<Vec<pb::ModelSummary>>>, Arc<AtomicBool>);
+
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S/events",
+                get(|| async { Json(json!({"nextSeq": "0", "events": []})) }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, fail)): State<WatchState>| async move {
+                    if fail.load(Relaxed) {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                    .into_response()
+                }),
+            )
+            .with_state((models.clone(), fail_models.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            let mut cfg = lock(&session.config);
+            cfg.1.models = Arc::from([base.clone()]);
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        let (editor, mut peer) = capture_editor().await;
+        let stop = CancellationToken::new();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<
+            std::result::Result<pb::StreamFrame, SdkError>,
+        >();
+        let stream: Live<'static> =
+            Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+        let watch = tokio::spawn(watch_run(
+            Arc::downgrade(&session),
+            stream,
+            editor,
+            0,
+            stop.clone(),
+        ));
+
+        // External model change to openai/gpt-5 triggers refresh and emits effort options.
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "1",
+                    "session": "S",
+                    "sessionUpdated": {"model": "openai/gpt-5"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_effort = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(TransportFrame::Single(frame))) =
+                tokio::time::timeout(Duration::from_millis(100), peer.rx.next()).await
+            {
+                let wire = serde_json::to_value(frame).unwrap();
+                if wire["method"] == "session/update"
+                    && wire["params"]["update"]["sessionUpdate"] == "config_option_update"
+                    && wire["params"]["update"]["configOptions"]
+                        .as_array()
+                        .is_some_and(|opts| opts.iter().any(|o| o["id"] == "effort"))
+                {
+                    saw_effort = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_effort,
+            "watch_run must emit ConfigOptionUpdate with effort options"
+        );
+        assert_eq!(
+            lock(&session.config).cur().map(|m| m.id.as_str()),
+            Some("openai/gpt-5")
+        );
+
+        // If list_models fails on a subsequent unknown model update, watch_run keeps streaming.
+        fail_models.store(true, Relaxed);
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "2",
+                    "session": "S",
+                    "sessionUpdated": {"model": "unknown/future"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "3",
+                    "session": "S",
+                    "sessionUpdated": {"title": "still-alive"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_title = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(TransportFrame::Single(frame))) =
+                tokio::time::timeout(Duration::from_millis(100), peer.rx.next()).await
+            {
+                let wire = serde_json::to_value(frame).unwrap();
+                if wire["method"] == "session/update"
+                    && wire["params"]["update"]["sessionUpdate"] == "session_info_update"
+                    && wire["params"]["update"]["title"] == "still-alive"
+                {
+                    saw_title = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_title,
+            "watch_run must not abort when usable_models fails"
+        );
+        assert_eq!(
+            lock(&session.config).1.models.len(),
+            2,
+            "existing cached catalog must remain intact on refresh error"
+        );
+
+        stop.cancel();
+        let _ = watch.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_turn_refreshes_missing_model_catalog_for_usage_update() {
+        use axum::{Json, Router, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        let models_route = models.clone();
+
+        let app = Router::new()
+            .route(
+                "/v2/models",
+                get(move || {
+                    let m = models_route.clone();
+                    async move {
+                        Json(pb::ListModelsResponse {
+                            models: lock(&m).clone(),
+                            page: None,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S",
+                get(|| async { Json(json!({"id": "S", "totalCost": {"amount": 0.42}})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            // Stale catalog lacks openai/gpt-5, which is already set as the session's active model.
+            let mut cfg = lock(&session.config);
+            cfg.1.models = Arc::from([base]);
+            cfg.2 = "default".into();
+            cfg.3 = "openai/gpt-5".into();
+        }
+        let (editor, mut peer) = capture_editor().await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+
+        let start_user: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "1",
+            "session": "S",
+            "messageStarted": {"message": "U1", "role": "ROLE_USER"}
+        }))
+        .unwrap();
+        let start_asst: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "2",
+            "session": "S",
+            "messageStarted": {"message": "A1", "role": "ROLE_ASSISTANT"}
+        }))
+        .unwrap();
+        let tokens: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "3",
+            "session": "S",
+            "tokensRecorded": {
+                "message": "A1",
+                "usage": {"input": 100, "output": 50}
+            }
+        }))
+        .unwrap();
+
+        out.event(start_user).await.unwrap();
+        out.event(start_asst).await.unwrap();
+        out.event(tokens).await.unwrap();
+
+        let updates = drain_session_updates(&mut peer).await;
+        let Some(cfg_update) = updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "config_option_update")
+        else {
+            panic!("expected ConfigOptionUpdate from missing model refresh: {updates:?}");
+        };
+        assert!(
+            cfg_update["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["id"] == "effort"),
+            "{cfg_update}"
+        );
+        let Some(usage_update) = updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "usage_update")
+        else {
+            panic!("expected UsageUpdate after refreshing context_limit: {updates:?}");
+        };
+        assert_eq!(usage_update["size"], 200_000, "{usage_update}");
+        assert_eq!(usage_update["used"], 150, "{usage_update}");
+        assert_eq!(usage_update["cost"]["amount"], 0.42, "{usage_update}");
+
+        server.abort();
     }
 }
 
