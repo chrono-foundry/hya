@@ -68,7 +68,7 @@ impl ScopeInvalidations {
     }
 }
 impl SessionScopeWorkLease {
-    pub(crate) fn binding(&self) -> &TurnBinding {
+    pub fn binding(&self) -> &TurnBinding {
         &self.binding
     }
     pub fn cancellation(&self) -> &CancellationToken {

@@ -36,7 +36,7 @@ fn opt_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SM>, D::Error> {
     parse_mode(d).map(Some)
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsFile {
     /// Attached only to a launch-local snapshot. Never accepted from the file.
@@ -63,7 +63,7 @@ pub struct PermissionsFile {
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectPermissionsConfig>,
 }
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PermissionPresetConfig {
     #[serde(deserialize_with = "opt_mode")]
@@ -74,7 +74,7 @@ pub(crate) struct PermissionPresetConfig {
     pub allow: Vec<String>,
     pub additional_directories: Vec<PathBuf>,
 }
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectPermissionsConfig {
     pub trust: ProjectTrustStatus,
@@ -88,7 +88,7 @@ pub struct ProjectPermissionsConfig {
     pub(super) remembered: Vec<RememberedRule>,
     pub additional_directories: Vec<PathBuf>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RememberedRule {
     pub(super) rule: String,

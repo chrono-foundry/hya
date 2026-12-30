@@ -569,11 +569,11 @@ async fn serve_bundle_http(
             )));
         }
     };
-    let bundle = match super::bus::resolve_bundle_api_target(st, &bundle, session, &mut query).await
-    {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
+    let (bundle, lease) =
+        match super::bus::resolve_bundle_api_target(st, &bundle, session, &mut query).await {
+            Ok(target) => target,
+            Err(e) => return e.into_response(),
+        };
     let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
         return bundle_err_resp(BundleApiError::BadRequest(format!(
             "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
@@ -588,18 +588,19 @@ async fn serve_bundle_http(
         .splitn(tail_idx + 1, '/')
         .nth(tail_idx)
         .unwrap_or_default();
-    match st
-        .engine
-        .invoke_bundle_api(BundleApiCall {
-            bundle,
-            method,
-            session,
-            path: format!("/{tail}"),
-            query,
-            body,
-        })
-        .await
-    {
+    let call = BundleApiCall {
+        bundle,
+        method,
+        session,
+        path: format!("/{tail}"),
+        query,
+        body,
+    };
+    let result = match lease {
+        Some(lease) => st.engine.invoke_bundle_api_with_lease(call, &lease).await,
+        None => st.engine.invoke_bundle_api(call).await,
+    };
+    match result {
         Ok(out) => {
             let status = StatusCode::from_u16(out.status).unwrap_or(StatusCode::BAD_GATEWAY);
             if out.body.is_null() {

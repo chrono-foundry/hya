@@ -449,8 +449,8 @@ async fn bus_work_skips_skill_discovery_without_changing_regular_work() {
     publish(&runtime, &probe, &probe);
     let dir = tempfile::tempdir().unwrap();
     let id = engine.create(create_spec(None, dir.path())).await.unwrap();
-    let normal = engine.admit_session_scope_work(id).await.unwrap();
-    assert_eq!(normal.binding().skills()[0].name, "marker");
+    let normal = engine.bind_session_runtime(id, dir.path()).await.unwrap();
+    assert_eq!(normal.skills()[0].name, "marker");
     drop(normal);
     let generation = runtime.publication_generation();
     SCANS.store(0, Ordering::SeqCst);
@@ -464,9 +464,18 @@ async fn bus_work_skips_skill_discovery_without_changing_regular_work() {
         assert!(!engine.has_active_service_work(id));
     }
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-    let normal = engine.admit_session_scope_work(id).await.unwrap();
+    let work = engine.admit_session_scope_work(id).await.unwrap();
+    assert_eq!(SCANS.load(Ordering::SeqCst), 0);
+    assert!(work.binding().skills().is_empty());
+    assert_eq!(choose(work.binding(), &[contract(1)]).unwrap(), A);
+    drop(work);
+    let catalog_bind = engine.acquire_session_catalog(id).await.unwrap();
+    assert_eq!(SCANS.load(Ordering::SeqCst), 0);
+    assert!(catalog_bind.skills().is_empty());
+    drop(catalog_bind);
+    let normal = engine.bind_session_runtime(id, dir.path()).await.unwrap();
     assert_eq!(SCANS.load(Ordering::SeqCst), 1);
-    assert_eq!(normal.binding().skills()[0].name, "marker");
-    assert_eq!(choose(normal.binding(), &[contract(1)]).unwrap(), A);
+    assert_eq!(normal.skills()[0].name, "marker");
+    assert_eq!(choose(&normal, &[contract(1)]).unwrap(), A);
     assert_eq!(runtime.publication_generation(), generation);
 }

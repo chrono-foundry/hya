@@ -98,6 +98,7 @@ pub use {
     host_runtime::{BACKGROUND_WORK_KEY, StoreHostAdapter},
     permission_state::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig},
+    scope_work::SessionScopeWorkLease,
     scoped_grants::{SessionGrantChange, SessionGrantChangeKind},
     stream_governor::{DepthAdmissionMetrics, StreamGovernorPolicy},
     turn_gate::{BundleActivityGuard, TurnLease, TurnOutcome, TurnOutcomeWatch},

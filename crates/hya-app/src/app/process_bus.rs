@@ -2081,4 +2081,84 @@ mod tests {
         client.shutdown().await;
         drain.abort();
     }
+
+    #[tokio::test]
+    async fn invoke_api_mount_skips_skill_discovery() {
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::engine::{
+            AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
+        };
+        use crate::provider_test_support::FakeProvider;
+        use crate::tool::{PermissionPlane, PermissionPolicy, SkillDiscovery, ToolRegistry};
+        use hya_domain::domain::{AgentName, ModelRef, OwnerRunId, SessionKind};
+        use hya_store::store::SessionStore;
+
+        static SCANS: AtomicUsize = AtomicUsize::new(0);
+        fn count_skills(_dir: Option<&Path>, _roots: &[PathBuf]) -> SkillDiscovery {
+            SCANS.fetch_add(1, Ordering::SeqCst);
+            SkillDiscovery::default()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let host = Arc::new(AppHostRuntime::new(
+            store.clone(),
+            OwnerRunId::new(),
+            dir.path().join("config.toml"),
+            #[cfg(all(unix, feature = "native-v3"))]
+            Default::default(),
+            crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "fake", dir.path().into()),
+            Arc::new(CategoryRegistry::default()),
+        ));
+        let catalog = crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
+        let registry = Arc::new(
+            RuntimeRegistry::from_snapshot(
+                ToolRegistry::default().snapshot(),
+                Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
+            )
+            .with_skill_discovery(count_skills, Vec::new),
+        );
+        let engine = Arc::new(SessionEngine::new(
+            store,
+            FakeProvider::scripted(vec![]).router(),
+            registry,
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        ));
+        host.attach_engine(&engine);
+        let sid = engine
+            .create(CreateSession {
+                parent: None,
+                agent: AgentName::new(crate::engine::BARE_AGENT_ID),
+                model: ModelRef::new("fake"),
+                workdir: dir.path().to_string_lossy().into_owned(),
+                additional_roots: vec![],
+                project: None,
+                kind: SessionKind::Project,
+            })
+            .await
+            .unwrap();
+
+        let (client_io, _server_io) = duplex(8 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        let handler = ProcessBusReverseHandler::new(host, "test/caller".into(), 1);
+        let point = MountPoint::parse("hya.api/ping").unwrap();
+
+        SCANS.store(0, Ordering::SeqCst);
+        let err = handler
+            .invoke_api_mount(None, &client, Some(sid), &point, None, Vec::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, bus_error_to_rpc(Error::Missing).code);
+        assert_eq!(
+            SCANS.load(Ordering::SeqCst),
+            0,
+            "invoke_api_mount must not trigger skill discovery"
+        );
+
+        client.shutdown().await;
+    }
 }

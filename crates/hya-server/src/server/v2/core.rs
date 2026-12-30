@@ -235,12 +235,14 @@ async fn build_bootstrap(
 }
 ep!(bootstrap(st, query req: pb::GetBootstrapRequest) -> pb::Bootstrap {
     let place = catalog_scope(&st, &req.directory).await?.with_trust(st.command_catalog()).await?;
+    let (raw_skills, raw_diags) = crate::app::commands::skill_listing(st.command_catalog(), &place);
+    let (skills, _) = catalog::map_skills(raw_skills.clone(), raw_diags);
     let (agents, cmds, rules) = tokio::try_join!(
         catalog::agent_rows(&st, &place),
-        catalog::command_listing(&st, &place, None),
+        catalog::command_listing_with_skills(&st, &place, raw_skills),
         catalog::saved_rule_rows(&st)
     )?;
-    build_bootstrap(&st, &place, agents, cmds.0, catalog::skill_listing(&st, &place).0, Vec::new(), rules).await
+    build_bootstrap(&st, &place, agents, cmds.0, skills, Vec::new(), rules).await
 });
 
 fn pick_newest<'a, T>(
@@ -413,14 +415,16 @@ pub(super) async fn hydrate_tui(
         .await?
         .with_trust(st.command_catalog())
         .await?;
+    let (raw_skills, raw_skill_diags) =
+        crate::app::commands::skill_listing(st.command_catalog(), &place);
     let ((skills, skill_diagnostics), loc) = (
-        catalog::skill_listing(&st, &place),
+        catalog::map_skills(raw_skills.clone(), raw_skill_diags),
         location_info(&st, place.workdir()),
     );
     let reader = st.reader();
     let (agents, cmds, interactions, saved_rules, placed, tui_ext, bundles, info_ctx) = tokio::join!(
         catalog::agent_rows(&st, &place),
-        catalog::command_listing(&st, &place, None),
+        catalog::command_listing_with_skills(&st, &place, raw_skills),
         extra::all_interactions(&st),
         catalog::saved_rule_rows(&st),
         reader.placed(),

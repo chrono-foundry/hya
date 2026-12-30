@@ -50,11 +50,19 @@ pub struct ProjectScopeRefresh {
     scopes: Mutex<HashMap<ScopeKey, Arc<tokio::sync::Mutex<ProjectSources>>>>,
     config_plugins: Option<ConfigPlugins>,
     tool_priority: ToolPriorityFile,
+    #[cfg(test)]
+    scope_input_scans: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    config_plugin_reads: std::sync::atomic::AtomicU64,
+}
+struct ConfigPluginsState {
+    applied: Option<String>,
+    checked_generation: Option<u64>,
 }
 struct ConfigPlugins {
     reconciler: Arc<RuntimeReconciler>,
     config_file: PathBuf,
-    applied: tokio::sync::Mutex<Option<String>>,
+    state: tokio::sync::Mutex<ConfigPluginsState>,
     pure: bool,
 }
 #[derive(Default)]
@@ -67,6 +75,7 @@ struct ProjectSources {
     roots: Vec<PathBuf>,
     skill_roots: Vec<PathBuf>,
     policy: Option<ScopedPermission>,
+    permissions_snapshot: Option<Arc<PermissionsFile>>,
     attempted: Option<[u8; 32]>,
     bundle_inputs: Option<[u8; 32]>,
     bundle_input_generation: Option<u64>,
@@ -272,6 +281,10 @@ impl ProjectScopeRefresh {
             watched_scopes: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
             config_plugins: None,
+            #[cfg(test)]
+            scope_input_scans: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            config_plugin_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
     pub(crate) fn with_config_plugins(
@@ -280,10 +293,13 @@ impl ProjectScopeRefresh {
         pure: bool,
     ) -> Result<Self, CoreError> {
         let config_file = self.installed.config_file().to_path_buf();
-        let applied = tokio::sync::Mutex::new(read_plugin_config(&config_file)?);
+        let applied = read_plugin_config(&config_file)?;
         self.config_plugins = Some(ConfigPlugins {
             reconciler,
-            applied,
+            state: tokio::sync::Mutex::new(ConfigPluginsState {
+                applied,
+                checked_generation: None,
+            }),
             config_file,
             pure,
         });
@@ -589,21 +605,36 @@ impl ProjectScopeRefresh {
         }
         let before = runtime.effective_manifest().generation;
         let a = inst.await;
-        let b = Self::refresh_config_plugins(cfg, explicit).await;
+        let b = self.refresh_config_plugins(cfg, explicit).await;
         self.sync_tool_priority(runtime, explicit);
         a?;
         b?;
         Ok(runtime.effective_manifest().generation != before)
     }
     async fn refresh_config_plugins(
+        &self,
         config: &ConfigPlugins,
         explicit: bool,
     ) -> Result<(), CoreError> {
-        let mut applied = config.applied.lock().await;
-        let loaded = match read_plugin_config(&config.config_file) {
-            Ok(next) if !explicit && *applied == next => return Ok(()),
+        let mut state = config.state.lock().await;
+        let input_gen = self.changes.generation();
+        if !explicit && input_gen.is_some() && state.checked_generation == input_gen {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.config_plugin_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let config_file = config.config_file.clone();
+        let read = tokio::task::spawn_blocking(move || read_plugin_config(&config_file))
+            .await
+            .map_err(|e| CoreError::Invalid(format!("read plugin config: {e}")))?;
+        let loaded = match read {
+            Ok(next) if !explicit && state.applied == next => {
+                state.checked_generation = input_gen;
+                return Ok(());
+            }
             Ok(next) => {
-                *applied = next.clone();
+                state.applied = next.clone();
                 next.as_deref()
                     .map_or_else(|| Ok(Vec::new()), crate::app::config::parse_plugin_config)
                     .map_err(|e| CoreError::Invalid(format!("load plugin config: {e:#}")))
@@ -627,7 +658,9 @@ impl ProjectScopeRefresh {
         if let Some(e) = cfg_err {
             return Err(e);
         }
-        res.map_err(inv)
+        res.map_err(inv)?;
+        state.checked_generation = input_gen;
+        Ok(())
     }
     async fn refresh_project(
         &self,
@@ -682,6 +715,22 @@ impl ProjectScopeRefresh {
         };
         let bundles_enabled = !self.installed.builtin_selection().is_bare();
         let input_gen = self.changes.generation();
+        let permissions_unchanged = state
+            .permissions_snapshot
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &snap) || **prev == *snap);
+        if !explicit
+            && input_gen.is_some()
+            && state.bundle_input_generation == input_gen
+            && state.base_revision == base.revision
+            && state.roots == roots
+            && state.skill_roots == skill_roots
+            && runtime.scope_overlay(&key).is_some()
+            && state.policy.as_ref().is_none_or(|p| p.roots == all_roots)
+            && permissions_unchanged
+        {
+            return Ok(false);
+        }
         let scan = explicit
             || state.bundle_inputs.is_none()
             || state.roots != roots
@@ -706,6 +755,9 @@ impl ProjectScopeRefresh {
                 tool_priority: BTreeMap::new(),
             }
         } else {
+            #[cfg(test)]
+            self.scope_input_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             ScopeInputs::scan(
                 &base,
                 roots.to_vec(),
@@ -721,7 +773,7 @@ impl ProjectScopeRefresh {
             p.update_scope(
                 &key,
                 &mut state.policy,
-                snap,
+                snap.clone(),
                 all_roots,
                 inputs.permission_preset,
             )
@@ -731,6 +783,7 @@ impl ProjectScopeRefresh {
         let skill_roots_changed = state.skill_roots != skill_roots;
         state.bundle_inputs = Some(inputs.bundle_inputs);
         state.bundle_input_generation = input_gen;
+        state.permissions_snapshot = Some(snap);
         if !explicit
             && !skill_roots_changed
             && state.attempted == Some(inputs.fingerprint)
@@ -1516,5 +1569,94 @@ fn unchanged_scope_watches_preserve_input_generation() -> anyhow::Result<()> {
         assert_eq!(refresh.path_updates(), expected);
         assert_eq!(refresh.input_generation(), invalidated);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+    use hya_domain::domain::ProjectId;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir()?;
+    let config_dir = tmp.path().join("config");
+    let project_dir = tmp.path().join("project");
+    std::fs::create_dir_all(&config_dir)?;
+    std::fs::create_dir_all(project_dir.join(".hya"))?;
+    let config_file = config_dir.join("config.toml");
+    let perms_file = config_dir.join("permissions.toml");
+    let project_config = project_dir.join(".hya/config.toml");
+    std::fs::write(&config_file, "schema_version = 3\n")?;
+    std::fs::write(&project_config, "")?;
+    let canon_project = std::fs::canonicalize(&project_dir)?;
+    std::fs::write(
+        &perms_file,
+        format!(
+            "schema_version = 1\n\n[projects.{:?}]\ntrust = \"all\"\n",
+            canon_project.to_string_lossy()
+        ),
+    )?;
+
+    let store = Arc::new(PermissionsStore::open(perms_file)?);
+    let snap = store.snapshot();
+    let (plane, _rx) = PermissionPlane::new(PermissionPolicy::default());
+    let perms = RuntimePermissions::new(store, None, RuntimePermissionMode::default(), plane, snap);
+    let runtime = RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    );
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(config_file),
+    ))
+    .with_permissions(Some(perms));
+
+    let scope = CatalogScope::Project {
+        id: ProjectId::new(),
+        roots: vec![canon_project.clone()],
+    };
+    refresh.watch_scope(&runtime, &scope, &canon_project);
+    let gen0 = refresh
+        .input_generation()
+        .ok_or_else(|| anyhow::anyhow!("expected active file watcher generation"))?;
+
+    // First refresh scans ScopeInputs once and publishes the scope overlay.
+    let _ = refresh.refresh_scope(&runtime, &scope).await?;
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 1);
+
+    // Repeated non-explicit refreshes with an unchanged input_gen skip ScopeInputs::scan.
+    for _ in 0..5 {
+        let changed = refresh.refresh_scope(&runtime, &scope).await?;
+        assert!(!changed);
+        assert_eq!(refresh.input_generation(), Some(gen0));
+    }
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 1);
+
+    // Editing a watched project config file advances input_gen and triggers a fresh scan.
+    let notify = refresh.subscribe_notify();
+    std::fs::write(&project_config, "# updated\n")?;
+    let mut gen1 = refresh.input_generation();
+    if gen1 == Some(gen0) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), notify.notified()).await;
+        gen1 = refresh.input_generation();
+    }
+    if gen1 == Some(gen0) {
+        // Fallback if the container filesystem does not deliver inotify promptly.
+        refresh.invalidate_inputs();
+        gen1 = refresh.input_generation();
+    }
+    assert_ne!(gen1, Some(gen0));
+    let _ = refresh.refresh_scope(&runtime, &scope).await?;
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 2);
+
+    // Once caught up to the new generation, subsequent non-explicit calls skip scanning again.
+    let changed = refresh.refresh_scope(&runtime, &scope).await?;
+    assert!(!changed);
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 2);
+
+    // explicit = true always forces a fresh ScopeInputs::scan even when input_gen is unchanged.
+    let _ = refresh.refresh_scope_explicit(&runtime, &scope).await?;
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 3);
     Ok(())
 }
