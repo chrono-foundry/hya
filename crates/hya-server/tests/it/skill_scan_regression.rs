@@ -199,6 +199,23 @@ async fn skill_agnostic_paths_skip_skill_scans_and_session_bundle_apis_bind_once
     assert_eq!(SKILL_SCANS.load(Ordering::SeqCst), 0);
     assert_eq!(refresh.scope_refreshes.load(Ordering::SeqCst), 1);
 
+    // A pending or malformed body must not admit session work on either HTTP route.
+    for path in ["bundles/test%2Fping/ping", "bus/apis/ping/ping"] {
+        refresh.scope_refreshes.store(0, Ordering::SeqCst);
+        let engine = state.engine.clone();
+        let body = Body::from_stream(futures::stream::once(async move {
+            assert!(!engine.has_active_service_work(sid));
+            assert!(!engine.cancel_service_work(sid).await);
+            Ok::<_, std::io::Error>("{")
+        }));
+        let req = Request::post(format!("/v2/sessions/{sid}/{path}"))
+            .header("host", "localhost")
+            .body(body)?;
+        let res = router(state.clone()).oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(refresh.scope_refreshes.load(Ordering::SeqCst), 0);
+    }
+
     // 7. Session HTTP legacy bundle API: 0 skill scans, 1 scope bind (not 2!).
     refresh.scope_refreshes.store(0, Ordering::SeqCst);
     let req = Request::get(format!("/v2/sessions/{sid}/bundles/test%2Fping/ping"))

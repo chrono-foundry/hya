@@ -911,6 +911,15 @@ async fn serve_logical_http(
             )));
         }
     };
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
+        return api_err_resp(BundleApiError::BadRequest(format!(
+            "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
+        )));
+    };
+    let body = match decode_json_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return api_err_resp(e),
+    };
     let explicit_provider = query.remove("provider");
     let directory = query.get("directory").cloned();
     let (bundle, binding) = match resolve_logical_api_target(
@@ -924,15 +933,6 @@ async fn serve_logical_http(
     {
         Ok(target) => target,
         Err(e) => return e.into_response(),
-    };
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
-        return api_err_resp(BundleApiError::BadRequest(format!(
-            "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
-        )));
-    };
-    let body = match decode_json_body(&bytes) {
-        Ok(b) => b,
-        Err(e) => return api_err_resp(e),
     };
     let tail = uri
         .path()

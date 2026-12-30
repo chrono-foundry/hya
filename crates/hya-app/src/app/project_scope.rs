@@ -44,9 +44,7 @@ pub struct ProjectScopeRefresh {
     plugins: ProjectPluginSettings,
     permissions: Option<RuntimePermissions>,
     changes: FileChanges,
-    #[cfg(target_os = "macos")]
-    watch_generation: std::sync::atomic::AtomicU64,
-    watched_scopes: Mutex<HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>>,
+    watched_scopes: Mutex<WatchedScopes>,
     scopes: Mutex<HashMap<ScopeKey, Arc<tokio::sync::Mutex<ProjectSources>>>>,
     config_plugins: Option<ConfigPlugins>,
     tool_priority: ToolPriorityFile,
@@ -54,6 +52,12 @@ pub struct ProjectScopeRefresh {
     scope_input_scans: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     config_plugin_reads: std::sync::atomic::AtomicU64,
+}
+#[derive(Default)]
+struct WatchedScopes {
+    // None until the global paths (included in every watch) have been registered.
+    generation: Option<u64>,
+    paths: HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>,
 }
 struct ConfigPluginsState {
     applied: Option<String>,
@@ -276,9 +280,7 @@ impl ProjectScopeRefresh {
             plugins: ProjectPluginSettings::default(),
             permissions: None,
             changes: FileChanges::new(),
-            #[cfg(target_os = "macos")]
-            watch_generation: Default::default(),
-            watched_scopes: Mutex::new(HashMap::new()),
+            watched_scopes: Mutex::default(),
             scopes: Mutex::new(HashMap::new()),
             config_plugins: None,
             #[cfg(test)]
@@ -496,12 +498,36 @@ impl ProjectScopeRefresh {
         global
     }
     pub fn watch_global(&self) {
-        let watched = lock_unpoison(&self.watched_scopes);
-        self.changes.set_paths(
-            self.global_paths()
-                .into_iter()
-                .chain(watched.values().flatten().cloned()),
-        );
+        self.sync_watches(&mut lock_unpoison(&self.watched_scopes), true);
+    }
+    fn sync_watches(&self, watched: &mut WatchedScopes, force: bool) -> Option<u64> {
+        // A newly created parent directory or replaced symlink can change the
+        // native watch locations even when the requested paths are identical.
+        let generation = self.changes.generation();
+        if force || watched.generation != generation {
+            self.changes.set_paths(
+                self.global_paths()
+                    .into_iter()
+                    .chain(watched.paths.values().flatten().cloned()),
+            );
+            watched.generation = generation;
+        }
+        generation
+    }
+    fn watched_generation(&self, scope: Option<(&ScopeKey, &[PathBuf])>) -> Option<u64> {
+        let mut watched = lock_unpoison(&self.watched_scopes);
+        watched.generation?;
+        if let Some((key, roots)) = scope {
+            let paths = watched.paths.get(key)?;
+            // A project can keep its key while its trusted roots change.
+            if !roots
+                .iter()
+                .all(|root| paths.contains(&(root_bundles_dir(root), WatchPath::Tree)))
+            {
+                return None;
+            }
+        }
+        self.sync_watches(&mut watched, false)
     }
     pub fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
         self.changes.subscribe_notify()
@@ -617,7 +643,7 @@ impl ProjectScopeRefresh {
         explicit: bool,
     ) -> Result<(), CoreError> {
         let mut state = config.state.lock().await;
-        let input_gen = self.changes.generation();
+        let input_gen = self.watched_generation(None);
         if !explicit && input_gen.is_some() && state.checked_generation == input_gen {
             return Ok(());
         }
@@ -714,7 +740,7 @@ impl ProjectScopeRefresh {
             (_, e) => e,
         };
         let bundles_enabled = !self.installed.builtin_selection().is_bare();
-        let input_gen = self.changes.generation();
+        let input_gen = self.watched_generation(Some((&key, roots)));
         let permissions_unchanged = state
             .permissions_snapshot
             .as_ref()
@@ -1388,7 +1414,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
     }
     fn detach_scope(&self, key: &ScopeKey) -> Option<Box<dyn Send>> {
         let r = lock_unpoison(&self.scopes).remove(key);
-        lock_unpoison(&self.watched_scopes).remove(key);
+        lock_unpoison(&self.watched_scopes).paths.remove(key);
         let s = self.installed.source_cache().detach_scope(key);
         (r.is_some() || !s.is_empty()).then(|| Box::new((r, s)) as Box<dyn Send>)
     }
@@ -1426,26 +1452,14 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         }
         let (live, key) = (runtime.scope_keys(), scope.key());
         let mut watched = lock_unpoison(&self.watched_scopes);
-        let before = watched.len();
-        watched.retain(|k, _| live.contains(k) || *k == key);
-        let changed = watched.get(&key) != Some(&desired);
-        // Re-resolve FSEvents destinations after a watched link is replaced.
-        #[cfg(target_os = "macos")]
-        let changed = self.changes.generation().is_some_and(|generation| {
-            self.watch_generation
-                .swap(generation, std::sync::atomic::Ordering::Relaxed)
-                != generation
-        }) || changed;
+        let before = watched.paths.len();
+        watched.paths.retain(|k, _| live.contains(k) || *k == key);
+        let changed = watched.paths.get(&key) != Some(&desired);
         if changed {
-            watched.insert(key, desired);
+            watched.paths.insert(key, desired);
         }
-        if changed || watched.len() != before {
-            self.changes.set_paths(
-                self.global_paths()
-                    .into_iter()
-                    .chain(watched.values().flatten().cloned()),
-            );
-        }
+        let update = changed || watched.paths.len() != before;
+        self.sync_watches(&mut watched, update);
     }
     fn enforces_project_trust(&self) -> bool {
         true
@@ -1557,18 +1571,113 @@ fn unchanged_scope_watches_preserve_input_generation() -> anyhow::Result<()> {
             assert_eq!(refresh.path_updates(), updates);
             assert_eq!(refresh.input_generation(), generation);
         }
-        // A real invalidation must still be observed. On macOS this re-resolves
-        // symlink destinations exactly once, even when the logical paths are unchanged.
+        // A real invalidation re-resolves physical paths exactly once, even
+        // when the logical paths are unchanged.
         refresh.invalidate_inputs();
         let invalidated = refresh.input_generation();
         assert_ne!(invalidated, generation);
         refresh.watch_scope(&runtime, &scope, dir);
-        let expected = updates + u64::from(cfg!(target_os = "macos"));
+        let expected = updates + 1;
         assert_eq!(refresh.path_updates(), expected);
         refresh.watch_scope(&runtime, &scope, dir);
         assert_eq!(refresh.path_updates(), expected);
         assert_eq!(refresh.input_generation(), invalidated);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unwatched_global_refresh_rereads_plugin_config() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir()?;
+    let config = tmp.path().join("config.toml");
+    std::fs::write(&config, "schema_version = 3\n")?;
+    let runtime = Arc::new(RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    ));
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(config.clone()),
+    ))
+    .with_config_plugins(Arc::new(RuntimeReconciler::new(runtime.clone())), false)?;
+    refresh.refresh_if_changed(&runtime).await?;
+    std::fs::write(&config, "[plugins.invalid")?;
+    assert!(refresh.refresh_if_changed(&runtime).await.is_err());
+    assert_eq!(refresh.config_plugin_reads.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_refresh_before_and_after_creating_config_directory() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    use hya_domain::domain::ProjectId;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?.join("project");
+    std::fs::create_dir(&root)?;
+    std::fs::write(
+        tmp.path().join("permissions.toml"),
+        format!(
+            "schema_version = 1\n[projects.{:?}]\ntrust = \"all\"\n",
+            root.to_string_lossy()
+        ),
+    )?;
+    let runtime = RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    );
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(tmp.path().join("config.toml")),
+    ));
+    let scope = CatalogScope::Project {
+        id: ProjectId::new(),
+        roots: vec![root.clone()],
+    };
+    // A global watch alone cannot cover direct project refreshes.
+    refresh.watch_global();
+    refresh.refresh_scope(&runtime, &scope).await?;
+    refresh.refresh_scope(&runtime, &scope).await?;
+    assert_eq!(
+        refresh
+            .scope_input_scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+
+    refresh.watch_scope(&runtime, &scope, &root);
+    refresh.refresh_scope(&runtime, &scope).await?;
+    let notify = refresh.subscribe_notify();
+    let wait_for_change = async |before| {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let notified = notify.notified();
+                if refresh.input_generation() != before {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+    };
+    let before = refresh.input_generation();
+    std::fs::create_dir(root.join(".hya"))?;
+    if refresh.changes.native_generation().is_some() {
+        wait_for_change(before).await?;
+    }
+    // The first bind after mkdir must watch the newly available parent.
+    refresh.watch_scope(&runtime, &scope, &root);
+    refresh.refresh_scope(&runtime, &scope).await?;
+    let before = refresh.input_generation();
+    std::fs::write(root.join(".hya/config.toml"), "[broken")?;
+    wait_for_change(before).await?;
+    refresh.watch_scope(&runtime, &scope, &root);
+    assert!(refresh.refresh_scope(&runtime, &scope).await.is_err());
     Ok(())
 }
 

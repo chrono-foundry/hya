@@ -350,6 +350,37 @@ fn legacy_shadow_preserves_hook_order_and_api_identity_on_republication() {
 }
 
 #[tokio::test]
+async fn cancelled_bundle_api_lease_never_dispatches_to_the_provider() {
+    use crate::core_kernel::CoreError;
+    use crate::engine::{BundleApiCall, BundleApiError};
+
+    let (engine, runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
+    runtime
+        .refresh(|candidate| {
+            candidate.replace_catalog(catalog(&[USER, A]));
+            candidate.upsert_sources(vec![legacy_source(A, &Arc::new(Legacy))])
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let session = engine.create(create_spec(None, dir.path())).await.unwrap();
+    let work = engine.admit_session_scope_work(session).await.unwrap();
+    assert!(work.binding().bundle_apis(A).is_some());
+    assert!(engine.cancel_service_work(session).await);
+    let call = BundleApiCall {
+        bundle: A.into(),
+        method: ApiMethod::Get,
+        session: Some(session),
+        path: "/lookup".into(),
+        query: Default::default(),
+        body: serde_json::Value::Null,
+    };
+    assert!(matches!(
+        engine.invoke_bundle_api_with_lease(call, &work).await,
+        Err(BundleApiError::Core(e)) if matches!(e.downcast_ref(), Some(CoreError::Cancelled))
+    ));
+}
+
+#[tokio::test]
 async fn inflight_work_and_late_child_keep_their_generation_while_providers_change() {
     let (engine, runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
     let [old, new, other] = std::array::from_fn(|_| Arc::new(Probe::default()));

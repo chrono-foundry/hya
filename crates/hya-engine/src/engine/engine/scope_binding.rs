@@ -764,6 +764,9 @@ impl SessionEngine {
             .ok_or_else(|| {
                 BundleApiError::BadRequest("bundle API session does not match lease".into())
             })?;
+        if work.cancellation().is_cancelled() {
+            return Err(E::Cancelled.into());
+        }
         let b = work.binding();
         let apis = b
             .bundle_apis(&call.bundle)

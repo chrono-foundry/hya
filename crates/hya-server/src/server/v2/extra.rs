@@ -569,11 +569,6 @@ async fn serve_bundle_http(
             )));
         }
     };
-    let (bundle, lease) =
-        match super::bus::resolve_bundle_api_target(st, &bundle, session, &mut query).await {
-            Ok(target) => target,
-            Err(e) => return e.into_response(),
-        };
     let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
         return bundle_err_resp(BundleApiError::BadRequest(format!(
             "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
@@ -583,6 +578,11 @@ async fn serve_bundle_http(
         Ok(b) => b,
         Err(e) => return bundle_err_resp(e),
     };
+    let (bundle, lease) =
+        match super::bus::resolve_bundle_api_target(st, &bundle, session, &mut query).await {
+            Ok(target) => target,
+            Err(e) => return e.into_response(),
+        };
     let tail = uri
         .path()
         .splitn(tail_idx + 1, '/')
