@@ -1081,7 +1081,9 @@ impl Session {
         models: ModelCatalog,
         send: impl FnOnce(SessionUpdate) -> Result<()>,
     ) -> Result<()> {
-        if self.is_closed() {
+        // A replacement closes the previous session under this same lock.
+        let _active = lock(&self.active);
+        if self.closed.load(Relaxed) {
             return Ok(());
         }
         // Keep catalog changes and their synchronous notifications in the same order.
@@ -1092,6 +1094,11 @@ impl Session {
             )))?;
         }
         Ok(())
+    }
+    fn with_config_options<T>(&self, respond: impl FnOnce(Vec<SessionConfigOption>) -> T) -> T {
+        // Read the latest options and enqueue the reply atomically with respect to auth updates.
+        let config = lock(&self.config);
+        respond(config.views().1)
     }
     fn stop_notice(&self, c: &Editor, w: u8, s: &pb::ServerStopping) -> Result<()> {
         if matches!(s.reason.as_str(), "upgrade" | "handoff") {
@@ -1232,6 +1239,19 @@ impl Agent {
         F: FnOnce(Arc<Self>, CancellationToken) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<R>> + Send,
     {
+        self.spawn_cancellable_then(rp, f, |rp, response| rp.respond(response))
+    }
+    fn spawn_cancellable_then<R, T, F, Fut>(
+        self: &Arc<Self>,
+        rp: Responder<R>,
+        f: F,
+        respond: impl FnOnce(Responder<R>, T) -> Result<()> + Send + 'static,
+    ) -> Result<()>
+    where
+        R: agent_client_protocol::JsonRpcResponse + Send + 'static,
+        F: FnOnce(Arc<Self>, CancellationToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send,
+    {
         let agent = self.clone();
         let cancel = self.shutdown.child_token();
         self.work.spawn(async move {
@@ -1246,7 +1266,10 @@ impl Agent {
                 }
                 r = run => r,
             };
-            let _ = rp.respond_with_result(res);
+            let _ = match res {
+                Ok(value) => respond(rp, value),
+                Err(error) => rp.respond_with_error(error),
+            };
         });
         Ok(())
     }
@@ -2159,7 +2182,7 @@ impl Agent {
         opt: Option<&str>,
         val: SessionConfigOptionValue,
         c: &Editor,
-    ) -> Result<Vec<SessionConfigOption>> {
+    ) -> Result<Arc<Session>> {
         let s = self.opened_root(id).await?;
         s.rebind(true, false).await?;
         let sdk = s.sdk();
@@ -2205,7 +2228,6 @@ impl Agent {
         if info.last_seq >= s.wm() {
             cfg.follow(&info);
         }
-        let opts = cfg.views().1;
         if cfg.2 != prev && opt.is_some() {
             s.send(
                 c,
@@ -2215,10 +2237,11 @@ impl Agent {
         if opt.is_none() {
             s.send(
                 c,
-                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(opts.clone())),
+                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(cfg.views().1)),
             )?;
         }
-        Ok(opts)
+        drop(cfg);
+        Ok(s)
     }
 }
 
@@ -4800,12 +4823,21 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
             return rp.respond_with_error(e);
         }
         let mut gate = a.reserve_session_gate(&r.session_id);
-        a.spawn_cancellable(rp, move |a, cancel| async move {
-            gate.acquire(&cancel).await?;
-            a.configure(&r.session_id, Some(&r.config_id.0), r.value, &c)
-                .await
-                .map(SetSessionConfigOptionResponse::new)
-        })
+        a.spawn_cancellable_then(
+            rp,
+            move |a, cancel| async move {
+                gate.acquire(&cancel).await?;
+                let session = a
+                    .configure(&r.session_id, Some(&r.config_id.0), r.value, &c)
+                    .await?;
+                Ok((gate, session))
+            },
+            |rp, (_gate, session)| {
+                session.with_config_options(|options| {
+                    rp.respond(SetSessionConfigOptionResponse::new(options))
+                })
+            },
+        )
     });
     let b = on!(b, a, |r: PromptRequest, rp, c| {
         let mut ticket = a.reserve_session_gate(&r.session_id);
@@ -10164,6 +10196,12 @@ mod tests {
 
         session
             .sync_models(watch, |update| {
+                // A replacement can close this session before the old notification
+                // is enqueued if publication has already released the active lock.
+                assert!(
+                    session.active.try_lock().is_err(),
+                    "replacement can overtake publication"
+                );
                 // Schedule auth in the gap before enqueue if the config lock permits it.
                 if session.config.try_lock().is_ok() {
                     agent.sync_session_models(&editor, &auth);
@@ -10523,6 +10561,41 @@ mod tests {
             lock(&patches).last().and_then(|r| r.model.as_deref()),
             Some("openai/gpt-5")
         );
+
+        // Simulate auth publishing a new model just before the response is enqueued.
+        let (client, mut peer) = capture_editor().await;
+        let configured = agent
+            .configure(
+                &SessionId::new("S"),
+                Some("model"),
+                SessionConfigOptionValue::value_id("openai/gpt-5"),
+                &client,
+            )
+            .await
+            .unwrap();
+        let respond = |options: Vec<SessionConfigOption>| {
+            if session.config.try_lock().is_ok() {
+                let mut catalog = lock(&session.config).1.clone();
+                let mut next = catalog.models.to_vec();
+                next.push(test_model_summary(
+                    "local/new",
+                    "New",
+                    AuthStatus::NotApplicable,
+                    &[],
+                    0,
+                ));
+                catalog.models = next.into();
+                agent.sync_session_models(&client, &catalog);
+            }
+            let opts = serde_json::to_value(options).unwrap();
+            opts[1]["options"].as_array().unwrap().len()
+        };
+        let count = configured.with_config_options(respond);
+        assert!(
+            drain_session_updates(&mut peer).await.is_empty(),
+            "auth update overtook the response"
+        );
+        assert_eq!(count, 2);
 
         // Genuinely unknown models are still rejected with -32602.
         rpc_send(
