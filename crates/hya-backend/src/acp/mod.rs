@@ -168,7 +168,16 @@ async fn paginate<T, R, Fut: std::future::Future<Output = SdkRes<R>>>(
         cursor = n.next_cursor;
     }
 }
-async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
+#[derive(Clone, Default)]
+struct ModelCatalog {
+    request: u64,
+    models: Arc<[pb::ModelSummary]>,
+}
+
+async fn usable_models(sdk: &Sdk) -> Result<ModelCatalog> {
+    // Auth, configuration, and turn/watch requests can complete out of order.
+    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+    let request = NEXT_REQUEST.fetch_add(1, Relaxed);
     let mut models = paginate(
         |p| async move { sdk.list_models(&p).await },
         |r| (r.models, r.page),
@@ -180,7 +189,10 @@ async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
             Ok(AuthStatus::Credentialed | AuthStatus::NotApplicable)
         )
     });
-    Ok(models)
+    Ok(ModelCatalog {
+        request,
+        models: models.into(),
+    })
 }
 
 /// Terminal sign-in methods for the providers declared in `models.toml` that lack a
@@ -347,10 +359,10 @@ fn validate_initial_options(initial: &[InitialSessionConfigOption]) -> Result<()
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Config(
     Vec<pb::PermissionModeSummary>,
-    Vec<pb::ModelSummary>,
+    ModelCatalog,
     String,
     String,
     String,
@@ -368,13 +380,30 @@ impl Config {
         self.set_model(s.model.as_ref());
     }
     fn set_model(&mut self, model: Option<&pb::ModelRef>) {
-        if let Some(m) = model {
-            self.3 = format!("{}/{}", m.provider_id, m.model_id);
-            self.4.clone_from(&m.variant);
+        match model {
+            Some(m) => {
+                self.3 = format!("{}/{}", m.provider_id, m.model_id);
+                self.4.clone_from(&m.variant);
+            }
+            None => {
+                self.3.clear();
+                self.4.clear();
+            }
         }
     }
+    fn set_models(&mut self, catalog: ModelCatalog) -> bool {
+        if catalog.request < self.1.request {
+            return false;
+        }
+        let changed = self.1.models != catalog.models;
+        self.1 = catalog;
+        changed
+    }
+    fn needs_model_refresh(&self) -> bool {
+        !self.3.is_empty() && self.cur().is_none()
+    }
     fn cur(&self) -> Option<&pb::ModelSummary> {
-        self.1.iter().find(|m| m.id == self.3)
+        self.1.models.iter().find(|m| m.id == self.3)
     }
     fn model_ref(&self) -> Option<String> {
         (!self.3.is_empty())
@@ -393,7 +422,7 @@ impl Config {
         if self.cur().is_none() && !self.3.is_empty() {
             md.push(S::new(self.3.clone(), self.3.clone()));
         }
-        for m in &self.1 {
+        for m in self.1.models.iter() {
             let n = if m.display_name.is_empty() {
                 &m.id
             } else {
@@ -437,7 +466,7 @@ impl Config {
             "mode" if self.0.iter().any(|m| m.id == v) => req.permission_mode = Some(v.into()),
             "model" if v == self.3 => req.model = Some(mr(v, &self.4)),
             "model" => {
-                let m = self.1.iter().find(|m| m.id == v).ok_or_else(u)?;
+                let m = self.1.models.iter().find(|m| m.id == v).ok_or_else(u)?;
                 let carry = !m.reasoning_variants.is_empty() && !self.4.is_empty();
                 req.model = Some(mr(v, if carry { &self.4 } else { "" }));
             }
@@ -460,6 +489,7 @@ struct SessionSnapshot {
     additional_roots: Vec<String>,
     permission_mode: String,
     model: Option<String>,
+    agent_model_override: Option<String>,
     instructions: Option<String>,
 }
 
@@ -469,6 +499,7 @@ impl SessionSnapshot {
             additional_roots: info.additional_roots.clone(),
             permission_mode: cfg.2.clone(),
             model: cfg.model_ref(),
+            agent_model_override: info.agent_model_override.clone(),
             instructions: info.instructions.clone(),
         }
     }
@@ -494,11 +525,12 @@ impl SessionSnapshot {
                 })
                 .await;
         }
-        if cfg.model_ref() != self.model {
+        if cfg.model_ref() != self.model || info.agent_model_override != self.agent_model_override {
             let _ = sdk
                 .update_session(pb::UpdateSessionRequest {
                     session: id.into(),
                     model: Some(self.model.unwrap_or_default()),
+                    agent_model_override: self.agent_model_override,
                     ..Default::default()
                 })
                 .await;
@@ -789,6 +821,7 @@ struct Session {
     id: String,
     workdir: PathBuf,
     observed: Mutex<(SessionMirror, Updates)>,
+    replayed_users: HashSet<String>,
     active: Mutex<Option<Arc<ActivePrompt>>>,
     /// The turn that this open editor admitted and lost with the daemon. The
     /// next prompt looks for its restore before anything is admitted.
@@ -814,7 +847,7 @@ impl Session {
         lock(&self.sdk).1.clone()
     }
     /// Follows the daemon to its current URL. With `peers`, also reattaches editor MCP
-    /// servers whose lease ended with a previous daemon.
+    /// servers whenever the daemon URL changes.
     async fn rebind(&self, start: bool, peers: bool) -> Result<()> {
         let url = self.backend.live(start).await?;
         {
@@ -832,12 +865,9 @@ impl Session {
             let l = lock(&p.lease);
             (l.0.clone(), l.2.is_cancelled())
         };
-        if !closed {
-            return Ok(());
-        }
         let gone = || Error::new(-32011, "Session MCP connection closed");
         if old == url {
-            return Err(gone());
+            return if closed { Err(gone()) } else { Ok(()) };
         }
         let (g, d) = open_peers(
             &url,
@@ -931,6 +961,13 @@ impl Session {
     fn observe_with_wants(&self, c: &Editor, w: u8, ev: pb::StreamEvent) -> Result<()> {
         self.observe_event(c, w, ev, false)
     }
+    fn resync_observed(&self) {
+        let (mirror, _) = &mut *lock(&self.observed);
+        let f = pb::stream_frame::Frame::Resync(pb::ResyncFrame {
+            last_seq: mirror.last_seq,
+        });
+        mirror.apply(&pb::StreamFrame { frame: Some(f) });
+    }
     fn observe_event(&self, c: &Editor, w: u8, ev: pb::StreamEvent, waiting: bool) -> Result<()> {
         if ev.seq != 0 && ev.seq <= self.wm() {
             return Ok(());
@@ -949,6 +986,11 @@ impl Session {
                 && m.role == Role::User as i32
                 && mirror.message(&m.message).is_none()
             {
+                // Older replayed prompts must neither clear offsets nor replace
+                // the latest user message used by busy_turn_id.
+                if self.replayed_users.contains(&m.message) {
+                    return self.publish(c, &ev);
+                }
                 *mirror = SessionMirror::default();
                 updates.1.clear();
                 updates.2.clear();
@@ -1024,6 +1066,40 @@ impl Session {
         self.seen.fetch_max(ev.seq, Relaxed);
         Ok(())
     }
+    async fn refresh_missing_models(&self, c: &Editor) -> Result<()> {
+        if !lock(&self.config).needs_model_refresh() {
+            return Ok(());
+        }
+        let sdk = self.sdk();
+        let Ok(models) = usable_models(&sdk).await else {
+            return Ok(());
+        };
+        self.sync_models(models, |u| self.send(c, u))
+    }
+    fn sync_models(
+        &self,
+        models: ModelCatalog,
+        send: impl FnOnce(SessionUpdate) -> Result<()>,
+    ) -> Result<()> {
+        // A replacement closes the previous session under this same lock.
+        let _active = lock(&self.active);
+        if self.closed.load(Relaxed) {
+            return Ok(());
+        }
+        // Keep catalog changes and their synchronous notifications in the same order.
+        let mut cfg = lock(&self.config);
+        if cfg.set_models(models) {
+            send(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                cfg.views().1,
+            )))?;
+        }
+        Ok(())
+    }
+    fn with_config_options<T>(&self, respond: impl FnOnce(Vec<SessionConfigOption>) -> T) -> T {
+        // Read the latest options and enqueue the reply atomically with respect to auth updates.
+        let config = lock(&self.config);
+        respond(config.views().1)
+    }
     fn stop_notice(&self, c: &Editor, w: u8, s: &pb::ServerStopping) -> Result<()> {
         if matches!(s.reason.as_str(), "upgrade" | "handoff") {
             return Ok(());
@@ -1038,6 +1114,92 @@ impl Session {
 }
 
 #[derive(Default)]
+struct SessionGateState {
+    next: u64,
+    serving: u64,
+    skipped: HashSet<u64>,
+    active: usize,
+    queued_prompts: CancellationToken,
+}
+
+#[derive(Default)]
+struct SessionGate {
+    state: Mutex<SessionGateState>,
+    wake: Notify,
+}
+
+struct SessionGateTicket {
+    agent: Arc<Agent>,
+    id: SessionId,
+    gate: Arc<SessionGate>,
+    ticket: u64,
+    acquired: bool,
+}
+
+impl SessionGateTicket {
+    async fn acquire(&mut self, cancel: &CancellationToken) -> Result<()> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::request_cancelled());
+            }
+            let notified = self.gate.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lock(&self.gate.state).serving == self.ticket {
+                self.acquired = true;
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(Error::request_cancelled()),
+                () = &mut notified => {}
+            }
+        }
+    }
+}
+
+impl Drop for SessionGateTicket {
+    fn drop(&mut self) {
+        let should_remove = {
+            let mut state = lock(&self.gate.state);
+            if self.acquired || state.serving == self.ticket {
+                state.serving += 1;
+                loop {
+                    let serving = state.serving;
+                    if !state.skipped.remove(&serving) {
+                        break;
+                    }
+                    state.serving += 1;
+                }
+            } else {
+                state.skipped.insert(self.ticket);
+            }
+            state.active -= 1;
+            state.active == 0
+        };
+        self.gate.wake.notify_waiters();
+        if should_remove {
+            let mut gates = lock(&self.agent.session_gates);
+            if let Some(current) = gates.get(&self.id)
+                && Arc::ptr_eq(current, &self.gate)
+                && lock(&current.state).active == 0
+            {
+                gates.remove(&self.id);
+            }
+        }
+    }
+}
+
+async fn delete_orphan(sdk: &Sdk, id: &str, shutdown: &CancellationToken) {
+    let limit = if shutdown.is_cancelled() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
+    };
+    let _ = tokio::time::timeout(limit, sdk.delete_session(id)).await;
+}
+
+#[derive(Default)]
 struct Agent {
     backend: Arc<Backend>,
     model: Option<String>,
@@ -1045,12 +1207,73 @@ struct Agent {
     /// The daemon found at startup serves the session-defaults route.
     options: bool,
     client: OnceLock<ClientCapabilities>,
+    init_lock: tokio::sync::Mutex<()>,
     last_auth: tokio::sync::Mutex<Option<AuthStatusResponse>>,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
+    session_gates: Mutex<HashMap<SessionId, Arc<SessionGate>>>,
     shutdown: CancellationToken,
     work: TaskTracker,
 }
 impl Agent {
+    fn reserve_session_gate(self: &Arc<Self>, id: &SessionId) -> SessionGateTicket {
+        // Count this ticket before the previous holder can remove the idle gate.
+        let mut gates = lock(&self.session_gates);
+        let gate = gates.entry(id.clone()).or_default().clone();
+        let ticket = {
+            let mut state = lock(&gate.state);
+            let ticket = state.next;
+            state.next += 1;
+            state.active += 1;
+            ticket
+        };
+        SessionGateTicket {
+            agent: self.clone(),
+            id: id.clone(),
+            gate,
+            ticket,
+            acquired: false,
+        }
+    }
+    fn spawn_cancellable<R, F, Fut>(self: &Arc<Self>, rp: Responder<R>, f: F) -> Result<()>
+    where
+        R: agent_client_protocol::JsonRpcResponse + Send + 'static,
+        F: FnOnce(Arc<Self>, CancellationToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<R>> + Send,
+    {
+        self.spawn_cancellable_then(rp, f, |rp, response| rp.respond(response))
+    }
+    fn spawn_cancellable_then<R, T, F, Fut>(
+        self: &Arc<Self>,
+        rp: Responder<R>,
+        f: F,
+        respond: impl FnOnce(Responder<R>, T) -> Result<()> + Send + 'static,
+    ) -> Result<()>
+    where
+        R: agent_client_protocol::JsonRpcResponse + Send + 'static,
+        F: FnOnce(Arc<Self>, CancellationToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send,
+    {
+        let agent = self.clone();
+        let cancel = self.shutdown.child_token();
+        self.work.spawn(async move {
+            let rc = rp.cancellation();
+            let run = f(agent, cancel.clone());
+            let res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(Error::request_cancelled()),
+                () = rc.cancelled() => {
+                    cancel.cancel();
+                    Err(Error::request_cancelled())
+                }
+                r = run => r,
+            };
+            let _ = match res {
+                Ok(value) => respond(rp, value),
+                Err(error) => rp.respond_with_error(error),
+            };
+        });
+        Ok(())
+    }
     fn ready(&self) -> Result<&ClientCapabilities> {
         self.client.get().ok_or_else(Error::invalid_request)
     }
@@ -1101,7 +1324,7 @@ impl Agent {
             cursor = next.next_cursor;
         }
     }
-    async fn read_auth(&self) -> Result<AuthStatusResponse> {
+    async fn read_auth(&self) -> Result<(AuthStatusResponse, ModelCatalog)> {
         let url = self.backend.live(true).await?;
         let sdk = Sdk::for_local_daemon(&url, "").map_err(Error::into_internal_error)?;
         let saved = async {
@@ -1118,37 +1341,71 @@ impl Agent {
             Ok::<_, Error>(r.into_inner().provider_ids)
         };
         let (models, saved) = tokio::try_join!(usable_models(&sdk), saved)?;
-        let mut status = auth_snapshot(&models, saved);
+        let mut status = auth_snapshot(&models.models, saved);
         // An explicit offline invocation needs no credentials, even if a daemon
         // shared with another client has credentialed models in its catalog.
         if self.model.as_deref() == Some("hya/offline") {
             status.state = AuthState::NotRequired;
         }
-        Ok(status)
+        Ok((status, models))
     }
-    async fn auth_status(&self, rp: Responder<AuthStatusResponse>) -> Result<()> {
-        // Serialize snapshots and their reports so interleaved requests and refreshes
-        // cannot overwrite a newer status with an older one.
-        let mut last = self.last_auth.lock().await;
-        match async {
-            self.ready()?;
-            self.read_auth().await
+    fn sync_session_models(&self, c: &Editor, models: &ModelCatalog) {
+        let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
+        for s in sessions {
+            let _ = s.sync_models(models.clone(), |u| s.send(c, u));
         }
-        .await
-        {
-            Ok(status) => {
-                rp.respond(status.clone())?;
-                *last = Some(status);
-                Ok(())
+    }
+    fn auth_status(self: &Arc<Self>, rp: Responder<AuthStatusResponse>, c: Editor) -> Result<()> {
+        if let Err(e) = self.ready() {
+            return rp.respond_with_error(e);
+        }
+        let agent = self.clone();
+        let cancel = self.shutdown.child_token();
+        self.work.spawn(async move {
+            let rc = rp.cancellation();
+            // Serialize snapshots and their reports so interleaved requests and refreshes
+            // cannot overwrite a newer status with an older one.
+            let mut last = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = rp.respond_with_error(Error::request_cancelled());
+                    return;
+                }
+                () = rc.cancelled() => {
+                    cancel.cancel();
+                    let _ = rp.respond_with_error(Error::request_cancelled());
+                    return;
+                }
+                guard = agent.last_auth.lock() => guard,
+            };
+            let res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(Error::request_cancelled()),
+                () = rc.cancelled() => {
+                    cancel.cancel();
+                    Err(Error::request_cancelled())
+                }
+                r = agent.read_auth() => r,
+            };
+            match res {
+                Ok((status, models)) => {
+                    agent.sync_session_models(&c, &models);
+                    let _ = rp.respond(status.clone());
+                    *last = Some(status);
+                }
+                Err(e) => {
+                    let _ = rp.respond_with_error(e);
+                }
             }
-            Err(e) => rp.respond_with_error(e),
-        }
+        });
+        Ok(())
     }
     async fn refresh_auth(&self, c: &Editor) {
         let res: Result<()> = async {
             self.ready()?;
             let mut last = self.last_auth.lock().await;
-            let status = self.read_auth().await?;
+            let (status, models) = self.read_auth().await?;
+            self.sync_session_models(c, &models);
             if last.as_ref() != Some(&status) {
                 c.send_notification(
                     AuthStatusUpdateNotification::new(status.state.clone())
@@ -1164,10 +1421,11 @@ impl Agent {
         }
     }
     async fn initialize(&self, req: InitializeRequest) -> Result<InitializeResponse> {
+        let _init = self.init_lock.lock().await;
+        if self.client.get().is_some() {
+            return Err(Error::invalid_request());
+        }
         let terminal_auth = req.client_capabilities.auth.terminal;
-        self.client
-            .set(req.client_capabilities)
-            .map_err(|_| Error::invalid_request())?;
         let s = SessionCapabilities::new()
             .list(SessionListCapabilities::new())
             .additional_directories(SessionAdditionalDirectoriesCapabilities::new())
@@ -1194,15 +1452,18 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let response = InitializeResponse::new(ProtocolVersion::V1)
+        let mut response = InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(info)
             .agent_capabilities(caps)
             .auth_methods(methods);
         if self.backend.supports_steering().await {
             let mut meta = serde_json::Map::new();
             meta.insert("steering".into(), json!({"supported": true}));
-            return Ok(response.meta(meta));
+            response = response.meta(meta);
         }
+        self.client
+            .set(req.client_capabilities)
+            .map_err(|_| Error::invalid_request())?;
         Ok(response)
     }
     async fn prompt(
@@ -1254,7 +1515,14 @@ impl Agent {
                 run_turn(&s, c.clone(), kind, wants, &cancel, &prompt).await
             };
             tokio::pin!(run);
-            let r = tokio::select! { r = &mut run => r, () = rc.cancelled() => { cancel.cancel(); run.await } };
+            let r = tokio::select! {
+                r = &mut run => r,
+                () = rc.cancelled() => {
+                    prompt.stopping.store(true, Relaxed);
+                    cancel.cancel();
+                    run.await
+                }
+            };
             if r.as_ref().is_err_and(is_auth_required) {
                 agent.refresh_auth(&c).await;
             }
@@ -1312,19 +1580,19 @@ impl Agent {
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
-    async fn open<R: agent_client_protocol::JsonRpcResponse>(
-        &self,
-        cwd: &Path,
+    fn open<R: agent_client_protocol::JsonRpcResponse + Send + 'static>(
+        self: &Arc<Self>,
+        cwd: PathBuf,
         additional_directories: Vec<PathBuf>,
         servers: Vec<McpServer>,
-        existing: Option<&str>,
+        existing: Option<SessionId>,
         fork: bool,
         do_replay: bool,
         initial: Vec<InitialSessionConfigOption>,
         system_prompt: Option<SystemPrompt>,
         rp: Responder<R>,
         c: Editor,
-        mk: impl FnOnce(String, SessionModeState, Vec<SessionConfigOption>) -> R,
+        mk: impl FnOnce(String, SessionModeState, Vec<SessionConfigOption>) -> R + Send + 'static,
     ) -> Result<()> {
         if let Err(e) = validate_initial_options(&initial) {
             return rp.respond_with_error(e);
@@ -1333,45 +1601,127 @@ impl Agent {
             Ok(text) => text,
             Err(e) => return rp.respond_with_error(e),
         };
-        let opened = self
-            .build_session(
-                cwd,
-                additional_directories,
-                servers,
-                existing,
-                fork,
-                do_replay,
-                &initial,
-                instructions,
-            )
-            .await;
-        if existing.is_none() || opened.as_ref().is_err_and(is_auth_required) {
-            self.refresh_auth(&c).await;
+        if let Err(e) = self.ready() {
+            return rp.respond_with_error(e);
         }
-        let (sess, modes, opts, rep, cmds, st, stop, w) = match opened {
-            Ok(v) => v,
-            Err(e) => return rp.respond_with_error(e),
-        };
-        for u in rep {
-            sess.send(&c, u)?;
-        }
-        let weak = Arc::downgrade(&sess);
-        {
-            let mut sessions = lock(&self.sessions);
-            let id = SessionId::new(sess.id.clone());
-            // The session object this one replaces takes no prompt once this answers.
-            if let Some(p) = sessions.get(&id) {
-                p.close();
+        let mut gate = existing.as_ref().map(|id| self.reserve_session_gate(id));
+        let agent = self.clone();
+        let cancel = self.shutdown.child_token();
+        self.work.spawn(async move {
+            let rc = rp.cancellation();
+            let created = existing.is_none() || fork;
+            let res = {
+                let run = async {
+                    if let Some(gate) = gate.as_mut() {
+                        gate.acquire(&cancel).await?;
+                    }
+                    let opened = agent
+                        .build_session(
+                            &cwd,
+                            additional_directories,
+                            servers,
+                            existing.as_ref().map(|id| id.0.as_ref()),
+                            fork,
+                            do_replay,
+                            &initial,
+                            instructions,
+                            &cancel,
+                        )
+                        .await;
+                    if !cancel.is_cancelled()
+                        && (existing.is_none() || opened.as_ref().is_err_and(is_auth_required))
+                    {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {}
+                            () = agent.refresh_auth(&c) => {}
+                        }
+                    }
+                    let opened = opened?;
+                    if cancel.is_cancelled() {
+                        if created {
+                            delete_orphan(&opened.0.sdk(), &opened.0.id, &agent.shutdown).await;
+                        }
+                        return Err(Error::request_cancelled());
+                    }
+                    Ok(opened)
+                };
+                tokio::pin!(run);
+                tokio::select! {
+                    biased;
+                    r = &mut run => r,
+                    () = rc.cancelled() => {
+                        cancel.cancel();
+                        run.await
+                    }
+                }
+            };
+            let (sess, modes, opts, rep, cmds, st, stop, w) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = rp.respond_with_error(e);
+                    return;
+                }
+            };
+            for u in rep {
+                if sess.send(&c, u).is_err() {
+                    if created {
+                        delete_orphan(&sess.sdk(), &sess.id, &agent.shutdown).await;
+                    }
+                    return;
+                }
             }
-            rp.respond(mk(sess.id.clone(), modes, opts))?;
-            sessions.insert(id, sess.clone());
-        }
-        sess.send(
-            &c,
-            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(cmds)),
-        )?;
-        self.work.spawn(watch_run(weak, st, c, w, stop));
+            let weak = Arc::downgrade(&sess);
+            let responded = {
+                let mut sessions = lock(&agent.sessions);
+                let id = SessionId::new(sess.id.clone());
+                // The session object this one replaces takes no prompt once this answers.
+                if let Some(p) = sessions.get(&id) {
+                    p.close();
+                }
+                if rp.respond(mk(sess.id.clone(), modes, opts)).is_ok() {
+                    sessions.insert(id, sess.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if !responded {
+                if created {
+                    delete_orphan(&sess.sdk(), &sess.id, &agent.shutdown).await;
+                }
+                return;
+            }
+            let _ = sess.send(
+                &c,
+                SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(cmds)),
+            );
+            agent.work.spawn(watch_run(weak, st, c, w, stop));
+        });
         Ok(())
+    }
+    fn delete_session(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        rp: Responder<DeleteSessionResponse>,
+    ) -> Result<()> {
+        if let Err(e) = self.ready() {
+            return rp.respond_with_error(e);
+        }
+        let mut gate = self.reserve_session_gate(&session_id);
+        self.spawn_cancellable(rp, move |a, cancel| async move {
+            gate.acquire(&cancel).await?;
+            let sdk = a.backend.sdk("").await?;
+            root_session(&sdk, &session_id.0).await?;
+            let session = lock(&a.sessions).remove(&session_id);
+            if let Some(s) = session {
+                s.close();
+                // The prompt still needs the daemon session to observe the cancelled turn.
+                when_idle(&Arc::downgrade(&s), |_| ()).await;
+            }
+            sok(&session_id.0, sdk.delete_session(&session_id.0).await)
+                .map(|()| DeleteSessionResponse::new())
+        })
     }
     async fn options(&self, req: SessionOptionsRequest) -> Result<SessionOptionsResponse> {
         self.ready()?;
@@ -1416,6 +1766,7 @@ impl Agent {
         do_replay: bool,
         initial: &[InitialSessionConfigOption],
         mut instructions: Option<String>,
+        cancel: &CancellationToken,
     ) -> Result<(
         Arc<Session>,
         SessionModeState,
@@ -1429,65 +1780,107 @@ impl Agent {
         let client = self.ready()?;
         let wants = wants_of(client);
         let plan_operations = client.plan.is_some();
-        if fork && self.temp {
-            // The method is normally unavailable for temp agents, but child IDs are
-            // explicitly invalid even here. Do not start a daemon for a disabled method.
-            if let Some(id) = existing
-                && let Ok(url) = self.backend.live(false).await
-                && let Ok(sdk) = Sdk::for_local_daemon(url, "")
-                && let Ok(info) = sdk.get_session(id).await
-            {
-                require_root(&info)?;
-            }
-            return Err(Error::method_not_found());
-        }
-        let canon = checked_cwd(cwd).await?;
-        let dir = canon.to_str().ok_or_else(Error::invalid_params)?;
-        let url = self.backend.live(true).await?;
-        let sdk = Arc::new(Sdk::for_local_daemon(&url, dir).map_err(Error::into_internal_error)?);
-        let mut additional_roots = additional_directories
-            .into_iter()
-            .map(|path| {
-                path.into_os_string()
-                    .into_string()
-                    .map_err(|_| Error::invalid_params())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let (id, created, replace) = match (existing, fork) {
-            (Some(id), true) => {
-                root_session(&sdk, id).await?;
-                (
-                    roots_session_result(id, sdk.fork_session(id).await)?.id,
-                    true,
-                    true,
-                )
-            }
-            (Some(id), false) => (id.to_owned(), false, true),
-            (None, _) => {
-                let req = pb::CreateSessionRequest {
-                    workdir: Some(dir.into()),
-                    model: self.model.clone().unwrap_or_default(),
-                    ephemeral: true,
-                    temp_chat: self.temp,
-                    additional_roots: std::mem::take(&mut additional_roots),
-                    instructions: instructions.take(),
-                    ..Default::default()
-                };
-                (
-                    sdk.create_session(req).await.map_err(roots_error)?.id,
-                    true,
-                    false,
-                )
+        let (canon, url, sdk, mut additional_roots) = {
+            let prep = async {
+                if fork && self.temp {
+                    // The method is normally unavailable for temp agents, but child IDs are
+                    // explicitly invalid even here. Do not start a daemon for a disabled method.
+                    if let Some(id) = existing
+                        && let Ok(url) = self.backend.live(false).await
+                        && let Ok(sdk) = Sdk::for_local_daemon(url, "")
+                        && let Ok(info) = sdk.get_session(id).await
+                    {
+                        require_root(&info)?;
+                    }
+                    return Err(Error::method_not_found());
+                }
+                let canon = checked_cwd(cwd).await?;
+                let dir = canon.to_str().ok_or_else(Error::invalid_params)?;
+                let url = self.backend.live(true).await?;
+                let sdk =
+                    Arc::new(Sdk::for_local_daemon(&url, dir).map_err(Error::into_internal_error)?);
+                let additional_roots = additional_directories
+                    .into_iter()
+                    .map(|path| {
+                        path.into_os_string()
+                            .into_string()
+                            .map_err(|_| Error::invalid_params())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if let (Some(id), true) = (existing, fork) {
+                    root_session(&sdk, id).await?;
+                }
+                Ok((canon, url, sdk, additional_roots))
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(Error::request_cancelled()),
+                r = prep => r?,
             }
         };
-        let res = async {
+        let replace = existing.is_some();
+        let created = fork || !replace;
+        let id = if let (Some(id), false) = (existing, fork) {
+            id.to_owned()
+        } else {
+            let client = sdk.clone();
+            let mut write: BoxFuture<'static, Result<String>> = match existing {
+                Some(id) => {
+                    let id = id.to_owned();
+                    Box::pin(async move {
+                        roots_session_result(&id, client.fork_session(&id).await).map(|s| s.id)
+                    })
+                }
+                None => {
+                    let req = pb::CreateSessionRequest {
+                        workdir: Some(canon.to_string_lossy().into_owned()),
+                        model: self.model.clone().unwrap_or_default(),
+                        ephemeral: true,
+                        temp_chat: self.temp,
+                        additional_roots: std::mem::take(&mut additional_roots),
+                        instructions: instructions.take(),
+                        ..Default::default()
+                    };
+                    Box::pin(async move {
+                        client
+                            .create_session(req)
+                            .await
+                            .map_err(roots_error)
+                            .map(|s| s.id)
+                    })
+                }
+            };
+            tokio::select! {
+                biased;
+                result = &mut write => result?,
+                () = cancel.cancelled() => {
+                    // The daemon may already have committed the write. Keep its response
+                    // alive so cancellation cannot strand a fork with an unknown ID.
+                    let shutdown = self.shutdown.clone();
+                    self.work.spawn(async move {
+                        let result = tokio::select! {
+                            result = &mut write => result,
+                            () = shutdown.cancelled() => {
+                                let Ok(result) = tokio::time::timeout(Duration::from_millis(500), write).await else { return };
+                                result
+                            }
+                        };
+                        if let Ok(id) = result {
+                            delete_orphan(&sdk, &id, &shutdown).await;
+                        }
+                    });
+                    return Err(Error::request_cancelled());
+                }
+            }
+        };
+        let mut replayed_users = HashSet::new();
+        let setup = async {
             let mut info = root_session(&sdk, &id).await?;
             if !created && Path::new(&info.workdir) != canon {
                 return Err(inv("cwd must match the session workdir"));
             }
             validate_peers(&servers)?;
             let mut cfg = Config::read(&sdk, &info).await?;
-            let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
             let raw = paginate(
                 |p| async move { sr.list_session_commands(ir, &p).await },
@@ -1512,33 +1905,50 @@ impl Agent {
             }
             names.push(recovery::COMMAND.into());
             cmds.push(recovery::command());
+            if do_replay {
+                info = root_session(&sdk, &id).await?;
+                cfg.follow(&info);
+            }
+            // Later setup writes may advance info.last_seq past events missing from the replay.
+            let since = info.last_seq;
+            let stream = ok(sdk.stream_session(&id, since).await)?;
             let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
             let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
             let mut mirror = SessionMirror::default();
-            // Later setup writes may advance info.last_seq past events missing from the replay.
-            let since = info.last_seq;
             if do_replay {
                 let msgs = paginate(
                     |p| async move { sr.list_messages_page(ir, &p).await },
                     |r| (r.messages, r.page),
                 )
                 .await?;
-                let mut markers = HashSet::new();
-                if wants & 2 != 0 {
+                // Older daemons omit the marker even on system messages. Only
+                // those daemons need event replay for compaction-aware editors.
+                let mut legacy_markers = HashSet::new();
+                if wants & 2 != 0
+                    && msgs
+                        .iter()
+                        .any(|m| m.role == Role::System as i32 && m.is_compaction.is_none())
+                {
                     let mut since = 0;
                     while let Some((next, events)) = ok(next_events(&sdk, &id, since).await)? {
                         since = next;
-                        markers.extend(events.into_iter().filter_map(
-                            |event| match event.payload {
+                        legacy_markers.extend(events.into_iter().filter_map(|event| {
+                            match event.payload {
                                 Some(P::CompactionApplied(c)) => Some(c.message),
                                 _ => None,
-                            },
-                        ));
+                            }
+                        }));
                     }
                 }
                 for m in &msgs {
-                    if markers.contains(&m.id) {
+                    if m.role == Role::User as i32 {
+                        replayed_users.insert(m.id.clone());
+                    }
+                    if wants & 2 != 0
+                        && m.is_compaction
+                            .unwrap_or_else(|| legacy_markers.contains(&m.id))
+                    {
                         replay.push(completed_compaction(m.id.clone().into(), Some(m)));
                     } else {
                         replay.extend(u.message(m));
@@ -1556,6 +1966,19 @@ impl Agent {
                     replay.push(plan(&todo.items, &id, plan_operations));
                 }
             }
+            Ok((
+                info, cfg, stream, cmds, names, workdir, replay, u, mirror, since,
+            ))
+        };
+        let ready = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::request_cancelled()),
+            r = setup => r,
+        };
+        let res = async {
+            let (mut info, mut cfg, stream, cmds, names, workdir, replay, u, mirror, since) = ready?;
+            // Don't drop a write in flight. Use its response to roll back if the
+            // editor cancels before the new MCP lease has been acquired.
             let snapshot = (!created).then(|| SessionSnapshot::capture(&info, &cfg));
             let peers = async {
                 // Load and resume supply the full list, even when it is empty. The roots are stored
@@ -1576,6 +1999,9 @@ impl Agent {
                 }
                 // Keep this after every fallible setup step: a request that fails changes no option.
                 for option in initial {
+                    if cancel.is_cancelled() {
+                        return Err(Error::request_cancelled());
+                    }
                     if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
                         info = ok(sdk.update_session(req).await)?;
                         cfg.follow(&info);
@@ -1583,6 +2009,9 @@ impl Agent {
                 }
                 // The last update step before leasing MCP peers: the daemon can still reject an
                 // option, but not instructions that passed `session_instructions`.
+                if cancel.is_cancelled() {
+                    return Err(Error::request_cancelled());
+                }
                 if let Some(text) = instructions
                     && info.instructions.as_deref() != Some(text.as_str())
                 {
@@ -1597,10 +2026,13 @@ impl Agent {
                 let has_p = !servers.is_empty();
                 if replace || has_p {
                     let model = self.model.clone().unwrap_or_default();
-                    let (g, d) =
-                        open_peers(&url, &canon, model.clone(), servers.clone(), &id, self.temp)
-                            .await
-                            .map_err(|e| peers(&e))?;
+                    let (g, d) = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(Error::request_cancelled()),
+                        r = open_peers(&url, &canon, model.clone(), servers.clone(), &id, self.temp) => {
+                            r.map_err(|e| peers(&e))?
+                        }
+                    };
                     Ok(has_p.then(|| Peers {
                         cwd: canon.clone(),
                         model,
@@ -1627,6 +2059,7 @@ impl Agent {
             let sess = Arc::new(Session {
                 workdir,
                 observed: Mutex::new((mirror, u)),
+                replayed_users,
                 backend: self.backend.clone(),
                 sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
@@ -1649,7 +2082,7 @@ impl Agent {
         }
         .await;
         if res.is_err() && created {
-            let _ = sdk.delete_session(&id).await;
+            delete_orphan(&sdk, &id, &self.shutdown).await;
         }
         res
     }
@@ -1763,7 +2196,7 @@ impl Agent {
         opt: Option<&str>,
         val: SessionConfigOptionValue,
         c: &Editor,
-    ) -> Result<Vec<SessionConfigOption>> {
+    ) -> Result<Arc<Session>> {
         let s = self.opened_root(id).await?;
         s.rebind(true, false).await?;
         let sdk = s.sdk();
@@ -1772,22 +2205,43 @@ impl Agent {
         } else {
             None
         };
+        let need_models = opt == Some("model")
+            || (opt == Some("effort") && {
+                let mut cfg = lock(&s.config);
+                if let Some(i) = &refi
+                    && i.last_seq >= s.wm()
+                {
+                    cfg.follow(i);
+                }
+                cfg.needs_model_refresh()
+            });
+        let fresh_models = if need_models {
+            Some(usable_models(&sdk).await?)
+        } else {
+            None
+        };
         let req = {
-            let mut cfg = lock(&s.config);
+            // A rejected request returns no options. Only commit the catalog on success.
+            let mut cfg = lock(&s.config).clone();
             if let Some(i) = &refi
                 && i.last_seq >= s.wm()
             {
                 cfg.follow(i);
             }
+            if let Some(models) = &fresh_models {
+                cfg.set_models(models.clone());
+            }
             cfg.update(&s.id, opt.unwrap_or("mode"), &val)?
         };
         let info = ok(sdk.update_session(req).await)?;
         let mut cfg = lock(&s.config);
+        if let Some(models) = fresh_models {
+            cfg.set_models(models);
+        }
         let prev = cfg.2.clone();
         if info.last_seq >= s.wm() {
             cfg.follow(&info);
         }
-        let opts = cfg.views().1;
         if cfg.2 != prev && opt.is_some() {
             s.send(
                 c,
@@ -1797,10 +2251,11 @@ impl Agent {
         if opt.is_none() {
             s.send(
                 c,
-                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(opts.clone())),
+                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(cfg.views().1)),
             )?;
         }
-        Ok(opts)
+        drop(cfg);
+        Ok(s)
     }
 }
 
@@ -1840,10 +2295,20 @@ async fn watch_run(
                     Err(_) => break false,
                     Ok(Some((next, evs))) => {
                         for ev in evs {
+                            let model_updated = matches!(
+                                &ev.payload,
+                                Some(P::SessionUpdated(u)) if u.model.is_some()
+                            );
                             if when_idle(&session, |t| t.observe_with_wants(&c, w, ev))
                                 .await
                                 .transpose()
                                 .is_err()
+                            {
+                                return;
+                            }
+                            if model_updated
+                                && let Some(t) = session.upgrade()
+                                && t.refresh_missing_models(&c).await.is_err()
                             {
                                 return;
                             }
@@ -1861,9 +2326,18 @@ async fn watch_run(
                         }
                     })
                     .await;
+                    if let Some(t) = session.upgrade()
+                        && t.refresh_missing_models(&c).await.is_err()
+                    {
+                        return;
+                    }
                 }
                 while let Some(Ok(fr)) = s.next().await {
                     let Some(ev) = ev_of(fr) else { break };
+                    let model_updated = matches!(
+                        &ev.payload,
+                        Some(P::SessionUpdated(u)) if u.model.is_some()
+                    );
                     let r = match &ev.payload {
                         Some(P::ServerStopping(st)) => session
                             .upgrade()
@@ -1875,7 +2349,14 @@ async fn watch_run(
                     if r.is_err() {
                         return;
                     }
+                    if model_updated
+                        && let Some(t) = session.upgrade()
+                        && t.refresh_missing_models(&c).await.is_err()
+                    {
+                        return;
+                    }
                 }
+                when_idle(&session, Session::resync_observed).await;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
             refi = match sdk.get_session(&id).await {
@@ -2138,27 +2619,72 @@ fn release_active(s: &Session, state: &Arc<ActivePrompt>) {
     s.idle.notify_waiters();
 }
 
+fn turn_failure_update(error: &Error, wants: u8) -> SessionUpdate {
+    let title: &str = error.message.as_ref();
+    let detail: Vec<&str> = [
+        js(error.data.as_ref(), "message")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != title),
+        js(error.data.as_ref(), "hint")
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let detail = (!detail.is_empty()).then(|| detail.join(" "));
+    if wants & 4 != 0 {
+        let mut notice = Notice::new(NoticeSeverity::Error, title);
+        if let Some(detail) = detail {
+            notice = notice.description(detail);
+        }
+        SessionUpdate::Notice(notice)
+    } else {
+        let text = match detail {
+            Some(detail) => format!("{title}: {detail}"),
+            None => title.to_owned(),
+        };
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(text.into()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drive_new_turn(
+    agent: Arc<Agent>,
     s: Arc<Session>,
     client: Editor,
     turn: String,
     cancel: CancellationToken,
     prompt: Arc<ActivePrompt>,
     wants: u8,
+    live: Live<'static>,
+    wm: u64,
 ) {
     let sdk = s.sdk();
-    let wm = s.wm();
+    let mut out = Output::new(&s, client.clone(), turn.clone(), wm, wants);
+    out.16 = !s.backend.no_follow.load(Relaxed);
     let res: Result<()> = async {
-        let live = ok(read_during_turn(|| sdk.stream_session(&s.id, wm)).await)?;
-        let mut out = Output::new(&s, client, turn.clone(), wm, wants);
-        out.16 = !s.backend.no_follow.load(Relaxed);
         out.replay_before_turn().await?;
         out.drive(live, &cancel).await?;
         Ok(())
     }
     .await;
-    if res.is_err() {
+    // Withdraw pending interactions before any further RPC on the error path.
+    out.8.clear();
+    if let Err(error) = res {
+        let (status, detail) = if cancel.is_cancelled() {
+            (CompactionStatus::Cancelled, None)
+        } else {
+            (CompactionStatus::Failed, Some(error.message.to_string()))
+        };
+        let _ = out.finish_compaction(status, detail);
         let _ = sdk.cancel_matching_turn(&s.id, &turn).await;
+        if is_auth_required(&error) {
+            agent.refresh_auth(&client).await;
+        }
+        if !cancel.is_cancelled() && !agent.shutdown.is_cancelled() && !s.is_closed() {
+            let _ = s.send(&client, turn_failure_update(&error, wants));
+        }
     }
     release_active(&s, &prompt);
 }
@@ -2200,6 +2726,7 @@ async fn start_new_turn(
     let rebound = tokio::select! {
         biased;
         () = stop.cancelled() => Err(Error::request_cancelled()),
+        () = cancel.cancelled() => Ok(()),
         r = s.rebind(true, true) => r,
     };
     if let Err(e) = rebound {
@@ -2215,8 +2742,48 @@ async fn start_new_turn(
         release_active(s, &state);
         return Err(unk(&s.id));
     }
+    if state.stopped() {
+        release_active(s, &state);
+        return Ok(steer_failed("stopped"));
+    }
+    let sdk = s.sdk();
+    let wm = s.wm();
+    let live = tokio::select! {
+        biased;
+        () = stop.cancelled() => {
+            release_active(s, &state);
+            return Err(Error::request_cancelled());
+        }
+        () = cancel.cancelled() => {
+            release_active(s, &state);
+            return if s.is_closed() {
+                Err(unk(&s.id))
+            } else {
+                Ok(steer_failed("stopped"))
+            };
+        }
+        r = read_during_turn(|| sdk.stream_session_with_descendants(&s.id, wm, true)) => match r {
+            Ok(stream) => stream,
+            Err(SdkError::Api { code, .. }) if code == "session_not_found" => {
+                release_active(s, &state);
+                return Err(unk(&s.id));
+            }
+            Err(_) => {
+                release_active(s, &state);
+                return Ok(steer_failed("backendError"));
+            }
+        },
+    };
+    if s.is_closed() {
+        release_active(s, &state);
+        return Err(unk(&s.id));
+    }
+    if state.stopped() {
+        release_active(s, &state);
+        return Ok(steer_failed("stopped"));
+    }
     let kind = pb::create_turn_request::Kind::Prompt(prompt);
-    let turn = match create_turn(s, &s.sdk(), kind, client_message_id).await {
+    let turn = match create_turn(s, &sdk, kind, client_message_id).await {
         Ok(t) if !t.id.is_empty() => t,
         Ok(_) => {
             release_active(s, &state);
@@ -2242,12 +2809,15 @@ async fn start_new_turn(
     state.bind(&turn.id);
     let wants = agent.ready().map_or(0, wants_of);
     agent.work.spawn(drive_new_turn(
+        agent.clone(),
         s.clone(),
         client,
         turn.id,
         cancel,
         state,
         wants,
+        live,
+        wm,
     ));
     Ok(json!({"outcome": "startedNewTurn"}))
 }
@@ -2568,7 +3138,7 @@ async fn reattach(
     } = restored;
     let (sdk, sid) = (session.sdk(), &session.id);
     prompt.bind(&turn);
-    let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let live = ok(read_during_turn(|| sdk.stream_session_with_descendants(sid, wm, true)).await)?;
     let mut out = Output::new(session, client, turn, wm, wants);
     if streamed {
         out.3 = Phase::Active;
@@ -2637,7 +3207,8 @@ async fn run_turn(
     if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
         return run_compact(session, client, wants, cancel).await;
     }
-    let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let mut live =
+        ok(read_during_turn(|| sdk.stream_session_with_descendants(sid, wm, true)).await)?;
     let mut waited = false;
     let mut needs_replay = true;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
@@ -2745,7 +3316,10 @@ async fn run_turn(
                         () = cancel.cancelled() => return cancelled(),
                         error = &mut timeout => return Err(error),
                         result = async {
-                            let stream = ok(read_during_turn(|| sdk.stream_session(sid, seen)).await)?;
+                            let stream = ok(read_during_turn(|| {
+                                sdk.stream_session_with_descendants(sid, seen, true)
+                            })
+                            .await)?;
                             (&mut poll).await;
                             Ok::<_, Error>(stream)
                         } => live = result?,
@@ -3161,7 +3735,13 @@ impl<'a> Output<'a> {
                     info = &mut wait => break ok(info)?,
                     f = live.next(), if !reconn => match f.and_then(|r| r.ok()).map(ev_of) {
                         Some(Some(e)) => self.event(e).await?,
-                        Some(None) => { self.resync(); self.replay().await?; }
+                        Some(None) => {
+                            self.resync();
+                            self.replay().await?;
+                            if self.3 == Phase::Active && !cancelling {
+                                self.reconcile_interactions(&sdk, &sid, &turn).await?;
+                            }
+                        }
                         None => { self.resync(); reconn = true; }
                     },
                     r = poll_fn(|cx| {
@@ -3212,38 +3792,58 @@ impl<'a> Output<'a> {
                 });
             }
             if reconn {
-                live = ok(read_during_turn(|| sdk.stream_session(&sid, self.4.last_seq)).await)?;
+                live = ok(read_during_turn(|| {
+                    sdk.stream_session_with_descendants(&sid, self.4.last_seq, true)
+                })
+                .await)?;
                 self.replay().await?;
             }
             if self.3 == Phase::Active && !cancelling {
-                let mut pending = Vec::new();
-                for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
-                    if self.9.belongs(&sdk, &a.session).await {
-                        pending.push(a);
-                    }
-                }
-                // A later turn could have started between WaitTurn and the list.
-                // Validate a restored turn *after* taking the snapshot before asking.
-                if self.18 && !pending.is_empty() {
-                    let state = ok(read_during_turn(|| {
-                        sdk.wait_turn(&sid, &turn, Duration::from_millis(1))
-                    })
-                    .await)?;
-                    if state.state() != TurnState::Running {
-                        continue;
-                    }
-                }
-                for a in pending {
-                    self.ask(a);
-                }
+                self.reconcile_interactions(&sdk, &sid, &turn).await?;
             }
         }
+    }
+    async fn reconcile_interactions(&mut self, sdk: &Sdk, sid: &str, turn: &str) -> Result<()> {
+        let Ok(all) = read_during_turn(|| sdk.list_all_interactions()).await else {
+            return Ok(());
+        };
+        let mut live_ids = HashSet::with_capacity(all.len());
+        let mut pending = Vec::new();
+        for a in all {
+            live_ids.insert(a.id.clone());
+            if self.9.belongs(sdk, &a.session).await {
+                pending.push(a);
+            }
+        }
+        // The daemon pages by offset. A resolution on an earlier page can shift
+        // an unanswered request past the cursor. Confirm absence before withdrawing it.
+        if self.8.keys().any(|id| !live_ids.contains(id)) {
+            let Ok(confirm) = read_during_turn(|| sdk.list_all_interactions()).await else {
+                return Ok(());
+            };
+            live_ids.extend(confirm.into_iter().map(|a| a.id));
+            self.8.retain(|id, _| live_ids.contains(id));
+        }
+        // A later turn could have started between WaitTurn and the list.
+        // Validate a restored turn *after* taking the snapshot before asking.
+        if self.18 && !pending.is_empty() {
+            let state =
+                ok(read_during_turn(|| sdk.wait_turn(sid, turn, Duration::from_millis(1))).await)?;
+            if state.state() != TurnState::Running {
+                return Ok(());
+            }
+        }
+        for a in pending {
+            self.ask(a);
+        }
+        Ok(())
     }
     fn resync(&mut self) {
         let f = pb::stream_frame::Frame::Resync(pb::ResyncFrame {
             last_seq: self.4.last_seq,
         });
         self.4.apply(&pb::StreamFrame { frame: Some(f) });
+        self.0.resync_observed();
     }
     async fn replay_before_turn(&mut self) -> Result<()> {
         self.replay_events(true).await
@@ -3274,7 +3874,21 @@ impl<'a> Output<'a> {
         }
         let own = ev.session.is_empty() || ev.session == self.0.id;
         let manual = self.2.is_empty();
-        if self.13 && !manual && own {
+        if self.13
+            && !manual
+            && own
+            && !matches!(
+                &ev.payload,
+                Some(
+                    P::SessionCostChanged(_)
+                        | P::PermissionRequested(_)
+                        | P::QuestionRequested(_)
+                        | P::InteractionResolved(_)
+                        | P::SessionGrantChanged(_)
+                        | P::SessionGenerationChanged(_)
+                )
+            )
+        {
             // The turn went on, so there was nothing to fold. After an error
             // report the rewrite failed, and the end of the turn says how.
             self.13 = false;
@@ -3373,11 +3987,21 @@ impl<'a> Output<'a> {
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
         }
+        if !own {
+            return Ok(());
+        }
+        let model_updated = matches!(
+            &ev.payload,
+            Some(P::SessionUpdated(u)) if u.model.is_some()
+        );
         if !manual && self.3 != Phase::Active {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
-            return self
-                .0
-                .observe_event(&self.1, 0, ev, self.3 == Phase::Waiting);
+            self.0
+                .observe_event(&self.1, 0, ev, self.3 == Phase::Waiting)?;
+            if model_updated {
+                self.0.refresh_missing_models(&self.1).await?;
+            }
+            return Ok(());
         }
         if manual || self.18 {
             // The session mirror renders the messages: compaction does not own the
@@ -3385,6 +4009,9 @@ impl<'a> Output<'a> {
             self.0.observe(&self.1, ev.clone())?;
         } else {
             self.0.publish(&self.1, &ev)?;
+        }
+        if model_updated {
+            self.0.refresh_missing_models(&self.1).await?;
         }
         if let Some(P::TokensRecorded(t)) = &ev.payload
             && own
@@ -3394,6 +4021,7 @@ impl<'a> Output<'a> {
             if self.18 || self.15.contains(&t.message) {
                 record_turn_usage(&mut self.10, &t.message, t);
             }
+            self.0.refresh_missing_models(&self.1).await?;
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
             if let Some(u) = t.usage.as_ref().filter(|_| sz > 0) {
                 let used = u.input + u.cache_read + u.cache_write + u.output;
@@ -3884,18 +4512,15 @@ impl Updates {
             ("todo", ..) => "Update plan".into(),
             _ => t.tool.clone(),
         };
-        let (locs, diff) = file_details(&t.tool, inp.as_ref(), path);
+        let (locs, mut content) = file_details(&t.tool, inp.as_ref(), path);
         let title = js(out.as_ref(), "title").and_then(ne).unwrap_or(dtitle);
-        let mut content: Vec<_> = diff.into_iter().collect();
-        if content.is_empty() {
-            let txt = match st {
-                TES::Ok => js(out.as_ref(), "output"),
-                TES::Error | TES::Denied => Some(t.error_message.as_str()),
-                _ => None,
-            };
-            if let Some(s) = txt.filter(|s| !s.is_empty()) {
-                content.push(ToolCallContent::from(s.to_owned()));
-            }
+        let txt = match st {
+            TES::Ok if content.is_empty() => js(out.as_ref(), "output"),
+            TES::Error | TES::Denied => Some(t.error_message.as_str()),
+            _ => None,
+        };
+        if let Some(s) = txt.filter(|s| !s.is_empty()) {
+            content.push(ToolCallContent::from(s.to_owned()));
         }
         let mut flds = ToolCallUpdateFields::new()
             .status(status)
@@ -3927,7 +4552,7 @@ fn ask_fields(
     } else {
         tool
     });
-    let (kind, locs, diff) = if action == Some("external_directory") {
+    let (kind, locs, content) = if action == Some("external_directory") {
         let mut locs = Vec::new();
         if let Some(p) = resource
             .map(|p| match p.strip_suffix("/*") {
@@ -3940,7 +4565,7 @@ fn ask_fields(
         {
             locs.push(ToolCallLocation::new(norm_path(p, true)));
         }
-        (ToolKind::Other, locs, None)
+        (ToolKind::Other, locs, Vec::new())
     } else {
         let ok_p = js(input, "path").is_none_or(|p| !p.contains("://"));
         let path = resource
@@ -3948,18 +4573,18 @@ fn ask_fields(
             .map(Path::new)
             .filter(|p| p.is_absolute())
             .map(|p| norm_path(p, true));
-        let (locs, diff) = file_details(name, input, path);
+        let (locs, content) = file_details(name, input, path);
         let kind_name = if matches!(tool, "apply_patch" | "patch") {
             tool
         } else {
             name
         };
-        (tool_kind(kind_name, input), locs, diff)
+        (tool_kind(kind_name, input), locs, content)
     };
     ToolCallUpdateFields::new()
         .kind(kind)
         .locations(locs)
-        .content(diff.into_iter().collect::<Vec<_>>())
+        .content(content)
         .raw_input(input.cloned())
 }
 fn norm_path(path: &Path, resolve: bool) -> PathBuf {
@@ -3989,23 +4614,36 @@ fn file_details(
     tool: &str,
     input: Option<&Value>,
     path: Option<PathBuf>,
-) -> (Vec<ToolCallLocation>, Option<ToolCallContent>) {
+) -> (Vec<ToolCallLocation>, Vec<ToolCallContent>) {
     let Some(path) = path else {
-        return (Vec::new(), None);
+        return (Vec::new(), Vec::new());
     };
     let line = input
         .and_then(|i| i["offset"].as_u64())
         .and_then(|l| u32::try_from(l).ok());
-    let diff = match tool {
-        "write" => js(input, "content").map(|n| Diff::new(path.clone(), n)),
-        "edit" => js(input, "new")
-            .map(|n| Diff::new(path.clone(), n).old_text(js(input, "old").map(str::to_owned))),
-        _ => None,
-    };
-    (
-        vec![ToolCallLocation::new(path).line(line)],
-        diff.map(ToolCallContent::Diff),
-    )
+    let mut content = Vec::new();
+    match (tool, input) {
+        ("write", _) => {
+            if let Some(text) = js(input, "content") {
+                content.push(ToolCallContent::Diff(Diff::new(path.clone(), text)));
+            }
+        }
+        ("edit", Some(args)) => {
+            // Show each requested pair without reading the file before approval.
+            let edits = args["edits"]
+                .as_array()
+                .map_or(std::slice::from_ref(args), Vec::as_slice);
+            for edit in edits {
+                if let (Some(old), Some(new)) = (edit["old"].as_str(), edit["new"].as_str()) {
+                    content.push(ToolCallContent::Diff(
+                        Diff::new(path.clone(), new).old_text(old.to_owned()),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    (vec![ToolCallLocation::new(path).line(line)], content)
 }
 fn plan(items: &[pb::TodoItem], session_id: &str, operations: bool) -> SessionUpdate {
     // There is one todo list per session; use its session ID on replay and live updates.
@@ -4087,25 +4725,23 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     }
     macro_rules! open {
         ($b:expr, $r:ident: $ty:ty, $roots:expr, $ex:expr, $fk:expr, $re:expr, $initial:expr, $mk:expr) => {
-            on!($b, a, |$r: $ty, rp, c| a
-                .open(
-                    &$r.cwd,
-                    $roots,
-                    $r.mcp_servers,
-                    $ex,
-                    $fk,
-                    $re,
-                    $initial,
-                    $r.system_prompt,
-                    rp,
-                    c,
-                    $mk
-                )
-                .await)
+            on!($b, a, |$r: $ty, rp, c| a.open(
+                $r.cwd,
+                $roots,
+                $r.mcp_servers,
+                $ex,
+                $fk,
+                $re,
+                $initial,
+                $r.system_prompt,
+                rp,
+                c,
+                $mk
+            ))
         };
     }
     let b = agent_client_protocol::Agent.v1().name("hya");
-    let b = on!(b, a, |_r: AuthStatusRequest, rp, _| a.auth_status(rp).await);
+    let b = on!(b, a, |_r: AuthStatusRequest, rp, c| a.auth_status(rp, c));
     let b = on!(b, a, |r: InitializeRequest, rp, _| rp
         .respond_with_result(a.initialize(r).await));
     let b = on!(b, _a, |_r: AuthenticateRequest, rp, _| rp
@@ -4113,69 +4749,160 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
             "hya does not support agent-side authentication"
         )));
     let b = open!(b, r: NewSessionRequest, r.additional_directories, None, false, false, r.config_options, |id, m, o| NewSessionResponse::new(id).modes(m).config_options(o));
-    let b = open!(b, r: LoadSessionRequest, r.additional_directories, Some(&r.session_id.0), false, true, r.config_options, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ResumeSessionRequest, r.additional_directories, Some(&r.session_id.0), false, false, r.config_options, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ForkSessionRequest, Vec::new(), Some(&r.session_id.0), true, false, r.config_options, |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
-    let b = on!(b, a, |r: SessionOptionsRequest, rp, _| rp
-        .respond_with_result(a.options(r).await));
-    let b = on!(b, a, |r: ListSessionsRequest, rp, _| rp
-        .respond_with_result(a.list(r).await));
-    let b = on!(b, a, |r: SetSessionTitleRequest, rp, _| rp
-        .respond_with_result(a.set_title(r).await));
-    let b = on!(b, a, |r: ArchiveSessionRequest, rp, _| rp
-        .respond_with_result(
+    let b = open!(b, r: LoadSessionRequest, r.additional_directories, Some(r.session_id), false, true, r.config_options, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ResumeSessionRequest, r.additional_directories, Some(r.session_id), false, false, r.config_options, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ForkSessionRequest, Vec::new(), Some(r.session_id), true, false, r.config_options, |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
+    let b = on!(b, a, |r: SessionOptionsRequest, rp, _| {
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
+        let mut gate = r.session_id.as_ref().map(|id| a.reserve_session_gate(id));
+        a.spawn_cancellable(rp, move |a, cancel| async move {
+            if let Some(gate) = gate.as_mut() {
+                gate.acquire(&cancel).await?;
+            }
+            a.options(r).await
+        })
+    });
+    let b = on!(b, a, |r: ListSessionsRequest, rp, _| {
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
+        a.spawn_cancellable(rp, move |a, _| async move { a.list(r).await })
+    });
+    let b = on!(b, a, |r: SetSessionTitleRequest, rp, _| {
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
+        if r.title.trim().is_empty() {
+            return rp.respond_with_error(inv("title must not be empty"));
+        }
+        let mut gate = a.reserve_session_gate(&r.session_id);
+        a.spawn_cancellable(rp, move |a, cancel| async move {
+            gate.acquire(&cancel).await?;
+            a.set_title(r).await
+        })
+    });
+    let b = on!(b, a, |r: ArchiveSessionRequest, rp, _| {
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
+        let mut gate = a.reserve_session_gate(&r.session_id);
+        a.spawn_cancellable(rp, move |a, cancel| async move {
+            gate.acquire(&cancel).await?;
             a.set_archived(&r.session_id, true)
                 .await
                 .map(|()| ArchiveSessionResponse::new())
-        ));
-    let b = on!(b, a, |r: UnarchiveSessionRequest, rp, _| rp
-        .respond_with_result(
+        })
+    });
+    let b = on!(b, a, |r: UnarchiveSessionRequest, rp, _| {
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
+        let mut gate = a.reserve_session_gate(&r.session_id);
+        a.spawn_cancellable(rp, move |a, cancel| async move {
+            gate.acquire(&cancel).await?;
             a.set_archived(&r.session_id, false)
                 .await
                 .map(|()| UnarchiveSessionResponse::new())
-        ));
-    let b = on!(b, a, |r: SessionStatusRequest, rp, _| rp
-        .respond_with_result(a.session_status(r).await));
-    let b = on!(b, a, |r: DeleteSessionRequest, rp, _| {
-        let res = async {
-            a.ready()?;
-            let sdk = a.backend.sdk("").await?;
-            root_session(&sdk, &r.session_id.0).await?;
-            let session = lock(&a.sessions).remove(&r.session_id);
-            if let Some(s) = session {
-                s.close();
-                // The prompt still needs the daemon session to observe the cancelled turn.
-                when_idle(&Arc::downgrade(&s), |_| ()).await;
-            }
-            sok(&r.session_id.0, sdk.delete_session(&r.session_id.0).await)
-                .map(|()| DeleteSessionResponse::new())
-        }
-        .await;
-        rp.respond_with_result(res)
+        })
     });
+    let b = on!(b, a, |r: SessionStatusRequest, rp, _| {
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
+        let mut gate = a.reserve_session_gate(&r.session_id);
+        a.spawn_cancellable(rp, move |a, cancel| async move {
+            gate.acquire(&cancel).await?;
+            a.session_status(r).await
+        })
+    });
+    let b = on!(b, a, |r: DeleteSessionRequest, rp, _| a
+        .delete_session(r.session_id, rp));
     let b = on!(b, a, |r: SetSessionModeRequest, rp, c| {
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
         let v = SessionConfigOptionValue::value_id(r.mode_id.0.to_string());
-        rp.respond_with_result(
+        let mut gate = a.reserve_session_gate(&r.session_id);
+        a.spawn_cancellable(rp, move |a, cancel| async move {
+            gate.acquire(&cancel).await?;
             a.configure(&r.session_id, None, v, &c)
                 .await
-                .map(|_| SetSessionModeResponse::new()),
-        )
+                .map(|_| SetSessionModeResponse::new())
+        })
     });
     let b = on!(b, a, |r: SetSessionConfigOptionRequest, rp, c| {
-        rp.respond_with_result(
-            a.configure(&r.session_id, Some(&r.config_id.0), r.value, &c)
-                .await
-                .map(SetSessionConfigOptionResponse::new),
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
+        let mut gate = a.reserve_session_gate(&r.session_id);
+        a.spawn_cancellable_then(
+            rp,
+            move |a, cancel| async move {
+                gate.acquire(&cancel).await?;
+                let session = a
+                    .configure(&r.session_id, Some(&r.config_id.0), r.value, &c)
+                    .await?;
+                Ok((gate, session))
+            },
+            |rp, (_gate, session)| {
+                session.with_config_options(|options| {
+                    rp.respond(SetSessionConfigOptionResponse::new(options))
+                })
+            },
         )
     });
-    let b = on!(b, a, |r: PromptRequest, rp, c| a.prompt(r, rp, c).await);
-    let b = on!(b, a, |r: CloseSessionRequest, rp, _| {
-        let res = a.opened_root(&r.session_id).await.map(|s| {
-            lock(&a.sessions).remove(&r.session_id);
-            s.close();
-            CloseSessionResponse::new()
+    let b = on!(b, a, |r: PromptRequest, rp, c| {
+        let mut ticket = a.reserve_session_gate(&r.session_id);
+        let (ready, queued) = {
+            let state = lock(&ticket.gate.state);
+            (state.serving == ticket.ticket, state.queued_prompts.clone())
+        };
+        // Install immediately when uncontended so a following cancel sees the prompt.
+        if ready {
+            return a.prompt(r, rp, c).await;
+        }
+        let agent = a.clone();
+        a.work.spawn(async move {
+            let rc = rp.cancellation();
+            let acquired = tokio::select! {
+                biased;
+                () = rc.cancelled() => Err(Error::request_cancelled()),
+                result = ticket.acquire(&agent.shutdown) => result,
+            };
+            match acquired {
+                Ok(()) if queued.is_cancelled() => {
+                    // Even a cancelled prompt must reject a child or unopened session.
+                    let result = agent
+                        .opened_root(&r.session_id)
+                        .await
+                        .map(|_| PromptResponse::new(StopReason::Cancelled));
+                    let _ = rp.respond_with_result(result);
+                }
+                Ok(()) => {
+                    let _ = agent.prompt(r, rp, c).await;
+                }
+                Err(e) => {
+                    let _ = rp.respond_with_error(e);
+                }
+            }
         });
-        rp.respond_with_result(res)
+        Ok(())
+    });
+    let b = on!(b, a, |r: CloseSessionRequest, rp, _| {
+        if let Err(e) = a.ready() {
+            return rp.respond_with_error(e);
+        }
+        let mut gate = a.reserve_session_gate(&r.session_id);
+        a.spawn_cancellable(rp, move |a, cancel| async move {
+            gate.acquire(&cancel).await?;
+            a.opened_root(&r.session_id).await.map(|s| {
+                lock(&a.sessions).remove(&r.session_id);
+                s.close();
+                CloseSessionResponse::new()
+            })
+        })
     });
     // Catch-all for extension methods (any method starting with `_`). It is
     // registered last so every standard request hits its specific handler.
@@ -4195,6 +4922,9 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     let a = agent.clone();
     b.on_receive_notification(
         async move |r: CancelNotification, _| {
+            if let Some(gate) = lock(&a.session_gates).get(&r.session_id) {
+                std::mem::take(&mut lock(&gate.state).queued_prompts).cancel();
+            }
             if let Ok(s) = a.session(&r.session_id) {
                 s.cancel();
             }
@@ -4582,6 +5312,154 @@ mod tests {
         );
     }
 
+    #[test]
+    fn batch_edit_approval_and_updates_show_each_requested_pair() {
+        let input = json!({"path":"a.rs", "edits":[
+            {"old":"two", "new":""}, {"old":"one", "new":"ONE\n1"}
+        ]});
+        let ask = ask_fields(Some("edit"), Some("/w/a.rs"), "edit", Some(&input));
+        assert_eq!(ask.kind, Some(ToolKind::Edit));
+        assert_eq!(ask.locations.unwrap(), [ToolCallLocation::new("/w/a.rs")]);
+        assert_eq!(ask.raw_input, Some(input.clone()));
+        let diffs = serde_json::to_value(ask.content.unwrap()).unwrap();
+        assert_eq!(
+            diffs,
+            json!([
+                {"type":"diff", "path":"/w/a.rs", "oldText":"two", "newText":""},
+                {"type":"diff", "path":"/w/a.rs", "oldText":"one", "newText":"ONE\n1"}
+            ])
+        );
+        let mut updates = Updates("/w".into(), HashMap::new(), HashMap::new());
+        let mut call = pb::ToolCallPart {
+            call_id: "batch".into(),
+            tool: "edit".into(),
+            input_json: input.to_string(),
+            state: TES::Running as i32,
+            ..Default::default()
+        };
+        let running = serde_json::to_value(updates.tool(&call).unwrap()).unwrap();
+        assert_eq!(running["content"], diffs);
+        call.state = TES::Error as i32;
+        call.error_message = "overlap".into();
+        let failed = serde_json::to_value(updates.tool(&call).unwrap()).unwrap();
+        assert_eq!(failed["content"][1], diffs[1]);
+        assert_eq!(failed["content"][2]["content"]["text"], "overlap");
+
+        for other in [
+            json!({"path":"local://a", "edits": input["edits"]}),
+            json!({"path":"a.rs", "edits":[{"op":"replace", "pos":"1#AB", "lines":["x"]}]}),
+        ] {
+            let ask = ask_fields(Some("edit"), Some("/w/a.rs"), "edit", Some(&other));
+            assert!(ask.content.unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_and_denied_file_edits_append_error_text_after_diff() {
+        let cases = [
+            (
+                "edit",
+                r#"{"path":"src/lib.rs","old":"a","new":"b"}"#,
+                TES::Error,
+                "old text not found",
+            ),
+            (
+                "edit",
+                r#"{"path":"src/lib.rs","old":"a","new":"b"}"#,
+                TES::Denied,
+                "permission denied",
+            ),
+            (
+                "write",
+                r#"{"path":"src/new.rs","content":"fn main() {}"}"#,
+                TES::Error,
+                "read-only filesystem",
+            ),
+            (
+                "write",
+                r#"{"path":"src/new.rs","content":"fn main() {}"}"#,
+                TES::Denied,
+                "write denied by user",
+            ),
+        ];
+
+        for (i, (tool, input_json, final_state, err_msg)) in cases.into_iter().enumerate() {
+            let call_id = format!("call-{i}");
+            let make_part = |state: TES, error_message: &str| pb::ToolCallPart {
+                call_id: call_id.clone(),
+                tool: tool.into(),
+                input_json: input_json.into(),
+                state: state as i32,
+                error_message: error_message.into(),
+                ..Default::default()
+            };
+
+            // Live transition: Running -> Error/Denied emits ToolCall then ToolCallUpdate.
+            let mut live = Updates("/w".into(), HashMap::new(), HashMap::new());
+            let running =
+                serde_json::to_value(live.tool(&make_part(TES::Running, "")).unwrap()).unwrap();
+            assert_eq!(running["sessionUpdate"], "tool_call");
+            assert_eq!(running["content"].as_array().unwrap().len(), 1);
+            assert_eq!(running["content"][0]["type"], "diff");
+
+            let failed =
+                serde_json::to_value(live.tool(&make_part(final_state, err_msg)).unwrap()).unwrap();
+            assert_eq!(failed["sessionUpdate"], "tool_call_update");
+            assert_eq!(failed["status"], "failed");
+            let content = failed["content"].as_array().unwrap();
+            assert_eq!(content.len(), 2, "{failed}");
+            assert_eq!(content[0]["type"], "diff");
+            assert_eq!(content[1]["type"], "content");
+            assert_eq!(content[1]["content"]["text"], err_msg);
+
+            // Replay: directly observing Error/Denied emits ToolCall with diff and error text.
+            let mut replay = Updates("/w".into(), HashMap::new(), HashMap::new());
+            let replayed =
+                serde_json::to_value(replay.tool(&make_part(final_state, err_msg)).unwrap())
+                    .unwrap();
+            assert_eq!(replayed["sessionUpdate"], "tool_call");
+            assert_eq!(replayed["status"], "failed");
+            let content = replayed["content"].as_array().unwrap();
+            assert_eq!(content.len(), 2, "{replayed}");
+            assert_eq!(content[0]["type"], "diff");
+            assert_eq!(content[1]["type"], "content");
+            assert_eq!(content[1]["content"]["text"], err_msg);
+
+            // Empty error_message must not append an empty text block.
+            let mut empty_err = Updates("/w".into(), HashMap::new(), HashMap::new());
+            let replayed_empty =
+                serde_json::to_value(empty_err.tool(&make_part(final_state, "")).unwrap()).unwrap();
+            let content = replayed_empty["content"].as_array().unwrap();
+            assert_eq!(content.len(), 1, "{replayed_empty}");
+            assert_eq!(content[0]["type"], "diff");
+        }
+
+        // TES::Ok keeps only the diff without duplicating output text.
+        for (tool, input_json) in [
+            ("edit", r#"{"path":"src/lib.rs","old":"a","new":"b"}"#),
+            ("write", r#"{"path":"src/new.rs","content":"fn main() {}"}"#),
+        ] {
+            let mut ok_upd = Updates("/w".into(), HashMap::new(), HashMap::new());
+            let ok = serde_json::to_value(
+                ok_upd
+                    .tool(&pb::ToolCallPart {
+                        call_id: format!("ok-{tool}"),
+                        tool: tool.into(),
+                        input_json: input_json.into(),
+                        output_json: r#"{"output":"wrote file"}"#.into(),
+                        state: TES::Ok as i32,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(ok["status"], "completed");
+            let content = ok["content"].as_array().unwrap();
+            assert_eq!(content.len(), 1, "{ok}");
+            assert_eq!(content[0]["type"], "diff");
+        }
+    }
+
     #[tokio::test]
     async fn initialize_advertises_auth_status() {
         let response = Agent::default()
@@ -4601,6 +5479,184 @@ mod tests {
         assert_eq!(wants(json!({ "configOptions": { "boolean": {} } })), 0);
         assert_eq!(wants(json!({ "notices": {} })), 4);
         assert_eq!(wants(json!({ "compaction": {} })), 2);
+    }
+
+    fn terminal_auth_init_request() -> InitializeRequest {
+        let caps: ClientCapabilities =
+            serde_json::from_value(json!({ "auth": { "terminal": true } })).unwrap();
+        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps)
+    }
+
+    #[tokio::test]
+    async fn initialize_defers_client_commit_until_terminal_auth_succeeds() {
+        use std::sync::atomic::AtomicUsize;
+        use tonic::codec::ProstCodec;
+        use tonic::server::Grpc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let router = axum::Router::new().route(
+            "/hya.v2.Catalog/ListProviders",
+            axum::routing::post(move |req: axum::extract::Request| {
+                let count = count.clone();
+                async move {
+                    let svc =
+                        tower::service_fn(move |_req: tonic::Request<pb::ListProvidersRequest>| {
+                            let count = count.clone();
+                            async move {
+                                let attempt = count.fetch_add(1, Relaxed);
+                                if attempt == 0 {
+                                    Err(tonic::Status::unavailable("daemon starting"))
+                                } else {
+                                    Ok(tonic::Response::new(pb::ListProvidersResponse::default()))
+                                }
+                            }
+                        });
+                    Grpc::new(ProstCodec::default())
+                        .unary(svc, req)
+                        .await
+                        .map(axum::body::Body::new)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await;
+        });
+        let _guard = stop.drop_guard();
+
+        let agent = Agent {
+            backend: Arc::new(Backend {
+                url: Mutex::new(url),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let first = agent.initialize(terminal_auth_init_request()).await;
+        assert!(first.is_err());
+        assert_eq!(
+            agent.ready().unwrap_err().code,
+            Error::invalid_request().code
+        );
+
+        agent
+            .initialize(terminal_auth_init_request())
+            .await
+            .unwrap();
+        assert!(agent.ready().unwrap().auth.terminal);
+
+        let duplicate = agent
+            .initialize(terminal_auth_init_request())
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.code, Error::invalid_request().code);
+        assert_eq!(attempts.load(Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn initialize_serializes_concurrent_calls_and_recovers_from_cancellation() {
+        use std::sync::atomic::AtomicUsize;
+        use tonic::codec::ProstCodec;
+        use tonic::server::Grpc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let count = attempts.clone();
+        let on_enter = entered.clone();
+        let on_release = release.clone();
+        let router = axum::Router::new().route(
+            "/hya.v2.Catalog/ListProviders",
+            axum::routing::post(move |req: axum::extract::Request| {
+                let count = count.clone();
+                let on_enter = on_enter.clone();
+                let on_release = on_release.clone();
+                async move {
+                    let svc =
+                        tower::service_fn(move |_req: tonic::Request<pb::ListProvidersRequest>| {
+                            let count = count.clone();
+                            let on_enter = on_enter.clone();
+                            let on_release = on_release.clone();
+                            async move {
+                                let attempt = count.fetch_add(1, Relaxed);
+                                if attempt < 2 {
+                                    on_enter.notify_one();
+                                    on_release.notified().await;
+                                }
+                                Ok::<_, tonic::Status>(tonic::Response::new(
+                                    pb::ListProvidersResponse::default(),
+                                ))
+                            }
+                        });
+                    Grpc::new(ProstCodec::default())
+                        .unary(svc, req)
+                        .await
+                        .map(axum::body::Body::new)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await;
+        });
+        let _guard = stop.drop_guard();
+
+        let agent = Arc::new(Agent {
+            backend: Arc::new(Backend {
+                url: Mutex::new(url),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // Cancelling an in-flight initialize drops the lock and leaves client unset.
+        let cancelled = {
+            let a = agent.clone();
+            tokio::spawn(async move { a.initialize(terminal_auth_init_request()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(
+            agent.ready().unwrap_err().code,
+            Error::invalid_request().code
+        );
+
+        // Two concurrent initialize calls serialize: the first succeeds, the second
+        // sees the committed OnceLock without repeating ListProviders.
+        let first = {
+            let a = agent.clone();
+            tokio::spawn(async move { a.initialize(terminal_auth_init_request()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let second = {
+            let a = agent.clone();
+            tokio::spawn(async move { a.initialize(terminal_auth_init_request()).await })
+        };
+        tokio::task::yield_now().await;
+        release.notify_waiters();
+
+        let (r1, r2) = tokio::join!(first, second);
+        r1.unwrap().unwrap();
+        assert_eq!(r2.unwrap().unwrap_err().code, Error::invalid_request().code);
+        assert!(agent.ready().unwrap().auth.terminal);
+        assert_eq!(attempts.load(Relaxed), 2);
     }
 
     #[tokio::test]
@@ -4651,6 +5707,123 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn session_snapshot_restore_clears_originally_unset_model() {
+        use axum::{Json, Router, extract::State, routing::patch};
+
+        let recorded: Arc<Mutex<Vec<pb::UpdateSessionRequest>>> = Arc::default();
+        let app = Router::new()
+            .route(
+                "/v2/sessions/{id}",
+                patch(
+                    |State(log): State<Arc<Mutex<Vec<pb::UpdateSessionRequest>>>>,
+                     Json(req): Json<pb::UpdateSessionRequest>| async move {
+                        let id = req.session.clone();
+                        lock(&log).push(req);
+                        Json(pb::SessionInfo {
+                            id,
+                            ..Default::default()
+                        })
+                    },
+                ),
+            )
+            .with_state(recorded.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sdk = Sdk::for_local_daemon(&url, "").unwrap();
+
+        // Case 1: originally unset model mutated to non-empty -> restore sends model: Some("").
+        let info = pb::SessionInfo {
+            id: "s1".into(),
+            permission_mode: "default".into(),
+            model: None,
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.follow(&info);
+        assert_eq!(cfg.model_ref(), None);
+        let snapshot = SessionSnapshot::capture(&info, &cfg);
+
+        let mutated = pb::SessionInfo {
+            model: Some(pb::ModelRef {
+                provider_id: "fake".into(),
+                model_id: "wrong".into(),
+                variant: String::new(),
+            }),
+            ..info.clone()
+        };
+        cfg.follow(&mutated);
+        assert_eq!(cfg.model_ref().as_deref(), Some("fake/wrong"));
+
+        snapshot.restore(&sdk, "s1", &mutated, &cfg).await;
+        {
+            let calls = lock(&recorded);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].session, "s1");
+            assert_eq!(calls[0].model.as_deref(), Some(""));
+        }
+
+        // Config::follow with model: None clears the cached model_ref.
+        cfg.follow(&info);
+        assert_eq!(cfg.model_ref(), None);
+
+        // A previous agent switch can leave a stored override independent of the model.
+        lock(&recorded).clear();
+        let selected = pb::SessionInfo {
+            agent_model_override: Some("fake/selected".into()),
+            ..info.clone()
+        };
+        let snapshot = SessionSnapshot::capture(&selected, &cfg);
+        let changed = pb::SessionInfo {
+            agent_model_override: Some(String::new()),
+            ..info.clone()
+        };
+        snapshot.restore(&sdk, "s1", &changed, &cfg).await;
+        {
+            let calls = lock(&recorded);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].model.as_deref(), Some(""));
+            assert_eq!(
+                calls[0].agent_model_override.as_deref(),
+                Some("fake/selected")
+            );
+        }
+
+        // Case 2: originally set model with effort variant -> restore sends original ref.
+        lock(&recorded).clear();
+        let with_model = pb::SessionInfo {
+            id: "s2".into(),
+            permission_mode: "default".into(),
+            model: Some(pb::ModelRef {
+                provider_id: "fake".into(),
+                model_id: "orig".into(),
+                variant: "high".into(),
+            }),
+            ..Default::default()
+        };
+        cfg.follow(&with_model);
+        let snapshot = SessionSnapshot::capture(&with_model, &cfg);
+        let mutated2 = pb::SessionInfo {
+            model: Some(pb::ModelRef {
+                provider_id: "fake".into(),
+                model_id: "other".into(),
+                variant: String::new(),
+            }),
+            ..with_model.clone()
+        };
+        cfg.follow(&mutated2);
+        snapshot.restore(&sdk, "s2", &mutated2, &cfg).await;
+        {
+            let calls = lock(&recorded);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].session, "s2");
+            assert_eq!(calls[0].model.as_deref(), Some("fake/orig#high"));
+        }
+
+        server.abort();
     }
 
     #[test]
@@ -4735,6 +5908,646 @@ mod tests {
             e,
             json!({"code": -32011, "message": "HTTP 400", "data": {"code": "provider_error"}})
         );
+    }
+
+    #[derive(Default)]
+    struct LifecycleMock {
+        workdir: String,
+        created_id: Mutex<String>,
+        forked_id: Mutex<String>,
+        block_fork_reply: AtomicBool,
+        fork_committed: Notify,
+        block_commands: AtomicBool,
+        block_messages: AtomicBool,
+        block_mcp: AtomicBool,
+        block_delete_for: Mutex<Option<String>>,
+        commands_started: Notify,
+        messages_started: Notify,
+        mcp_started: Notify,
+        delete_started: Notify,
+        gate: Notify,
+        deleted: Mutex<Vec<String>>,
+        modes_set: Mutex<Vec<(String, String)>>,
+    }
+
+    struct MockMcpSvc(Arc<LifecycleMock>);
+
+    impl tonic::server::ServerStreamingService<pb::OpenMcpSessionRequest> for MockMcpSvc {
+        type Response = pb::OpenMcpSessionResponse;
+        type ResponseStream = futures::stream::BoxStream<
+            'static,
+            std::result::Result<pb::OpenMcpSessionResponse, tonic::Status>,
+        >;
+        type Future = futures::future::BoxFuture<
+            'static,
+            std::result::Result<tonic::Response<Self::ResponseStream>, tonic::Status>,
+        >;
+
+        fn call(&mut self, _request: tonic::Request<pb::OpenMcpSessionRequest>) -> Self::Future {
+            let mock = self.0.clone();
+            Box::pin(async move {
+                if mock.block_mcp.swap(false, Relaxed) {
+                    mock.mcp_started.notify_one();
+                    mock.gate.notified().await;
+                }
+                let stream =
+                    futures::stream::once(async { Ok(pb::OpenMcpSessionResponse::default()) })
+                        .chain(futures::stream::pending());
+                Ok(tonic::Response::new(
+                    Box::pin(stream) as Self::ResponseStream
+                ))
+            })
+        }
+    }
+
+    async fn spawn_lifecycle_mock(mock: Arc<LifecycleMock>) -> String {
+        use axum::{
+            Json, Router,
+            extract::{Path as RoutePath, State},
+            routing::{get, post},
+        };
+        let app =
+            Router::new()
+                .route(
+                    "/hya.v2.Mcp/OpenMcpSession",
+                    post(
+                        |State(m): State<Arc<LifecycleMock>>,
+                         req: axum::http::Request<axum::body::Body>| async move {
+                            let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                                pb::OpenMcpSessionResponse,
+                                pb::OpenMcpSessionRequest,
+                            >::default(
+                            ));
+                            grpc.server_streaming(MockMcpSvc(m), req).await
+                        },
+                    ),
+                )
+                .route(
+                    "/v2/health",
+                    get(|| async {
+                        Json(pb::GetHealthResponse {
+                            ok: true,
+                            version: "0.68.0".into(),
+                            capabilities: vec!["steering".into()],
+                            ..Default::default()
+                        })
+                    }),
+                )
+                .route(
+                    "/v2/sessions",
+                    post(|State(m): State<Arc<LifecycleMock>>| async move {
+                        let id = lock(&m.created_id).clone();
+                        Json(json!({
+                            "session": {
+                                "id": id,
+                                "workdir": m.workdir,
+                                "permissionMode": "default",
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/v2/sessions/{session}/fork",
+                    post(|State(m): State<Arc<LifecycleMock>>| async move {
+                        let id = lock(&m.forked_id).clone();
+                        if m.block_fork_reply.swap(false, Relaxed) {
+                            m.fork_committed.notify_one();
+                            m.gate.notified().await;
+                        }
+                        Json(json!({
+                            "session": {
+                                "id": id,
+                                "workdir": m.workdir,
+                                "permissionMode": "default",
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/v2/sessions/{session}",
+                    get(
+                        |State(m): State<Arc<LifecycleMock>>,
+                         RoutePath(session): RoutePath<String>| async move {
+                            Json(json!({
+                                "id": session,
+                                "workdir": m.workdir,
+                                "permissionMode": "default",
+                            }))
+                        },
+                    )
+                    .patch(
+                        |State(m): State<Arc<LifecycleMock>>,
+                         RoutePath(session): RoutePath<String>,
+                         Json(body): Json<Value>| async move {
+                            let mode = body
+                                .get("permissionMode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("default")
+                                .to_owned();
+                            if body.get("permissionMode").is_some() {
+                                lock(&m.modes_set).push((session.clone(), mode.clone()));
+                            }
+                            Json(json!({
+                                "id": session,
+                                "workdir": m.workdir,
+                                "permissionMode": mode,
+                            }))
+                        },
+                    )
+                    .delete(
+                        |State(m): State<Arc<LifecycleMock>>,
+                         RoutePath(session): RoutePath<String>| async move {
+                            let should_block = lock(&m.block_delete_for)
+                                .as_deref()
+                                .is_some_and(|target| target == session);
+                            if should_block {
+                                m.delete_started.notify_one();
+                                m.gate.notified().await;
+                            }
+                            lock(&m.deleted).push(session);
+                            Json(json!({}))
+                        },
+                    ),
+                )
+                .route(
+                    "/v2/permission-modes",
+                    get(|| async {
+                        Json(json!({
+                            "modes": [
+                                {"id": "default", "title": "Default"},
+                                {"id": "plan", "title": "Plan"}
+                            ]
+                        }))
+                    }),
+                )
+                .route("/v2/models", get(|| async { Json(json!({"models": []})) }))
+                .route(
+                    "/v2/commands",
+                    get(|State(m): State<Arc<LifecycleMock>>| async move {
+                        if m.block_commands.swap(false, Relaxed) {
+                            m.commands_started.notify_one();
+                            m.gate.notified().await;
+                        }
+                        Json(json!({"commands": []}))
+                    }),
+                )
+                .route(
+                    "/v2/sessions/{session}/messages",
+                    get(|State(m): State<Arc<LifecycleMock>>| async move {
+                        if m.block_messages.swap(false, Relaxed) {
+                            m.messages_started.notify_one();
+                            m.gate.notified().await;
+                        }
+                        Json(json!({"messages": []}))
+                    }),
+                )
+                .route(
+                    "/v2/sessions/{session}/todo",
+                    get(|| async { Json(json!({"items": []})) }),
+                )
+                .route(
+                    "/v2/sessions/{session}/events",
+                    get(|| async { Json(json!({"events": []})) }),
+                )
+                .route("/v2/sessions/{session}/events/stream", get(|| async { "" }))
+                .route(
+                    "/v2/sessions/{session}/turns/{turn}/steer",
+                    post(
+                        |RoutePath((_session, turn)): RoutePath<(String, String)>| async move {
+                            Json(pb::SteerTurnResponse {
+                                outcome: "injected".into(),
+                                turn_id: turn,
+                                message_id: "U2".into(),
+                            })
+                        },
+                    ),
+                )
+                .with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn slow_session_open_does_not_block_cancel_steer_or_other_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            block_mcp: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let cancel_t = CancellationToken::new();
+        lock(&agent.sessions).insert(
+            SessionId::new("T"),
+            steering_session(
+                &agent,
+                "T",
+                Some(bound_prompt(cancel_t.clone(), true, "T1")),
+            ),
+        );
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/load",
+            json!({"sessionId": "S", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
+            .await
+            .unwrap();
+
+        // Prompt admission must queue behind load, without blocking dispatch for T.
+        rpc_send(
+            &editor,
+            Some(5),
+            "session/prompt",
+            json!({
+                "sessionId":"S", "prompt":[{"type":"text", "text":"/no-such-command"}]
+            }),
+        );
+        // While session/load("S") is blocked in MCP startup, another session stays responsive.
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("T", "steer other", json!({})),
+        );
+        let steered = rpc_recv(&mut editor, 3).await;
+        assert_eq!(steered["result"]["outcome"], "injected", "{steered}");
+        assert_eq!(
+            lock(&lock(&agent.session_gates)[&SessionId::new("S")].state).active,
+            2
+        );
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 5}));
+        let reply = rpc_recv(&mut editor, 5).await;
+        assert_eq!(reply["error"]["code"], -32800, "{reply}");
+
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/status",
+            json!({"sessionId": "T"}),
+        );
+        let status = rpc_recv(&mut editor, 4).await;
+        assert_eq!(status["result"]["status"], "open", "{status}");
+
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId": "T"}));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), cancel_t.cancelled())
+                .await
+                .is_ok(),
+            "session/cancel should not wait for slow session/load"
+        );
+
+        mock.gate.notify_waiters();
+        let loaded = rpc_recv(&mut editor, 2).await;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        assert!(lock(&agent.sessions).contains_key(&SessionId::new("S")));
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_delete_waiting_for_when_idle_does_not_block_other_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let cancel_s = CancellationToken::new();
+        let active_s = bound_prompt(cancel_s.clone(), true, "S1");
+        let sess_s = steering_session(&agent, "S", Some(active_s.clone()));
+        let cancel_t = CancellationToken::new();
+        lock(&agent.sessions).insert(SessionId::new("S"), sess_s.clone());
+        lock(&agent.sessions).insert(
+            SessionId::new("T"),
+            steering_session(
+                &agent,
+                "T",
+                Some(bound_prompt(cancel_t.clone(), true, "T1")),
+            ),
+        );
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/delete",
+            json!({"sessionId": "S"}),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), cancel_s.cancelled())
+                .await
+                .is_ok(),
+            "delete should close and cancel S before waiting for when_idle"
+        );
+        assert!(sess_s.is_closed());
+        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("S")));
+
+        // While delete("S") awaits when_idle, other sessions stay responsive.
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/status",
+            json!({"sessionId": "T"}),
+        );
+        let status = rpc_recv(&mut editor, 3).await;
+        assert_eq!(status["result"]["status"], "open", "{status}");
+
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId": "T"}));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), cancel_t.cancelled())
+                .await
+                .is_ok(),
+            "session/cancel on T must not be blocked by delete on S"
+        );
+
+        release_active(&sess_s, &active_s);
+        let deleted = rpc_recv(&mut editor, 2).await;
+        assert!(deleted.get("result").is_some(), "{deleted}");
+        assert_eq!(*lock(&mock.deleted), vec!["S".to_owned()]);
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_session_lifecycle_requests_run_in_fifo_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            block_messages: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Back-to-back load + delete for the same session: delete runs after load.
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/load",
+            json!({"sessionId": "S1", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.messages_started.notified())
+            .await
+            .unwrap();
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/delete",
+            json!({"sessionId": "S1"}),
+        );
+        // Ensure the dispatcher has read and queued the delete request.
+        rpc_send(&editor, Some(4), "_unknown", json!({}));
+        let _ = rpc_recv(&mut editor, 4).await;
+        assert!(lock(&mock.deleted).is_empty(), "delete must wait for load");
+
+        mock.gate.notify_waiters();
+        let loaded = rpc_recv(&mut editor, 2).await;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        let deleted = rpc_recv(&mut editor, 3).await;
+        assert!(deleted.get("result").is_some(), "{deleted}");
+        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("S1")));
+        assert_eq!(*lock(&mock.deleted), vec!["S1".to_owned()]);
+
+        // Back-to-back load + set_mode for the same session: set_mode runs after load.
+        mock.block_messages.store(true, Relaxed);
+        rpc_send(
+            &editor,
+            Some(5),
+            "session/load",
+            json!({"sessionId": "S2", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.messages_started.notified())
+            .await
+            .unwrap();
+        rpc_send(
+            &editor,
+            Some(6),
+            "session/set_mode",
+            json!({"sessionId": "S2", "modeId": "plan"}),
+        );
+        rpc_send(&editor, Some(7), "_unknown", json!({}));
+        let _ = rpc_recv(&mut editor, 7).await;
+
+        mock.gate.notify_waiters();
+        let loaded2 = rpc_recv(&mut editor, 5).await;
+        assert!(loaded2.get("result").is_some(), "{loaded2}");
+        let mode_res = rpc_recv(&mut editor, 6).await;
+        assert!(mode_res.get("result").is_some(), "{mode_res}");
+        assert_eq!(
+            *lock(&mock.modes_set),
+            vec![("S2".to_owned(), "plan".to_owned())]
+        );
+
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_reload_during_mcp_restores_session_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            block_mcp: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/load",
+            json!({
+                "sessionId": "S", "cwd": cwd, "mcpServers": [],
+                "configOptions": [{"configId": "mode", "value": "plan"}]
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 2}));
+        let reply = rpc_recv(&mut editor, 2).await;
+        assert_eq!(reply["error"]["code"], -32800, "{reply}");
+        assert_eq!(
+            *lock(&mock.modes_set),
+            [("S".into(), "plan".into()), ("S".into(), "default".into())]
+        );
+        assert!(lock(&mock.deleted).is_empty());
+        mock.gate.notify_waiters();
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_new_or_fork_removes_orphaned_daemon_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            created_id: Mutex::new("NEW_ORPHAN".into()),
+            forked_id: Mutex::new("FORK_ORPHAN".into()),
+            block_commands: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Cancel in-flight session/new after daemon created NEW_ORPHAN.
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/new",
+            json!({"cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.commands_started.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 2}));
+        let cancelled_new = rpc_recv(&mut editor, 2).await;
+        assert_eq!(cancelled_new["error"]["code"], -32800, "{cancelled_new}");
+        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("NEW_ORPHAN")));
+        assert!(lock(&mock.deleted).contains(&"NEW_ORPHAN".to_owned()));
+
+        // Cancel in-flight session/fork after daemon created FORK_ORPHAN and blocked in MCP.
+        mock.block_mcp.store(true, Relaxed);
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/fork",
+            json!({"sessionId": "SRC", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 3}));
+        let cancelled_fork = rpc_recv(&mut editor, 3).await;
+        assert_eq!(cancelled_fork["error"]["code"], -32800, "{cancelled_fork}");
+        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("FORK_ORPHAN")));
+        assert!(lock(&mock.deleted).contains(&"FORK_ORPHAN".to_owned()));
+
+        mock.gate.notify_waiters();
+        *lock(&mock.forked_id) = "LATE_FORK".into();
+        mock.block_fork_reply.store(true, Relaxed);
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/fork",
+            json!({"sessionId": "SRC", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.fork_committed.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 4}));
+        // Acknowledge cancellation before the daemon returns the committed ID.
+        let late = rpc_recv(&mut editor, 4).await;
+        assert_eq!(late["error"]["code"], -32800, "{late}");
+        mock.gate.notify_waiters();
+        agent.work.close();
+        tokio::time::timeout(Duration::from_secs(2), agent.work.wait())
+            .await
+            .unwrap();
+        assert!(lock(&mock.deleted).contains(&"LATE_FORK".to_owned()));
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_held_open_or_delete_and_cleans_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            created_id: Mutex::new("SHUTDOWN_ORPHAN".into()),
+            block_commands: AtomicBool::new(true),
+            block_mcp: AtomicBool::new(true),
+            block_delete_for: Mutex::new(Some("S_DEL".into())),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/new",
+            json!({"cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.commands_started.notified())
+            .await
+            .unwrap();
+
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/load",
+            json!({"sessionId": "S_LOAD", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
+            .await
+            .unwrap();
+
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/delete",
+            json!({"sessionId": "S_DEL"}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.delete_started.notified())
+            .await
+            .unwrap();
+
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        let ended = tokio::time::timeout(Duration::from_secs(2), agent.work.wait()).await;
+        mock.gate.notify_waiters();
+        assert!(
+            ended.is_ok(),
+            "shutdown waited for held open or delete requests"
+        );
+        assert!(lock(&mock.deleted).contains(&"SHUTDOWN_ORPHAN".to_owned()));
+        assert!(lock(&agent.session_gates).is_empty());
     }
 
     #[tokio::test]
@@ -4851,6 +6664,7 @@ mod tests {
                     SessionMirror::default(),
                     Updates("/w".into(), HashMap::new(), HashMap::new()),
                 )),
+                replayed_users: HashSet::new(),
                 active: Mutex::new(Some(ActivePrompt::new(cancel.clone(), true))),
                 interrupted: Mutex::default(),
                 closed: AtomicBool::default(),
@@ -5064,17 +6878,28 @@ mod tests {
     struct SteerMock {
         calls: Mutex<Vec<(String, String, pb::SteerTurnRequest)>>,
         creates: Mutex<Vec<pb::CreateTurnRequest>>,
+        order: Mutex<Vec<&'static str>>,
         recorded: Mutex<Vec<Value>>,
         replies: Mutex<std::collections::VecDeque<(String, String, String)>>,
         failure: Mutex<Option<(u16, String, String)>>,
+        stream_failure: Mutex<Option<(u16, String, String)>>,
         health: AtomicBool,
         block_health: AtomicBool,
         block_session: AtomicBool,
+        block_stream: AtomicBool,
         block_first: AtomicBool,
         /// The `CreateTurnRequest` fields of an older daemon.
         create_fields: Mutex<Option<&'static [&'static str]>>,
         started: Notify,
         gate: Notify,
+        stream_sse: Mutex<Option<String>>,
+        wait_turn: Mutex<Option<pb::TurnInfo>>,
+        block_wait: AtomicBool,
+        wait_error: AtomicBool,
+        wait_started: Notify,
+        wait_gate: Notify,
+        cancellations: Mutex<Vec<String>>,
+        auth_requests: AtomicU64,
     }
     impl SteerMock {
         async fn steer(
@@ -5115,9 +6940,84 @@ mod tests {
         use axum::{
             Json, Router,
             extract::{Path as RoutePath, State},
+            response::IntoResponse,
             routing::{get, post},
         };
         let app = Router::new()
+            .route(
+                "/v2/sessions/{session}/events/stream",
+                get(|State(m): State<Arc<SteerMock>>| async move {
+                    lock(&m.order).push("stream");
+                    if m.block_stream.swap(false, Relaxed) {
+                        m.started.notify_one();
+                        m.gate.notified().await;
+                    }
+                    if let Some((status, code, message)) = lock(&m.stream_failure).take() {
+                        let status = axum::http::StatusCode::from_u16(status).unwrap();
+                        return (
+                            status,
+                            Json(json!({"error":{"code":code,"message":message}})),
+                        )
+                            .into_response();
+                    }
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], lock(&m.stream_sse).clone().unwrap_or_default()).into_response()
+                }),
+            )
+            .route(
+                "/v2/sessions/{session}/events",
+                get(|State(m): State<Arc<SteerMock>>| async move {
+                    if lock(&m.stream_sse).is_some() {
+                        Json(json!({})).into_response()
+                    } else {
+                        axum::http::StatusCode::NOT_FOUND.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/{session}/turns/{turn}/wait",
+                post(|State(m): State<Arc<SteerMock>>| async move {
+                    if m.block_wait.swap(false, Relaxed) {
+                        m.wait_started.notify_one();
+                        m.wait_gate.notified().await;
+                    }
+                    if m.wait_error.load(Relaxed) {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error":{"code":"internal","message":"wait failed"}})),
+                        )
+                            .into_response();
+                    }
+                    match lock(&m.wait_turn).clone() {
+                        Some(info) => Json(info).into_response(),
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/{session}/turns/{turn}/cancel",
+                post(
+                    |State(m): State<Arc<SteerMock>>,
+                     RoutePath((_session, turn)): RoutePath<(String, String)>| async move {
+                        lock(&m.cancellations).push(turn);
+                        m.wait_gate.notify_one();
+                        Json(json!({"state":"TURN_STATE_CANCELLED"}))
+                    },
+                ),
+            )
+            .route(
+                "/v2/models",
+                get(|State(m): State<Arc<SteerMock>>| async move {
+                    m.auth_requests.fetch_add(1, Relaxed);
+                    Json(pb::ListModelsResponse::default())
+                }),
+            )
+            .route(
+                "/hya.v2.Auth/ListProviderAuth",
+                post(|State(m): State<Arc<SteerMock>>| async move {
+                    m.auth_requests.fetch_add(1, Relaxed);
+                    axum::http::StatusCode::OK
+                }),
+            )
             .route(
                 "/v2/health",
                 get(|State(m): State<Arc<SteerMock>>| async move {
@@ -5173,6 +7073,7 @@ mod tests {
                     |State(m): State<Arc<SteerMock>>,
                      RoutePath(session): RoutePath<String>,
                      Json(body): Json<serde_json::Map<String, Value>>| async move {
+                        lock(&m.order).push("create");
                         // An older daemon rejects the first field it does not know.
                         let unknown = lock(&m.create_fields).and_then(|known| {
                             let field = body.keys().find(|k| !known.contains(&k.as_str()))?;
@@ -5199,6 +7100,14 @@ mod tests {
                         }))
                     },
                 ),
+            )
+            .route(
+                "/hya.v2.Mcp/OpenMcpSession",
+                post(|State(m): State<Arc<SteerMock>>| async move {
+                    m.started.notify_one();
+                    m.gate.notified().await;
+                    axum::http::StatusCode::OK
+                }),
             )
             .with_state(mock);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5232,6 +7141,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::new(active),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -5555,6 +7465,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_new_turn_opens_stream_before_creating_turn_and_releases_on_stream_error() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // 1. Stream opening failure releases ActivePrompt and never calls POST /turns.
+        *lock(&mock.stream_failure) = Some((500, "internal".into(), "boom".into()));
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "first", json!({})),
+        );
+        let failed = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            failed["result"],
+            json!({"outcome":"failed","reason":"backendError"}),
+            "{failed}"
+        );
+        assert!(lock(&mock.creates).is_empty());
+        assert!(session.active_prompt().is_none());
+
+        // 2. Normal start opens the session stream strictly before POST /turns.
+        lock(&mock.order).clear();
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("S", "second", json!({})),
+        );
+        let started = rpc_recv(&mut editor, 3).await;
+        assert_eq!(
+            started["result"],
+            json!({"outcome":"startedNewTurn"}),
+            "{started}"
+        );
+        assert_eq!(*lock(&mock.order), vec!["stream", "create"]);
+        assert_eq!(lock(&mock.creates).len(), 1);
+
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn start_new_turn_aborts_on_session_cancel_during_stream_open() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        mock.block_stream.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "start", json!({})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        assert!(session.active_prompt().is_some());
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            wire["result"],
+            json!({"outcome":"failed","reason":"stopped"}),
+            "{wire}"
+        );
+        assert!(session.active_prompt().is_none());
+        assert!(lock(&mock.creates).is_empty());
+        mock.gate.notify_one();
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
     async fn steering_routes_to_the_bind_target_with_content_and_attachments() {
         let mock = Arc::new(SteerMock::default());
         mock.health
@@ -5609,6 +7603,295 @@ mod tests {
         assert!(!active.cancel.is_cancelled());
         drop(editor);
         let _ = task.await;
+    }
+
+    #[test]
+    fn turn_failure_update_formats_notice_and_fallback_with_auth_hint() {
+        let auth = failed_turn("provider_auth".into(), "API key expired".into());
+        let notice = serde_json::to_value(turn_failure_update(&auth, 4)).unwrap();
+        assert_eq!(notice["sessionUpdate"], "notice");
+        assert_eq!(notice["severity"], "error");
+        assert_eq!(notice["title"], "Authentication required");
+        let desc = notice["description"].as_str().unwrap();
+        assert!(desc.contains("API key expired"), "{notice}");
+        assert!(desc.contains("hya auth login"), "{notice}");
+
+        let fallback = serde_json::to_value(turn_failure_update(&auth, 0)).unwrap();
+        assert_eq!(fallback["sessionUpdate"], "agent_message_chunk");
+        let text = fallback["content"]["text"].as_str().unwrap();
+        assert!(text.contains("Authentication required"), "{fallback}");
+        assert!(text.contains("API key expired"), "{fallback}");
+        assert!(text.contains("hya auth login"), "{fallback}");
+
+        let generic = failed_turn("provider_error".into(), "rate limited".into());
+        let notice = serde_json::to_value(turn_failure_update(&generic, 4)).unwrap();
+        assert_eq!(notice["sessionUpdate"], "notice");
+        assert_eq!(notice["severity"], "error");
+        assert_eq!(notice["title"], "rate limited");
+        assert!(notice.get("description").is_none(), "{notice}");
+
+        let fallback = serde_json::to_value(turn_failure_update(&generic, 0)).unwrap();
+        assert_eq!(fallback["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(fallback["content"]["text"], "rate limited");
+    }
+
+    async fn drain_session_updates(editor: &mut Channel) -> Vec<Value> {
+        let mut updates = Vec::new();
+        while let Ok(Some(TransportFrame::Single(frame))) =
+            tokio::time::timeout(Duration::from_millis(150), editor.rx.next()).await
+        {
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire["method"] == "session/update" {
+                updates.push(wire["params"]["update"].clone());
+            }
+        }
+        updates
+    }
+
+    async fn wait_for_session_idle(session: &Session) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.active_prompt().is_some() {
+                session.idle.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn steering_started_turn_failure_finishes_compaction_and_notifies_editor() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let started =
+            json!({"seq":"1","session":"S","messageStarted":{"message":"N1","role":"ROLE_USER"}});
+        let compacting =
+            json!({"seq":"0","session":"S","compactionProgress":{"active":true,"manual":false}});
+        *lock(&mock.stream_sse) = Some(format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"event": started}),
+            json!({"event": compacting}),
+        ));
+        *lock(&mock.wait_turn) = Some(pb::TurnInfo {
+            id: "N1".into(),
+            session: "S".into(),
+            state: TurnState::Failed as i32,
+            error_code: "provider_error".into(),
+            error_message: "upstream overloaded".into(),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "session": {"compaction": {}, "notices": {}}
+                }
+            }),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "hello", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+
+        wait_for_session_idle(&session).await;
+        let updates = drain_session_updates(&mut editor).await;
+
+        let compactions: Vec<_> = updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "compaction_update")
+            .collect();
+        assert_eq!(compactions.len(), 2, "{updates:?}");
+        assert_eq!(compactions[0]["status"], "in_progress");
+        assert_eq!(compactions[1]["status"], "failed");
+        assert_eq!(
+            compactions[1]["compactionId"],
+            compactions[0]["compactionId"]
+        );
+        assert_eq!(compactions[1]["error"], "upstream overloaded");
+
+        let notices: Vec<_> = updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "notice")
+            .collect();
+        assert_eq!(notices.len(), 1, "{updates:?}");
+        assert_eq!(notices[0]["severity"], "error");
+        assert_eq!(notices[0]["title"], "upstream overloaded");
+
+        assert_eq!(*lock(&mock.cancellations), ["N1".to_owned()]);
+        assert_eq!(mock.auth_requests.load(Relaxed), 0);
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_started_turn_auth_failure_refreshes_auth_and_falls_back_to_message_chunk() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let started =
+            json!({"seq":"1","session":"S","messageStarted":{"message":"N1","role":"ROLE_USER"}});
+        *lock(&mock.stream_sse) = Some(format!("data: {}\n\n", json!({"event": started})));
+        *lock(&mock.wait_turn) = Some(pb::TurnInfo {
+            id: "N1".into(),
+            session: "S".into(),
+            state: TurnState::Failed as i32,
+            error_code: "provider_auth".into(),
+            error_message: "token expired".into(),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "hello", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+
+        wait_for_session_idle(&session).await;
+        let updates = drain_session_updates(&mut editor).await;
+
+        assert!(
+            updates.iter().all(|u| u["sessionUpdate"] != "notice"),
+            "editors without notices capability must receive a message chunk fallback: {updates:?}"
+        );
+        let chunks: Vec<_> = updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .collect();
+        assert_eq!(chunks.len(), 1, "{updates:?}");
+        let text = chunks[0]["content"]["text"].as_str().unwrap();
+        assert!(text.contains("Authentication required"), "{text}");
+        assert!(text.contains("token expired"), "{text}");
+        assert!(text.contains("hya auth login"), "{text}");
+        assert!(
+            mock.auth_requests.load(Relaxed) >= 1,
+            "provider_auth failure must trigger refresh_auth"
+        );
+        assert!(session.active_prompt().is_none());
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_started_turn_cancel_finishes_compaction_without_error_notice() {
+        for wait_error in [false, true] {
+            let mock = Arc::new(SteerMock::default());
+            mock.health.store(true, Relaxed);
+            mock.block_wait.store(true, Relaxed);
+            mock.wait_error.store(wait_error, Relaxed);
+            let started = json!({"seq":"1","session":"S","messageStarted":{"message":"N1","role":"ROLE_USER"}});
+            let compacting = json!({"seq":"0","session":"S","compactionProgress":{"active":true,"manual":false}});
+            *lock(&mock.stream_sse) = Some(format!(
+                "data: {}\n\ndata: {}\n\n",
+                json!({"event": started}),
+                json!({"event": compacting}),
+            ));
+            *lock(&mock.wait_turn) = Some(pb::TurnInfo {
+                id: "N1".into(),
+                session: "S".into(),
+                state: TurnState::Cancelled as i32,
+                ..Default::default()
+            });
+            let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+            let session = steering_session(&agent, "S", None);
+            lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+            let (mut editor, task) = start_rpc(agent).await;
+            rpc_send(
+                &editor,
+                Some(1),
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "session": {"compaction": {}, "notices": {}}
+                    }
+                }),
+            );
+            let _ = rpc_recv(&mut editor, 1).await;
+
+            rpc_send(
+                &editor,
+                Some(2),
+                "_session/steering",
+                steering_call("S", "hello", json!({})),
+            );
+            let wire = rpc_recv(&mut editor, 2).await;
+            assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+
+            tokio::time::timeout(Duration::from_secs(5), mock.wait_started.notified())
+                .await
+                .unwrap();
+            // Wait until the in_progress compaction update reaches the editor before cancelling.
+            let mut updates = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let Some(TransportFrame::Single(frame)) = editor.rx.next().await else {
+                        panic!("channel closed before compaction_update");
+                    };
+                    let wire = serde_json::to_value(frame).unwrap();
+                    if wire["method"] == "session/update" {
+                        let update = wire["params"]["update"].clone();
+                        let saw_in_progress = update["sessionUpdate"] == "compaction_update"
+                            && update["status"] == "in_progress";
+                        updates.push(update);
+                        if saw_in_progress {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+            rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+            wait_for_session_idle(&session).await;
+            updates.extend(drain_session_updates(&mut editor).await);
+
+            let compactions: Vec<_> = updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "compaction_update")
+                .collect();
+            assert_eq!(compactions.len(), 2, "wait_error={wait_error}: {updates:?}");
+            assert_eq!(compactions[0]["status"], "in_progress");
+            assert_eq!(compactions[1]["status"], "cancelled");
+            assert_eq!(
+                compactions[1]["compactionId"],
+                compactions[0]["compactionId"]
+            );
+            assert!(compactions[1].get("error").is_none(), "{compactions:?}");
+            assert!(
+                updates.iter().all(|u| u["sessionUpdate"] != "notice"
+                    && u["sessionUpdate"] != "agent_message_chunk"),
+                "cancelled turn must not emit error notice or fallback chunk (wait_error={wait_error}): {updates:?}"
+            );
+            assert!(session.active_prompt().is_none());
+            drop(editor);
+            let _ = task.await;
+        }
     }
 
     #[tokio::test]
@@ -6245,6 +8528,148 @@ mod tests {
         let _ = task.await;
     }
 
+    fn session_with_stale_peers(agent: &Agent, id: &str) -> Arc<Session> {
+        let url = lock(&agent.backend.url).clone();
+        let sdk = Arc::new(Sdk::for_local_daemon(url.clone(), "").unwrap());
+        let closed = CancellationToken::new();
+        closed.cancel();
+        Arc::new(Session {
+            backend: agent.backend.clone(),
+            sdk: Mutex::new((url, sdk)),
+            id: id.into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            replayed_users: HashSet::new(),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: Some(Peers {
+                cwd: "/w".into(),
+                model: String::new(),
+                servers: Vec::new(),
+                temp: false,
+                lease: Mutex::new((
+                    "http://127.0.0.1:1".into(),
+                    CancellationToken::new().drop_guard(),
+                    closed,
+                )),
+            }),
+            config: Mutex::default(),
+            commands: Vec::new(),
+            stop_target: Mutex::default(),
+            _watch: CancellationToken::new().drop_guard(),
+        })
+    }
+
+    #[tokio::test]
+    async fn start_new_turn_aborts_on_session_cancel_during_rebind() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = session_with_stale_peers(&agent, "S");
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "start", json!({})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        assert!(session.active_prompt().is_some());
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            wire["result"],
+            json!({"outcome":"failed","reason":"stopped"}),
+            "{wire}"
+        );
+        assert!(session.active_prompt().is_none());
+        assert!(lock(&mock.creates).is_empty());
+        mock.gate.notify_one();
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn start_new_turn_returns_unknown_session_on_session_close_during_rebind() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = session_with_stale_peers(&agent, "S");
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "start", json!({})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        assert!(session.active_prompt().is_some());
+        rpc_send(&editor, Some(3), "session/close", json!({"sessionId":"S"}));
+        let closed = rpc_recv(&mut editor, 3).await;
+        assert!(closed.get("result").is_some(), "{closed}");
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            wire["error"],
+            json!({"code":-32002,"message":"Unknown session","data":{"sessionId":"S"}}),
+            "{wire}"
+        );
+        assert!(session.active_prompt().is_none());
+        assert!(lock(&mock.creates).is_empty());
+        mock.gate.notify_one();
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn start_new_turn_returns_request_cancelled_on_cancel_request_during_rebind() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = session_with_stale_peers(&agent, "S");
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "start", json!({})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        assert!(session.active_prompt().is_some());
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId":2}));
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32800, "{wire}");
+        assert!(session.active_prompt().is_none());
+        assert!(lock(&mock.creates).is_empty());
+        mock.gate.notify_one();
+        drop(editor);
+        let _ = task.await;
+    }
+
     /// `hya acp` exits after the editor leaves although the daemon still holds
     /// a steer for a turn that another client started. The steer queued behind
     /// it ends too, without reaching the daemon or starting a turn.
@@ -6472,6 +8897,496 @@ mod tests {
         assert_eq!(steer_applied_message(&other, "U1"), None);
     }
 
+    fn permission_interaction(id: &str, session: &str) -> pb::Interaction {
+        pb::Interaction {
+            id: id.into(),
+            session: session.into(),
+            r#type: InteractionType::Permission as i32,
+            title: format!("Allow {id}"),
+            ..Default::default()
+        }
+    }
+
+    async fn capture_editor_and_session(url: &str) -> (Editor, Channel, Session) {
+        let (client, peer) = Channel::duplex();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _agent = tokio::spawn(async move {
+            agent_client_protocol::Agent
+                .v1()
+                .name("capture-editor")
+                .on_receive_request(
+                    async move |_: InitializeRequest, rp, cx| {
+                        let _ = tx.send(cx.clone());
+                        rp.respond(InitializeResponse::new(ProtocolVersion::V1))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(client)
+                .await
+        });
+        rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
+        let editor: Editor = rx.recv().await.unwrap();
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new(url.into()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon(url, "").unwrap());
+        let session = Session {
+            backend,
+            sdk: Mutex::new((url.into(), sdk)),
+            id: "S".into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            replayed_users: HashSet::new(),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: None,
+            config: Mutex::default(),
+            commands: Vec::new(),
+            stop_target: Mutex::default(),
+            _watch: CancellationToken::new().drop_guard(),
+        };
+        (editor, peer, session)
+    }
+
+    async fn next_rpc(peer: &mut Channel, method: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let TransportFrame::Single(frame) = tokio::time::timeout_at(deadline, peer.rx.next())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {method}"))
+                .unwrap_or_else(|| panic!("channel closed waiting for {method}"))
+            else {
+                continue;
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("method").and_then(Value::as_str) == Some(method) {
+                return wire;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_subagent_interaction_resolved_cancels_editor_dialog_immediately() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new()
+            .route("/v2/sessions/S/events", get(|| async { Json(json!({})) }))
+            .route("/v2/interactions", get(|| async { Json(json!({})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+
+        let sub_ask = permission_interaction("perm-sub-1", "sub1");
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "sub1".into(),
+            payload: Some(P::PermissionRequested(pb::PermissionRequested {
+                request: sub_ask.id.clone(),
+                interaction: Some(sub_ask),
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(out.8.contains_key("perm-sub-1"));
+
+        // Poll the spawned ask future once so it transmits `session/request_permission`.
+        let _ = poll_fn(|cx| {
+            let _ = out.8.get_mut("perm-sub-1").unwrap().as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        let req = next_rpc(&mut peer, "session/request_permission").await;
+        let req_id = req["id"].clone();
+
+        // Delivering the live descendant resolution drops the future and emits $/cancel_request.
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "sub1".into(),
+            payload: Some(P::InteractionResolved(pb::InteractionResolved {
+                request: "perm-sub-1".into(),
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!out.8.contains_key("perm-sub-1"));
+        assert!(out.7.contains("perm-sub-1"));
+
+        let cancel = next_rpc(&mut peer, "$/cancel_request").await;
+        assert_eq!(cancel["params"]["requestId"], req_id);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_reconnect_reconciliation_cancels_missed_resolution_and_subscribes_descendants() {
+        use axum::{
+            Json, Router,
+            http::Uri,
+            routing::{get, post},
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let stream_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let wait_release = Arc::new(Notify::new());
+        let finish_turn = Arc::new(AtomicBool::new(false));
+        let reconciled = Arc::new(Notify::new());
+
+        let sq = stream_queries.clone();
+        let wc = wait_calls.clone();
+        let wr = wait_release.clone();
+        let ft = finish_turn.clone();
+        let rec = reconciled.clone();
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S/events/stream",
+                get(move |uri: Uri| {
+                    let sq = sq.clone();
+                    async move {
+                        lock(&sq).push(uri.query().unwrap_or_default().to_owned());
+                        // Keep the reconnected stream open until the turn ends.
+                        let (_tx, rx) = tokio::sync::mpsc::channel::<
+                            std::result::Result<axum::body::Bytes, std::io::Error>,
+                        >(1);
+                        let body = axum::body::Body::from_stream(
+                            tokio_stream::wrappers::ReceiverStream::new(rx),
+                        );
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(body)
+                            .unwrap()
+                    }
+                }),
+            )
+            .route("/v2/sessions/S/events", get(|| async { Json(json!({})) }))
+            .route(
+                "/v2/interactions",
+                get(move || {
+                    let rec = rec.clone();
+                    async move {
+                        rec.notify_one();
+                        // Empty snapshot: `perm-missed` was resolved during the disconnect.
+                        Json(pb::ListInteractionsResponse {
+                            interactions: Vec::new(),
+                            page: Some(pb::PageInfo {
+                                next_cursor: String::new(),
+                                has_more: false,
+                            }),
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/U1/wait",
+                post(move || {
+                    let wc = wc.clone();
+                    let wr = wr.clone();
+                    let ft = ft.clone();
+                    async move {
+                        let n = wc.fetch_add(1, Relaxed);
+                        if n == 0 {
+                            wr.notified().await;
+                            return Json(
+                                json!({"session":"S","id":"U1","state":"TURN_STATE_RUNNING"}),
+                            );
+                        }
+                        if !ft.load(Relaxed) {
+                            wr.notified().await;
+                        }
+                        Json(
+                            json!({"session":"S","id":"U1","state":"TURN_STATE_FINISHED","finish":"FINISH_REASON_STOP"}),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let cancel = CancellationToken::new();
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+        out.ask(permission_interaction("perm-missed", "S"));
+
+        // Start with a stream that immediately drops (EOF) to simulate a network drop.
+        let reason = {
+            let dropped_stream: Live<'static> = futures::stream::empty().boxed();
+            let drive_fut = out.drive(dropped_stream, &cancel);
+            tokio::pin!(drive_fut);
+
+            // Drive until `session/request_permission` is sent to the editor.
+            let req = tokio::select! {
+                r = next_rpc(&mut peer, "session/request_permission") => r,
+                res = &mut drive_fut => panic!("drive exited early: {res:?}"),
+            };
+            let req_id = req["id"].clone();
+
+            // Release the first wait_turn poll so Output::drive reconnects and reconciles.
+            wait_release.notify_one();
+
+            let cancel_msg = tokio::select! {
+                c = next_rpc(&mut peer, "$/cancel_request") => c,
+                res = &mut drive_fut => panic!("drive exited before cancel: {res:?}"),
+            };
+            assert_eq!(cancel_msg["params"]["requestId"], req_id);
+
+            // Finish the turn cleanly and inspect Output state and reconnect query.
+            finish_turn.store(true, Relaxed);
+            wait_release.notify_one();
+            drive_fut.await.unwrap()
+        };
+        assert_eq!(reason, StopReason::EndTurn);
+        assert!(out.7.contains("perm-missed"));
+        assert!(out.8.is_empty());
+        assert!(
+            lock(&stream_queries)
+                .iter()
+                .any(|q| q.contains("includeDescendants=true")),
+            "reconnect stream must pass includeDescendants=true: {:?}",
+            *lock(&stream_queries)
+        );
+
+        // Late frame for the already-reconciled ID must not reopen the dialog.
+        out.ask(permission_interaction("perm-missed", "S"));
+        assert!(out.8.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_page_snapshot_preserves_later_page_prompts_and_skips_pruning_on_error() {
+        use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
+        use hya_api::cursor::paginate as cursor_paginate;
+        use std::sync::atomic::AtomicUsize;
+
+        let fail_second_page = Arc::new(AtomicBool::new(false));
+        let page_calls = Arc::new(AtomicUsize::new(0));
+        let mut items: Vec<pb::Interaction> = (0..50)
+            .map(|i| permission_interaction(&format!("other-{i:03}"), "other-session"))
+            .collect();
+        items.push(permission_interaction("perm-page2", "S"));
+        let items = Arc::new(Mutex::new(items));
+        let shift = Arc::new(AtomicBool::new(false));
+        let shift_flag = shift.clone();
+        let fail_flag = fail_second_page.clone();
+        let calls = page_calls.clone();
+        let items_ref = items.clone();
+        let app = Router::new()
+            .route(
+                "/v2/interactions",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let fail_flag = fail_flag.clone();
+                    let shift_flag = shift_flag.clone();
+                    let calls = calls.clone();
+                    let items_ref = items_ref.clone();
+                    async move {
+                        let cursor = q.get("page.cursor").cloned().unwrap_or_default();
+                        let limit = q
+                            .get("page.limit")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(0);
+                        calls.fetch_add(1, Relaxed);
+                        if !cursor.is_empty() && fail_flag.load(Relaxed) {
+                            return Err((StatusCode::INTERNAL_SERVER_ERROR, "transient failure"));
+                        }
+                        if !cursor.is_empty() && shift_flag.swap(false, Relaxed) {
+                            lock(&items_ref).remove(0);
+                        }
+                        let (interactions, page) = cursor_paginate(
+                            lock(&items_ref).clone(),
+                            &Some(pb::PageRequest { cursor, limit }),
+                        )
+                        .unwrap();
+                        Ok(Json(pb::ListInteractionsResponse {
+                            interactions,
+                            page: Some(page),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/{id}",
+                get(|| async { Json(json!({"id": "other-session"})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let sdk = session.sdk();
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+        out.ask(permission_interaction("perm-page2", "S"));
+        let _ = poll_fn(|cx| {
+            let _ = out.8.get_mut("perm-page2").unwrap().as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        let _ = next_rpc(&mut peer, "session/request_permission").await;
+
+        // Multi-page reconciliation (>50 items) must keep the page-2 prompt open.
+        out.reconcile_interactions(&sdk, "S", "U1").await.unwrap();
+        assert!(out.8.contains_key("perm-page2"));
+        assert!(page_calls.load(Relaxed) >= 2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.rx.next())
+                .await
+                .is_err(),
+            "prompt on page 2 must not be cancelled"
+        );
+
+        // A failed page fetch during polling must leave active prompts untouched.
+        fail_second_page.store(true, Relaxed);
+        out.reconcile_interactions(&sdk, "S", "U1").await.unwrap();
+        assert!(out.8.contains_key("perm-page2"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.rx.next())
+                .await
+                .is_err(),
+            "failed page fetch must not cancel active prompt"
+        );
+
+        // Removing the first row between reads shifts the last row behind the offset.
+        fail_second_page.store(false, Relaxed);
+        shift.store(true, Relaxed);
+        out.reconcile_interactions(&sdk, "S", "U1").await.unwrap();
+        assert!(
+            out.8.contains_key("perm-page2"),
+            "pending prompt moved to page 1"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn descendant_compaction_and_cost_notices_do_not_alter_root_state() {
+        let (editor, mut peer, session) = capture_editor_and_session("http://127.0.0.1:1").await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 2);
+        out.3 = Phase::Active;
+
+        let progress = |active| {
+            P::CompactionProgress(pb::CompactionProgress {
+                active,
+                ..Default::default()
+            })
+        };
+        let events = [
+            // Root compaction starts.
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(progress(true)),
+                ..Default::default()
+            },
+            // Descendant compaction, message, and cost notices must not alter root state.
+            pb::StreamEvent {
+                seq: 0,
+                session: "sub1".into(),
+                payload: Some(progress(false)),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 99,
+                session: "sub1".into(),
+                payload: Some(P::MessageStarted(pb::MessageStarted {
+                    message: "sub-msg".into(),
+                    role: Role::Assistant as i32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(P::SessionCostChanged(pb::SessionCostChanged {})),
+                ..Default::default()
+            },
+            // Root CompactionApplied completes the compaction, followed by progress(false).
+            pb::StreamEvent {
+                seq: 5,
+                session: "S".into(),
+                payload: Some(P::CompactionApplied(pb::CompactionApplied {
+                    message: "C".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(progress(false)),
+                ..Default::default()
+            },
+        ];
+        for ev in events {
+            out.event(ev).await.unwrap();
+        }
+        assert_eq!(out.4.last_seq, 5);
+        assert!(out.4.message("sub-msg").is_none());
+
+        // Also verify SessionCostChanged does not prematurely cancel an open compaction
+        // after progress(false) when waiting for the next turn event.
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(progress(true)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(progress(false)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(P::SessionCostChanged(pb::SessionCostChanged {})),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.12.is_some() && out.13,
+            "SessionCostChanged must not cancel pending compaction"
+        );
+
+        let mut statuses = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
+        {
+            let wire = format!("{message:?}");
+            for status in ["in_progress", "completed", "cancelled"] {
+                if wire.contains("compaction_update") && wire.contains(status) {
+                    statuses.push(status);
+                }
+            }
+        }
+        assert_eq!(statuses, ["in_progress", "completed", "in_progress"]);
+    }
+
     async fn capture_editor() -> (Editor, Channel) {
         let (client, peer) = Channel::duplex();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6491,6 +9406,256 @@ mod tests {
         });
         rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
         (rx.recv().await.unwrap(), peer)
+    }
+
+    #[tokio::test]
+    async fn watch_run_resyncs_observed_mirror_on_disconnect() {
+        use axum::{Json, Router, extract::Query, routing::get};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Gap {
+            ResyncFrame,
+            StreamError,
+            Eof,
+        }
+
+        let frame_ev = |v: Value| -> pb::StreamFrame {
+            pb::StreamFrame {
+                frame: Some(pb::stream_frame::Frame::Event(
+                    serde_json::from_value(v).unwrap(),
+                )),
+            }
+        };
+
+        for gap in [Gap::ResyncFrame, Gap::StreamError, Gap::Eof] {
+            let events_calls = Arc::new(AtomicU64::new(0));
+            let seen_since = Arc::new(Mutex::new(Vec::<u64>::new()));
+            let events_calls_q = events_calls.clone();
+            let seen_since_q = seen_since.clone();
+
+            let reconnected_sse = [
+                json!({"event":{"seq":"0","session":"S","partAppended":{"message":"A","part":"P_text","textDelta":"world"}}}),
+                json!({"event":{"seq":"0","session":"S","partAppended":{"message":"A","part":"P_utf8","textDelta":"x"}}}),
+                json!({"event":{"seq":"0","session":"S","partAppended":{"message":"A","part":"P_tool","textDelta":"ho hi\"}"}}}),
+                json!({"event":{"seq":"3","session":"S","partReplaced":{"message":"A","part":"P_text","text":"hello world"}}}),
+                json!({"event":{"seq":"4","session":"S","partReplaced":{"message":"A","part":"P_utf8","text":"hi 😀!"}}}),
+                json!({"event":{"seq":"5","session":"S","sessionUpdated":{"title":"done"}}}),
+            ]
+            .into_iter()
+            .map(|f| format!("data: {f}\n\n"))
+            .collect::<String>();
+
+            let app = Router::new()
+                .route(
+                    "/v2/sessions/S",
+                    get(|| async { Json(json!({"id":"S","lastSeq":"5"})) }),
+                )
+                .route(
+                    "/v2/sessions/S/events",
+                    get(move |Query(q): Query<HashMap<String, String>>| {
+                        let calls = events_calls_q.clone();
+                        let seen = seen_since_q.clone();
+                        async move {
+                            let since = q
+                                .get("sinceSeq")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            lock(&seen).push(since);
+                            let n = calls.fetch_add(1, Relaxed);
+                            if n == 0 {
+                                Json(json!({"nextSeq":"0","events":[]}))
+                            } else if since < 2 {
+                                Json(json!({
+                                    "nextSeq":"2",
+                                    "events":[
+                                        {"seq":"2","session":"S","sessionUpdated":{"title":"replayed"}}
+                                    ]
+                                }))
+                            } else {
+                                Json(json!({"nextSeq":since.to_string(),"events":[]}))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/v2/sessions/S/events/stream",
+                    get(move || {
+                        let body = reconnected_sse.clone();
+                        async move { body }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let session = steering_session(&agent, "S", None);
+            let (editor, mut peer) = capture_editor().await;
+
+            let mut initial: Vec<std::result::Result<pb::StreamFrame, SdkError>> = vec![
+                Ok(frame_ev(
+                    json!({"seq":"1","session":"S","messageStarted":{"message":"A","role":"ROLE_ASSISTANT"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_text","kind":"text"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_text","textDelta":"hel"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_utf8","kind":"text"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_utf8","textDelta":"hi "}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_tool","kind":"tool_call","callId":"C1","tool":"bash"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_tool","textDelta":"{\"cmd\":\"ec"}}),
+                )),
+            ];
+            match gap {
+                Gap::ResyncFrame => initial.push(Ok(pb::StreamFrame {
+                    frame: Some(pb::stream_frame::Frame::Resync(pb::ResyncFrame {
+                        last_seq: 99,
+                    })),
+                })),
+                Gap::StreamError => initial.push(Err(SdkError::Stream("dropped".into()))),
+                Gap::Eof => {}
+            }
+
+            let stop = CancellationToken::new();
+            let watch = tokio::spawn(watch_run(
+                Arc::downgrade(&session),
+                futures::stream::iter(initial).boxed(),
+                editor,
+                0,
+                stop.clone(),
+            ));
+
+            let mut text_chunks = Vec::new();
+            let mut utf8_chunks = Vec::new();
+            let mut titles = Vec::new();
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("timed out for {gap:?}"),
+                () = async {
+                    while let Some(TransportFrame::Single(frame)) = peer.rx.next().await {
+                        let wire = serde_json::to_value(frame).unwrap();
+                        let update = &wire["params"]["update"];
+                        match update["sessionUpdate"].as_str() {
+                            Some("agent_message_chunk") => {
+                                let mid = update["messageId"].as_str().unwrap_or_default();
+                                let text = update["content"]["text"].as_str().unwrap_or_default().to_owned();
+                                if mid == "A:P_text" {
+                                    text_chunks.push(text);
+                                } else if mid == "A:P_utf8" {
+                                    utf8_chunks.push(text);
+                                }
+                            }
+                            Some("session_info_update") => {
+                                if let Some(title) = update["title"].as_str() {
+                                    titles.push(title.to_owned());
+                                    if title == "done" {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } => {}
+            }
+
+            stop.cancel();
+            let _ = watch.await;
+            server.abort();
+
+            assert_eq!(text_chunks, ["hel", "lo world"], "gap={gap:?}");
+            assert_eq!(utf8_chunks, ["hi ", "😀!"], "gap={gap:?}");
+            assert_eq!(titles, ["replayed", "done"], "gap={gap:?}");
+            assert!(
+                lock(&seen_since).contains(&1),
+                "durable catch-up replay should resume from seq 1 for {gap:?}, got {:?}",
+                *lock(&seen_since),
+            );
+            let tool_input = {
+                let (mirror, _) = &*lock(&session.observed);
+                let msg = mirror.message("A").unwrap();
+                msg.parts
+                    .iter()
+                    .find(|p| p.id == "P_tool")
+                    .and_then(|p| match &p.kind {
+                        Some(pb::part_info::Kind::ToolCall(t)) => Some(t.input_json.clone()),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert!(
+                tool_input.is_empty(),
+                "pending tool input_json should be cleared on resync and ignore post-gap deltas for {gap:?}, got {tool_input:?}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn output_resync_also_resyncs_observed_mirror() {
+        let (editor, mut peer) = capture_editor().await;
+        let agent = steering_agent("http://127.0.0.1:1".into());
+        let session = steering_session(&agent, "S", None);
+        let mut out = Output::new(&session, editor, String::new(), 0, 0);
+
+        for ev in [
+            json!({"seq":"1","session":"S","messageStarted":{"message":"A","role":"ROLE_ASSISTANT"}}),
+            json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_text","kind":"text"}}),
+            json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_text","textDelta":"hel"}}),
+            json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_tool","kind":"tool_call","callId":"C1","tool":"bash"}}),
+            json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_tool","textDelta":"{\"cmd\":\"ec"}}),
+        ] {
+            out.event(serde_json::from_value(ev).unwrap())
+                .await
+                .unwrap();
+        }
+
+        out.resync();
+
+        // Post-gap deltas must be dropped, while durable replacement emits only the missing suffix.
+        for ev in [
+            json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_text","textDelta":"world"}}),
+            json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_tool","textDelta":"ho\"}"}}),
+            json!({"seq":"2","session":"S","partReplaced":{"message":"A","part":"P_text","text":"hello world"}}),
+        ] {
+            out.event(serde_json::from_value(ev).unwrap())
+                .await
+                .unwrap();
+        }
+
+        let mut text_chunks = Vec::new();
+        while let Ok(Some(TransportFrame::Single(frame))) =
+            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
+        {
+            let wire = serde_json::to_value(frame).unwrap();
+            let update = &wire["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" && update["messageId"] == "A:P_text"
+            {
+                text_chunks.push(update["content"]["text"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(text_chunks, ["hel", "lo world"]);
+
+        let (mirror, _) = &*lock(&session.observed);
+        assert_eq!(mirror.last_seq, 2);
+        let tool_input = mirror
+            .message("A")
+            .unwrap()
+            .parts
+            .iter()
+            .find(|p| p.id == "P_tool")
+            .and_then(|p| match &p.kind {
+                Some(pb::part_info::Kind::ToolCall(t)) => Some(t.input_json.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(tool_input.is_empty());
     }
 
     #[tokio::test]
@@ -6583,6 +9748,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -6668,6 +9834,427 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catchup_keeps_only_the_latest_replayed_user_for_busy_turn_lookup() {
+        let agent = steering_agent("http://127.0.0.1:1".into());
+        let mut session = steering_session(&agent, "S", None);
+        Arc::get_mut(&mut session).unwrap().replayed_users =
+            HashSet::from(["U1".into(), "U2".into()]);
+        lock(&session.observed).0 = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "U2".into(),
+                role: Role::User as i32,
+                ..Default::default()
+            }],
+            1,
+        );
+        let (editor, _peer) = capture_editor().await;
+        for (seq, message) in [(2, "U1"), (3, "U2")] {
+            session
+                .observe(
+                    &editor,
+                    serde_json::from_value(json!({
+                        "seq": seq.to_string(), "session": "S",
+                        "messageStarted": {"message": message, "role": "ROLE_USER"}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let observed = lock(&session.observed);
+        assert!(observed.0.message("U1").is_none());
+        assert!(observed.0.message("U2").is_some());
+        assert_eq!(session.wm(), 3);
+    }
+
+    #[tokio::test]
+    async fn session_load_only_replays_events_for_legacy_compaction_markers() {
+        use axum::{Json, Router, routing::get};
+        use std::sync::atomic::AtomicUsize;
+
+        for (advertises_compaction, legacy) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let workdir = std::env::temp_dir().to_string_lossy().into_owned();
+            let info = json!({
+                "id": "S",
+                "title": "compacted",
+                "workdir": workdir,
+                "agent": "hya-main",
+                "lastSeq": "500"
+            });
+            let replay_msgs = json!({
+                "messages": [
+                    {
+                        "id": "U1",
+                        "session": "S",
+                        "role": "ROLE_USER",
+                        "parts": [{"id": "p1", "text": {"text": "old question"}}]
+                    },
+                    {
+                        "id": "SYS_PLAIN",
+                        "session": "S",
+                        "role": "ROLE_SYSTEM",
+                        "parts": [{"id": "p_sys", "text": {"text": "plain notice"}}]
+                    },
+                    {
+                        "id": "SYS_COMPACT",
+                        "session": "S",
+                        "role": "ROLE_SYSTEM",
+                        "parts": [{"id": "p_cmp", "text": {"text": "Compacted summary text"}}]
+                    },
+                    {
+                        "id": "U2",
+                        "session": "S",
+                        "role": "ROLE_USER",
+                        "parts": [{"id": "p2", "text": {"text": "follow-up"}}]
+                    }
+                ]
+            });
+            let event_calls = Arc::new(AtomicUsize::new(0));
+            let event_calls_route = event_calls.clone();
+            let info_get = info.clone();
+            let info_patch = info.clone();
+            let app = Router::new()
+                .route(
+                    "/v2/sessions/S",
+                    get(move || {
+                        let info = info_get.clone();
+                        async move { Json(info) }
+                    })
+                    .patch(move || {
+                        let info = info_patch.clone();
+                        async move { Json(info) }
+                    }),
+                )
+                .route(
+                    "/v2/permission-modes",
+                    get(|| async { Json(json!({"modes": []})) }),
+                )
+                .route("/v2/models", get(|| async { Json(json!({"models": []})) }))
+                .route(
+                    "/v2/commands",
+                    get(|| async { Json(json!({"commands": []})) }),
+                )
+                .route(
+                    "/v2/sessions/S/messages",
+                    get(move |headers: axum::http::HeaderMap| {
+                        let mut msgs = replay_msgs.clone();
+                        if !legacy && headers.get("x-hya-message-compaction").is_some_and(|v| v == "1") {
+                            msgs["messages"][1]["isCompaction"] = json!(false);
+                            msgs["messages"][2]["isCompaction"] = json!(true);
+                        }
+                        async move { Json(msgs) }
+                    }),
+                )
+                .route(
+                    "/v2/sessions/S/todo",
+                    get(|| async { Json(json!({"items": []})) }),
+                )
+                .route(
+                    "/v2/sessions/S/events",
+                    get(move || {
+                        let calls = event_calls_route.clone();
+                        async move {
+                            calls.fetch_add(1, Relaxed);
+                            Json(json!({"nextSeq": "500", "events": [{"seq":"500", "session":"S", "compactionApplied":{"message":"SYS_COMPACT"}}]}))
+                        }
+                    }),
+                )
+                .route(
+                    "/v2/sessions/S/events/stream",
+                    get(|| async {
+                        format!(
+                            "data: {}\n\n",
+                            json!({"event": {"seq": "501", "session": "S", "sessionUpdated": {"title": "done"}}})
+                        )
+                    }),
+                )
+                .route(
+                    "/hya.v2.Mcp/OpenMcpSession",
+                    axum::routing::post(|| async {
+                        (
+                            [("content-type", "application/grpc"), ("grpc-status", "0")],
+                            vec![0u8; 5],
+                        )
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (mut editor, _task) = start_rpc(agent).await;
+
+            let init_params = if advertises_compaction {
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "session": { "compaction": {} }
+                    }
+                })
+            } else {
+                json!({ "protocolVersion": 1 })
+            };
+            rpc_send(&editor, Some(1), "initialize", init_params);
+            let _ = rpc_recv(&mut editor, 1).await;
+
+            rpc_send(
+                &editor,
+                Some(2),
+                "session/load",
+                json!({
+                    "sessionId": "S",
+                    "cwd": workdir,
+                    "mcpServers": []
+                }),
+            );
+
+            let mut compactions = Vec::new();
+            let mut loaded = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(TransportFrame::Single(frame)) = editor.rx.next().await {
+                    let wire = serde_json::to_value(frame).unwrap();
+                    if wire.get("id") == Some(&json!(2)) {
+                        assert!(wire.get("result").is_some(), "{wire}");
+                        loaded = true;
+                        break;
+                    }
+                    if wire.get("method") != Some(&json!("session/update")) {
+                        continue;
+                    }
+                    let update = &wire["params"]["update"];
+                    if update["sessionUpdate"] == "compaction_update" {
+                        compactions.push(update.clone());
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(loaded);
+            assert_eq!(
+                event_calls.load(Relaxed),
+                if advertises_compaction && legacy {
+                    2
+                } else {
+                    0
+                },
+                "unexpected list_events count (advertises_compaction={advertises_compaction}, legacy={legacy})"
+            );
+            if advertises_compaction {
+                assert_eq!(compactions.len(), 1, "{compactions:?}");
+                assert_eq!(compactions[0]["compactionId"], "SYS_COMPACT");
+                assert_eq!(compactions[0]["status"], "completed");
+                assert_eq!(
+                    compactions[0]["summary"],
+                    json!([{"type": "text", "text": "Compacted summary text"}])
+                );
+            } else {
+                assert!(
+                    compactions.is_empty(),
+                    "clients without compaction capability must not receive compaction_update: {compactions:?}"
+                );
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn load_session_deduplicates_seeded_user_prompts_during_catchup_and_streams_later_turns()
+    {
+        use axum::{Json, Router, extract::Query, routing::get};
+
+        let dir = tempfile::tempdir().unwrap();
+        let canon = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let workdir = canon.to_str().unwrap().to_owned();
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let info = json!({
+            "id": "S",
+            "workdir": workdir,
+            "lastSeq": "1",
+        });
+        let replay_msgs = json!({
+            "messages": [
+                {
+                    "id": "U1",
+                    "session": "S",
+                    "role": "ROLE_USER",
+                    "parts": [{"id": "p1", "text": {"text": "first"}}]
+                },
+                {
+                    "id": "U2",
+                    "session": "S",
+                    "role": "ROLE_USER",
+                    "parts": [{"id": "p2", "text": {"text": "second"}}]
+                }
+            ]
+        });
+        let catchup = json!([
+            {"seq":"2","session":"S","messageStarted":{"message":"U1","role":"ROLE_USER"}},
+            {"seq":"3","session":"S","partStarted":{"message":"U1","part":"p1","kind":"text"}},
+            {"seq":"4","session":"S","partAppended":{"message":"U1","part":"p1","textDelta":"first"}},
+            {"seq":"5","session":"S","messageStarted":{"message":"U2","role":"ROLE_USER"}},
+            {"seq":"6","session":"S","partStarted":{"message":"U2","part":"p2","kind":"text"}},
+            {"seq":"7","session":"S","partAppended":{"message":"U2","part":"p2","textDelta":"second"}}
+        ]);
+        let live_frames = [
+            json!({"seq":"8","session":"S","messageStarted":{"message":"U3","role":"ROLE_USER"}}),
+            json!({"seq":"9","session":"S","partStarted":{"message":"U3","part":"p3","kind":"text"}}),
+            json!({"seq":"10","session":"S","partAppended":{"message":"U3","part":"p3","textDelta":"later"}}),
+            json!({"seq":"11","session":"S","sessionUpdated":{"title":"done"}}),
+        ]
+        .into_iter()
+        .map(|ev| format!("data: {}\n\n", json!({"event": ev})))
+        .collect::<String>();
+
+        let info_get = info.clone();
+        let info_patch = info.clone();
+        let order_cmds = order.clone();
+        let order_stream = order.clone();
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S",
+                get(move || {
+                    let info = info_get.clone();
+                    async move { Json(info) }
+                })
+                .patch(move || {
+                    let info = info_patch.clone();
+                    async move { Json(info) }
+                }),
+            )
+            .route(
+                "/v2/permission-modes",
+                get(|| async { Json(json!({"modes": []})) }),
+            )
+            .route("/v2/models", get(|| async { Json(json!({"models": []})) }))
+            .route(
+                "/v2/commands",
+                get(move || {
+                    let order = order_cmds.clone();
+                    async move {
+                        lock(&order).push("commands");
+                        Json(json!({"commands": []}))
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/messages",
+                get(move || {
+                    let msgs = replay_msgs.clone();
+                    async move { Json(msgs) }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/todo",
+                get(|| async { Json(json!({"items": []})) }),
+            )
+            .route(
+                "/v2/sessions/S/events",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let catchup = catchup.clone();
+                    async move {
+                        let since: u64 = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
+                        if since < 7 {
+                            Json(json!({"nextSeq": "7", "events": catchup}))
+                        } else {
+                            Json(json!({"nextSeq": "7", "events": []}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/events/stream",
+                get(move || {
+                    let order = order_stream.clone();
+                    let body = live_frames.clone();
+                    async move {
+                        lock(&order).push("stream");
+                        body
+                    }
+                }),
+            )
+            .route(
+                "/hya.v2.Mcp/OpenMcpSession",
+                axum::routing::post(|| async {
+                    (
+                        [("content-type", "application/grpc"), ("grpc-status", "0")],
+                        vec![0u8; 5],
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut editor, _task) = start_rpc(agent).await;
+
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/load",
+            json!({
+                "sessionId": "S",
+                "cwd": workdir,
+                "mcpServers": []
+            }),
+        );
+
+        let mut user_chunks = Vec::new();
+        let mut loaded = false;
+        let mut done = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(TransportFrame::Single(frame)) = editor.rx.next().await {
+                let wire = serde_json::to_value(frame).unwrap();
+                if wire.get("id") == Some(&json!(2)) {
+                    assert!(wire.get("result").is_some(), "{wire}");
+                    loaded = true;
+                    continue;
+                }
+                if wire.get("method") != Some(&json!("session/update")) {
+                    continue;
+                }
+                let update = &wire["params"]["update"];
+                if update["sessionUpdate"] == "user_message_chunk" {
+                    user_chunks.push((
+                        update["messageId"].as_str().unwrap().to_owned(),
+                        update["content"]["text"].as_str().unwrap().to_owned(),
+                    ));
+                } else if update["sessionUpdate"] == "session_info_update"
+                    && update["title"] == "done"
+                {
+                    done = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(loaded);
+        assert!(done);
+        assert_eq!(
+            user_chunks,
+            vec![
+                ("U1".to_owned(), "first".to_owned()),
+                ("U2".to_owned(), "second".to_owned()),
+                ("U3".to_owned(), "later".to_owned()),
+            ]
+        );
+        let calls = lock(&order).clone();
+        let cmd_pos = calls.iter().position(|&c| c == "commands").unwrap();
+        let stream_pos = calls.iter().position(|&c| c == "stream").unwrap();
+        assert!(
+            cmd_pos < stream_pos,
+            "list_session_commands should run before stream_session: {calls:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_reattached_turn_completes_its_compaction() {
         let (client, mut peer) = Channel::duplex();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6702,6 +10289,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -6760,6 +10348,943 @@ mod tests {
             }
         }
         assert_eq!(statuses, ["in_progress", "completed"]);
+    }
+
+    async fn spawn_stub_mcp_server() -> (String, Arc<std::sync::atomic::AtomicUsize>, DropGuard) {
+        use tonic::codec::ProstCodec;
+        use tonic::server::Grpc;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let count = opens.clone();
+        let router = axum::Router::new().route(
+            "/hya.v2.Mcp/OpenMcpSession",
+            axum::routing::post(move |req: axum::extract::Request| {
+                let count = count.clone();
+                async move {
+                    let svc =
+                        tower::service_fn(move |req: tonic::Request<pb::OpenMcpSessionRequest>| {
+                            let count = count.clone();
+                            async move {
+                                count.fetch_add(1, Relaxed);
+                                let session = req.into_inner().session;
+                                let stream = futures::stream::once(async move {
+                                    Ok::<_, tonic::Status>(pb::OpenMcpSessionResponse { session })
+                                })
+                                .chain(futures::stream::pending())
+                                .boxed();
+                                Ok::<_, tonic::Status>(tonic::Response::new(stream))
+                            }
+                        });
+                    let resp = Grpc::new(ProstCodec::default())
+                        .server_streaming(svc, req)
+                        .await;
+                    resp.map(axum::body::Body::new)
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await;
+        });
+        (url, opens, stop.drop_guard())
+    }
+
+    fn session_with_peers(
+        backend_url: &str,
+        lease_url: &str,
+        old_stop: CancellationToken,
+        old_disc: CancellationToken,
+    ) -> Session {
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new(backend_url.to_owned()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon(lease_url, "").unwrap());
+        Session {
+            backend,
+            sdk: Mutex::new((lease_url.to_owned(), sdk)),
+            id: "S".into(),
+            workdir: PathBuf::from("/w"),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates(PathBuf::from("/w"), HashMap::new(), HashMap::new()),
+            )),
+            replayed_users: HashSet::new(),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: Some(Peers {
+                cwd: PathBuf::from("/w"),
+                model: String::new(),
+                servers: Vec::new(),
+                temp: false,
+                lease: Mutex::new((lease_url.to_owned(), old_stop.drop_guard(), old_disc)),
+            }),
+            config: Mutex::default(),
+            commands: Vec::new(),
+            stop_target: Mutex::default(),
+            _watch: CancellationToken::new().drop_guard(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_reattaches_peers_when_url_changes_even_if_old_lease_not_closed() {
+        let (new_url, opens, _server) = spawn_stub_mcp_server().await;
+        let old_stop = CancellationToken::new();
+        let old_disc = CancellationToken::new();
+        let session =
+            session_with_peers(&new_url, "http://127.0.0.1:1", old_stop.clone(), old_disc);
+
+        session.rebind(true, true).await.unwrap();
+
+        assert_eq!(opens.load(Relaxed), 1);
+        assert!(
+            old_stop.is_cancelled(),
+            "old lease guard must be dropped when reattaching to a new daemon"
+        );
+        assert_eq!(lock(&session.sdk).0, new_url);
+        let lease = lock(&session.peers.as_ref().unwrap().lease);
+        assert_eq!(lease.0, new_url);
+        assert!(!lease.2.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rebind_reattaches_peers_when_url_changes_and_old_lease_closed() {
+        let (new_url, opens, _server) = spawn_stub_mcp_server().await;
+        let old_stop = CancellationToken::new();
+        let old_disc = CancellationToken::new();
+        old_disc.cancel();
+        let session =
+            session_with_peers(&new_url, "http://127.0.0.1:1", old_stop.clone(), old_disc);
+
+        session.rebind(true, true).await.unwrap();
+
+        assert_eq!(opens.load(Relaxed), 1);
+        assert!(old_stop.is_cancelled());
+        assert_eq!(lock(&session.sdk).0, new_url);
+        let lease = lock(&session.peers.as_ref().unwrap().lease);
+        assert_eq!(lease.0, new_url);
+        assert!(!lease.2.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rebind_skips_reattachment_when_url_unchanged_and_lease_open() {
+        let (url, opens, _server) = spawn_stub_mcp_server().await;
+        let old_stop = CancellationToken::new();
+        let old_disc = CancellationToken::new();
+        let session = session_with_peers(&url, &url, old_stop.clone(), old_disc);
+
+        session.rebind(true, true).await.unwrap();
+
+        assert_eq!(opens.load(Relaxed), 0);
+        assert!(!old_stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rebind_returns_mcp_closed_error_when_url_unchanged_and_lease_closed() {
+        let (url, opens, _server) = spawn_stub_mcp_server().await;
+        let old_stop = CancellationToken::new();
+        let old_disc = CancellationToken::new();
+        old_disc.cancel();
+        let session = session_with_peers(&url, &url, old_stop.clone(), old_disc);
+
+        let err = session.rebind(true, true).await.unwrap_err();
+
+        assert_eq!(err.code, agent_client_protocol::ErrorCode::from(-32011));
+        assert_eq!(opens.load(Relaxed), 0);
+        assert!(!old_stop.is_cancelled());
+    }
+
+    struct MockAuthSvc(Arc<Mutex<Vec<String>>>);
+
+    impl tonic::server::UnaryService<pb::ListProviderAuthRequest> for MockAuthSvc {
+        type Response = pb::ListProviderAuthResponse;
+        type Future = futures::future::BoxFuture<
+            'static,
+            std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+        >;
+
+        fn call(&mut self, _request: tonic::Request<pb::ListProviderAuthRequest>) -> Self::Future {
+            let providers = lock(&self.0).clone();
+            Box::pin(async move {
+                Ok(tonic::Response::new(pb::ListProviderAuthResponse {
+                    provider_ids: providers,
+                }))
+            })
+        }
+    }
+
+    fn test_model_summary(
+        id: &str,
+        display_name: &str,
+        auth: AuthStatus,
+        reasoning_variants: &[&str],
+        context_limit: u64,
+    ) -> pb::ModelSummary {
+        pb::ModelSummary {
+            id: id.into(),
+            display_name: display_name.into(),
+            auth: auth as i32,
+            reasoning_variants: reasoning_variants.iter().map(|s| (*s).into()).collect(),
+            context_limit,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn late_model_lookup_cannot_undo_a_newer_auth_snapshot() {
+        let mut cfg = Config::default();
+        let pending = ModelCatalog {
+            request: 2,
+            models: Arc::from([pb::ModelSummary {
+                id: "removed/model".into(),
+                ..Default::default()
+            }]),
+        };
+        // Even an unchanged auth result supersedes every older in-flight lookup.
+        assert!(!cfg.set_models(ModelCatalog {
+            request: 3,
+            ..Default::default()
+        }));
+        assert!(!cfg.set_models(pending));
+        assert!(cfg.1.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn newer_auth_catalog_cannot_overtake_a_pending_watch_notification() {
+        let agent = steering_agent("http://127.0.0.1:1".into());
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (editor, mut peer) = capture_editor().await;
+        let model = |id| test_model_summary(id, id, AuthStatus::Credentialed, &[], 0);
+        let watch = ModelCatalog {
+            request: 2,
+            models: Arc::from([model("a/base"), model("b/new")]),
+        };
+        let auth = ModelCatalog {
+            request: 3,
+            models: Arc::from([model("a/base"), model("b/new"), model("c/latest")]),
+        };
+
+        session
+            .sync_models(watch, |update| {
+                // A replacement can close this session before the old notification
+                // is enqueued if publication has already released the active lock.
+                assert!(
+                    session.active.try_lock().is_err(),
+                    "replacement can overtake publication"
+                );
+                // Schedule auth in the gap before enqueue if the config lock permits it.
+                if session.config.try_lock().is_ok() {
+                    agent.sync_session_models(&editor, &auth);
+                }
+                session.send(&editor, update)
+            })
+            .unwrap();
+        agent.sync_session_models(&editor, &auth);
+        let updates = drain_session_updates(&mut peer).await;
+        let sizes: Vec<_> = updates
+            .iter()
+            .map(|u| u["configOptions"][1]["options"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [2, 3]);
+    }
+
+    #[tokio::test]
+    async fn auth_status_and_refresh_auth_sync_open_session_model_catalogs() {
+        use axum::{
+            Json, Router,
+            extract::State,
+            routing::{get, post},
+        };
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+        let claude = test_model_summary(
+            "anthropic/claude-4",
+            "Claude 4",
+            AuthStatus::Credentialed,
+            &["high"],
+            200_000,
+        );
+
+        let models = Arc::new(Mutex::new(vec![base.clone()]));
+        let providers = Arc::new(Mutex::new(Vec::<String>::new()));
+        type AuthState = (Arc<Mutex<Vec<pb::ModelSummary>>>, Arc<Mutex<Vec<String>>>);
+
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|| async {
+                    Json(pb::GetHealthResponse {
+                        ok: true,
+                        version: "0.68.0".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, _)): State<AuthState>| async move {
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                }),
+            )
+            .route(
+                "/hya.v2.Auth/ListProviderAuth",
+                post(
+                    |State((_, p)): State<AuthState>,
+                     req: axum::http::Request<axum::body::Body>| async move {
+                        let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                            pb::ListProviderAuthResponse,
+                            pb::ListProviderAuthRequest,
+                        >::default(
+                        ));
+                        grpc.unary(MockAuthSvc(p), req).await
+                    },
+                ),
+            )
+            .with_state((models.clone(), providers.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let open_session = steering_session(&agent, "S1", None);
+        {
+            let mut cfg = lock(&open_session.config);
+            cfg.1.models = Arc::from([base.clone()]);
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        let closed_session = steering_session(&agent, "S2", None);
+        {
+            let mut cfg = lock(&closed_session.config);
+            cfg.1.models = Arc::from([base.clone()]);
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        closed_session.close();
+        {
+            let mut sessions = lock(&agent.sessions);
+            sessions.insert(SessionId::new("S1"), open_session.clone());
+            sessions.insert(SessionId::new("S2"), closed_session.clone());
+        }
+
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": 1}),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Simulate user authenticating OpenAI after the sessions were opened.
+        *lock(&models) = vec![base.clone(), gpt5.clone()];
+        *lock(&providers) = vec!["openai".into()];
+
+        // A rejected selection returns no options and must not consume the next auth update.
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/set_config_option",
+            json!({"sessionId": "S1", "configId": "model", "value": "missing/model"}),
+        );
+        let rejected = rpc_recv(&mut editor, 4).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+
+        rpc_send(&editor, Some(2), "auth/status", json!({}));
+        let mut updates = Vec::new();
+        let reply = loop {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected frame from auth/status");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("id").and_then(Value::as_u64) == Some(2) {
+                break wire;
+            }
+            if wire["method"] == "session/update" {
+                updates.push(wire["params"].clone());
+            }
+        };
+        assert_eq!(reply["result"]["state"], "authenticated", "{reply}");
+        assert_eq!(
+            updates.len(),
+            1,
+            "only open session S1 should receive ConfigOptionUpdate: {updates:?}"
+        );
+        assert_eq!(updates[0]["sessionId"], "S1");
+        assert_eq!(
+            updates[0]["update"]["sessionUpdate"],
+            "config_option_update"
+        );
+        let model_opt = updates[0]["update"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap();
+        let option_vals: Vec<_> = model_opt["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert!(option_vals.contains(&"openai/gpt-5"), "{model_opt}");
+        assert_eq!(lock(&closed_session.config).1.models.len(), 1);
+
+        // Calling auth/status again with unchanged models emits no duplicate ConfigOptionUpdate.
+        rpc_send(&editor, Some(3), "auth/status", json!({}));
+        let mut dup_updates = Vec::new();
+        loop {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected frame from second auth/status");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("id").and_then(Value::as_u64) == Some(3) {
+                break;
+            }
+            if wire["method"] == "session/update" {
+                dup_updates.push(wire["params"].clone());
+            }
+        }
+        assert!(
+            dup_updates.is_empty(),
+            "unchanged model catalog must not emit duplicate update: {dup_updates:?}"
+        );
+
+        // refresh_auth syncs newly added models even when AuthStatusResponse itself is unchanged.
+        *lock(&models) = vec![base, gpt5, claude];
+        let (capture_cx, mut capture_peer) = capture_editor().await;
+        agent.refresh_auth(&capture_cx).await;
+        let refreshed = drain_session_updates(&mut capture_peer).await;
+        let cfg_updates: Vec<_> = refreshed
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "config_option_update")
+            .collect();
+        assert_eq!(cfg_updates.len(), 1, "{refreshed:?}");
+        let model_opt = cfg_updates[0]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap();
+        let option_vals: Vec<_> = model_opt["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert!(option_vals.contains(&"anthropic/claude-4"), "{model_opt}");
+
+        drop(editor);
+        let _ = task.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn set_config_option_refreshes_model_catalog_on_demand_and_rejects_unknown_models() {
+        use axum::{Json, Router, extract::State, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        let session_info = Arc::new(Mutex::new(pb::SessionInfo {
+            id: "S".into(),
+            permission_mode: "default".into(),
+            model: Some(pb::ModelRef {
+                provider_id: "local".into(),
+                model_id: "base".into(),
+                variant: String::new(),
+            }),
+            last_seq: 1,
+            ..Default::default()
+        }));
+        let patches: Arc<Mutex<Vec<pb::UpdateSessionRequest>>> = Arc::default();
+
+        type CfgState = (
+            Arc<Mutex<Vec<pb::ModelSummary>>>,
+            Arc<Mutex<pb::SessionInfo>>,
+            Arc<Mutex<Vec<pb::UpdateSessionRequest>>>,
+        );
+
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|| async {
+                    Json(pb::GetHealthResponse {
+                        ok: true,
+                        version: "0.68.0".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, _, _)): State<CfgState>| async move {
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                }),
+            )
+            .route(
+                "/v2/sessions/{id}",
+                get(
+                    |State((_, info, _)): State<CfgState>| async move { Json(lock(&info).clone()) },
+                )
+                .patch(
+                    |State((_, info, log)): State<CfgState>,
+                     Json(req): Json<pb::UpdateSessionRequest>| async move {
+                        lock(&log).push(req.clone());
+                        let mut cur = lock(&info);
+                        cur.last_seq += 1;
+                        if let Some(m) = req.model {
+                            let (id, variant) = m.split_once('#').unwrap_or((&m, ""));
+                            let (provider_id, model_id) = id.split_once('/').unwrap_or(("", id));
+                            cur.model = Some(pb::ModelRef {
+                                provider_id: provider_id.into(),
+                                model_id: model_id.into(),
+                                variant: variant.into(),
+                            });
+                        }
+                        Json(cur.clone())
+                    },
+                ),
+            )
+            .with_state((models.clone(), session_info.clone(), patches.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            // Session opened before openai/gpt-5 was authenticated.
+            let mut cfg = lock(&session.config);
+            cfg.1.models = Arc::from([base.clone()]);
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": 1}),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Direct session/set_config_option succeeds for newly authenticated model without prior auth/status.
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "model", "value": "openai/gpt-5"}),
+        );
+        let reply = rpc_recv(&mut editor, 2).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        let opts = reply["result"]["configOptions"].as_array().unwrap();
+        assert!(
+            opts.iter().any(|o| o["id"] == "effort"),
+            "effort option should appear after switching to reasoning model: {reply}"
+        );
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5")
+        );
+
+        // Simulate auth publishing a new model just before the response is enqueued.
+        let (client, mut peer) = capture_editor().await;
+        let configured = agent
+            .configure(
+                &SessionId::new("S"),
+                Some("model"),
+                SessionConfigOptionValue::value_id("openai/gpt-5"),
+                &client,
+            )
+            .await
+            .unwrap();
+        let respond = |options: Vec<SessionConfigOption>| {
+            if session.config.try_lock().is_ok() {
+                let mut catalog = lock(&session.config).1.clone();
+                let mut next = catalog.models.to_vec();
+                next.push(test_model_summary(
+                    "local/new",
+                    "New",
+                    AuthStatus::NotApplicable,
+                    &[],
+                    0,
+                ));
+                catalog.models = next.into();
+                agent.sync_session_models(&client, &catalog);
+            }
+            let opts = serde_json::to_value(options).unwrap();
+            opts[1]["options"].as_array().unwrap().len()
+        };
+        let count = configured.with_config_options(respond);
+        assert!(
+            drain_session_updates(&mut peer).await.is_empty(),
+            "auth update overtook the response"
+        );
+        assert_eq!(count, 2);
+
+        // Genuinely unknown models are still rejected with -32602.
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "model", "value": "missing/model"}),
+        );
+        let err = rpc_recv(&mut editor, 3).await;
+        assert_eq!(err["error"]["code"], -32602, "{err}");
+
+        // Effort update refreshes stale model catalog when current model is missing from cache.
+        lock(&session.config).1.models = Arc::from([base]);
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/set_config_option",
+            json!({"sessionId": "S", "configId": "effort", "value": "high"}),
+        );
+        let eff_reply = rpc_recv(&mut editor, 4).await;
+        assert!(eff_reply.get("error").is_none(), "{eff_reply}");
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5#high")
+        );
+
+        drop(editor);
+        let _ = task.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_run_refreshes_missing_model_catalog_and_survives_catalog_error() {
+        use axum::{Json, Router, extract::State, response::IntoResponse, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+
+        let fail_models = Arc::new(AtomicBool::new(false));
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        type WatchState = (Arc<Mutex<Vec<pb::ModelSummary>>>, Arc<AtomicBool>);
+
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S/events",
+                get(|| async { Json(json!({"nextSeq": "0", "events": []})) }),
+            )
+            .route(
+                "/v2/models",
+                get(|State((m, fail)): State<WatchState>| async move {
+                    if fail.load(Relaxed) {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    Json(pb::ListModelsResponse {
+                        models: lock(&m).clone(),
+                        page: None,
+                    })
+                    .into_response()
+                }),
+            )
+            .with_state((models.clone(), fail_models.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            let mut cfg = lock(&session.config);
+            cfg.1.models = Arc::from([base.clone()]);
+            cfg.2 = "default".into();
+            cfg.3 = "local/base".into();
+        }
+        let (editor, mut peer) = capture_editor().await;
+        let stop = CancellationToken::new();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<
+            std::result::Result<pb::StreamFrame, SdkError>,
+        >();
+        let stream: Live<'static> =
+            Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+        let watch = tokio::spawn(watch_run(
+            Arc::downgrade(&session),
+            stream,
+            editor,
+            0,
+            stop.clone(),
+        ));
+
+        // External model change to openai/gpt-5 triggers refresh and emits effort options.
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "1",
+                    "session": "S",
+                    "sessionUpdated": {"model": "openai/gpt-5"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_effort = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(TransportFrame::Single(frame))) =
+                tokio::time::timeout(Duration::from_millis(100), peer.rx.next()).await
+            {
+                let wire = serde_json::to_value(frame).unwrap();
+                if wire["method"] == "session/update"
+                    && wire["params"]["update"]["sessionUpdate"] == "config_option_update"
+                    && wire["params"]["update"]["configOptions"]
+                        .as_array()
+                        .is_some_and(|opts| opts.iter().any(|o| o["id"] == "effort"))
+                {
+                    saw_effort = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_effort,
+            "watch_run must emit ConfigOptionUpdate with effort options"
+        );
+        assert_eq!(
+            lock(&session.config).cur().map(|m| m.id.as_str()),
+            Some("openai/gpt-5")
+        );
+
+        // If list_models fails on a subsequent unknown model update, watch_run keeps streaming.
+        fail_models.store(true, Relaxed);
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "2",
+                    "session": "S",
+                    "sessionUpdated": {"model": "unknown/future"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+        tx.send(Ok(pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Event(
+                serde_json::from_value(json!({
+                    "seq": "3",
+                    "session": "S",
+                    "sessionUpdated": {"title": "still-alive"}
+                }))
+                .unwrap(),
+            )),
+        }))
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_title = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(TransportFrame::Single(frame))) =
+                tokio::time::timeout(Duration::from_millis(100), peer.rx.next()).await
+            {
+                let wire = serde_json::to_value(frame).unwrap();
+                if wire["method"] == "session/update"
+                    && wire["params"]["update"]["sessionUpdate"] == "session_info_update"
+                    && wire["params"]["update"]["title"] == "still-alive"
+                {
+                    saw_title = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_title,
+            "watch_run must not abort when usable_models fails"
+        );
+        assert_eq!(
+            lock(&session.config).1.models.len(),
+            2,
+            "existing cached catalog must remain intact on refresh error"
+        );
+
+        stop.cancel();
+        let _ = watch.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_turn_refreshes_missing_model_catalog_for_usage_update() {
+        use axum::{Json, Router, routing::get};
+
+        let base = test_model_summary(
+            "local/base",
+            "Local Base",
+            AuthStatus::NotApplicable,
+            &[],
+            32_000,
+        );
+        let gpt5 = test_model_summary(
+            "openai/gpt-5",
+            "GPT-5",
+            AuthStatus::Credentialed,
+            &["medium", "high"],
+            200_000,
+        );
+        let models = Arc::new(Mutex::new(vec![base.clone(), gpt5.clone()]));
+        let models_route = models.clone();
+
+        let app = Router::new()
+            .route(
+                "/v2/models",
+                get(move || {
+                    let m = models_route.clone();
+                    async move {
+                        Json(pb::ListModelsResponse {
+                            models: lock(&m).clone(),
+                            page: None,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S",
+                get(|| async { Json(json!({"id": "S", "totalCost": {"amount": 0.42}})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let agent = steering_agent(url);
+        let session = steering_session(&agent, "S", None);
+        {
+            // Stale catalog lacks openai/gpt-5, which is already set as the session's active model.
+            let mut cfg = lock(&session.config);
+            cfg.1.models = Arc::from([base]);
+            cfg.2 = "default".into();
+            cfg.3 = "openai/gpt-5".into();
+        }
+        let (editor, mut peer) = capture_editor().await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+
+        let start_user: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "1",
+            "session": "S",
+            "messageStarted": {"message": "U1", "role": "ROLE_USER"}
+        }))
+        .unwrap();
+        let start_asst: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "2",
+            "session": "S",
+            "messageStarted": {"message": "A1", "role": "ROLE_ASSISTANT"}
+        }))
+        .unwrap();
+        let tokens: pb::StreamEvent = serde_json::from_value(json!({
+            "seq": "3",
+            "session": "S",
+            "tokensRecorded": {
+                "message": "A1",
+                "usage": {"input": 100, "output": 50}
+            }
+        }))
+        .unwrap();
+
+        out.event(start_user).await.unwrap();
+        out.event(start_asst).await.unwrap();
+        out.event(tokens).await.unwrap();
+
+        let updates = drain_session_updates(&mut peer).await;
+        let Some(cfg_update) = updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "config_option_update")
+        else {
+            panic!("expected ConfigOptionUpdate from missing model refresh: {updates:?}");
+        };
+        assert!(
+            cfg_update["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["id"] == "effort"),
+            "{cfg_update}"
+        );
+        let Some(usage_update) = updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "usage_update")
+        else {
+            panic!("expected UsageUpdate after refreshing context_limit: {updates:?}");
+        };
+        assert_eq!(usage_update["size"], 200_000, "{usage_update}");
+        assert_eq!(usage_update["used"], 150, "{usage_update}");
+        assert_eq!(usage_update["cost"]["amount"], 0.42, "{usage_update}");
+
+        server.abort();
     }
 }
 

@@ -350,11 +350,12 @@ rpc_impl! { session_store for SessionStore {
     runtime_owner_id(self, _c, _r: w::Empty) -> h::RuntimeOwnerIdResponse => ok(h::RuntimeOwnerIdResponse { owner_run_id: self.status.runtime_owner_id().map(|i| i.as_uuid().to_string()) }),
     find_sessions_with_extension(self, _c, r: h::FindSessionsWithExtensionRequest) -> h::FindSessionsWithExtensionResponse => {
         let h::FindSessionsWithExtensionRequest { bundle, kind, page } = r.message;
-        let mut ss = self.sessions.find_sessions_with_extension(&bundle, &kind).await.he()?;
-        ss.sort_unstable();
         let (off, max, key) = cursor(page.as_ref(), &(&self.fences.bundle, &bundle, &kind))?;
-        let total = ss.len();
-        ok(h::FindSessionsWithExtensionResponse { sessions: ss.into_iter().skip(off).take(max).map(|i| i.to_string()).collect(), next_cursor: next_cursor(key, off.saturating_add(max), total) })
+        let mut ss = self.sessions.find_sessions_with_extension(&bundle, &kind, off, Some(max.saturating_add(1))).await.he()?;
+        let has_more = ss.len() > max;
+        ss.truncate(max);
+        let next = if has_more { [key.as_slice(), &(off.saturating_add(max) as u64).to_be_bytes()].concat() } else { vec![] };
+        ok(h::FindSessionsWithExtensionResponse { sessions: ss.into_iter().map(|i| i.to_string()).collect(), next_cursor: next })
     },
     stage_extension_event(self, c, r: h::StageExtensionEventRequest) -> w::Empty => {
         let m = &r.message;

@@ -65,6 +65,10 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
         parent: opt_str(s.parent.as_ref()),
         title: s.title.clone().unwrap_or_default(),
         agent: opt_str(s.agent.as_ref()),
+        agent_model_override: s
+            .agent
+            .as_ref()
+            .map(|agent| opt_str(s.agent_model_overrides.get(agent.as_str()))),
         model: s.model.as_ref().and_then(|m| model_ref(&m.to_string())),
         workdir: s.workdir.clone().unwrap_or_default(),
         time_created: timestamp(started_ms),

@@ -135,6 +135,20 @@ describe("HyaClient, SSE, and API parsing", () => {
     expect(() => parseApiCommand("/api GET /v2/health {}")).toThrow()
   })
 
+  test("HyaClient opts in to compaction flags only on message reads", async () => {
+    const seen: (string | null)[] = []
+    const client = new HyaClient("http://127.0.0.1:4096", "/work", async (_input, init) => {
+      seen.push(new Headers(init?.headers).get("x-hya-message-compaction"))
+      return Response.json({})
+    })
+    await client.hydrateTui({ session: "s1" })
+    await client.listMessages("s1")
+    await client.listMessagesTail("s1", { tail: 2 })
+    await client.request("GET", "/v2/sessions/s1/messages/m1")
+    await client.listEventsSince("s1", "0")
+    expect(seen).toEqual(["1", "1", "1", "1", null])
+  })
+
   test("HyaClient paginates tail messages and events", async () => {
     const urls: string[] = []
     const client = new HyaClient("http://127.0.0.1:4096", "/work", async (input) => {

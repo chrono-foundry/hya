@@ -44,30 +44,51 @@ pub struct ProjectScopeRefresh {
     plugins: ProjectPluginSettings,
     permissions: Option<RuntimePermissions>,
     changes: FileChanges,
-    #[cfg(target_os = "macos")]
-    watch_generation: std::sync::atomic::AtomicU64,
-    watched_scopes: Mutex<HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>>,
+    watched_scopes: Mutex<WatchedScopes>,
     scopes: Mutex<HashMap<ScopeKey, Arc<tokio::sync::Mutex<ProjectSources>>>>,
     config_plugins: Option<ConfigPlugins>,
     tool_priority: ToolPriorityFile,
+    #[cfg(test)]
+    scope_input_scans: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    config_plugin_reads: std::sync::atomic::AtomicU64,
+}
+#[derive(Default)]
+struct WatchedScopes {
+    // None until the global paths (included in every watch) have been registered.
+    generation: Option<u64>,
+    scopes: HashMap<ScopeKey, ScopeWatch>,
+    next_epoch: u64,
+}
+struct ScopeWatch {
+    paths: Vec<(PathBuf, WatchPath)>,
+    roots: Vec<PathBuf>,
+    epoch: u64,
+}
+struct ConfigPluginsState {
+    applied: Option<String>,
+    checked_generation: Option<u64>,
 }
 struct ConfigPlugins {
     reconciler: Arc<RuntimeReconciler>,
     config_file: PathBuf,
-    applied: tokio::sync::Mutex<Option<String>>,
+    state: tokio::sync::Mutex<ConfigPluginsState>,
     pure: bool,
 }
 #[derive(Default)]
 struct ProjectSources {
     diagnostics: Vec<String>,
+    /// Project bundles that did not load, by id, and why.
+    bundle_errors: BTreeMap<String, String>,
     unsatisfied: Unsatisfied,
     base_revision: u64,
     roots: Vec<PathBuf>,
     skill_roots: Vec<PathBuf>,
     policy: Option<ScopedPermission>,
+    permissions_snapshot: Option<Arc<PermissionsFile>>,
     attempted: Option<[u8; 32]>,
     bundle_inputs: Option<[u8; 32]>,
-    bundle_input_generation: Option<u64>,
+    bundle_input_generation: Option<(u64, u64)>,
     plugins: ProjectPlugins,
     inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
@@ -265,11 +286,13 @@ impl ProjectScopeRefresh {
             plugins: ProjectPluginSettings::default(),
             permissions: None,
             changes: FileChanges::new(),
-            #[cfg(target_os = "macos")]
-            watch_generation: Default::default(),
-            watched_scopes: Mutex::new(HashMap::new()),
+            watched_scopes: Mutex::default(),
             scopes: Mutex::new(HashMap::new()),
             config_plugins: None,
+            #[cfg(test)]
+            scope_input_scans: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            config_plugin_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
     pub(crate) fn with_config_plugins(
@@ -278,10 +301,13 @@ impl ProjectScopeRefresh {
         pure: bool,
     ) -> Result<Self, CoreError> {
         let config_file = self.installed.config_file().to_path_buf();
-        let applied = tokio::sync::Mutex::new(read_plugin_config(&config_file)?);
+        let applied = read_plugin_config(&config_file)?;
         self.config_plugins = Some(ConfigPlugins {
             reconciler,
-            applied,
+            state: tokio::sync::Mutex::new(ConfigPluginsState {
+                applied,
+                checked_generation: None,
+            }),
             config_file,
             pure,
         });
@@ -453,12 +479,24 @@ impl ProjectScopeRefresh {
     }
     fn global_paths(&self) -> Vec<(PathBuf, WatchPath)> {
         let cfg = self.installed.config_file();
+        let profiles = cfg.with_file_name("profiles");
         let mut global = vec![
             (cfg.to_owned(), WatchPath::File),
-            (cfg.with_file_name("profiles"), WatchPath::Tree),
+            (profiles.clone(), WatchPath::Tree),
             (self.tool_priority.path().to_owned(), WatchPath::File),
             (super::config::user_bundle_config_root(cfg), WatchPath::Tree),
         ];
+        // The tree watch sees link replacements, not writes to their targets.
+        if let Ok(entries) = std::fs::read_dir(&profiles) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "toml")
+                    && let Ok(target) = std::fs::read_link(&path)
+                {
+                    global.push((profiles.join(target), WatchPath::File));
+                }
+            }
+        }
         global.extend(
             self.installed
                 .registry_files()
@@ -478,12 +516,37 @@ impl ProjectScopeRefresh {
         global
     }
     pub fn watch_global(&self) {
-        let watched = lock_unpoison(&self.watched_scopes);
-        self.changes.set_paths(
-            self.global_paths()
-                .into_iter()
-                .chain(watched.values().flatten().cloned()),
-        );
+        self.sync_watches(&mut lock_unpoison(&self.watched_scopes), true);
+    }
+    fn sync_watches(&self, watched: &mut WatchedScopes, force: bool) -> Option<u64> {
+        // A newly created parent directory or replaced symlink can change the
+        // native watch locations even when the requested paths are identical.
+        let generation = self.changes.generation();
+        if force || watched.generation != generation {
+            self.changes.set_paths(
+                self.global_paths().into_iter().chain(
+                    watched
+                        .scopes
+                        .values()
+                        .flat_map(|s| s.paths.iter().cloned()),
+                ),
+            );
+            watched.generation = generation;
+        }
+        generation
+    }
+    fn watched_generation(&self, watched: &mut WatchedScopes) -> Option<u64> {
+        watched.generation?;
+        self.sync_watches(watched, false)
+    }
+    fn watched_scope_generation(&self, key: &ScopeKey, roots: &[PathBuf]) -> Option<(u64, u64)> {
+        let mut watched = lock_unpoison(&self.watched_scopes);
+        let scope = watched.scopes.get(key)?;
+        if !roots.iter().all(|root| scope.roots.contains(root)) {
+            return None;
+        }
+        let epoch = scope.epoch;
+        Some((self.watched_generation(&mut watched)?, epoch))
     }
     pub fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
         self.changes.subscribe_notify()
@@ -587,21 +650,36 @@ impl ProjectScopeRefresh {
         }
         let before = runtime.effective_manifest().generation;
         let a = inst.await;
-        let b = Self::refresh_config_plugins(cfg, explicit).await;
+        let b = self.refresh_config_plugins(cfg, explicit).await;
         self.sync_tool_priority(runtime, explicit);
         a?;
         b?;
         Ok(runtime.effective_manifest().generation != before)
     }
     async fn refresh_config_plugins(
+        &self,
         config: &ConfigPlugins,
         explicit: bool,
     ) -> Result<(), CoreError> {
-        let mut applied = config.applied.lock().await;
-        let loaded = match read_plugin_config(&config.config_file) {
-            Ok(next) if !explicit && *applied == next => return Ok(()),
+        let mut state = config.state.lock().await;
+        let input_gen = self.watched_generation(&mut lock_unpoison(&self.watched_scopes));
+        if !explicit && input_gen.is_some() && state.checked_generation == input_gen {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.config_plugin_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let config_file = config.config_file.clone();
+        let read = tokio::task::spawn_blocking(move || read_plugin_config(&config_file))
+            .await
+            .map_err(|e| CoreError::Invalid(format!("read plugin config: {e}")))?;
+        let loaded = match read {
+            Ok(next) if !explicit && state.applied == next => {
+                state.checked_generation = input_gen;
+                return Ok(());
+            }
             Ok(next) => {
-                *applied = next.clone();
+                state.applied = next.clone();
                 next.as_deref()
                     .map_or_else(|| Ok(Vec::new()), crate::app::config::parse_plugin_config)
                     .map_err(|e| CoreError::Invalid(format!("load plugin config: {e:#}")))
@@ -625,7 +703,9 @@ impl ProjectScopeRefresh {
         if let Some(e) = cfg_err {
             return Err(e);
         }
-        res.map_err(inv)
+        res.map_err(inv)?;
+        state.checked_generation = input_gen;
+        Ok(())
     }
     async fn refresh_project(
         &self,
@@ -679,7 +759,23 @@ impl ProjectScopeRefresh {
             (_, e) => e,
         };
         let bundles_enabled = !self.installed.builtin_selection().is_bare();
-        let input_gen = self.changes.generation();
+        let input_gen = self.watched_scope_generation(&key, roots);
+        let permissions_unchanged = state
+            .permissions_snapshot
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &snap) || **prev == *snap);
+        if !explicit
+            && input_gen.is_some()
+            && state.bundle_input_generation == input_gen
+            && state.base_revision == base.revision
+            && state.roots == roots
+            && state.skill_roots == skill_roots
+            && runtime.scope_overlay(&key).is_some()
+            && state.policy.as_ref().is_none_or(|p| p.roots == all_roots)
+            && permissions_unchanged
+        {
+            return Ok(false);
+        }
         let scan = explicit
             || state.bundle_inputs.is_none()
             || state.roots != roots
@@ -704,6 +800,9 @@ impl ProjectScopeRefresh {
                 tool_priority: BTreeMap::new(),
             }
         } else {
+            #[cfg(test)]
+            self.scope_input_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             ScopeInputs::scan(
                 &base,
                 roots.to_vec(),
@@ -719,7 +818,7 @@ impl ProjectScopeRefresh {
             p.update_scope(
                 &key,
                 &mut state.policy,
-                snap,
+                snap.clone(),
                 all_roots,
                 inputs.permission_preset,
             )
@@ -729,6 +828,7 @@ impl ProjectScopeRefresh {
         let skill_roots_changed = state.skill_roots != skill_roots;
         state.bundle_inputs = Some(inputs.bundle_inputs);
         state.bundle_input_generation = input_gen;
+        state.permissions_snapshot = Some(snap);
         if !explicit
             && !skill_roots_changed
             && state.attempted == Some(inputs.fingerprint)
@@ -922,6 +1022,7 @@ impl ProjectScopeRefresh {
             .chain(&errors[base_end..])
             .map(|(_, m)| m.clone())
             .collect();
+        state.bundle_errors = errors[base_end..].iter().cloned().collect();
         if !changed {
             return if errors.is_empty() {
                 Ok(false)
@@ -1332,7 +1433,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
     }
     fn detach_scope(&self, key: &ScopeKey) -> Option<Box<dyn Send>> {
         let r = lock_unpoison(&self.scopes).remove(key);
-        lock_unpoison(&self.watched_scopes).remove(key);
+        lock_unpoison(&self.watched_scopes).scopes.remove(key);
         let s = self.installed.source_cache().detach_scope(key);
         (r.is_some() || !s.is_empty()).then(|| Box::new((r, s)) as Box<dyn Send>)
     }
@@ -1370,26 +1471,31 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         }
         let (live, key) = (runtime.scope_keys(), scope.key());
         let mut watched = lock_unpoison(&self.watched_scopes);
-        let before = watched.len();
-        watched.retain(|k, _| live.contains(k) || *k == key);
-        let changed = watched.get(&key) != Some(&desired);
-        // Re-resolve FSEvents destinations after a watched link is replaced.
-        #[cfg(target_os = "macos")]
-        let changed = self.changes.generation().is_some_and(|generation| {
-            self.watch_generation
-                .swap(generation, std::sync::atomic::Ordering::Relaxed)
-                != generation
-        }) || changed;
+        let before = watched.scopes.len();
+        watched.scopes.retain(|k, _| live.contains(k) || *k == key);
+        let prev = watched.scopes.get(&key);
+        let changed = prev.is_none_or(|s| s.paths != desired);
         if changed {
-            watched.insert(key, desired);
-        }
-        if changed || watched.len() != before {
-            self.changes.set_paths(
-                self.global_paths()
-                    .into_iter()
-                    .chain(watched.values().flatten().cloned()),
+            // A cancelled bind can switch roots and back without a file event
+            // or a scan. Only a continuous watch can reuse the previous scan.
+            let epoch = match prev {
+                Some(s) if s.roots == trusted => s.epoch,
+                _ => {
+                    watched.next_epoch += 1;
+                    watched.next_epoch
+                }
+            };
+            watched.scopes.insert(
+                key,
+                ScopeWatch {
+                    paths: desired,
+                    roots: trusted,
+                    epoch,
+                },
             );
         }
+        let update = changed || watched.scopes.len() != before;
+        self.sync_watches(&mut watched, update);
     }
     fn enforces_project_trust(&self) -> bool {
         true
@@ -1453,6 +1559,24 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             lines
         })
     }
+    fn bundle_errors<'a>(
+        &'a self,
+        scope: &'a CatalogScope,
+    ) -> BoxFuture<'a, BTreeMap<String, String>> {
+        Box::pin(async move {
+            let mut errors = self.installed.bundle_errors();
+            if matches!(scope, CatalogScope::Project { .. }) {
+                let state = self.scope_state(&scope.key());
+                let state = state.lock().await;
+                // A project bundle stands in for the installed one with its id.
+                for b in state.bundles.values().filter_map(|r| r.published.as_ref()) {
+                    errors.remove(&b.catalog.bundle().identity().id);
+                }
+                errors.extend(state.bundle_errors.clone());
+            }
+            errors
+        })
+    }
 }
 
 #[test]
@@ -1483,17 +1607,285 @@ fn unchanged_scope_watches_preserve_input_generation() -> anyhow::Result<()> {
             assert_eq!(refresh.path_updates(), updates);
             assert_eq!(refresh.input_generation(), generation);
         }
-        // A real invalidation must still be observed. On macOS this re-resolves
-        // symlink destinations exactly once, even when the logical paths are unchanged.
+        // A real invalidation re-resolves physical paths exactly once, even
+        // when the logical paths are unchanged.
         refresh.invalidate_inputs();
         let invalidated = refresh.input_generation();
         assert_ne!(invalidated, generation);
         refresh.watch_scope(&runtime, &scope, dir);
-        let expected = updates + u64::from(cfg!(target_os = "macos"));
+        let expected = updates + 1;
         assert_eq!(refresh.path_updates(), expected);
         refresh.watch_scope(&runtime, &scope, dir);
         assert_eq!(refresh.path_updates(), expected);
         assert_eq!(refresh.input_generation(), invalidated);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unwatched_global_refresh_rereads_plugin_config() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir()?;
+    let config = tmp.path().join("config.toml");
+    std::fs::write(&config, "schema_version = 3\n")?;
+    let runtime = Arc::new(RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    ));
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(config.clone()),
+    ))
+    .with_config_plugins(Arc::new(RuntimeReconciler::new(runtime.clone())), false)?;
+    refresh.refresh_if_changed(&runtime).await?;
+    std::fs::write(&config, "[plugins.invalid")?;
+    assert!(refresh.refresh_if_changed(&runtime).await.is_err());
+    assert_eq!(refresh.config_plugin_reads.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn global_refresh_tracks_symlinked_profile_target() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir()?;
+    let profiles = tmp.path().join("profiles");
+    let external = tempfile::tempdir()?;
+    let target = external.path().join("settings.toml");
+    std::fs::create_dir(&profiles)?;
+    std::fs::write(&target, "")?;
+    std::os::unix::fs::symlink(&target, profiles.join("default.toml"))?;
+    let runtime = Arc::new(RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    ));
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(tmp.path().join("config.toml")),
+    ))
+    .with_config_plugins(Arc::new(RuntimeReconciler::new(runtime.clone())), false)?;
+    refresh.watch_global();
+    let before = refresh.input_generation();
+    refresh.refresh_if_changed(&runtime).await?;
+    refresh.refresh_if_changed(&runtime).await?;
+    let reads = refresh.config_plugin_reads.load(Ordering::Relaxed);
+    // FSEvents may deliver the fixture's creation after watch_global.
+    if before == refresh.input_generation() {
+        assert_eq!(reads, 1);
+    }
+
+    let notify = refresh.subscribe_notify();
+    let changed = notify.notified();
+    std::fs::write(&target, "[broken")?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), changed).await?;
+    assert!(refresh.refresh_if_changed(&runtime).await.is_err());
+    assert_eq!(
+        refresh.config_plugin_reads.load(Ordering::Relaxed),
+        reads + 1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_refresh_after_watch_returns_to_previous_root() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    use hya_domain::domain::ProjectId;
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().canonicalize()?;
+    let a = dir.join("a");
+    let b = dir.join("b");
+    let mut permissions = String::from("schema_version = 1\n");
+    for root in [&a, &b] {
+        std::fs::create_dir_all(root.join(".hya"))?;
+        permissions.push_str(&format!("[projects.{root:?}]\ntrust = \"all\"\n"));
+    }
+    std::fs::write(dir.join("permissions.toml"), permissions)?;
+    let runtime = RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    );
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(dir.join("config.toml")),
+    ));
+    let id = ProjectId::new();
+    let scope = |root: &Path| CatalogScope::Project {
+        id,
+        roots: vec![root.to_owned()],
+    };
+    refresh.watch_scope(&runtime, &scope(&a), &a);
+    refresh.refresh_scope(&runtime, &scope(&a)).await?;
+    // Binding B was cancelled after registration but before refresh_scope.
+    refresh.watch_scope(&runtime, &scope(&b), &b);
+    std::fs::write(a.join(".hya/config.toml"), "[broken")?;
+    refresh.watch_scope(&runtime, &scope(&a), &a);
+    assert!(refresh.refresh_scope(&runtime, &scope(&a)).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_refresh_before_and_after_creating_config_directory() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::ToolRegistry;
+    use hya_domain::domain::ProjectId;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?.join("project");
+    std::fs::create_dir(&root)?;
+    std::fs::write(
+        tmp.path().join("permissions.toml"),
+        format!(
+            "schema_version = 1\n[projects.{:?}]\ntrust = \"all\"\n",
+            root.to_string_lossy()
+        ),
+    )?;
+    let runtime = RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    );
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(tmp.path().join("config.toml")),
+    ));
+    let scope = CatalogScope::Project {
+        id: ProjectId::new(),
+        roots: vec![root.clone()],
+    };
+    // A global watch alone cannot cover direct project refreshes.
+    refresh.watch_global();
+    refresh.refresh_scope(&runtime, &scope).await?;
+    refresh.refresh_scope(&runtime, &scope).await?;
+    assert_eq!(
+        refresh
+            .scope_input_scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+
+    refresh.watch_scope(&runtime, &scope, &root);
+    refresh.refresh_scope(&runtime, &scope).await?;
+    let notify = refresh.subscribe_notify();
+    let wait_for_change = async |before| {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let notified = notify.notified();
+                if refresh.input_generation() != before {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+    };
+    let before = refresh.input_generation();
+    std::fs::create_dir(root.join(".hya"))?;
+    if refresh.changes.native_generation().is_some() {
+        wait_for_change(before).await?;
+    }
+    // The first bind after mkdir must watch the newly available parent.
+    refresh.watch_scope(&runtime, &scope, &root);
+    refresh.refresh_scope(&runtime, &scope).await?;
+    let before = refresh.input_generation();
+    std::fs::write(root.join(".hya/config.toml"), "[broken")?;
+    wait_for_change(before).await?;
+    refresh.watch_scope(&runtime, &scope, &root);
+    assert!(refresh.refresh_scope(&runtime, &scope).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> anyhow::Result<()> {
+    use crate::engine::AgentCatalog;
+    use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+    use hya_domain::domain::ProjectId;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir()?;
+    let config_dir = tmp.path().join("config");
+    let project_dir = tmp.path().join("project");
+    std::fs::create_dir_all(&config_dir)?;
+    std::fs::create_dir_all(project_dir.join(".hya"))?;
+    let config_file = config_dir.join("config.toml");
+    let perms_file = config_dir.join("permissions.toml");
+    let project_config = project_dir.join(".hya/config.toml");
+    std::fs::write(&config_file, "schema_version = 3\n")?;
+    std::fs::write(&project_config, "")?;
+    let canon_project = std::fs::canonicalize(&project_dir)?;
+    std::fs::write(
+        &perms_file,
+        format!(
+            "schema_version = 1\n\n[projects.{:?}]\ntrust = \"all\"\n",
+            canon_project.to_string_lossy()
+        ),
+    )?;
+
+    let store = Arc::new(PermissionsStore::open(perms_file)?);
+    let snap = store.snapshot();
+    let (plane, _rx) = PermissionPlane::new(PermissionPolicy::default());
+    let perms = RuntimePermissions::new(store, None, RuntimePermissionMode::default(), plane, snap);
+    let runtime = RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default()))?),
+    );
+    let refresh = ProjectScopeRefresh::new(Arc::new(
+        InstalledBundleRefresh::new(crate::app::InstalledSource::default())
+            .with_config_file(config_file),
+    ))
+    .with_permissions(Some(perms));
+
+    let scope = CatalogScope::Project {
+        id: ProjectId::new(),
+        roots: vec![canon_project.clone()],
+    };
+    refresh.watch_scope(&runtime, &scope, &canon_project);
+    let gen0 = refresh
+        .input_generation()
+        .ok_or_else(|| anyhow::anyhow!("expected active file watcher generation"))?;
+
+    // First refresh scans ScopeInputs once and publishes the scope overlay.
+    let _ = refresh.refresh_scope(&runtime, &scope).await?;
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 1);
+
+    // Repeated non-explicit refreshes with an unchanged input_gen skip ScopeInputs::scan.
+    for _ in 0..5 {
+        let changed = refresh.refresh_scope(&runtime, &scope).await?;
+        assert!(!changed);
+        assert_eq!(refresh.input_generation(), Some(gen0));
+    }
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 1);
+
+    // Editing a watched project config file advances input_gen and triggers a fresh scan.
+    let notify = refresh.subscribe_notify();
+    std::fs::write(&project_config, "# updated\n")?;
+    let mut gen1 = refresh.input_generation();
+    if gen1 == Some(gen0) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), notify.notified()).await;
+        gen1 = refresh.input_generation();
+    }
+    if gen1 == Some(gen0) {
+        // Fallback if the container filesystem does not deliver inotify promptly.
+        refresh.invalidate_inputs();
+        gen1 = refresh.input_generation();
+    }
+    assert_ne!(gen1, Some(gen0));
+    let _ = refresh.refresh_scope(&runtime, &scope).await?;
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 2);
+
+    // Once caught up to the new generation, subsequent non-explicit calls skip scanning again.
+    let changed = refresh.refresh_scope(&runtime, &scope).await?;
+    assert!(!changed);
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 2);
+
+    // explicit = true always forces a fresh ScopeInputs::scan even when input_gen is unchanged.
+    let _ = refresh.refresh_scope_explicit(&runtime, &scope).await?;
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 3);
     Ok(())
 }

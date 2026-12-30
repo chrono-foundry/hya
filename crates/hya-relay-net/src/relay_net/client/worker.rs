@@ -1,5 +1,5 @@
 //! Cloudflare room routing and per-direction credit. The Worker never terminates
-//! Noise or TLS. Only the Host upgrade can carry the operator credential.
+//! Noise or TLS. Only Host and Accept upgrades can carry the operator credential.
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};

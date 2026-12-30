@@ -129,6 +129,8 @@ async fn replay_advances_over_a_filtered_page_and_deduplicates_live_events() {
             &'a self,
             _: &'a str,
             _: &'a str,
+            _: usize,
+            _: Option<usize>,
         ) -> Call<'a, Vec<SessionId>> {
             unreachable!()
         }

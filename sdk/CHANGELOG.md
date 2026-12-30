@@ -1,9 +1,33 @@
 # 5.0.0 (major)
 
+- `MessageInfo.isCompaction` (`is_compaction`) marks system messages produced by
+  context compaction (`ContextCompacted`) directly on message projections so
+  clients do not need to replay raw session events to identify compaction
+  markers. HTTP responses omit the field by default for strict older clients.
+  Send `X-Hya-Message-Compaction: 1` on `ListMessages`, `GetMessage` or
+  `HydrateTui` to opt in. The Rust SDK message lists and the TUI do this
+  automatically. The Rust `SessionMirror` also updates the marker when it
+  applies a streamed `CompactionApplied`. gRPC needs no opt-in. When available,
+  the field is explicitly false for other system messages and absent for
+  non-system messages. Older daemons ignore the header and omit the field;
+  ACP falls back to event replay
+  when it needs missing flags. Rust consumers constructing `pb::MessageInfo`
+  can use `..Default::default()`.
+
+- `SessionInfo.agentModelOverride` reports the current agent’s stored model
+  independently of the session model. When setting `model` in `UpdateSession`,
+  pass `agentModelOverride` to restore it separately, or an empty string to
+  clear it. Omitting the field keeps the existing model update behavior.
+
+- The Rust client adds `Sdk::stream_session_with_descendants` for optional
+  descendant events and `Sdk::list_interactions_page` / `Sdk::list_all_interactions`
+  for paginated pending requests. Existing callers need no changes.
+
 - CatalogReader revision 3 adds `permissions_file`, `models_file` and `additional_config_files` to `RuntimeContext`. The host resolves both paths using the active configuration layers. Require revision 3 to rely on these fields. Rust consumers constructing the message can use `..Default::default()` for unused fields.
 
 - Reorganize the protocol, hya-bus, Native ABI and TUI extension guides. No API changes or migration required for this documentation update.
 - Document that a bundle needs no mount for a hook point that it declares for others to implement (`<bundle-id>:<point>`). Hosts 0.68.1 to 0.68.3 wrongly skip such a bundle.
+- `BundleSummary.state` can be `failed`: the server could not load the bundle, and `error` gives the reason. Hosts up to 0.68.4 report `active`. No field changes.
 - Remove the retired `hya/workflow` bundle and `*.hya.md` workflows from the examples. No API changes.
 
 Adds explicit session model clearing to the `hya.v2` update contract and the
@@ -19,6 +43,10 @@ session setup restores an originally unset model.
 Migration: add a `ModelCleared` arm to exhaustive `Event` matches. No changes
 are required for wildcard matches or clients that do not consume session model
 events. Existing `SessionMirror` clients require no API changes.
+
+- `hya_api::sdk::Sdk::list_messages_tail(id, tail, before)` queries the
+  existing `GET /v2/sessions/{id}/messages` endpoint with `tail` and optional
+  `before` cursor parameters.
 
 # 4.0.2 (patch)
 

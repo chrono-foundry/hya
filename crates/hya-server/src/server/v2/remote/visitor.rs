@@ -40,7 +40,7 @@ impl Scope {
     }
     async fn info(&self, st: &ServerState, id: &str) -> Result<pb::SessionInfo, V2Error> {
         self.check(st, id).await?;
-        let mut s = core::get_session_info(st, id).await?;
+        let mut s = core::get_session_info_own_cost(st, id).await?;
         self.redact(&mut s);
         Ok(s)
     }
@@ -62,7 +62,7 @@ impl Scope {
             }
             Self::Sessions(ids) => Some(ids),
         };
-        let mut result = core::list_sessions_filtered(st, r, ids).await?;
+        let mut result = core::list_sessions_filtered_own_cost(st, r, ids).await?;
         for s in &mut result.sessions {
             self.redact(s);
         }
@@ -83,6 +83,7 @@ impl Scope {
         st: &SharedState,
         p: &Principal,
         r: pb::HydrateTuiRequest,
+        include_compaction: bool,
     ) -> Result<pb::HydrateTuiResponse, V2Error> {
         let sessions = self
             .list(
@@ -160,6 +161,7 @@ impl Scope {
                     },
                     ..Default::default()
                 },
+                include_compaction,
             )
             .await?;
             let page = msgs.page.unwrap_or_default();
@@ -380,10 +382,14 @@ pub(super) async fn dispatch(
             return Ok(next.run(req).await);
         }
         ("POST", ["tui-hydrate"]) => {
-            return Ok(Json(scope.hydrate(st, &p, body(st, req).await?).await?).into_response());
+            let include_compaction = extra::include_compaction(req.headers());
+            let h = scope
+                .hydrate(st, &p, body(st, req).await?, include_compaction)
+                .await?;
+            return Ok(extra::message_response(Json(h)));
         }
         ("GET", ["bootstrap" | "location" | "models" | "agents"]) => {
-            let h = scope.hydrate(st, &p, Default::default()).await?;
+            let h = scope.hydrate(st, &p, Default::default(), false).await?;
             let b = h.bootstrap.unwrap_or_default();
             return Ok(match route[0] {
                 "location" => Json(h.location.unwrap_or_default()).into_response(),

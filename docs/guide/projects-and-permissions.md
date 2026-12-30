@@ -110,7 +110,9 @@ Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directl
 | `plan` | Explore and plan with read-only tools. Ask before making changes. |
 | `dont_ask` | Allow read-only tools and explicitly allowed actions. Deny anything that would prompt. |
 | `bypass` | Confirm once when switching in, then skip prompts. Explicit denies still apply by default. |
-| [Auto](auto-review.md) | Use the optional `hya/auto-review` bundle to decide tool requests that would prompt you. Choose the reviewer in `config.toml`. |
+| [Auto](auto-review.md) | Let the `hya/auto-review` bundle decide tool requests that would prompt you. Choose the reviewer in `config.toml`. |
+
+**Every mode starts subagents without asking.** Each action of a subagent is still checked. Add `Task` or `Task(<agent>)` to `ask` or `deny` to control which subagents may start, also those started from a REPL Mode script.
 
 **Headless runs can edit files and run commands without a prompt.** Fresh local runs start in `bypass` when no mode, `allow` rule, or `ask` rule applies. Set `default_mode = "dont_ask"` to decline actions that would require approval. This leaves [checkout trust](../advanced/automation.md#headless-checkout-trust-and-permissions) unchanged.
 
@@ -127,6 +129,8 @@ Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directl
 Session modes and `permissions.toml` accept these aliases. Hya reports the canonical name and rejects unknown modes.
 
 For sessions, `/permissions Auto` and `/permissions auto` select `hya/auto-review/auto`.
+
+To start every new session in a bundle mode, set `default_mode = "Auto"` or `default_mode = "<bundle-id>/<mode-id>"` in `permissions.toml`, globally, in a preset or for a Project. Sessions that already exist keep their mode. If the bundle is not installed or enabled, the session uses `default` and asks.
 
 Bundles can register `<bundle-id>/<mode-id>`. Your rules apply first. In a bundle mode, the bundle handles remaining approval decisions even if `default_mode` is `bypass` or `dont_ask`. Unresolved requests go to you or are declined in unattended runs.
 
@@ -210,6 +214,8 @@ allow = ["WebFetch(domain:docs.rs)", "mcp__github__*"]
 
 **Shell rules cannot isolate a process.** Hya cannot reliably check commands built at runtime with `$cmd` or `eval`, the contents of scripts, or every Bash syntax variation. Use a sandbox when you need isolation.
 
+**File denies also cover paths that a shell command names.** `Read(.env)` in `deny` blocks `cat .env`, `head < .env` and `cp .env copy`, in `bypass` too. `Edit(...)` and `Write(...)` block redirections such as `> .env`. Only literal paths count, resolved from the working directory of the session: `cat $file`, `cat *.env` and a script that opens the file still run. `Read`, `Read(*)` and other rules on every file limit the file tools only.
+
 <details>
 <summary>Shell patterns and approval limits</summary>
 
@@ -238,6 +244,7 @@ Without an active Bash deny, Hya prompts in `default`, `accept_edits`, and `plan
 | External folders | `ExternalDir(/tmp/artifacts)` |
 | Web | `WebFetch(domain:docs.rs)`, `WebSearch` |
 | Skills | `Skill(deploy)` |
+| Subagents | `Task` for all of them, `Task(hya-scout)` for one agent |
 | MCP | `mcp__github__*` for a server or `Mcp(github:list_issues)` for one tool |
 
 </details>

@@ -98,6 +98,26 @@ pub(in crate::app) async fn assert_discovery_and_refresh(
             ..Default::default()
         };
         let protocol = kinds.protocol(&relay_provider.kind).unwrap().clone();
+        // An edit can supersede the captured endpoint either before account
+        // renewal or between renewal and the model RPC. Neither may dispatch.
+        for current_checks in 0..=1 {
+            let checks = std::cell::Cell::new(0);
+            let stale = discover_current(
+                kinds,
+                &relay_provider,
+                &relay_cred,
+                protocol.clone(),
+                || {
+                    let n = checks.get();
+                    checks.set(n + 1);
+                    std::future::ready(n < current_checks)
+                },
+            )
+            .await;
+            assert_eq!(stale.result, PCR::Unavailable);
+            assert!(stale.rows.is_none());
+            assert_eq!(checks.get(), current_checks + 1);
+        }
         let result = discover(kinds, &relay_provider, &relay_cred, protocol).await;
         assert_eq!(result.result, PCR::Models, "{:?}", result.error);
         assert_eq!(result.rows.unwrap()[0].id, "claude-sonnet-4-6");

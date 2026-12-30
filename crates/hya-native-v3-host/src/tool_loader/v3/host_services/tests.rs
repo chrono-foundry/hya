@@ -804,3 +804,133 @@ async fn peer_manifest_stays_readable_for_bundles_that_predate_mounts() {
     assert_eq!(manifest["digest"], "sha256:new");
     assert_eq!(found.digest, "sha256:new");
 }
+
+#[tokio::test]
+async fn find_sessions_with_extension_paginates_via_store_and_validates_cursor() {
+    let mut sessions: Vec<SessionId> = (0..10).map(|_| SessionId::new()).collect();
+    sessions.sort();
+
+    type PageCall = (String, String, usize, Option<usize>);
+    struct PagedExtensionHost {
+        sessions: Vec<SessionId>,
+        calls: Arc<std::sync::Mutex<Vec<PageCall>>>,
+    }
+    impl abi::HostRuntime for PagedExtensionHost {
+        fn find_sessions_with_extension<'a>(
+            &'a self,
+            bundle: &'a str,
+            kind: &'a str,
+            offset: usize,
+            limit: Option<usize>,
+        ) -> BoxFuture<'a, std::result::Result<Vec<SessionId>, abi::HostError>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((bundle.to_owned(), kind.to_owned(), offset, limit));
+            let slice: Vec<SessionId> = match limit {
+                Some(n) => self.sessions.iter().copied().skip(offset).take(n).collect(),
+                None => self.sessions.iter().copied().skip(offset).collect(),
+            };
+            Box::pin(async move { Ok(slice) })
+        }
+    }
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let host = Arc::new(PagedExtensionHost {
+        sessions: sessions.clone(),
+        calls: Arc::clone(&calls),
+    });
+    let rpc = runtime_host_rpc("caller/a", host.clone(), None);
+    let dispatch = rpc.dispatch.unwrap();
+
+    let make_call = |bundle: &str, kind: &str, limit: u32, cursor: Vec<u8>| {
+        let pkt = Packet::<_, Attachment>::new(h::FindSessionsWithExtensionRequest {
+            bundle: bundle.into(),
+            kind: kind.into(),
+            page: Some(w::Page { limit, cursor }),
+        })
+        .encode(ENCODING_PROTOBUF)
+        .unwrap();
+        let opts = CallOptions {
+            interface_id: session_store::ID,
+            method_id: session_store::FIND_SESSIONS_WITH_EXTENSION.id.method,
+            encoding: ENCODING_PROTOBUF,
+            context_token: 0,
+            budget_ns: 0,
+            deadline_mono_ns: 0,
+        };
+        (Incoming::for_test(opts), pkt)
+    };
+
+    // Multi-page traversal with page size 4 across 10 sessions (4, 4, 2).
+    let mut collected = Vec::new();
+    let mut cursor = Vec::new();
+    let mut first_next_cursor = Vec::new();
+    loop {
+        let (call, pkt) = make_call("wf", "started", 4, cursor);
+        let reply = dispatch(call, pkt).await;
+        assert_eq!(reply.code, STATUS_OK, "{}", reply.message);
+        let resp = reply
+            .payload
+            .decode::<h::FindSessionsWithExtensionResponse>(ENCODING_PROTOBUF)
+            .unwrap()
+            .message;
+        collected.extend(resp.sessions);
+        if first_next_cursor.is_empty() {
+            first_next_cursor = resp.next_cursor.clone();
+        }
+        if resp.next_cursor.is_empty() {
+            break;
+        }
+        cursor = resp.next_cursor;
+    }
+    let expected_strings: Vec<String> = sessions.iter().map(ToString::to_string).collect();
+    assert_eq!(collected, expected_strings);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            ("wf".into(), "started".into(), 0, Some(5)),
+            ("wf".into(), "started".into(), 4, Some(5)),
+            ("wf".into(), "started".into(), 8, Some(5)),
+        ]
+    );
+
+    // Exact page boundary (limit 5 across 10 sessions -> 2 pages, empty next_cursor on page 2).
+    calls.lock().unwrap().clear();
+    let (call, pkt) = make_call("wf", "started", 5, vec![]);
+    let p1 = dispatch(call, pkt)
+        .await
+        .payload
+        .decode::<h::FindSessionsWithExtensionResponse>(ENCODING_PROTOBUF)
+        .unwrap()
+        .message;
+    assert_eq!(p1.sessions.len(), 5);
+    assert!(!p1.next_cursor.is_empty());
+    let (call, pkt) = make_call("wf", "started", 5, p1.next_cursor);
+    let p2 = dispatch(call, pkt)
+        .await
+        .payload
+        .decode::<h::FindSessionsWithExtensionResponse>(ENCODING_PROTOBUF)
+        .unwrap()
+        .message;
+    assert_eq!(p2.sessions.len(), 5);
+    assert!(p2.next_cursor.is_empty());
+
+    // Cursor from a different (caller_bundle, bundle, kind) must be rejected before querying store.
+    calls.lock().unwrap().clear();
+    let (call, pkt) = make_call("wf", "other", 4, first_next_cursor.clone());
+    assert_eq!(dispatch(call, pkt).await.code, STATUS_INVALID_ARGUMENT);
+    let (call, pkt) = make_call("other", "started", 4, first_next_cursor.clone());
+    assert_eq!(dispatch(call, pkt).await.code, STATUS_INVALID_ARGUMENT);
+    let other_caller_rpc = runtime_host_rpc("caller/b", host, None);
+    let other_dispatch = other_caller_rpc.dispatch.unwrap();
+    let (call, pkt) = make_call("wf", "started", 4, first_next_cursor);
+    assert_eq!(
+        other_dispatch(call, pkt).await.code,
+        STATUS_INVALID_ARGUMENT
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "rejected cursor must not query store"
+    );
+}

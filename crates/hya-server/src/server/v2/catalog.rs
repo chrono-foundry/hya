@@ -13,7 +13,8 @@ use serde_json::{Map, Value, json};
 use crate::app::bundle_control::{self, BundleControl, RegistryControl};
 use crate::app::bundle_view;
 use crate::app::commands::{
-    CatalogPlace, CommandInfo, SkillInfo, command_listing as sup_commands, session_skill_listing,
+    CatalogPlace, CommandDiagnostic, CommandInfo, SkillInfo, command_listing as sup_commands,
+    command_listing_with_skills as sup_commands_with_skills, session_skill_listing,
     skill_listing as sup_skills,
 };
 use crate::app::config::ModelEntryOverride;
@@ -270,11 +271,22 @@ pub(crate) async fn bundle_summaries(
     dir: Option<&Path>,
 ) -> Result<Vec<pb::BundleSummary>, V2Error> {
     let inv = dir.map(|d| d.join(".hya/bundles"));
+    let scope = st.engine.catalog_scope_for_directory(dir).await?;
+    let mut failed = st.engine.bundle_errors(&scope).await;
     Ok(bundles_mgr(st)?
         .list(inv.as_deref())
         .await
         .map_err(bundle_err)?
         .into_iter()
+        .map(|mut l| {
+            // The registry does not know whether this server could load the bundle.
+            if l.state == "active"
+                && let Some(error) = failed.remove(&l.id)
+            {
+                (l.state, l.error) = ("failed".into(), error);
+            }
+            l
+        })
         .map(|l| pb::BundleSummary {
             id: l.id,
             version: l.version,
@@ -326,7 +338,7 @@ pub(crate) async fn tui_extension_rows(
 
 async fn reload_catalog(st: &ServerState) {
     if let Some(c) = &st.provider_control
-        && matches!(c.reload_catalog().await, Ok(true))
+        && matches!(c.try_reload_catalog().await, Ok(true))
     {
         st.notify_catalog_updated();
     }
@@ -448,6 +460,20 @@ pub(crate) async fn command_listing(
     s: Option<SessionId>,
 ) -> Result<(Vec<pb::CommandSummary>, Vec<pb::CatalogDiagnostic>), V2Error> {
     let (cmds, diags) = sup_commands(st.command_catalog(), place, s).await?;
+    Ok(map_commands(cmds, diags))
+}
+pub(crate) async fn command_listing_with_skills(
+    st: &ServerState,
+    place: &CatalogPlace,
+    skills: Vec<SkillInfo>,
+) -> Result<(Vec<pb::CommandSummary>, Vec<pb::CatalogDiagnostic>), V2Error> {
+    let (cmds, diags) = sup_commands_with_skills(st.command_catalog(), place, skills).await?;
+    Ok(map_commands(cmds, diags))
+}
+fn map_commands(
+    cmds: Vec<CommandInfo>,
+    diags: Vec<CommandDiagnostic>,
+) -> (Vec<pb::CommandSummary>, Vec<pb::CatalogDiagnostic>) {
     let cmds = cmds
         .into_iter()
         .map(|r: CommandInfo| pb::CommandSummary {
@@ -471,9 +497,9 @@ pub(crate) async fn command_listing(
             message: d.message,
         })
         .collect();
-    Ok((cmds, diags))
+    (cmds, diags)
 }
-fn map_skills(
+pub(crate) fn map_skills(
     skills: Vec<SkillInfo>,
     diags: Vec<SkillDiagnostic>,
 ) -> (Vec<pb::SkillSummary>, Vec<pb::CatalogDiagnostic>) {
@@ -498,13 +524,6 @@ fn map_skills(
         })
         .collect();
     (skills, diags)
-}
-pub(crate) fn skill_listing(
-    st: &ServerState,
-    place: &CatalogPlace,
-) -> (Vec<pb::SkillSummary>, Vec<pb::CatalogDiagnostic>) {
-    let (s, d) = sup_skills(st.command_catalog(), place);
-    map_skills(s, d)
 }
 pub(crate) fn tool_rows(st: &ServerState) -> Vec<pb::ToolSummary> {
     st.engine
@@ -623,7 +642,9 @@ ep!(list_agents(st, query req: pb::ListAgentsRequest) -> pb::ListAgentsResponse 
 ep!(list_bundles(st, query req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
     if let Some(sid) = scope_session(&st, &req.session).await? {
         let binding = st.engine.acquire_session_catalog(sid).await?;
-        let bundles = bundle_view::active(&binding);
+        let (scope, _) = st.engine.catalog_place_for_session(sid).await?;
+        let mut bundles = bundle_view::active(&binding);
+        bundle_view::add_failed(&mut bundles, st.engine.bundle_errors(&scope).await);
         return Ok(Json(pb::ListBundlesResponse { bundles }));
     }
     pb::ListBundlesResponse { bundles: bundle_summaries(&st, request_scope(&req.directory)?.as_deref()).await? }

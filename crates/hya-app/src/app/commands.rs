@@ -143,11 +143,11 @@ impl CatalogPlace {
         self.scope.project_roots()
     }
     pub async fn with_trust(mut self, st: CommandCatalog<'_>) -> Result<Self, CoreError> {
+        let b = self.bind(st).await?;
         if self.workdir.is_some() {
-            let b = self.bind(st).await?;
             self.trusted_roots = Self::trusted(st, &b);
-            self.binding = Some(b);
         }
+        self.binding = Some(b);
         Ok(self)
     }
     pub fn inert_workdir_and_roots(&self) -> (Option<&Path>, &[PathBuf]) {
@@ -177,7 +177,7 @@ impl CatalogPlace {
             return Ok(b.clone());
         }
         st.engine
-            .bind_scope_runtime(&self.scope, self.workdir().unwrap_or(Path::new("")))
+            .bind_scope_catalog(&self.scope, self.workdir().unwrap_or(Path::new("")))
             .await
     }
 }
@@ -325,6 +325,14 @@ pub async fn command_listing(
         Some(s) => session_skill_listing(st, s, place).await.0,
         None => skill_listing(st, place).0,
     };
+    command_listing_with_skills(st, place, skills).await
+}
+
+pub async fn command_listing_with_skills(
+    st: CommandCatalog<'_>,
+    place: &CatalogPlace,
+    skills: Vec<SkillInfo>,
+) -> Result<(Vec<CommandInfo>, Vec<CommandDiagnostic>), ApiError> {
     let (templates, workdir) = (place.bind(st).await?.bundle_commands(), place.workdir());
     let mut commands: Vec<_> = templates
         .iter()

@@ -118,7 +118,7 @@ reasoning = "medium"
 | --- | --- | --- | --- |
 | `roles` | `map<name, string \| string[]>` | `{}` | Named `@role` aliases mapping to a model or ordered failover list (up to 8 alias levels). Use `roles`; top-level `categories` is not accepted. |
 | `agents` | `map<id, {model?, reasoning?}>` | `{}` | Per-agent model and reasoning effort pins. |
-| `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600}` | Installed bundle selection, idle reload interval, and inline `[bundles."<publisher>/<name>"]` overrides. |
+| `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600, full_tool_plane = []}` | Installed bundle selection, idle reload interval, third-party bundles with [every tool](#bundlesfull_tool_plane), and inline `[bundles."<publisher>/<name>"]` overrides. |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
 | `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
 | `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core REPL Mode (`repl-mode__run`), its stateless variant and optional Jev classifier settings. |
@@ -166,6 +166,17 @@ disable = ["hya/network", "hya/session-title"]
 ```
 
 </details>
+
+### `bundles.full_tool_plane`
+
+`bundles.full_tool_plane` (`string[]`, default `[]`) names installed third-party bundles whose agents may use the tools of your `[mcp]` servers, your skills, and the tools and skills that other bundles and plugins provide. Without it they get Hya's built-in tools and their own.
+
+```toml
+[bundles]
+full_tool_plane = ["acme/bot"]
+```
+
+**Name only bundles you trust with those tools.** Permission rules and prompts apply to them as to any other agent. The grant follows the bundle ID through upgrades. It applies to installed bundles, not to a Project bundle with the same ID, and a Project file cannot set it. A running daemon applies a change from the next turn. Official bundles that ask for these tools have them already.
 
 ### `bundles.session_idle_secs`
 
@@ -218,6 +229,7 @@ Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../gu
 | --- | --- | --- | --- |
 | `command` | `string[]` | — | Command and arguments for a local stdio MCP server. |
 | `url` | `string` | — | Endpoint URL for a remote HTTP/SSE MCP server. |
+| `headers` | `map<string, string>` | `{}` | HTTP headers sent with every request to `url`, such as `Authorization`. `{env:VAR}` and `{file:path}` also work inside a value, as in `"Bearer {env:TOKEN}"`. |
 | `transport` | `string` | Auto | Optional transport hint (e.g. `"sse"`). |
 | `env` | `map<string, string>` | `{}` | Environment variables for stdio servers (supports `{env:VAR}` and `{file:path}`). |
 | `enabled` | `bool` | `true` | Enable or disable this server. |
@@ -258,6 +270,7 @@ timeout_ms = 30000
 
 [mcp.github]
 url = "https://api.githubcopilot.com/mcp/"
+headers = { Authorization = "Bearer {env:GITHUB_TOKEN}" }
 description = "GitHub repositories, issues, and pull requests"
 exposure = "code"
 tool_exposure = { search_code = "direct", "delete_*" = "hidden" }
@@ -564,7 +577,7 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | --- | --- | --- | --- |
 | `catalog.models_dev` | `bool` | `true` | Sync model metadata from `models.dev`. |
 | `catalog.litellm` | `bool` | `true` | Use the LiteLLM price catalog as a last fallback. Set to `false` to disable it. |
-| `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours for the models.dev and LiteLLM catalogs. |
+| `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours for the models.dev and LiteLLM catalogs and for each provider's discovered model list. See [when Hya renews model lists](#model-list-renewal). |
 | `catalog.discover_local` | `bool` | `true` | Probe local Ollama and LM Studio endpoints automatically. |
 
 </div>
@@ -673,6 +686,17 @@ cost = { input = 0.55, output = 2.19, cache_read = 0.14 }
 </div>
 
 </div>
+
+<details class="guide-detail" id="model-list-renewal">
+<summary>When Hya renews model lists</summary>
+
+Hya caches the model list of each provider and starts with the cached list. When it is older than `catalog.refresh_ttl_hours`, the background server fetches a new one, at startup and then in an hourly check. This also applies to providers with a `models` list in `models.toml`; those models stay available. Chats and the model picker don't wait for the request, and the picker updates when it finishes. If the request fails, Hya keeps the cached list and tries again at the next check.
+
+A provider without a `models` list is also asked at each server start. If it refuses the credential then (HTTP 401 or 403), its cached models are removed until a later request succeeds.
+
+`hya model list` can print an expired list, because it doesn't wait for a new one. Use `hya model list --refresh` to fetch it now.
+
+</details>
 
 <details class="guide-detail">
 <summary>How Hya resolves model prices and cache costs</summary>
@@ -795,9 +819,9 @@ An edit applies to the running daemon without a restart, while active turns keep
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `schema_version` | `u32` | **Required (`1`)** | Permissions file schema version. |
-| `default_mode` | `string` | `"default"` or [local headless fallback](../advanced/automation.md#headless-checkout-trust-and-permissions) | An explicit value suppresses automatic headless bypass. Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). Aliases: `manual`, `acceptEdits`, `auto_edits`, `dontAsk`, `yolo`, `danger`, `bypassPermissions`; any other value is rejected. |
+| `default_mode` | `string` | `"default"` or [local headless fallback](../advanced/automation.md#headless-checkout-trust-and-permissions) | An explicit value suppresses automatic headless bypass. Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). Aliases: `manual`, `acceptEdits`, `auto_edits`, `dontAsk`, `yolo`, `danger`, `bypassPermissions`. `"Auto"` or a bundle mode `<bundle-id>/<mode-id>` applies to [new sessions](../guide/projects-and-permissions.md); any other value is rejected. |
 | `bypass_ignores_deny` | `bool` | `false` | When `true`, `bypass` (`--yolo`) also skips explicit `deny` rules. |
-| `allow`, `ask`, `deny` | `string[]` | `[]` | Rule patterns such as `"Bash(git status)"`, `"Bash(git push *)"`, `"Read(.env)"`, `"WebFetch"`, `"mcp__docs__*"`. |
+| `allow`, `ask`, `deny` | `string[]` | `[]` | Rule patterns such as `"Bash(git status)"`, `"Bash(git push *)"`, `"Read(.env)"`, `"WebFetch"`, `"Task(hya-scout)"`, `"mcp__docs__*"`. |
 | `additional_directories` | `string[]` | `[]` | Extra absolute directories granted workspace read/search access. |
 | `remembered` | `RememberedRule[]` | `[]` | Daemon-managed `"Always allow"` entries (`{rule, action, pattern?}`). |
 | `[presets.<name>]` | `table` | — | Named policy (`default_mode`, `bypass_ignores_deny`, `allow`, `ask`, `deny`, `additional_directories`) selected via `permission_preset`. |
@@ -999,7 +1023,7 @@ Configure any bundle either in its own file at `~/.config/hya/bundles/<publisher
 
 | Official Bundle | External File | Supported Settings |
 | --- | --- | --- |
-| [`hya/auto-review`](../guide/auto-review.md) | `bundles/hya/auto-review.toml` | `model` (defaults to the session model), `timeout_secs` (default `90`), `trusted_destinations` (default `[]`) |
+| [`hya/auto-review`](../guide/auto-review.md) | `bundles/hya/auto-review.toml` | `model` (`provider/model[#effort]`, defaults to the session model), `reasoning` (effort of the reviewer, chosen by Auto when unset), `timeout_secs` (default `90`), `trusted_destinations` (default `[]`) |
 | `hya/network` | `bundles/hya/network.toml` | `webfetch = { enabled = true, allow_private_networks = false }`, `websearch = { enabled = true, provider = "exa" \| "parallel", endpoint?, key? }` |
 | `hya/coding-extras` | `bundles/hya/coding-extras.toml` | `formatter = bool \| map<name, { command, extensions, environment?, disabled? }>`, `lsp = bool \| map<name, { command, extensions, disabled?, env?, initialization? }>` |
 | `hya/workspace-files` | `bundles/hya/workspace-files.toml` | `references = map<name, path_or_git>` (mounted into prompts as `<available_references>` with automatic external-directory read access) |

@@ -68,7 +68,10 @@ impl ScopeInvalidations {
     }
 }
 impl SessionScopeWorkLease {
-    pub(crate) fn binding(&self) -> &TurnBinding {
+    pub(super) fn matches(&self, owner: &ScopeInvalidations, session: Sid) -> bool {
+        self.work.session == session && Arc::ptr_eq(&self.work.work, &owner.admitted_work)
+    }
+    pub fn binding(&self) -> &TurnBinding {
         &self.binding
     }
     pub fn cancellation(&self) -> &CancellationToken {

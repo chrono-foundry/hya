@@ -11,7 +11,7 @@ impl ports::SessionRead for AppHostRuntime {
         read_events(s: SessionId, a: Option<EventSeq>, l: Option<usize>) -> Vec<Envelope> => (s, a, l);
         session_metadata(s: SessionId) -> Option<SessionSummaryMeta> => (s);
         project_changes(p: ProjectId, t: i64, l: usize, x: Option<SessionId>) -> ProjectChanges => (p, t, l, x);
-        find_sessions_with_extension(b: &'a str, k: &'a str) -> Vec<SessionId> => (&b, &k);
+        find_sessions_with_extension(b: &'a str, k: &'a str, off: usize, lim: Option<usize>) -> Vec<SessionId> => (&b, &k, off, lim);
         allowed_workspace_roots() -> Vec<PathBuf> => ();
     }
     host_on! { self;

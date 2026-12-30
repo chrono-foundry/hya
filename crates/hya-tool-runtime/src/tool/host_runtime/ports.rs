@@ -63,7 +63,7 @@ host_ports! {
         fn read_events<'a>(&'a self, session: SessionId, after: Option<EventSeq>, limit: Option<usize>) -> Call<'a, Vec<Envelope>>;
         fn read_projection<'a>(&'a self, session: SessionId) -> Call<'a, Arc<Projection>>;
         fn session_metadata<'a>(&'a self, session: SessionId) -> Call<'a, Option<SessionSummaryMeta>>;
-        fn find_sessions_with_extension<'a>(&'a self, bundle: &'a str, kind: &'a str) -> Call<'a, Vec<SessionId>>;
+        fn find_sessions_with_extension<'a>(&'a self, bundle: &'a str, kind: &'a str, offset: usize, limit: Option<usize>) -> Call<'a, Vec<SessionId>>;
         fn project_changes<'a>(&'a self, project: ProjectId, since: i64, limit: usize, exclude: Option<SessionId>) -> Call<'a, ProjectChanges>;
         fn allowed_workspace_roots<'a>(&'a self) -> Call<'a, Vec<PathBuf>>;
     }

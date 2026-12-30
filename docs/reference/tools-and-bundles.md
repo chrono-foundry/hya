@@ -16,7 +16,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
-| `edit` | Ask | Exact text replacement on an existing file using `old` and `new`. |
+| `edit` | Ask | Replace one or more exact matches in an existing UTF-8 file or `local://` handle. |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
 
 </div>
@@ -42,6 +42,30 @@ These tools live in the core runtime and are available even under `hya --bare` (
 </div>
 
 </div>
+
+### Editing a file with the built-in `edit` tool
+
+Use one of these two forms per call. Both examples target a single file.
+
+```json
+{"path":"config.txt","old":"color=red","new":"color=blue"}
+```
+
+```json
+{"path":"config.txt","edits":[{"old":"color=red","new":"color=blue"},{"old":"draft=true\n","new":""}]}
+```
+
+Supply either the top-level `old` and `new` strings or a non-empty `edits` array.
+Each item requires exactly those two strings. Use `""` for `new` to delete text.
+Each `old` must be non-empty, differ from `new` and occur exactly once in the
+original text, including exact line endings. Matches may touch but cannot overlap.
+Order does not matter. To match text created by another replacement, use a later call.
+
+Hya validates the entire request before opening the file for writing. Invalid calls
+and batches that would reproduce the original bytes leave the file untouched.
+A valid call writes once and reports the replacement count and a line diff.
+The existing in-place write can still be interrupted by an I/O error or crash.
+The separate `hya/hashline` bundle uses its own line-based edit format.
 
 ### REPL Mode scripts
 
@@ -223,10 +247,14 @@ wait for the job and its processes to end before editing, or end them with the
 <summary>Workspace monitoring and shell changes</summary>
 
 `/undo` records structured file edits. Files changed only by foreground or background
-shell commands stay as they are when you undo a turn. Workspace watches can report
-shell changes before the next model round. Linux uses inotify and macOS uses
-kqueue. Both take an initial inventory, then reconcile changed paths per session.
-Nested tools can compare the opaque workspace state before and after a call.
+shell commands stay as they are when you undo a turn. Ordinary model rounds record files read or
+edited by structured tools without scanning the working directory.
+
+The first `workspace.state` query takes an inventory and starts monitoring
+(Linux inotify or macOS kqueue). Subsequent queries reconcile changes, including
+shell edits, and return a session-scoped token for comparison. Even after monitoring
+starts, ordinary rounds do not reconcile external edits. Changes made and undone
+before the first query have no history.
 If the workspace cannot be watched, Hya checks known file timestamps and sizes
 and returns no state token. On macOS, files beyond the descriptor budget are
 checked by metadata during reconciliation.
@@ -725,7 +753,7 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
-| `task` | `hya/multi-agent` | Allow | Spawn one or more resident child subagents in parallel (`tasks[]`, `wait?: boolean`). |
+| `task` | `hya/multi-agent` | Allow | Spawn one or more resident child subagents in parallel (`tasks[]`, `wait?: boolean`). Restrict it with `Task(<agent>)` rules. |
 | `wait` | `hya/multi-agent` | Allow | Wait for direct child subagents (`any` or `all`) or incoming channel mail. |
 | `archive` | `hya/multi-agent` | Allow | Stop and archive a child subagent (revives automatically on follow-up mail). |
 | `report` | `hya/multi-agent` | Allow *(subagents only)* | Submit a subagent's final report (`done` or `failed`) and end its turn. |
@@ -827,12 +855,12 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 
 | Profile | Count | Included bundles |
 | --- | ---: | --- |
-| **`default`** | **20** | All 20 first-party bundles listed in [the catalog below](#all-20-bundles-in-default). |
+| **`default`** | **21** | All 21 first-party bundles listed in [the catalog below](#all-21-bundles-in-default). |
 | **`minimal`** | **11** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`, `hya/coding-extras`, `hya/workspace-files`. |
 | **`providers`** | **5** | `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`. |
 | **`tui`** | **4** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`. |
 
-### All 20 bundles in `default`
+### All 21 bundles in `default`
 
 <div class="docs-tabs" data-label="Default bundle catalog">
 
@@ -846,6 +874,7 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 | `hya/workspace-files` | Native ABI v3 | Workspace file search, Git diff/worktree APIs, and `references` directory mounts. |
 | `hya/session-title` | Native ABI v3 | Automatic root session titling from the first prompt via `hya-title`. |
 | `hya/direct-shell` | Native ABI v3 | Interactive `!<command>` user shell execution hook. |
+| `hya/auto-review` | Native ABI v3 | [Auto permission mode](../guide/auto-review.md) uses a reviewer model to assess tool calls that would prompt you. Installing it does not select the mode. Switch with `/permissions Auto`. |
 
 </div>
 
@@ -906,7 +935,6 @@ Install a selected package with `hya bundle install <id> -y`. See [Authoring & P
 
 | Bundle ID | Runtime | What it adds |
 | --- | --- | --- |
-| `hya/auto-review` | Native ABI v3 | [Auto permission mode](../guide/auto-review.md) uses a reviewer model to assess tool calls that would prompt you. Install separately and enable with `/permissions Auto`. |
 | `hya-extra/zvec-grep` | Static | `zvec-grep` semantic code search MCP configuration and usage skill. |
 | `hya-extra/scout` | Static | Read-only `scout` subagent combining `zvec-grep` with `read`, `grep`, and `glob`. |
 | `hya-extra/orchestrator` | JS | `orchestrator` lead agent coordinating `orchestrator-scout`, `orchestrator-editor`, and `orchestrator-runner` via traced JS programs. |

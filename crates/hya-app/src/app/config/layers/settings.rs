@@ -24,7 +24,7 @@ use crate::engine::{
 };
 use crate::plugin::mcp::McpServerConfig;
 use crate::provider::ReasoningEffort;
-use crate::tool::PermissionModel as PM;
+use crate::tool::{PermissionModel as PM, SessionPermissionMode as SM};
 use anyhow::{Context as _, ensure};
 use std::{
     collections::BTreeMap,
@@ -69,6 +69,7 @@ getters!(EngineSettings {
     pub(crate) resolved_config_file -> PathBuf : |s| s.config_file.clone().unwrap_or_else(active_config_path);
     pub builtin_bundles -> &BuiltinBundleSelection : |s| &s.file.bundles.builtin;
     pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
+    pub full_plane_grants -> &std::collections::BTreeSet<String> : |s| &s.file.bundles.full_tool_plane;
     pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
     pub code_mode -> CodeMode : |s| s.file.tools.as_ref().and_then(|t| t.code.mode).unwrap_or_else(|| s.default_code_mode());
     pub code_repl -> bool : |s| s.file.tools.as_ref().and_then(|t| t.code.repl).unwrap_or(true);
@@ -343,7 +344,7 @@ pub(in crate::app::config) fn validate_project_preset(
         .get(name)
         .with_context(|| format!("unknown permission preset {name:?}"))?;
     ensure!(
-        p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
+        p.default_mode != Some(SM::Builtin(PM::Bypass)) && p.bypass_ignores_deny != Some(true),
         "project configuration cannot select profile {:?} with a bypass permission preset",
         profile
     );

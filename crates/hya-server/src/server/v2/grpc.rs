@@ -229,7 +229,7 @@ impl Binding {
         req: GrpcRequest<pb::ListMessagesRequest>,
     ) -> Result<GrpcResponse<pb::ListMessagesResponse>, Status> {
         self.admit_call(&Call::of(&req))?;
-        super::extra::list_messages_resp(&self.state, req.into_inner())
+        super::extra::list_messages_resp(&self.state, req.into_inner(), true)
             .await
             .map(GrpcResponse::new)
             .map_err(|e| e.grpc_status())
@@ -283,7 +283,7 @@ impl Binding {
         call: Result<BundleApiCall, V2Error>,
     ) -> Result<GrpcResponse<pb::BundleApiResponse>, Status> {
         let mut call = call.map_err(|e| e.grpc_status())?;
-        call.bundle = super::bus::resolve_bundle_api_target(
+        let (target, lease) = super::bus::resolve_bundle_api_target(
             &self.state,
             &call.bundle,
             call.session,
@@ -291,13 +291,18 @@ impl Binding {
         )
         .await
         .map_err(|e| e.grpc_status())?;
+        call.bundle = target;
         let bundle = call.bundle.clone();
-        let out = self
-            .state
-            .engine
-            .invoke_bundle_api(call)
-            .await
-            .map_err(|e| V2Error::from(e).grpc_status())?;
+        let out = match lease {
+            Some(lease) => {
+                self.state
+                    .engine
+                    .invoke_bundle_api_with_lease(call, &lease)
+                    .await
+            }
+            None => self.state.engine.invoke_bundle_api(call).await,
+        }
+        .map_err(|e| V2Error::from(e).grpc_status())?;
         let (content_type, body, body_json) = if out.body.is_null() {
             (String::new(), None, None)
         } else {

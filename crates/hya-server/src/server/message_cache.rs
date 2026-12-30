@@ -2,7 +2,7 @@
 use super::{lock, with_lock};
 use axum::body::Bytes;
 use hashlink::LinkedHashMap;
-use hya_domain::domain::{MessageId, MessageProjection, Projection, SessionId};
+use hya_domain::domain::{MessageId, MessageProjection, Projection, Role, SessionId};
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Default)]
@@ -32,6 +32,18 @@ pub(super) struct MessagesQueryKey {
     pub(super) before: String,
     pub(super) cursor: String,
     pub(super) limit: u32,
+    pub(super) include_compaction: bool,
+}
+
+impl MessagesQueryKey {
+    fn message_key(&self, m: &MessageProjection) -> (SessionId, MessageId, bool) {
+        // Only system messages have two wire representations.
+        (
+            self.session,
+            m.id,
+            self.include_compaction && m.role == Role::System,
+        )
+    }
 }
 
 struct CachedResponse {
@@ -52,7 +64,7 @@ struct CachedMessage {
 #[derive(Default)]
 struct MessageCacheInner {
     responses: LinkedHashMap<MessagesQueryKey, CachedResponse>,
-    messages: LinkedHashMap<(SessionId, MessageId), CachedMessage>,
+    messages: LinkedHashMap<(SessionId, MessageId, bool), CachedMessage>,
 }
 
 impl MessageCache {
@@ -62,7 +74,7 @@ impl MessageCache {
         }
         let mut g = lock(&self.messages);
         g.responses.retain(|k, _| !sessions.contains(&k.session));
-        g.messages.retain(|(s, _), _| !sessions.contains(s));
+        g.messages.retain(|(s, ..), _| !sessions.contains(s));
     }
 }
 
@@ -74,22 +86,22 @@ with_lock!(MessageCache, |c| &c.messages => {
             .then(|| (entry.body.clone(), entry.etag.clone()))
     }
 
-    pub(super) fn get_messages_batch(&self, session: SessionId, slice: &[MessageProjection],
+    pub(super) fn get_messages_batch(&self, key: &MessagesQueryKey, slice: &[MessageProjection],
         cacheable: &[bool]) -> Vec<Option<Bytes>> |g| {
         slice.iter().zip(cacheable).map(|(m, &can_cache)| {
             if !can_cache {
                 return None;
             }
-            let entry = g.messages.to_back(&(session, m.id))?;
+            let entry = g.messages.to_back(&key.message_key(m))?;
             (entry.message == *m).then(|| entry.json.clone())
         }).collect()
     }
 
-    pub(super) fn put_response_and_messages(&self, session: SessionId,
-        new_messages: Vec<(MessageId, MessageProjection, Bytes)>, key: MessagesQueryKey,
+    pub(super) fn put_response_and_messages(&self,
+        new_messages: Vec<(MessageProjection, Bytes)>, key: MessagesQueryKey,
         proj: &Arc<Projection>, etag: String, body: Bytes) |g| {
-        for (id, message, json) in new_messages {
-            g.messages.insert((session, id), CachedMessage { message, json });
+        for (message, json) in new_messages {
+            g.messages.insert(key.message_key(&message), CachedMessage { message, json });
         }
         trim(&mut g.messages, MAX_CACHED_MESSAGE_JSONS);
         g.responses.insert(key, CachedResponse {
