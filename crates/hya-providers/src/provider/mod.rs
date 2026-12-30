@@ -44,4 +44,5 @@ pub use {
         RouteModel, merge_account_headers,
     },
     secrecy::{ExposeSecret, SecretString},
+    transport::warm_tls,
 };

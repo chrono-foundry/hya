@@ -32,6 +32,13 @@ pub(crate) fn shared_tls() -> Result<&'static rustls::ClientConfig, String> {
     .map_err(Clone::clone)
 }
 
+/// Loads the TLS configuration that HTTPS providers share, if it is not loaded yet.
+/// Blocks while it reads the system's trusted roots. A failure is reported by the first
+/// request that needs TLS.
+pub fn warm_tls() {
+    let _ = shared_tls();
+}
+
 pub fn insert_headers(
     headers: &mut HeaderMap,
     extra: Vec<RequestHeader>,
