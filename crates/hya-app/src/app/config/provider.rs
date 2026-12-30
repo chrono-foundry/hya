@@ -2130,9 +2130,14 @@ pub(crate) async fn apply_pending_catalogs(
         }) else {
             continue;
         };
-        if entry.has_list && !d.ok() {
-            // Keep the published list. The credential may have been renewed,
-            // so the cache file need not match it any more.
+        // A list queued only for its age survives every failure. One that is
+        // discovered at each start gives way when the credential is refused,
+        // but not when the cache file merely belongs to a renewed credential.
+        let refused = matches!(d.auth, PAS::AuthRequired | PAS::AuthRejected);
+        if entry.has_list
+            && !d.ok()
+            && (entry.expired || (!refused && d.cached_models(&id).is_none()))
+        {
             continue;
         }
         replaced.insert(id.clone());

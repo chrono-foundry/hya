@@ -692,6 +692,8 @@ cost = { input = 0.55, output = 2.19, cache_read = 0.14 }
 
 Hya caches the model list of each provider and starts with the cached list. When it is older than `catalog.refresh_ttl_hours`, the background server fetches a new one, at startup and then in an hourly check. This also applies to providers with a `models` list in `models.toml`; those models stay available. Chats and the model picker don't wait for the request, and the picker updates when it finishes. If the request fails, Hya keeps the cached list and tries again at the next check.
 
+A provider without a `models` list is also asked at each server start. If it refuses the credential then (HTTP 401 or 403), its cached models are removed until a later request succeeds.
+
 `hya model list` can print an expired list, because it doesn't wait for a new one. Use `hya model list --refresh` to fetch it now.
 
 </details>
