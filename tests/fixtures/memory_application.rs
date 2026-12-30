@@ -25,6 +25,8 @@ impl HostIndex for Journal {
         &self,
         _: &str,
         _: &str,
+        _: usize,
+        _: Option<usize>,
     ) -> Result<Vec<SessionId>, StoreError> {
         Ok(vec![])
     }

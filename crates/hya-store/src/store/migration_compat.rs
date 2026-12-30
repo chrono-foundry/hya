@@ -61,6 +61,11 @@ pub(crate) const STORE_MIGRATIONS: EmbeddedMigrations = &[
         "perf event log indexes",
         include_str!("../../migrations/0008_perf_event_log_indexes.sql"),
     ),
+    (
+        9,
+        "extension event index",
+        include_str!("../../migrations/0009_extension_event_index.sql"),
+    ),
 ];
 
 /// Compatibility classification for every entry in [`STORE_MIGRATIONS`], in
@@ -82,6 +87,8 @@ pub(crate) const STORE_MIGRATION_COMPAT: &[(i64, MigrationCompat)] = &[
     (7, MigrationCompat::OnlineAdditive),
     // 0008_perf_event_log_indexes.sql: equivalent index/trigger refinements.
     (8, MigrationCompat::OnlineAdditive),
+    // 0009_extension_event_index.sql: additive partial expression index for extension lookups.
+    (9, MigrationCompat::OnlineAdditive),
 ];
 
 // Release staging can compile with the version contract alone. Check the
