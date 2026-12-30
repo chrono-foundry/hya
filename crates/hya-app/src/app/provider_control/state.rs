@@ -3,7 +3,12 @@
 use crate::app::{provider_login::ProviderLogins, provider_registry::ProviderKinds};
 use crate::provider::{ModelRouting, ProviderCatalogSnapshot};
 use arc_swap::ArcSwap;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 /// Router and discovery catalog from one publication. Hold both through a rebuild.
 #[derive(Clone)]
@@ -34,5 +39,7 @@ pub(super) struct ProviderState {
     pub(super) config_file: PathBuf,
     pub(super) kinds: Arc<ArcSwap<ProviderKinds>>,
     pub(super) lock: tokio::sync::Mutex<Option<ModelsRev>>,
+    /// When a client last had each list fetched. Written under `lock`.
+    pub(super) client_fetches: Mutex<BTreeMap<String, SystemTime>>,
     pub(super) logins: ProviderLogins,
 }

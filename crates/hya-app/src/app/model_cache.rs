@@ -221,6 +221,39 @@ pub async fn store_provider_or_warn(
         tokio::task::spawn_blocking(move || crate::app::files::atomic_replace(&path, &json)).await;
 }
 
+/// When each cached provider list was written, by provider ID.
+pub(crate) fn cached_providers() -> BTreeMap<String, SystemTime> {
+    let Some(dir) = crate::version::paths::cache_dir() else {
+        return BTreeMap::new();
+    };
+    std::fs::read_dir(dir.join(DISCOVERY_DIR))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_suffix(".json")?;
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            valid_provider_id(id).then(|| (id.to_owned(), modified))
+        })
+        .collect()
+}
+
+pub(crate) fn is_provider_expired(provider_id: &str, ttl_hours: u64) -> bool {
+    provider_path(provider_id)
+        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .is_some_and(|t| is_expired(t, ttl_hours))
+}
+
+/// A time in the future counts as expired: the clock was set back.
+pub(crate) fn is_expired(time: SystemTime, ttl_hours: u64) -> bool {
+    time.elapsed().map_or(true, |age| age >= ttl(ttl_hours))
+}
+
+fn ttl(hours: u64) -> Duration {
+    Duration::from_secs(hours.saturating_mul(3600))
+}
+
 pub(crate) fn remove_provider(provider_id: &str) -> std::io::Result<()> {
     if let Some(path) = provider_path(provider_id)
         && let Err(err) = std::fs::remove_file(path)
@@ -237,7 +270,7 @@ fn catalog_path(file: &str, enabled: bool, ttl_hours: u64) -> Option<(PathBuf, D
     }
     Some((
         crate::version::paths::cache_dir()?.join(file),
-        Duration::from_secs(ttl_hours.saturating_mul(3600)),
+        ttl(ttl_hours),
     ))
 }
 
