@@ -466,12 +466,31 @@ pub(super) async fn sync_running_backend(db: &str, id: &str, rebuild: bool) {
     } else {
         (reqwest::Method::DELETE, format!("/v2/auth/{id}"), None)
     };
-    match crate::relay::call(url, m, &path, body).await {
-        Ok(_) => println!("Updated the running backend at {url}"),
+    let mut result = crate::relay::call(url, m.clone(), &path, body.clone()).await;
+    // The backend serves no models after a failed request, and nothing else
+    // asks again soon. One retry covers a brief network failure.
+    if result.as_ref().is_ok_and(|v| discovery_error(v).is_some()) {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        result = crate::relay::call(url, m, &path, body).await;
+    }
+    match result {
+        Ok(v) => match discovery_error(&v) {
+            None => println!("Updated the running backend at {url}"),
+            Some(e) => eprintln!(
+                "warning: the running backend at {url} could not list the models of `{id}` ({e}); `hya model list --refresh` tries again"
+            ),
+        },
         Err(e) => eprintln!(
             "warning: could not update the running backend at {url} ({e}); `hya server restart` applies the change"
         ),
     }
+}
+
+/// Why a provider update from the backend came without a model list.
+fn discovery_error(update: &Value) -> Option<&str> {
+    update["discovery"]["errorMessage"]
+        .as_str()
+        .filter(|e| !e.is_empty())
 }
 
 async fn refresh_through_backend(db: &str, only: Option<&str>) -> Result<Option<BTreeSet<String>>> {
@@ -500,10 +519,7 @@ async fn refresh_through_backend(db: &str, only: Option<&str>) -> Result<Option<
             "the backend at {url} answered {st} refreshing `{}`: {body}",
             p.id
         );
-        if let Some(err) = body["discovery"]["errorMessage"]
-            .as_str()
-            .filter(|e| !e.is_empty())
-        {
+        if let Some(err) = discovery_error(&body) {
             eprintln!(
                 "hya: {}: model list {}: {err}",
                 p.id,
