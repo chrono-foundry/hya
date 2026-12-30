@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicUsize},
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
@@ -46,6 +46,7 @@ pub(super) struct ProviderLockState {
     pub(super) revision: u64,
     pub(super) global_revision: u64,
     pub(super) provider_revisions: BTreeMap<String, u64>,
+    pub(super) background_revisions: BTreeMap<String, u64>,
 }
 
 impl ProviderLockState {
@@ -55,6 +56,7 @@ impl ProviderLockState {
             revision: 0,
             global_revision: 0,
             provider_revisions: BTreeMap::new(),
+            background_revisions: BTreeMap::new(),
         }
     }
 
@@ -73,6 +75,11 @@ impl ProviderLockState {
         self.revision += 1;
         self.global_revision = self.revision;
         self.revision
+    }
+
+    pub(super) fn is_background_stale(&self, id: &str, start_rev: u64) -> bool {
+        self.is_provider_stale(id, start_rev)
+            || self.background_revisions.get(id) != Some(&start_rev)
     }
 
     pub(super) fn is_provider_stale(&self, id: &str, start_rev: u64) -> bool {
@@ -94,7 +101,8 @@ pub(super) struct ProviderState {
     pub(super) config_file: PathBuf,
     pub(super) kinds: Arc<ArcSwap<ProviderKinds>>,
     pub(super) lock: tokio::sync::Mutex<ProviderLockState>,
-    pub(super) reload_blockers: AtomicUsize,
+    // Independent discoveries share admission; full file reloads need exclusive access.
+    pub(super) reload: tokio::sync::RwLock<()>,
     /// When a client last had each list fetched. Written under `lock`.
     pub(super) client_fetches: Mutex<BTreeMap<String, SystemTime>>,
     pub(super) logins: ProviderLogins,

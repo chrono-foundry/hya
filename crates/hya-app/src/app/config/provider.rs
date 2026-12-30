@@ -1554,6 +1554,16 @@ async fn discover(
     cred: &ProviderCred,
     pr: Arc<dyn Protocol>,
 ) -> DiscoveryResult {
+    discover_current(kinds, p, cred, pr, || std::future::ready(true)).await
+}
+
+async fn discover_current<F: std::future::Future<Output = bool>>(
+    kinds: &ProviderKinds,
+    p: &ParsedProvider,
+    cred: &ProviderCred,
+    pr: Arc<dyn Protocol>,
+    current: impl Fn() -> F,
+) -> DiscoveryResult {
     let mk = |auth, result, rows, error| DiscoveryResult {
         auth,
         result,
@@ -1585,6 +1595,11 @@ async fn discover(
                 return mk(status, PCR::Unavailable, None, Some(e.to_string()));
             }
         };
+        // The registry sync and reading the saved account can straddle an edit.
+        // Validate the captured inputs before either network operation.
+        if !current().await {
+            return mk(cred.status(), PCR::Unavailable, None, None);
+        }
         match resolve_saved_route(kinds, &auth, &p.id, Arc::clone(&entry), p.proxy.as_deref()).await
         {
             Ok((entry, route)) => (Some(entry), route),
@@ -1630,6 +1645,9 @@ async fn discover(
         scope: Some(scope.clone()),
         ..mk(auth, result, rows, error)
     };
+    if !current().await {
+        return mk(cred.status(), PCR::Unavailable, None, None);
+    }
     let ts = mc::now_ms();
     let fut = discover_raw(
         kinds,
@@ -2079,15 +2097,19 @@ pub(crate) async fn expired_catalogs(
 }
 
 /// Ask the endpoints of queued providers for their models. Changes nothing.
-pub(crate) async fn fetch_pending_catalogs(
+pub(crate) async fn fetch_pending_catalogs<F: std::future::Future<Output = bool>>(
     pending: Vec<PendingCatalogDiscovery>,
+    current: impl Fn(String) -> F,
 ) -> Vec<FetchedCatalog> {
     let sem = tokio::sync::Semaphore::new(4);
     let mut fetched = futures::future::join_all(pending.into_iter().map(|entry| async {
         let _p = sem.acquire().await.ok();
         let answer = match try_prepare(&entry.provider, &entry.kinds) {
             Ok((cred, pr)) => {
-                let d = discover(&entry.kinds, &entry.provider, &cred, pr).await;
+                let d = discover_current(&entry.kinds, &entry.provider, &cred, pr, || {
+                    current(entry.provider_id.clone())
+                })
+                .await;
                 Some((cred, d))
             }
             Err(_) => None,
@@ -2177,7 +2199,7 @@ pub async fn refresh_pending_catalogs(
     cur: &Snap,
     cur_router: &dyn ModelRouting,
 ) -> anyhow::Result<Option<(ProviderRouter, Arc<Snap>)>> {
-    let fetched = fetch_pending_catalogs(pending).await;
+    let fetched = fetch_pending_catalogs(pending, |_| std::future::ready(true)).await;
     Ok(apply_pending_catalogs(fetched, cur, cur_router)
         .await?
         .published)
@@ -2193,11 +2215,13 @@ pub async fn rebuild_providers(
     rebuild_providers_at(&active_config_path(), ids, mode, cur, cur_router, kinds).await
 }
 
-pub(crate) async fn prepare_rebuild_providers_at(
+pub(crate) async fn prepare_rebuild_providers_at<F: std::future::Future<Output = bool>>(
     path: &Path,
     ids: Option<&BTreeSet<String>>,
     mode: DiscoverMode,
     kinds: &ProviderKinds,
+    read_path: bool,
+    current: impl Fn() -> F,
 ) -> anyhow::Result<PreparedProviderRebuild> {
     let (mut selected, mut local, mut implicit_local) = (Vec::new(), false, BTreeSet::new());
     if let Some(mut parsed) = parse_at(path)? {
@@ -2213,10 +2237,18 @@ pub(crate) async fn prepare_rebuild_providers_at(
             let catalog = &parsed.models.catalog;
             let sync_models_dev =
                 catalog.models_dev && (force || selected.iter().any(|p| !is_local(&p.id)));
-            let (reg, litellm) = tokio::join!(
-                mc::synced_registry(sync_models_dev, catalog.refresh_ttl_hours, force),
-                mc::synced_litellm(catalog.litellm, catalog.refresh_ttl_hours, force),
-            );
+            let (reg, litellm) = if read_path {
+                // Serve cached metadata without waiting on remote registry sync.
+                tokio::join!(
+                    mc::startup_registry(sync_models_dev, catalog.refresh_ttl_hours, None),
+                    mc::startup_litellm(catalog.litellm, catalog.refresh_ttl_hours),
+                )
+            } else {
+                tokio::join!(
+                    mc::synced_registry(sync_models_dev, catalog.refresh_ttl_hours, force),
+                    mc::synced_litellm(catalog.litellm, catalog.refresh_ttl_hours, force),
+                )
+            };
             let (reg, litellm) = (reg.map(Arc::new), litellm.map(Arc::new));
             for p in &mut selected {
                 p.registry.clone_from(&reg);
@@ -2249,7 +2281,7 @@ pub(crate) async fn prepare_rebuild_providers_at(
                 DiscoverMode::Never => false,
             };
         let outcome = if fetch {
-            let d = discover(kinds, &p, &cred, Arc::clone(&pr)).await;
+            let d = discover_current(kinds, &p, &cred, Arc::clone(&pr), &current).await;
             if let Some(rows) = &d.rows {
                 cached = rows.clone();
             } else if d.scope != cred.catalog_scope {
@@ -2304,7 +2336,9 @@ pub(crate) async fn rebuild_providers_at(
     cur_router: &dyn ModelRouting,
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderRebuild> {
-    let prepared = prepare_rebuild_providers_at(path, ids, mode, kinds).await?;
+    let prepared =
+        prepare_rebuild_providers_at(path, ids, mode, kinds, false, || std::future::ready(true))
+            .await?;
     for (id, result) in &prepared.discovery {
         store_discovery(id, result).await;
     }

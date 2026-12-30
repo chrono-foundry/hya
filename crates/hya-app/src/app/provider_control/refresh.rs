@@ -37,26 +37,35 @@ impl CatalogRefresher {
             return Ok(false);
         }
         let state = &self.manager.state;
+        let _refresh = state.reload.read().await;
         let start_rev = {
-            let guard = state.lock.lock().await;
+            let mut guard = state.lock.lock().await;
             update_pending(&state.config_file, &mut pending)?;
             if pending.is_empty() {
                 return Ok(false);
             }
             let kinds = state.kinds.load_full();
+            guard.revision += 1;
+            let revision = guard.revision;
             for e in &mut pending {
                 e.kinds = Arc::clone(&kinds);
+                guard
+                    .background_revisions
+                    .insert(e.provider_id.clone(), revision);
             }
-            guard.revision
+            revision
         };
         let started = SystemTime::now();
         // Listing models takes the same lock. Never hold it during a request.
-        let mut fetched = fetch_pending_catalogs(pending).await;
+        let mut fetched = fetch_pending_catalogs(pending, |id| async move {
+            !state.lock.lock().await.is_background_stale(&id, start_rev)
+        })
+        .await;
         let guard = state.lock.lock().await;
         // Clients may have edited or deleted a provider in the meantime.
         update_pending(&state.config_file, &mut fetched)?;
         // A client mutated a provider or published a full reload/bundle meanwhile.
-        fetched.retain(|f| !guard.is_provider_stale(&f.entry.provider_id, start_rev));
+        fetched.retain(|f| !guard.is_background_stale(&f.entry.provider_id, start_rev));
         // A client had a list fetched meanwhile. That answer is newer.
         let newer = self.manager.take_client_fetches();
         fetched.retain(|f| {

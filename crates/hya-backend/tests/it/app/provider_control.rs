@@ -933,6 +933,29 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
         .set_model("slow", "extra", &Default::default())
         .await
         .unwrap();
+    let mut older = manager.catalog_refresher(pending.clone());
+    let mut newer = manager.catalog_refresher(
+        pending
+            .iter()
+            .filter(|p| p.provider_id == "gw")
+            .cloned()
+            .collect(),
+    );
+    let first = tokio::spawn(async move { older.refresh_due().await.unwrap() });
+    gw.wait_asked().await;
+    slow.wait_asked().await;
+    gw.answer.add_permits(1);
+    gw.set(StatusCode::OK, "second");
+    gw.answer.add_permits(1);
+    assert!(newer.refresh_due().await.unwrap());
+    gw.wait_asked().await;
+    slow.answer.add_permits(1);
+    assert!(first.await.unwrap());
+    let body = ok(&app, Method::GET, "/v2/providers/gw", Value::Null).await;
+    assert!(
+        model(&body, "second").is_some(),
+        "older refresher won: {body}"
+    );
     let mut refresher = manager.catalog_refresher(pending);
     let renewal = tokio::spawn(async move { refresher.refresh_due().await.unwrap() });
     gw.wait_asked().await;
@@ -961,6 +984,32 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
     let body = ok(&app, Method::GET, "/v2/providers/slow", Value::Null).await;
     assert!(model(&body, "new").is_some(), "{body}");
 
+    // A daemon file reload during an upsert must not lose its discovery.
+    gw.set(StatusCode::OK, "upserted");
+    let upsert = manager.upsert_provider("gw", "openai", &gw_url, None, None);
+    let reconcile = async {
+        gw.wait_asked().await;
+        let reload = manager.reload_catalog();
+        tokio::pin!(reload);
+        tokio::select! {
+            result = &mut reload => {
+                result.unwrap();
+                gw.answer.add_permits(1);
+            }
+            () = tokio::time::sleep(Duration::from_millis(100)) => {
+                gw.answer.add_permits(1);
+                reload.await.unwrap();
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(upsert, reconcile);
+    result.unwrap();
+    let body = ok(&app, Method::GET, "/v2/providers/gw", Value::Null).await;
+    assert!(
+        model(&body, "upserted").is_some(),
+        "reload lost upsert: {body}"
+    );
+
     // A client refresh that completes after removal must not recreate the cache.
     assert!(cache.is_file());
     let remove = async {
@@ -970,7 +1019,7 @@ async fn background_answer_does_not_replace_a_newer_client_refresh() {
         gw.answer.add_permits(1);
     };
     let (result, ()) = tokio::join!(manager.refresh_provider("gw"), remove);
-    result.unwrap();
+    assert!(result.is_err(), "discarded refresh reported success");
     assert!(!cache.exists());
 }
 
@@ -1847,6 +1896,8 @@ async fn stale_refresh_pending_does_not_overwrite_concurrent_mutation_or_removal
     let deleted_res = ok(&router, Method::DELETE, "/v2/providers/victim", Value::Null).await;
     assert_eq!(deleted_res["removed"], true);
 
+    // A GET after a partial edit must not discard the uncached startup answer for keep.
+    ok(&router, Method::GET, "/v2/providers", Value::Null).await;
     // Subscribe right before releasing so we catch the refresh_pending publication notice.
     let mut notices = runtime.app_state().subscribe_catalog_updates();
     release.notify_waiters();

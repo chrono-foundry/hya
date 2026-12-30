@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Context as _;
 use arc_swap::ArcSwap;
@@ -36,14 +35,6 @@ enum ModelsRevCheck {
     Unchanged,
     MetaOnly(Option<ModelsMeta>),
     Changed(ModelsRev),
-}
-
-struct ReloadInFlightGuard<'a>(&'a AtomicUsize);
-
-impl Drop for ReloadInFlightGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
 }
 
 impl ModelsMeta {
@@ -87,6 +78,7 @@ impl ModelsRev {
     async fn check_async(
         config_file: &Path,
         prev: Option<&Self>,
+        metadata_only: bool,
     ) -> anyhow::Result<ModelsRevCheck> {
         let path = models_path(config_file)?;
         let meta = match tokio::fs::metadata(&path).await {
@@ -95,7 +87,8 @@ impl ModelsRev {
             Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
         };
         // A replacement or an in-place edit can preserve both length and mtime.
-        if (cfg!(unix) || meta.is_none())
+        if metadata_only
+            && (cfg!(unix) || meta.is_none())
             && prev.is_some_and(|cur| cur.path == path && cur.meta == meta)
         {
             return Ok(ModelsRevCheck::Unchanged);
@@ -119,6 +112,22 @@ impl ModelsRev {
             contents,
         }))
     }
+}
+
+#[tokio::test]
+async fn explicit_reload_compares_content_even_when_metadata_matches() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = tmp.path().join("config.toml");
+    std::fs::write(&config, "schema_version = 3\n")?;
+    std::fs::write(tmp.path().join("models.toml"), "# new")?;
+    let mut previous = ModelsRev::read_sync(&config)?;
+    // Simulate an equal-size write within the filesystem's timestamp resolution.
+    previous.contents = Some("# old".into());
+    assert!(
+        matches!(ModelsRev::check_async(&config, Some(&previous), false).await?,
+        ModelsRevCheck::Changed(rev) if rev.contents.as_deref() == Some("# new"))
+    );
+    Ok(())
 }
 
 str_enum!(pub enum ProviderKeySource {
@@ -201,7 +210,7 @@ impl ProviderManager {
                 lock: tokio::sync::Mutex::new(ProviderLockState::new(
                     ModelsRev::read_sync(&config_file).ok(),
                 )),
-                reload_blockers: AtomicUsize::new(0),
+                reload: tokio::sync::RwLock::new(()),
                 config_file,
                 client_fetches: Default::default(),
                 logins: Default::default(),
@@ -281,6 +290,15 @@ impl ProviderManager {
             Some(&BTreeSet::from([id.to_owned()])),
             mode,
             kinds,
+            false,
+            || async {
+                !self
+                    .state
+                    .lock
+                    .lock()
+                    .await
+                    .is_provider_stale(id, start_rev)
+            },
         )
         .await
         .map_err(fail)?;
@@ -294,33 +312,29 @@ impl ProviderManager {
             }),
         };
         let guard = self.state.lock.lock().await;
-        if !guard.is_provider_stale(id, start_rev) {
-            // Publish the cache and the live routes under the same revision check.
-            if let Some(d) = prepared.discovery.get(id) {
-                store_discovery(id, d).await;
-                if d.ok() {
-                    self.state
-                        .client_fetches
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id.to_owned(), std::time::SystemTime::now());
-                }
-            }
-            let s = self.state.host.snapshot();
-            let r = splice_provider_rebuild(prepared, s.catalog.as_ref(), s.router.as_ref());
-            self.state.host.publish(PublishedProviders {
-                router: Arc::new(r.router),
-                catalog: r.catalog,
-            });
+        if guard.is_provider_stale(id, start_rev) {
+            return Err(ApiError::failed_precondition(format!(
+                "provider update superseded: {id}"
+            )));
         }
+        // Publish the cache and the live routes under the same revision check.
+        if let Some(d) = prepared.discovery.get(id) {
+            store_discovery(id, d).await;
+            if d.ok() {
+                self.state
+                    .client_fetches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_owned(), std::time::SystemTime::now());
+            }
+        }
+        let s = self.state.host.snapshot();
+        let r = splice_provider_rebuild(prepared, s.catalog.as_ref(), s.router.as_ref());
+        self.state.host.publish(PublishedProviders {
+            router: Arc::new(r.router),
+            catalog: r.catalog,
+        });
         Ok(change)
-    }
-
-    // A deferred full reload advances the global revision and would discard
-    // even an unrelated client refresh. Readers can use the current snapshot.
-    fn block_read_reloads(&self) -> ReloadInFlightGuard<'_> {
-        self.state.reload_blockers.fetch_add(1, Ordering::AcqRel);
-        ReloadInFlightGuard(&self.state.reload_blockers)
     }
 
     async fn mutate(
@@ -330,7 +344,7 @@ impl ProviderManager {
         writes_models: bool,
         f: impl FnOnce() -> ApiRes<bool>,
     ) -> ApiRes<ProviderChange> {
-        let _edit = self.block_read_reloads();
+        let _edit = self.state.reload.read().await;
         let (kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             if f()? {
@@ -346,10 +360,17 @@ impl ProviderManager {
     pub async fn reload_catalog(&self) -> ApiRes<bool> {
         loop {
             let (rev, start_rev, kinds) = {
+                // Wait for active discoveries, but do not hold admission during registry HTTP.
+                // Any later discovery advances the revision and forces a fresh snapshot.
+                let _reload = self.state.reload.write().await;
                 let mut guard = self.state.lock.lock().await;
-                match ModelsRev::check_async(&self.state.config_file, guard.models_rev.as_ref())
-                    .await
-                    .map_err(fail)?
+                match ModelsRev::check_async(
+                    &self.state.config_file,
+                    guard.models_rev.as_ref(),
+                    false,
+                )
+                .await
+                .map_err(fail)?
                 {
                     ModelsRevCheck::Unchanged => return Ok(false),
                     ModelsRevCheck::MetaOnly(meta) => {
@@ -363,10 +384,16 @@ impl ProviderManager {
                     }
                 }
             };
-            let prepared =
-                prepare_rebuild_providers_at(&self.state.config_file, None, DM::Never, &kinds)
-                    .await
-                    .map_err(fail)?;
+            let prepared = prepare_rebuild_providers_at(
+                &self.state.config_file,
+                None,
+                DM::Never,
+                &kinds,
+                false,
+                || std::future::ready(true),
+            )
+            .await
+            .map_err(fail)?;
             let mut guard = self.state.lock.lock().await;
             if guard.revision != start_rev {
                 continue;
@@ -387,22 +414,14 @@ impl ProviderManager {
     /// Non-blocking, coalesced reload check for read-only catalog routes.
     /// Skips waiting when another reload or mutation is active.
     pub async fn try_reload_catalog(&self) -> ApiRes<bool> {
-        // Check blockers and capture the revision under the same lock so a
-        // client cannot start a refresh between the two.
+        let Ok(_reload) = self.state.reload.try_write() else {
+            return Ok(false);
+        };
         let Ok(mut guard) = self.state.lock.try_lock() else {
             return Ok(false);
         };
-        if self
-            .state
-            .reload_blockers
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(false);
-        }
-        let _in_flight = ReloadInFlightGuard(&self.state.reload_blockers);
         let (rev, start_rev, kinds) =
-            match ModelsRev::check_async(&self.state.config_file, guard.models_rev.as_ref())
+            match ModelsRev::check_async(&self.state.config_file, guard.models_rev.as_ref(), true)
                 .await
                 .map_err(fail)?
             {
@@ -416,10 +435,16 @@ impl ProviderManager {
                 ModelsRevCheck::Changed(rev) => (rev, guard.revision, self.state.kinds.load_full()),
             };
         drop(guard);
-        let prepared =
-            prepare_rebuild_providers_at(&self.state.config_file, None, DM::Never, &kinds)
-                .await
-                .map_err(fail)?;
+        let prepared = prepare_rebuild_providers_at(
+            &self.state.config_file,
+            None,
+            DM::Never,
+            &kinds,
+            true,
+            || std::future::ready(true),
+        )
+        .await
+        .map_err(fail)?;
         let Ok(mut guard) = self.state.lock.try_lock() else {
             return Ok(false);
         };
@@ -502,7 +527,7 @@ impl ProviderManager {
         key: Option<&str>,
         proxy: Option<&str>,
     ) -> ApiRes<ProviderChange> {
-        let _edit = self.block_read_reloads();
+        let _edit = self.state.reload.read().await;
         let (kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             let kinds = self.state.kinds.load_full();
@@ -534,7 +559,7 @@ impl ProviderManager {
     ///
     /// * `id` - provider id.
     pub async fn remove_provider(&self, id: &str) -> ApiRes<(bool, Vec<String>)> {
-        let _edit = self.block_read_reloads();
+        let _edit = self.state.reload.read().await;
         let (removed, references, kinds, start_rev) = {
             let mut guard = self.state.lock.lock().await;
             let removed = remove_provider_entry(&self.state.config_file, id).map_err(edit_err)?;
