@@ -214,12 +214,12 @@ fn detail_policy(
 async fn review(
     cx: &CallContext<'_>,
     session: SessionId,
-    action: &PlannedAction,
+    original: &PlannedAction,
 ) -> Option<(w::PermissionDecision, Option<String>)> {
     use w::PermissionDecision::{AllowOnce, Reject};
     let started = Instant::now();
     let workdir = session_workdir(cx, session).await;
-    let (action, resolution_failed) = canonicalize_action(action, workdir.as_deref());
+    let (action, resolution_failed) = canonicalize_action(original, workdir.as_deref());
     let action = &action;
     let (Ok((turn_key, transcript)), Ok((state, session_model))) = (
         transcript::read(cx, session).await,
@@ -272,7 +272,7 @@ async fn review(
         workdir: workdir.clone(),
         guarded_roots,
     };
-    let required = match route_canonicalized(action, &cx_route, resolution_failed) {
+    let required = match route_canonicalized(original, action, &cx_route, resolution_failed) {
         Route::Deny(text) => {
             record["route"] = json!("deny");
             append(cx, session, record).await;
@@ -644,16 +644,30 @@ fn canonicalize_action(action: &PlannedAction, workdir: Option<&Path>) -> (Plann
     }
 }
 
-/// Route an already-canonicalized action, failing closed if path resolution
-/// failed so `Route::FastAllow` is never granted on an unresolvable target.
+/// Both the link name and its target must qualify for the fast path.
 fn route_canonicalized(
-    action: &PlannedAction,
+    original: &PlannedAction,
+    resolved: &PlannedAction,
     cx: &RouteContext,
     resolution_failed: bool,
 ) -> Route {
-    match route(action, cx) {
-        Route::FastAllow(_) if resolution_failed => Route::Deny(UNRESOLVABLE_PATH.to_owned()),
-        other => other,
+    let target = route(resolved, cx);
+    if resolution_failed && matches!(target, Route::FastAllow(_)) {
+        return Route::Deny(UNRESOLVABLE_PATH.to_owned());
+    }
+    if original.path == resolved.path {
+        return target;
+    }
+    match (route(original, cx), target) {
+        (deny @ Route::Deny(_), _) | (_, deny @ Route::Deny(_)) => deny,
+        (human @ Route::HumanOnly(_), _) | (_, human @ Route::HumanOnly(_)) => human,
+        (Route::Review(mut required), Route::Review(other)) => {
+            required.extend(other);
+            required.sort_unstable();
+            required.dedup();
+            Route::Review(required)
+        }
+        (Route::FastAllow(_), other) | (other, Route::FastAllow(_)) => other,
     }
 }
 
@@ -854,7 +868,7 @@ mod tests {
 
     #[cfg(unix)]
     mod symlink_tests {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
         use std::sync::atomic::{AtomicU64, Ordering};
 
         use super::*;
@@ -867,14 +881,17 @@ mod tests {
             fn new(prefix: &str) -> std::io::Result<Self> {
                 static NEXT: AtomicU64 = AtomicU64::new(0);
                 let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let dir = std::env::temp_dir().join(format!(
+                let base = std::env::temp_dir().canonicalize()?;
+                Self::create(base.join(format!(
                     "hya-auto-review-{prefix}-{}-{id}",
                     std::process::id()
-                ));
-                std::fs::create_dir_all(&dir)?;
-                Ok(Self {
-                    path: std::fs::canonicalize(&dir)?,
-                })
+                )))
+            }
+
+            fn create(path: PathBuf) -> std::io::Result<Self> {
+                // Only take cleanup ownership of a directory we created exclusively.
+                std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+                Ok(Self { path })
             }
 
             fn path(&self) -> &Path {
@@ -900,7 +917,57 @@ mod tests {
 
         fn route_with_canonicalization(action: &PlannedAction, cx: &RouteContext) -> Route {
             let (prepared, failed) = canonicalize_action(action, cx.workdir.as_deref());
-            route_canonicalized(&prepared, cx, failed)
+            route_canonicalized(action, &prepared, cx, failed)
+        }
+
+        #[test]
+        fn temp_dir_never_adopts_existing_directories_or_symlinks() -> std::io::Result<()> {
+            let tmp = TempDir::new("collision")?;
+            let existing = tmp.path().join("existing");
+            std::fs::create_dir(&existing)?;
+            let link = tmp.path().join("link");
+            symlink(&existing, &link)?;
+            for path in [link, existing.clone()] {
+                assert!(matches!(
+                    TempDir::create(path),
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists
+                ));
+                assert!(existing.is_dir());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn original_path_protections_survive_symlink_resolution() -> std::io::Result<()> {
+            let tmp = TempDir::new("original")?;
+            let workdir = tmp.path();
+            std::fs::create_dir(workdir.join(".hya"))?;
+            symlink("notes.md", workdir.join("AGENTS.md"))?;
+            symlink("../marker-source.toml", workdir.join(".hya/marker.toml"))?;
+            let cx = RouteContext {
+                workdir: Some(workdir.to_owned()),
+                guarded_roots: Vec::new(),
+            };
+            let write = |path: &str| {
+                let action = PlannedAction {
+                    tool: "write".into(),
+                    action: "write".into(),
+                    arguments: Some(json!({"path": path, "content": "x"})),
+                    ..Default::default()
+                };
+                route_with_canonicalization(&action, &cx)
+            };
+            assert!(matches!(write("AGENTS.md"), Route::Review(_)));
+            assert!(matches!(write(".hya/marker.toml"), Route::HumanOnly(_)));
+            assert_eq!(write("ok.txt"), Route::FastAllow("project_edit"));
+
+            // When both paths need review, neither may lose a mandatory category.
+            symlink(".github/credentials", workdir.join(".bashrc"))?;
+            assert_eq!(
+                route_with_canonicalization(&edit_action(".bashrc".into()), &cx),
+                Route::Review(vec![Credential, Weakening])
+            );
+            Ok(())
         }
 
         #[test]
