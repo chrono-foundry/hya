@@ -43,6 +43,23 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_OUTPUT_TOKENS: u32 = 4_096;
 const MAX_SYMLINK_HOPS: usize = 40;
+/// Effort labels the host accepts, aliases included
+/// (`hya_model::ReasoningEffort::parse`).
+const EFFORTS: [&str; 13] = [
+    "none",
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "med",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+    "persist",
+    "presist",
+];
 const UNRESOLVABLE_PATH: &str = "auto review could not resolve this target path safely (for example, \
 a symlink loop or unreadable directory), so it was rejected.";
 
@@ -55,6 +72,7 @@ struct AutoReview {
 #[serde(default)]
 struct Config {
     model: Option<String>,
+    reasoning: Option<String>,
     timeout_secs: Option<u64>,
     trusted_destinations: Vec<String>,
 }
@@ -75,26 +93,51 @@ impl Config {
         Ok(config)
     }
 
+    /// The configured `model`, split into its id and `#effort` suffix.
+    fn pinned(&self) -> Option<(&str, Option<&str>)> {
+        let id = self.model.as_deref()?.trim();
+        Some(match id.split_once('#') {
+            Some((base, suffix)) => (base, Some(suffix)),
+            None => (id, None),
+        })
+    }
+
     // An invalid explicit choice must not send the transcript to another provider.
     fn reviewer(&self, session: Option<&ModelRef>) -> Result<Option<ModelRef>, &'static str> {
-        if let Some(id) = &self.model {
-            let id = id.trim();
+        if let Some((id, _)) = self.pinned() {
             if !id
                 .split_once('/')
                 .is_some_and(|(provider, name)| !provider.is_empty() && !name.is_empty())
-                || id.contains('#')
                 || id.chars().any(|c| c.is_whitespace() || c.is_control())
             {
-                return Err("reviewer must be provider/model without an effort suffix");
+                return Err("reviewer must be provider/model or provider/model#effort");
             }
             return Ok(Some(ModelRef::new(id)));
         }
-        // A cleared session model inherits the normal host default. Effort is
-        // always selected for this review, independently of the main model.
+        // A cleared session model inherits the normal host default. The effort
+        // of the main model never applies to its reviews.
         Ok(session.map(|m| {
             let id = m.as_str();
             ModelRef::new(id.split_once('#').map_or(id, |(base, _)| base))
         }))
+    }
+
+    /// The effort the user chose for every reviewer call, or `None` to let
+    /// each stage choose. As elsewhere in Hya, the model's `#effort` suffix
+    /// outranks `reasoning`, and `#default` counts as no suffix.
+    fn effort(&self) -> Result<Option<String>, &'static str> {
+        let suffix = self.pinned().and_then(|(_, suffix)| suffix);
+        let Some(label) = suffix
+            .filter(|label| !label.eq_ignore_ascii_case("default"))
+            .or(self.reasoning.as_deref())
+        else {
+            return Ok(None);
+        };
+        let label = label.trim().to_ascii_lowercase();
+        if !EFFORTS.contains(&label.as_str()) {
+            return Err("unknown reasoning effort for the reviewer");
+        }
+        Ok(Some(label))
     }
 }
 
@@ -191,7 +234,8 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for AutoReview {
 }
 
 /// Select the full questionnaire and its initial effort. After a referral
-/// or failed attempt, every detailed assessment requests high effort.
+/// or failed attempt, every detailed assessment requests high effort. An
+/// effort set by the user replaces all of these.
 fn detail_policy(
     required: &[hya_auto_review_core::Category],
     screening: bool,
@@ -297,9 +341,10 @@ async fn review(
     record["required"] = json!(required);
     let settings = Config::load(cx).await.and_then(|config| {
         let model = config.reviewer(session_model.as_ref())?;
-        Ok((config, model))
+        let effort = config.effort()?;
+        Ok((config, model, effort))
     });
-    let (config, model) = match settings {
+    let (config, model, chosen_effort) = match settings {
         Ok(settings) => settings,
         Err(reason) => {
             record["verdict"] = json!("fail");
@@ -386,7 +431,7 @@ async fn review(
             match complete(
                 cx,
                 model.as_ref(),
-                effort,
+                chosen_effort.as_deref().unwrap_or(effort),
                 if quick { screen::QUICK } else { policy },
                 text,
             )
@@ -807,7 +852,7 @@ fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = "0.1.3");
+hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = "0.1.4");
 
 #[cfg(test)]
 mod tests {
@@ -1231,9 +1276,46 @@ mod tests {
             config.reviewer(Some(&session)),
             Ok(Some(ModelRef::new("mock/a/b")))
         );
-        for bad in ["", "/name", "provider/", "invalid", "m/x#high"] {
+        config.model = Some("mock/a/b#high".into());
+        assert_eq!(
+            config.reviewer(Some(&session)),
+            Ok(Some(ModelRef::new("mock/a/b")))
+        );
+        for bad in ["", "/name", "provider/", "provider/#low", "invalid", "#low"] {
             config.model = Some(bad.to_owned());
-            assert!(config.reviewer(Some(&session)).is_err());
+            assert!(config.reviewer(Some(&session)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reviewer_effort_is_chosen_by_suffix_then_setting() {
+        let effort = |model: Option<&str>, reasoning: Option<&str>| {
+            Config {
+                model: model.map(Into::into),
+                reasoning: reasoning.map(Into::into),
+                ..Default::default()
+            }
+            .effort()
+        };
+        let set = |label: &str| Ok(Some(label.to_owned()));
+        assert_eq!(effort(None, None), Ok(None));
+        assert_eq!(effort(Some("m/x"), None), Ok(None));
+        assert_eq!(effort(Some("m/x#default"), None), Ok(None));
+        assert_eq!(effort(None, Some("low")), set("low"));
+        assert_eq!(effort(Some("m/x"), Some(" None ")), set("none"));
+        assert_eq!(effort(Some("m/x#medium"), Some("low")), set("medium"));
+        assert_eq!(effort(Some("m/x#default"), Some("low")), set("low"));
+        for level in EFFORTS {
+            assert_eq!(effort(None, Some(level)), set(level));
+        }
+        for (model, reasoning) in [
+            (Some("m/x#"), None),
+            (Some("m/x#fast"), Some("low")),
+            (Some("m/x#low#high"), None),
+            (None, Some("")),
+            (None, Some("fast")),
+        ] {
+            assert!(effort(model, reasoning).is_err(), "{model:?} {reasoning:?}");
         }
     }
 

@@ -1023,7 +1023,7 @@ Configure any bundle either in its own file at `~/.config/hya/bundles/<publisher
 
 | Official Bundle | External File | Supported Settings |
 | --- | --- | --- |
-| [`hya/auto-review`](../guide/auto-review.md) | `bundles/hya/auto-review.toml` | `model` (defaults to the session model), `timeout_secs` (default `90`), `trusted_destinations` (default `[]`) |
+| [`hya/auto-review`](../guide/auto-review.md) | `bundles/hya/auto-review.toml` | `model` (`provider/model[#effort]`, defaults to the session model), `reasoning` (effort of the reviewer, chosen by Auto when unset), `timeout_secs` (default `90`), `trusted_destinations` (default `[]`) |
 | `hya/network` | `bundles/hya/network.toml` | `webfetch = { enabled = true, allow_private_networks = false }`, `websearch = { enabled = true, provider = "exa" \| "parallel", endpoint?, key? }` |
 | `hya/coding-extras` | `bundles/hya/coding-extras.toml` | `formatter = bool \| map<name, { command, extensions, environment?, disabled? }>`, `lsp = bool \| map<name, { command, extensions, disabled?, env?, initialization? }>` |
 | `hya/workspace-files` | `bundles/hya/workspace-files.toml` | `references = map<name, path_or_git>` (mounted into prompts as `<available_references>` with automatic external-directory read access) |
