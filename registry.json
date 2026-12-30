@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "revision": 6,
+  "revision": 7,
   "index": {
     "schema_version": 2,
     "profiles": [
@@ -183,7 +183,7 @@
           "hooks"
         ],
         "runtime_kind": "native",
-        "latest_version": "0.1.1",
+        "latest_version": "0.1.2",
         "supported_targets": [
           "aarch64-apple-darwin",
           "aarch64-unknown-linux-gnu",
@@ -643,7 +643,7 @@
         "hya/provider-grok@0.2.9",
         "hya/direct-shell@0.2.8",
         "hya/openai-oauth@0.2.10",
-        "hya/auto-review@0.1.1"
+        "hya/auto-review@0.1.2"
       ]
     },
     "minimal": {
@@ -4151,6 +4151,127 @@
       "publisher": "hya",
       "trust_tier": "official",
       "versions": [
+        {
+          "version": "0.1.2",
+          "runtime_kind": "native",
+          "requires": [],
+          "artifacts": [
+            {
+              "filename": "hya--auto-review-aarch64-apple-darwin.hyabundle",
+              "target": "aarch64-apple-darwin",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya--auto-review-aarch64-apple-darwin.hyabundle",
+              "sha256": "a2878d7a0885b44106e4e8d8fa5bd966f8252dc6f81011e3044b2ca20b5c0fe7",
+              "size_bytes": 11288574,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya--auto-review-aarch64-apple-darwin.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 3
+                }
+              ]
+            },
+            {
+              "filename": "hya--auto-review-aarch64-unknown-linux-gnu.hyabundle",
+              "target": "aarch64-unknown-linux-gnu",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya--auto-review-aarch64-unknown-linux-gnu.hyabundle",
+              "sha256": "d0d53231cfd8f0414af8c2507877de3a6c68c61293e24c3806e56fcabba083cf",
+              "size_bytes": 10130992,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya--auto-review-aarch64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 3
+                }
+              ]
+            },
+            {
+              "filename": "hya--auto-review-x86_64-unknown-linux-gnu.hyabundle",
+              "target": "x86_64-unknown-linux-gnu",
+              "download_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya--auto-review-x86_64-unknown-linux-gnu.hyabundle",
+              "sha256": "908171a18b5a936feba90161cdccbc688dc61933bc2d2989f37b01288c6b320a",
+              "size_bytes": 9207923,
+              "sigstore_bundle_url": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya--auto-review-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+              "abi_major": 3,
+              "required_interfaces": [
+                {
+                  "interface_id": 1,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 3,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 4,
+                  "min_revision": 1
+                },
+                {
+                  "interface_id": 6,
+                  "min_revision": 3
+                }
+              ]
+            }
+          ],
+          "release": "bundle-v0.7.6",
+          "commit": "5596fbb81d8b65312ee8cd23928129f8c33d633c",
+          "hya_version_req": ">=0.68.7",
+          "source": {
+            "git_url": "https://github.com/chrono-foundry/hya.git",
+            "commit": "5596fbb81d8b65312ee8cd23928129f8c33d633c",
+            "subdir": "bundle/builtin/auto-review",
+            "crate_dir": "native",
+            "abi_version": 3,
+            "required_interfaces": [
+              {
+                "interface_id": 1,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 3,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 4,
+                "min_revision": 1
+              },
+              {
+                "interface_id": 6,
+                "min_revision": 3
+              }
+            ]
+          },
+          "sdk_urls": {
+            "aarch64-apple-darwin": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya-abi-v3-sdk-5.0.0-aarch64-apple-darwin.tar.gz",
+            "aarch64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya-abi-v3-sdk-5.0.0-aarch64-unknown-linux-gnu.tar.gz",
+            "x86_64-unknown-linux-gnu": "https://github.com/chrono-foundry/hya/releases/download/bundle-v0.7.6/hya-abi-v3-sdk-5.0.0-x86_64-unknown-linux-gnu.tar.gz"
+          }
+        },
         {
           "version": "0.1.1",
           "runtime_kind": "native",
@@ -14540,8 +14661,8 @@
     }
   },
   "release": {
-    "tag": "bundle-v0.7.5",
-    "commit": "528d1992073c48b2ec4e321ea3098d68f34d9b90"
+    "tag": "bundle-v0.7.6",
+    "commit": "5596fbb81d8b65312ee8cd23928129f8c33d633c"
   },
   "advisories_url": "advisories.json"
 }
