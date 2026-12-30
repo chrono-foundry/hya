@@ -79,6 +79,10 @@ pub(super) fn load_from_path(
     let handle = get_or_load_library(digest, || {
         let source_error = |e| V3Failure::Library(format!("{}: {e}", path.display()));
         let (source, parent) = library::open_private_library(path).map_err(source_error)?;
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = load_in_place(path, &source, expected_sha256) {
+            return Ok(handle);
+        }
         // Hash the bytes copied to a private snapshot before loading it.
         let stage_error =
             |e| V3Failure::Library(format!("stage native library {}: {e}", path.display()));
@@ -118,6 +122,58 @@ pub(super) fn load_from_path(
         dlopen(&snapshot.into_temp_path())
     })?;
     load_from_handle(handle, bundle_id, version, providers, rpc, meta)
+}
+
+/// Loads a verified library from its own path instead of a new copy.
+///
+/// macOS checks the code signature of every file it has not mapped before, which takes
+/// 80 to 300 ms per library, and remembers the result for that file only. A copy made for
+/// each load pays that again on every daemon start.
+///
+/// The file must be private, named after its digest, match the digest, and stay the same,
+/// unmodified file until just before the load. Otherwise this returns `None` and the
+/// caller loads a copy. Once mapped, the kernel holds the pages to the code signature.
+#[cfg(target_os = "macos")]
+fn load_in_place(path: &Path, source: &std::fs::File, expected_sha256: &str) -> Option<usize> {
+    use std::io::{Read as _, Seek as _};
+    use std::os::unix::fs::MetadataExt as _;
+
+    // The dynamic loader remembers paths, so one path must never name two libraries.
+    if path.file_stem()?.to_str()? != expected_sha256 {
+        return None;
+    }
+    let identity = |m: std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mode(),
+            m.uid(),
+            (m.mtime(), m.mtime_nsec()),
+            (m.ctime(), m.ctime_nsec()),
+        )
+    };
+    let mut reader = source;
+    let before = identity(source.metadata().ok()?);
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0; 128 * 1024];
+    let verified = loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break hex::encode(hash.finish()) == expected_sha256,
+            Ok(n) => hash.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break false,
+        }
+    };
+    let unchanged = verified
+        && source.metadata().is_ok_and(|m| identity(m) == before)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| identity(m) == before);
+    if let Some(handle) = unchanged.then(|| dlopen(path).ok()).flatten() {
+        return Some(handle);
+    }
+    // The caller reads the same descriptor again.
+    let _ = reader.rewind();
+    None
 }
 
 pub(super) fn load(
@@ -925,6 +981,38 @@ mod snapshot_tests {
                     assert_eq!(fs::read(legacy).unwrap(), tampered);
                     assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
                 }
+                #[cfg(target_os = "macos")]
+                "digest_named" => {
+                    let digest = hex::encode(Sha256::digest(fs::read(&path).unwrap()));
+                    let named =
+                        path.with_file_name(format!("{digest}{}", std::env::consts::DLL_SUFFIX));
+                    fs::rename(&path, &named).unwrap();
+                    let open = || library::open_private_library(&named).unwrap().0;
+                    // The file is loaded itself, so the system keeps its signature check.
+                    let handle = load_in_place(&named, &open(), &digest).unwrap();
+                    let mut info = unsafe { std::mem::zeroed::<libc::Dl_info>() };
+                    let entry = library::symbol(handle, b"hya_v3_entry\0").unwrap();
+                    assert_ne!(unsafe { libc::dladdr(entry as *const _, &raw mut info) }, 0);
+                    let image = unsafe { CStr::from_ptr(info.dli_fname) }.to_str().unwrap();
+                    assert_eq!(Path::new(image).file_name(), named.file_name());
+
+                    // Any other name, content or file identity leaves the load to the copy.
+                    let other =
+                        named.with_file_name(format!("library{}", std::env::consts::DLL_SUFFIX));
+                    fs::copy(&named, &other).unwrap();
+                    let calls = DLOPEN_CALLS.with(std::cell::Cell::get);
+                    assert!(load_in_place(&other, &open(), &digest).is_none());
+                    let replaced = open();
+                    fs::rename(&other, &named).unwrap();
+                    let mut reader = &replaced;
+                    assert!(load_in_place(&named, reader, &digest).is_none());
+                    let mut again = Vec::new();
+                    std::io::Read::read_to_end(&mut reader, &mut again).unwrap();
+                    assert_eq!(hex::encode(Sha256::digest(again)), digest);
+                    fs::write(&named, b"tampered").unwrap();
+                    assert!(load_in_place(&named, &open(), &digest).is_none());
+                    assert_eq!(DLOPEN_CALLS.with(std::cell::Cell::get), calls);
+                }
                 "concurrent_dlopen" => {
                     let payload = fs::read(&path).unwrap();
                     let digest = Sha256::digest(&payload).into();
@@ -963,6 +1051,8 @@ mod snapshot_tests {
             "without_tmpdir",
             "read_only_directory",
             "cached_tampering",
+            #[cfg(target_os = "macos")]
+            "digest_named",
             "concurrent_dlopen",
         ] {
             let root = tempfile::Builder::new()
