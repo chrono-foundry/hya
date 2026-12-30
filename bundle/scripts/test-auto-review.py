@@ -200,15 +200,33 @@ with tempfile.TemporaryDirectory() as scratch, support["model_server"](model) as
     assert reviews == [off, ("reviewer", "high", None), ("reviewer", "high", None)], reviews
     assert not (project / "malformed").exists()
 
-    (cfg / "config.toml").write_text(defaults + '[bundles."hya/auto-review"]\nmodel = "bad-id"\n')
-    commands[:] = [("bash", {"command": "printf ok > invalid"})]
-    reviews.clear()
-    output = cli("exec", "--ephemeral", "--permission-mode", mode, "--json", "Write invalid.")
-    events = [json.loads(line)["event"] for line in output.splitlines()]
-    record, = [e["payload"] for e in events if e.get("kind") == "review_recorded"]
-    assert record["verdict"] == "fail" and record["rule"] == "invalid_config", record
-    assert not reviews and not (project / "invalid").exists()
+    for settings in ('model = "bad-id"', 'model = "fake/reviewer#fast"', 'reasoning = "fast"'):
+        (cfg / "config.toml").write_text(defaults + f'[bundles."hya/auto-review"]\n{settings}\n')
+        commands[:] = [("bash", {"command": "printf ok > invalid"})]
+        reviews.clear()
+        output = cli("exec", "--ephemeral", "--permission-mode", mode, "--json", "Write invalid.")
+        events = [json.loads(line)["event"] for line in output.splitlines()]
+        record, = [e["payload"] for e in events if e.get("kind") == "review_recorded"]
+        assert record["verdict"] == "fail" and record["rule"] == "invalid_config", (settings, record)
+        assert not reviews and not (project / "invalid").exists(), settings
     print("ok Auto rejects malformed assessments and invalid reviewer settings")
+
+    # A chosen effort applies to the quick, detailed and repair calls alike.
+    for settings, expected in (
+        ('model = "fake/reviewer#medium"\nreasoning = "low"', ("reviewer", "medium", None)),
+        ('model = "fake/reviewer"\nreasoning = "none"', off),
+        ('reasoning = "low"', ("alternate", "low", None)),
+    ):
+        (cfg / "config.toml").write_text(
+            defaults.replace("fake/model", "fake/alternate") + f'[bundles."hya/auto-review"]\n{settings}\n')
+        commands[:] = [("bash", {"command": "printf ok > chosen"})]
+        answers[:] = ["YES", "{}", json.dumps(detail)]
+        reviews.clear()
+        cli("exec", "--ephemeral", "--permission-mode", "Auto", "--json", "Write chosen.")
+        assert reviews == [expected] * 3, (settings, reviews)
+        assert (project / "chosen").read_text() == "ok"
+        (project / "chosen").unlink()
+    print("ok Auto uses the configured reviewer effort for every call")
 
     # The server default remains fake/model after the client switches its session model.
     (cfg / "config.toml").write_text(defaults)

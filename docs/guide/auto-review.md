@@ -50,17 +50,16 @@ to have Auto review the instructions of each subagent too.
 ## Choose a reviewer
 
 By default, Auto follows the session model. To use a separate reviewer,
-choose a configured `provider/model` without an effort suffix from
-`hya model list` and add the bundle table below to
-`~/.config/hya/config.toml`. The permission picker only
-switches modes.
+choose a configured `provider/model` from `hya model list` and add the bundle
+table below to `~/.config/hya/config.toml`. Append `#<effort>` to set the
+reviewer's reasoning effort. The permission picker only switches modes.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
 schema_version = 3
 
 [bundles."hya/auto-review"]
-model = "deepseek/deepseek-flash"
+model = "deepseek/deepseek-flash#low"   # omit #low to let Auto choose the effort
 ```
 
 **Check the provider before enabling Auto.** Review requests can include your
@@ -72,6 +71,7 @@ Reviews can incur additional model charges.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `model` | Current session model | Pins a reviewer independently of the main model. Omit the key to follow the session again. |
+| `reasoning` | Chosen by Auto | Reasoning effort of the reviewer: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` or `persistent`. Also works without `model`. An `#effort` suffix on `model` takes precedence. |
 | `timeout_secs` | `90` | Positive integer deadline in seconds shared by all attempts for one review. |
 | `trusted_destinations` | `[]` | List of destinations you control, such as `["github.com/acme"]`. The reviewer must identify the destination as trusted and the action text must contain a configured entry. Matching uses case-insensitive substrings. Avoid broad entries. |
 
@@ -98,8 +98,21 @@ Reviews can incur additional model charges.
    and applies its denial rules. It rejects critical risks. High-risk actions
    require narrow scope and at least medium authorization.
 
-Auto selects reasoning effort internally. For OpenAI Chat Completions
-endpoints that require an explicit switch to disable thinking, see
+Without a configured effort, Auto chooses one per call: `none` for the quick
+assessment, `none`, `low` or `high` for the first detailed one and `high` for
+retries. The session model's own effort is not used. A configured effort
+applies to every reviewer call, including the quick assessment, and leaves the
+main model unchanged. Choose `none` to ask for reviews without reasoning.
+Models that cannot turn thinking off, and Gemini models, keep their default.
+Do not set `reasoning = false` in `models.toml` instead: it removes the effort
+levels for every use of the model, and a model that reasons by default may
+still do so. [Unsupported levels](models-and-auth.md#unsupported-effort-levels)
+are lowered, and an unknown level makes Auto reject the calls it would review.
+A reviewer reply is limited to 4,096 tokens. Where the provider counts
+reasoning towards that limit, a high effort can leave no room for the
+assessment, and the review fails.
+
+For OpenAI Chat Completions endpoints that require an explicit switch to disable thinking, see
 [`disable_thinking_on_off` in the provider settings](../reference/configuration.md#provider-and-model-declarations-modelstoml).
 
 The reviewer sees a bounded transcript and cannot inspect files independently.
