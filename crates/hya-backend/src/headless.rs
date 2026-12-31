@@ -50,7 +50,13 @@ enum Launch {
 }
 
 impl HeadlessRt {
-    async fn start(store: SessionStore, flags: RunFlags, launch: Launch) -> Result<Self> {
+    /// `allow` names the flags that allow what the run would have to ask for.
+    async fn start(
+        store: SessionStore,
+        flags: RunFlags,
+        launch: Launch,
+        allow: &'static str,
+    ) -> Result<Self> {
         let (explicit_model, exit_store) = (flags.model.is_some(), store.clone());
         let res = async {
             let (mut rt, yolo, proj_plugins) = if matches!(launch, Launch::Offline) {
@@ -118,7 +124,10 @@ impl HeadlessRt {
             }
         };
         let _ = built.take_questions();
-        let responder = crate::app::permission::spawn_reject_responder(asks);
+        let mut declined = Declined::new(allow);
+        let responder = crate::app::permission::spawn_reject_responder(asks, move |ask| {
+            declined.note(ask.action.as_str());
+        });
         Ok(Self {
             built,
             agent,
@@ -465,6 +474,36 @@ async fn create_remote_session(sdk: &Sdk, wd: &str, model: Option<String>) -> Re
     Ok(s.id)
 }
 
+const ALLOW_YOLO: &str = "--yolo";
+const ALLOW_EXEC: &str =
+    "--yolo, or choose a mode with --permission-mode (`accept_edits` allows file edits)";
+/// A running server refuses `--yolo` for a session it already has.
+const ALLOW_RESUMED_ON_SERVER: &str =
+    "another --permission-mode (`accept_edits` allows file edits)";
+
+/// Says on stderr, once for each kind of action, that an unattended run
+/// declined it and which flag allows it.
+struct Declined {
+    allow: &'static str,
+    seen: HashSet<String>,
+}
+impl Declined {
+    fn new(allow: &'static str) -> Self {
+        Self {
+            allow,
+            seen: HashSet::new(),
+        }
+    }
+    fn note(&mut self, action: &str) {
+        if self.seen.insert(action.to_owned()) {
+            eprintln!(
+                "hya: declined `{action}`: this session asks before it, and nobody can answer in an unattended run. To allow it, use {}.",
+                self.allow
+            );
+        }
+    }
+}
+
 pub(crate) struct Asks {
     root: String,
     in_tree: HashMap<String, bool>,
@@ -502,13 +541,19 @@ impl Asks {
         }
         verdict
     }
-    async fn reject_pending(&mut self, sdk: &Sdk) {
+    async fn reject_pending(&mut self, sdk: &Sdk, declined: &mut Declined) {
         let Ok(pending) = sdk.list_interactions().await else {
             return;
         };
         for i in pending {
             if self.answered.contains(&i.id) || !self.belongs(sdk, &i.session).await {
                 continue;
+            }
+            if i.r#type != pb::InteractionType::Question as i32 {
+                let payload = i.payload.as_ref();
+                let payload = payload.and_then(|p| serde_json::to_value(p).ok());
+                let action = payload.as_ref().and_then(|p| p["action"].as_str());
+                declined.note(action.unwrap_or(&i.title));
             }
             if i.group.is_some() {
                 let r = pb::PermissionGroupResponse {
@@ -757,6 +802,11 @@ async fn routed_exec(
         None => (sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id, false),
     };
     let mut sigs = Signals::install()?;
+    let mut declined = Declined::new(if created {
+        ALLOW_EXEC
+    } else {
+        ALLOW_RESUMED_ON_SERVER
+    });
     let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None, before));
     let (mut since, mut asks, mut stop, mut idle) = (before, Asks::new(id.clone()), None, 0u8);
     let info = loop {
@@ -770,7 +820,7 @@ async fn routed_exec(
         } else if let Some(from) = retries_since {
             retries_since = Some(print_remote_retries(&sdk, &id, from).await);
         }
-        asks.reject_pending(&sdk).await;
+        asks.reject_pending(&sdk, &mut declined).await;
         tokio::select! {
             info = sdk.wait_turn(&id, &turn, POLL) => {
                 let info = info.map_err(sdk_err)?;
@@ -996,7 +1046,10 @@ async fn cmd_exec(
     } else {
         Launch::FreshRun
     };
-    let mut rt = match race_start(&mut sigs, &es, || HeadlessRt::start(store, flags, launch)).await
+    let mut rt = match race_start(&mut sigs, &es, || {
+        HeadlessRt::start(store, flags, launch, ALLOW_EXEC)
+    })
+    .await
     {
         Ok(r) => r,
         Err(e) => {
@@ -1162,7 +1215,7 @@ pub(crate) async fn cmd_driver(
     let mut sigs = Signals::install()?;
     let st = open_store("").await?;
     let mut rt = race_start(&mut sigs, &st, || {
-        HeadlessRt::start(st.clone(), flags, Launch::Driver)
+        HeadlessRt::start(st.clone(), flags, Launch::Driver, ALLOW_YOLO)
     })
     .await?;
     let session = match rt.open_session(None, "headless").await {
@@ -1297,9 +1350,10 @@ pub(crate) async fn cmd_database_api(
                     None => create_remote_session(&sdk, &wd, flags.model).await?,
                 };
                 let mut asks = Asks::new(s.clone());
+                let mut declined = Declined::new(ALLOW_YOLO);
                 tokio::select! {
                     r = sdk.invoke_session_bundle_api_unbounded(&s, bundle, method, &ep.path, None, Some(&body)) => r.map_err(failed)?,
-                    _ = async { loop { asks.reject_pending(&sdk).await; tokio::time::sleep(POLL).await; } } => unreachable!(),
+                    _ = async { loop { asks.reject_pending(&sdk, &mut declined).await; tokio::time::sleep(POLL).await; } } => unreachable!(),
                 }
             };
             print_api_report(bundle, api, reply)
@@ -1329,7 +1383,7 @@ pub(crate) async fn cmd_bundle_api(
         } else {
             Launch::Configured
         };
-        let mut rt = HeadlessRt::start(store, flags, launch).await?;
+        let mut rt = HeadlessRt::start(store, flags, launch, ALLOW_YOLO).await?;
         let prep = async {
             let ep = rt
                 .built

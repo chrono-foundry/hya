@@ -243,3 +243,54 @@ fn json_output_of_a_resumed_run_starts_at_its_own_events() -> TestResult {
     let _server = r.server()?;
     check(&["exec", "-c", "--json", "second question"])
 }
+
+#[test]
+fn a_run_that_declines_a_tool_says_which_flag_allows_it() -> TestResult {
+    let r = Runs::new("hya-exec-declined", |req| {
+        let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+        let since = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+        if msgs[since..].iter().any(|m| m["role"] == "tool") {
+            return say("done");
+        }
+        call("", "write", &json!({"path": "b.txt", "content": "2"}))
+    })?;
+    let fresh = r.run(&["exec", "create it"])?;
+    assert_eq!(String::from_utf8(fresh.stderr)?, "");
+    let file = r.s.0.join("work/b.txt");
+    assert!(file.is_file());
+    std::fs::remove_file(&file)?;
+
+    let declined = r.run(&["exec", "-c", "create it"])?;
+    let err = String::from_utf8(declined.stderr)?;
+    assert!(!file.exists());
+    assert_eq!(err.matches("hya: declined").count(), 1, "{err}");
+    assert!(
+        err.contains("--yolo") && err.contains("--permission-mode"),
+        "{err}"
+    );
+
+    let allowed = r.run(&["--yolo", "exec", "-c", "create it"])?;
+    assert_eq!(String::from_utf8(allowed.stderr)?, "");
+    assert!(file.is_file());
+    std::fs::remove_file(&file)?;
+
+    // A server refuses --yolo on an existing Session, so the notice must not name it.
+    let _server = r.server()?;
+    let routed = r.run(&["exec", "-c", "--permission-mode", "default", "create it"])?;
+    let err = String::from_utf8(routed.stderr)?;
+    assert!(!file.exists());
+    assert!(
+        err.contains("hya: declined") && err.contains("--permission-mode"),
+        "{err}"
+    );
+    assert!(!err.contains("--yolo"), "{err}");
+    r.run(&[
+        "exec",
+        "-c",
+        "--permission-mode",
+        "accept_edits",
+        "create it",
+    ])?;
+    assert!(file.is_file());
+    Ok(())
+}
