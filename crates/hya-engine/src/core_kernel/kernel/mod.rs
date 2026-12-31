@@ -32,6 +32,7 @@ use hya_domain::domain::{
     event::ViewRef,
 };
 use rewrite::Initiator;
+use round::step_finished;
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -205,15 +206,6 @@ impl SessionLog for Scope<'_> {
         events: Vec<E>,
     ) -> BoxFuture<'a, Result<(), ToolError>> {
         Box::pin(async move { self.emit.emit(session, events).await.map_err(tool_err) })
-    }
-}
-fn step_finished(s: SessionId, m: MessageId, step: u32, finish: FR, err: Option<String>) -> E {
-    E::StepFinished {
-        session: s,
-        message: m,
-        step,
-        finish,
-        error: err,
     }
 }
 fn preempted(pre: Option<&CancellationToken>) -> bool {

@@ -751,7 +751,7 @@ async fn drain(
         && !cancel.is_cancelled()
         && !preempted(preempt);
     if closes && let Some((step, ..)) = &b.priced {
-        batch.push(super::step_finished(s, m, *step, finish, None));
+        batch.push(step_finished(s, m, *step, finish, None));
     }
     if before_tools {
         emit.emit_before_tools(s, batch, cancel).await?;
@@ -760,6 +760,21 @@ async fn drain(
     }
     (b.usage_recorded, b.step_closed) = (has_usage, closes);
     Ok(())
+}
+pub(super) fn step_finished(
+    session: SessionId,
+    message: MessageId,
+    step: u32,
+    finish: FinishReason,
+    error: Option<String>,
+) -> E {
+    E::StepFinished {
+        session,
+        message,
+        step,
+        finish,
+        error,
+    }
 }
 pub fn system_message_events(session: SessionId, message: MessageId, text: String) -> Vec<E> {
     let part = PartId::new();
