@@ -866,7 +866,7 @@ pub async fn prepare_source(
                         canonical.clone(),
                         meta.aliases.clone(),
                         named,
-                        declared.permission(),
+                        asks_as(&declared),
                     )
                     .with_effect_selector(declared.effects)
                     .with_contract(Arc::new(declared.contract.unwrap_or_default())),
@@ -1674,7 +1674,7 @@ pub mod sidecar {
             .into_iter()
             .map(|r| {
                 let declared = crate::bundle::tool_declaration(r).map_err(CoreError::Invalid)?;
-                let permission = declared.permission();
+                let permission = super::asks_as(&declared);
                 let effects = declared.effects.or_else(|| {
                     decls
                         .iter()
@@ -1760,5 +1760,13 @@ pub mod sidecar {
         adapt_prepared_bundle_skills(bundle_id, res, c)
             .map(|_| ())
             .map_err(|e| invalid("bundle sidecar Skill declaration", e))
+    }
+}
+/// How a process tool asks for permission.
+fn asks_as(declared: &crate::bundle::ToolDeclaration) -> ToolPermission {
+    if declared.runs_commands() {
+        ToolPermission::Command
+    } else {
+        ToolPermission::Tool
     }
 }

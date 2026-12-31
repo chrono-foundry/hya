@@ -1,6 +1,5 @@
 //! Decode prepared tool metadata without opening a runtime or a shared library.
 
-use crate::tool::ToolPermission;
 use hya_domain::domain::{
     bundle::{Bundle, PreparedResource},
     effects::EffectSelector,
@@ -72,13 +71,10 @@ pub struct ToolDeclaration {
 }
 
 impl ToolDeclaration {
-    /// A process tool asks as a plain tool, unless it runs shell commands.
+    /// Whether the tool asks as a shell command, not as a plain tool.
     #[must_use]
-    pub fn permission(&self) -> ToolPermission {
-        match self.permission.as_deref() {
-            Some("command") => ToolPermission::Command,
-            _ => ToolPermission::Tool,
-        }
+    pub fn runs_commands(&self) -> bool {
+        self.permission.as_deref() == Some("command")
     }
 }
 
@@ -125,7 +121,7 @@ mod tests {
         assert_eq!(effects.effect_class, EffectClass::ReadOnly);
         let action = read.contract.as_ref().and_then(ToolContract::action);
         assert_eq!(action, Some(TargetAction::Read));
-        assert_eq!(read.permission(), ToolPermission::Command);
+        assert!(read.runs_commands());
         assert_eq!(tool_declaration(&yaml)?, read);
         assert_eq!(
             tool_declaration(&resource("tool.ts", "export default {}")),
