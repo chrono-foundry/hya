@@ -8,11 +8,14 @@ use toml::Value as TV;
 use super::inspect::{Builtin, Directory::Skills, Inspection, SUPPORTED_EFFORTS, Settings, probe};
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedProvider,
-    MigrationAction, MigrationContext, Scope, SecretClassification, SourceKind, classify_api_key,
-    format_toml_error, is_env_var_name,
+    MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
+    classify_api_key, format_toml_error, is_env_var_name, validate_migration_url,
 };
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
 use hya_app::app::config;
+
+const OPENAI: &str = "openai";
+const OPENAI_URL: &str = "openai_base_url";
 
 pub(super) struct CodexAdapter;
 
@@ -150,6 +153,23 @@ fn inspect_codex_toml(
             );
         } else {
             parse_codex_providers(ctx, providers, path, out);
+        }
+    }
+
+    // Codex sends its OpenAI key to this endpoint, over the Responses API.
+    if scope == ActionScope::User
+        && let Some(url) = table.text(OPENAI_URL)
+        && table
+            .get("model_providers")
+            .and_then(|p| p.get(OPENAI))
+            .is_none()
+    {
+        match validate_migration_url(url) {
+            Ok(()) => out
+                .found
+                .actions
+                .push(openai_provider(ctx, path, "openai-response", url)),
+            Err(e) => out.unsupported(path.to_path_buf(), OPENAI_URL.into(), e, None),
         }
     }
 
@@ -397,6 +417,65 @@ fn parse_codex_mcp(
     }
 }
 
+fn openai_provider(
+    ctx: &MigrationContext,
+    source: &Path,
+    kind: &str,
+    url: &str,
+) -> MigrationAction {
+    MigrationAction::UpsertProvider {
+        source: SourceKind::Codex,
+        source_path: source.to_path_buf(),
+        target_path: ctx.models_file.clone(),
+        provider: MigratedProvider {
+            id: OPENAI.into(),
+            kind: kind.into(),
+            base_url: Some(url.into()),
+            api_key_ref: None,
+            headers: Default::default(),
+            models: Vec::new(),
+        },
+    }
+}
+
+/// Codex has its OpenAI provider built in, but a Hya provider needs an entry in
+/// `models.toml`. Adds the preset for an imported key unless the user or any of the
+/// migrated sources defines the provider. A key whose own endpoint could not be
+/// migrated does not belong to the preset either.
+pub(super) fn declare_openai(
+    ctx: &MigrationContext,
+    discoveries: &mut [(SourceKind, SourceDiscovery)],
+) {
+    let defined = discoveries.iter().flat_map(|(_, d)| &d.actions).any(
+        |a| matches!(a, MigrationAction::UpsertProvider { provider, .. } if provider.id == OPENAI),
+    );
+    let declared = std::fs::read_to_string(&ctx.models_file)
+        .ok()
+        .and_then(|raw| raw.parse::<toml::Table>().ok())
+        .is_some_and(|t| t.get("providers").is_some_and(|p| p.get(OPENAI).is_some()));
+    if defined || declared {
+        return;
+    }
+    let codex = discoveries
+        .iter_mut()
+        .find(|(s, _)| *s == SourceKind::Codex);
+    let Some(((_, found), (kind, url, _))) = codex.zip(config::provider_preset(OPENAI)) else {
+        return;
+    };
+    let rejected = |item: &str| item == OPENAI_URL || item.starts_with("model_providers.openai.");
+    if found.unsupported.iter().any(|u| rejected(&u.item)) {
+        return;
+    }
+    let key = found.actions.iter().position(
+        |a| matches!(a, MigrationAction::SaveCredential { provider_id, .. } if provider_id == OPENAI),
+    );
+    if let Some(at) = key {
+        let source = found.actions[at].source_path().to_path_buf();
+        let provider = openai_provider(ctx, &source, kind, url);
+        found.actions.insert(at, provider);
+    }
+}
+
 fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Inspection) {
     let Some(obj) = out.json_config(auth_path, Some("auth.json")) else {
         return;
@@ -407,7 +486,7 @@ fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Inspec
             source: SourceKind::Codex,
             source_path: auth_path.to_path_buf(),
             target_path: ctx.auth_file.clone(),
-            provider_id: "openai".into(),
+            provider_id: OPENAI.into(),
             token: SecretString::new(key.to_owned()),
             note: "from Codex auth.json OPENAI_API_KEY".into(),
             requires_provider_route: false,

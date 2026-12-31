@@ -59,8 +59,9 @@ To apply the reviewed migration, run `hya migrate --from codex`.
 | --- | --- | --- |
 | `~/.codex/config.toml`, `<project>/.codex/config.toml` (`model`, `model_provider`, `model_reasoning_effort`) | `default_model`, `reasoning` in `config.toml` / `<project>/.hya/config.toml` | Combines `<model_provider>/<model>` (defaulting to `openai/<model>`). |
 | `[model_providers.<id>]` (`base_url`, `env_key`, `http_headers`, `env_http_headers`, `wire_api`) | `[providers.<id>]` in `models.toml` | Maps `wire_api = "responses"` → `kind = "openai-response"` and `"chat"` → `kind = "openai"`, preserving `{env:<env_key>}` and `{env:VAR}` header references. |
+| `openai_base_url` in `~/.codex/config.toml` | `[providers.openai]` in `models.toml` | Uses this endpoint with `kind = "openai-response"`. |
 | `[mcp_servers.<name>]` | `[mcp.<name>]` in `config.toml` / `<project>/.hya/config.toml` | Maps stdio (`command`, `args`, `env`, `env_vars`, timeouts) and remote `url` with `http_headers`, `env_http_headers` and `bearer_token_env_var`. Literal header values that can be secrets are omitted and reported. |
-| `~/.codex/auth.json` (`OPENAI_API_KEY`) | `auth.json` (`0600`) | Imports API keys into Hya's credential store. Raw OAuth session tokens (`tokens.access_token`) are **never** copied; Hya prints a hint to run `hya auth login openai --oauth chatgpt-plan`. |
+| `~/.codex/auth.json` (`OPENAI_API_KEY`) | `auth.json` (`0600`), `[providers.openai]` in `models.toml` | Imports the API key into Hya's credential store. Adds the `openai` provider with its default endpoint, unless your `models.toml` or a migrated source defines it. Raw OAuth session tokens (`tokens.access_token`) are **never** copied; Hya prints a hint to run `hya auth login openai --oauth chatgpt-plan`. |
 | `~/.codex/skills/`, `<project>/AGENTS.md` | *(already natively supported)* | Hya discovers `~/.codex/skills` and `AGENTS.md` directly—no copy needed. |
 | `~/.codex/AGENTS.md` | `~/.config/hya/AGENTS.md` | Imported with conflict preservation. |
 
