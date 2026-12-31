@@ -108,8 +108,25 @@ struct State {
     cut: Option<DeadlineCut>,
     preempted: bool,
     superseded: Vec<E>,
+    /// The step, model and price that this round's usage is recorded under.
+    priced: Option<(u32, ModelRef, Option<crate::provider::ModelCost>)>,
+    /// The usage event was committed together with the round's output.
+    usage_recorded: bool,
 }
 impl State {
+    fn usage(&self, session: SessionId, message: MessageId) -> Option<E> {
+        let tokens = self.tokens.filter(|u| !u.is_zero())?;
+        let (step, model, price) = self.priced.as_ref()?;
+        Some(E::UsageRecorded {
+            session,
+            message: Some(message),
+            step: Some(*step),
+            model: model.clone(),
+            purpose: UsagePurpose::Turn,
+            tokens,
+            cost: price.and_then(|p| p.usd_for(tokens)),
+        })
+    }
     fn finished(&mut self, finish: FinishReason, tokens: Option<TokenUsage>) {
         self.finish = Some(finish);
         if let Some(u) = tokens {
@@ -291,6 +308,7 @@ pub(super) async fn collect_priced_batches(
 ) -> Result<Round, Failure> {
     let mut b = State {
         waiting: Some((step, started)),
+        priced: Some((step, model.clone(), price)),
         ..Default::default()
     };
     let mut res = drain(
@@ -303,16 +321,10 @@ pub(super) async fn collect_priced_batches(
         preempt,
     )
     .await;
-    if let Some(tokens) = b.tokens.filter(|u| !u.is_zero()) {
-        let ev = E::UsageRecorded {
-            session,
-            message: Some(message),
-            step: Some(step),
-            model: model.clone(),
-            purpose: UsagePurpose::Turn,
-            tokens,
-            cost: price.and_then(|p| p.usd_for(tokens)),
-        };
+    // A round that failed or committed no output still records what it cost.
+    if !b.usage_recorded
+        && let Some(ev) = b.usage(session, message)
+    {
         match (&res, emit.emit(session, vec![ev]).await) {
             (Ok(()), Err(e)) => res = Err(e),
             (Err(_), Err(e)) => {
@@ -687,11 +699,21 @@ async fn drain(
             |event| !matches!(event, E::ToolInputStart { part, .. } if open.contains(part)),
         );
     }
-    if !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) && !b.preempted {
+    let before_tools =
+        !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) && !b.preempted;
+    if batch.is_empty() && !before_tools {
+        return Ok(());
+    }
+    // One transaction for the output and its usage: a crash cannot keep only one of them.
+    let usage = b.usage(s, m);
+    let has_usage = usage.is_some();
+    batch.extend(usage);
+    if before_tools {
         emit.emit_before_tools(s, batch, cancel).await?;
-    } else if !batch.is_empty() {
+    } else {
         emit.emit(s, batch).await?;
     }
+    b.usage_recorded = has_usage;
     Ok(())
 }
 pub fn system_message_events(session: SessionId, message: MessageId, text: String) -> Vec<E> {
@@ -873,6 +895,84 @@ mod tests {
                 .any(|e| matches!(e, Event::TextReplace { text, .. } if text == "HELLO"))
         );
         assert!(dur.iter().any(|e| matches!(e, Event::UsageRecorded { .. })));
+    }
+
+    /// Records each commit, and rejects the first one if told to.
+    #[derive(Default)]
+    struct Commits(Mutex<Vec<Vec<Event>>>, std::sync::atomic::AtomicBool);
+    impl Emit for Commits {
+        fn emit<'a>(
+            &'a self,
+            _: SessionId,
+            evs: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                if self.1.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    return Err(CoreError::Invalid("rejected".into()));
+                }
+                self.0.lock().unwrap().push(evs);
+                Ok(())
+            })
+        }
+        fn emit_before_tools<'a>(
+            &'a self,
+            s: SessionId,
+            evs: Vec<Event>,
+            _: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            self.emit(s, evs)
+        }
+        fn live(&self, _: Event) {}
+    }
+
+    #[tokio::test]
+    async fn output_and_its_usage_share_one_commit() {
+        let (s, m, p) = (SessionId::new(), MessageId::new(), PartId::new());
+        let finished = Event::MessageFinished {
+            session: s,
+            message: m,
+            role: Role::Assistant,
+            finish: FinishReason::Stop,
+            tokens: Some(TokenUsage {
+                input: 10,
+                output: 4,
+                ..Default::default()
+            }),
+            cause: None,
+        };
+        let text = vec![
+            crate::events::text_start(s, m, p),
+            crate::events::text_delta(s, m, p, "answer".into()),
+            crate::events::text_end(s, m, p),
+        ];
+        let is_usage = |e: &Event| matches!(e, Event::UsageRecorded { .. });
+        // (output, first commit rejected, events in each commit)
+        for (output, reject, want) in [
+            (text.clone(), false, vec![4]),
+            // Nothing else to commit, or the commit failed: the cost is still recorded, once.
+            (Vec::new(), false, vec![1]),
+            (text, true, vec![1]),
+        ] {
+            let sink = Commits::default();
+            sink.1.store(reject, std::sync::atomic::Ordering::Relaxed);
+            let batch = [output, vec![finished.clone()]].concat();
+            let round = collect_batches(
+                &sink,
+                None,
+                s,
+                m,
+                0,
+                &ModelRef::new("p/m"),
+                Box::pin(futures::stream::iter(vec![Ok(batch)])),
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(round.is_err(), reject);
+            let commits = sink.0.lock().unwrap();
+            assert_eq!(commits.iter().map(Vec::len).collect::<Vec<_>>(), want);
+            assert!(commits[0].last().is_some_and(is_usage));
+            assert_eq!(commits.iter().flatten().filter(|e| is_usage(e)).count(), 1);
+        }
     }
 
     fn pending_after_cancel(token: CancellationToken, events: Vec<Event>) -> BatchEventStream {
