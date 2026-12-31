@@ -38,7 +38,8 @@ pub enum UriAccess {
 pub struct ToolTarget {
     /// Where the arguments name the resource.
     pub source: TargetSource,
-    /// Without one the call reads a file, but no permission rule covers it.
+    /// Without one the call reads a file, or changes those of a patch, but no
+    /// permission rule covers it.
     pub action: Option<TargetAction>,
 }
 
@@ -137,6 +138,7 @@ impl ToolTarget {
     pub fn files<'a>(&self, input: &'a Value, write: bool) -> impl Iterator<Item = &'a str> {
         use TargetAction::{Edit, Grep, Read, Write};
         let touches = match self.action {
+            _ if self.source == TargetSource::Patch => write,
             None | Some(Read | Grep) => !write,
             Some(Edit | Write) => write,
             Some(_) => false,

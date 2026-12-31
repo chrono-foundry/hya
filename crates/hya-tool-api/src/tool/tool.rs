@@ -442,10 +442,20 @@ impl ResolvedTool {
         let Some(target) = &self.contract.target else {
             return Ok(inv);
         };
-        // A patch may name several files. `patched` lists them.
-        let (TargetSource::Fields(_), Some(action)) = (&target.source, target.action) else {
+        let Some(action) = target.action else {
             return Ok(inv);
         };
+        if target.source == TargetSource::Patch {
+            // A patch may name several files, which `patched` lists. Some tools
+            // name the one file beside a patch without headers.
+            let path = input.get("path").and_then(Value::as_str);
+            return Ok(
+                match path.filter(|_| target.patched(input).next().is_none()) {
+                    Some(path) => inv.with_resource(action.action(), action.resource(path.into())),
+                    None => inv,
+                },
+            );
+        }
         Ok(match target.named(input) {
             Some(value) => inv.with_resource(action.action(), action.resource(value.into())),
             None => inv.with_operation(Some(action.action())),

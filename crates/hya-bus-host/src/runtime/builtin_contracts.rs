@@ -49,6 +49,14 @@ static CONTRACTS: LazyLock<BTreeMap<&str, Arc<ToolContract>>> = LazyLock::new(||
                 ..target(patch)
             },
         ),
+        // Its files can be restored. No rule for edits ever covered this name.
+        (
+            "patch",
+            target(ToolTarget {
+                source: TargetSource::Patch,
+                action: None,
+            }),
+        ),
         (
             "grep",
             ToolContract {
@@ -135,7 +143,10 @@ pub fn operation(name: &str) -> Option<Action> {
     if name == "bash" {
         return Some(Action::Bash);
     }
-    Some(CONTRACTS.get(name)?.action()?.action())
+    let target = CONTRACTS.get(name)?.target.as_ref()?;
+    // Only the call tells whether a patch names files.
+    let known = target.source != TargetSource::Patch;
+    target.action.filter(|_| known).map(TargetAction::action)
 }
 
 /// `tool`, with the contract that its name has.
@@ -207,6 +218,17 @@ mod tests {
         let patch = json!({"patchText": "*** Begin Patch\n*** Delete File: a\n*** End Patch"});
         let apply = tool("apply_patch", ToolPermission::Tool);
         assert_eq!(apply.patched(&patch), ["a"]);
+        assert_eq!(apply.invocation(&patch).unwrap().operation(), None);
+        assert_eq!(operation("apply_patch"), None);
+        // Without files in the patch, `path` names the one it edits.
+        let call = apply.invocation(&json!({"path": "a", "diff": "x"}));
+        let file = (Action::Edit, Resource::Path("a".into()));
+        assert_eq!(call.unwrap().permission(), file);
+        // The files of `patch` are only recorded.
+        let other = tool("patch", ToolPermission::Tool);
+        assert!(other.patched(&patch).is_empty());
+        let target = other.contract.target.as_ref().unwrap();
+        assert_eq!(target.files(&patch, true).collect::<Vec<_>>(), ["a"]);
         assert!(
             tool("ns__apply_patch", ToolPermission::Tool)
                 .patched(&patch)
