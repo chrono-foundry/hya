@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
-use crate::tool::{Action, ProjectTrust, ProjectTrustStatus};
+use crate::permission::{ProjectTrust, ProjectTrustStatus};
+use crate::tool::Action;
 
 /// Application failure with a stable v2 error code.
 #[derive(Debug)]

@@ -73,11 +73,10 @@ use crate::engine::{
     RuntimeInput, SessionRebindError, bus::EventBus, hooks::NativeTextCompleteInput,
     sidecar::SidecarEnvironment, tokens::TokenAccounting,
 };
+use crate::permission::PermissionPlane;
 use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use crate::storage::StoragePorts;
-use crate::tool::{
-    InteractionPlane, PermissionPlane, ResolvedTool, ToolError, handle::ArtifactPlane,
-};
+use crate::tool::{InteractionPlane, ResolvedTool, ToolError, handle::ArtifactPlane};
 use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use hya_domain::domain::{MessageId, ModelRef, OwnerRunId, PartId, SessionId, ToolCallId};

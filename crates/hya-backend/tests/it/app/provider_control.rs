@@ -12,8 +12,8 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use serde_json::{Value, json};
 

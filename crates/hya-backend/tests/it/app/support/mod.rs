@@ -9,11 +9,12 @@ use crate::provider_test_support::FakeProvider;
 use hya_backend::app::{ProjectScopeRefresh, builtin_agent_catalog, config};
 use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
 use hya_backend::engine::{CatalogScope, EventBus, RuntimeRegistry, SessionEngine, TurnBinding};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+use hya_backend::tool::ToolRegistry;
 use hya_native_v3_wire::domain::{MessageId, ModelRef, ProjectId, SessionId};
 /// Wraps [`FakeProvider`] with a stable configured provider identity.
 pub struct IdentityFakeProvider {

@@ -698,7 +698,7 @@ fn collect_skill_files(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy};
+    use crate::permission_gate::{ALLOW_ALL, AllowExcept};
     use tokio_util::sync::CancellationToken;
 
     #[test]
@@ -736,8 +736,7 @@ mod tests {
         use crate::tool::output_cap::BASH_PREVIEW;
         use crate::tool::preview::Preview;
         let dir = tempfile::tempdir().unwrap();
-        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
-        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(dir.path().to_owned(), ALLOW_ALL, CancellationToken::new());
         for (size, blocked) in [(8400, false), (9000, false), (9000, true)] {
             let body = "x".repeat(size);
             fs::write(dir.path().join("log"), &body).unwrap();
@@ -767,8 +766,7 @@ mod tests {
         use crate::tool::output_cap::BASH_PREVIEW;
         use crate::tool::preview::Preview;
         let dir = tempfile::tempdir().unwrap();
-        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
-        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(dir.path().to_owned(), ALLOW_ALL, CancellationToken::new());
         let mut log = "line\n".repeat(1500).into_bytes();
         log.extend(b"caf\xe9 NEEDLE\n");
         log.extend("line\n".repeat(1500).into_bytes());
@@ -794,16 +792,10 @@ mod tests {
 
     #[tokio::test]
     async fn artifact_search_authorizes_every_source_before_loading_any() {
-        use crate::tool::PermissionRuleSpec;
         let dir = tempfile::tempdir().unwrap();
-        let policy = PermissionPolicy::compile(PermissionRuleSpec {
-            deny: vec!["Read(*secret)".into()],
-            ..PermissionRuleSpec::default()
-        })
-        .unwrap();
         let ctx = ToolCtx::new(
             dir.path().to_owned(),
-            PermissionPlane::new(policy).0,
+            AllowExcept(vec!["artifact://secret".into()]),
             CancellationToken::new(),
         );
         let err = Registered(StandardTool::Read)
@@ -838,8 +830,7 @@ mod tests {
         use crate::tool::output_cap::BASH_PREVIEW;
         use crate::tool::preview::Preview;
         let dir = tempfile::tempdir().unwrap();
-        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
-        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(dir.path().to_owned(), ALLOW_ALL, CancellationToken::new());
         let mut ids = Vec::new();
         for n in [400, 3000] {
             let body = (0..n)
@@ -912,8 +903,7 @@ mod tests {
     #[tokio::test]
     async fn batch_edit_uses_original_offsets_and_reports_complete_lines() {
         let dir = tempfile::tempdir().unwrap();
-        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
-        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(dir.path().to_owned(), ALLOW_ALL, CancellationToken::new());
         let file = dir.path().join("a.txt");
         fs::write(
             &file,
@@ -951,8 +941,7 @@ mod tests {
     #[tokio::test]
     async fn edit_checks_every_pair_before_opening_for_write() {
         let dir = tempfile::tempdir().unwrap();
-        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
-        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(dir.path().to_owned(), ALLOW_ALL, CancellationToken::new());
         let file = dir.path().join("f");
         let original = "abc xx 猫猫猫";
         fs::write(&file, original).unwrap();
@@ -1023,8 +1012,7 @@ mod tests {
     async fn read_write_edit_and_bash_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
-        let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(root.to_path_buf(), ALLOW_ALL, CancellationToken::new());
         let w = Registered(StandardTool::Write)
             .execute(
                 &ctx,
@@ -1053,106 +1041,5 @@ mod tests {
             .unwrap();
         assert_eq!(b["exit_code"], 0);
         assert!(b["output"].as_str().unwrap().contains("ok"));
-    }
-
-    /// Processes a job's shell leaves behind stay under job control: `job`
-    /// op `stop`, `timeout`, a subagent's turn end and shutdown end them, and
-    /// `notify` keeps matching their output.
-    #[tokio::test]
-    async fn processes_left_by_the_shell_stay_under_job_control() {
-        use hya_domain::domain::SessionId;
-        use std::time::Duration;
-
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = |child: bool| {
-            let policy = PermissionPolicy::with_mode(PermissionModel::Bypass);
-            let mut c = ToolCtx::new(
-                dir.path().to_owned(),
-                PermissionPlane::new(policy).0,
-                CancellationToken::new(),
-            );
-            c.session = Some(SessionId::new());
-            c.parent_session = child.then(SessionId::new);
-            let hub = Arc::new(crate::tool::job_hub::JobHub::default());
-            c.job_hub = hub.clone();
-            (c, hub)
-        };
-        let start = async |c: &ToolCtx, input: Value| {
-            let out = Registered(StandardTool::Bash)
-                .execute(c, input)
-                .await
-                .unwrap();
-            let id = out["job_id"].as_str().unwrap().to_owned();
-            (id, out["metadata"]["pgid"].as_i64().unwrap() as i32)
-        };
-        // A group of only zombies counts as gone (`EPERM` on macOS).
-        let alive = |pgid: i32| unsafe { libc::killpg(pgid, 0) } == 0;
-        let finished = async |c: &ToolCtx, id: &str| {
-            let ids = [id.to_owned()];
-            let (notices, ..) = c
-                .job_hub
-                .wait(
-                    c.session.unwrap(),
-                    Some(&ids),
-                    Duration::from_secs(10),
-                    &c.cancel,
-                )
-                .await;
-            assert!(notices[0].contains("FINISHED · exited 0"), "{notices:?}");
-        };
-        let service = json!({"command": "sleep 30 & echo up", "background": true, "service": true});
-
-        let stop = async {
-            let (c, _) = ctx(false);
-            let (id, pgid) = start(&c, service.clone()).await;
-            finished(&c, &id).await;
-            assert!(alive(pgid));
-            let out = Registered(StandardTool::Job)
-                .execute(&c, json!({"op": "stop", "ids": [id]}))
-                .await
-                .unwrap();
-            let text = out["output"].as_str().unwrap();
-            assert!(text.starts_with(&format!("stopped {id}")), "{text}");
-            assert!(!text.contains("residual"), "{text}");
-            assert!(!alive(pgid));
-        };
-        let timeout = async {
-            let (c, _) = ctx(false);
-            let command = "(sleep 1; echo READY; sleep 30) & echo up";
-            let (id, pgid) = start(
-                &c,
-                json!({"command": command, "background": true, "timeout": 2, "notify": "READY"}),
-            )
-            .await;
-            finished(&c, &id).await;
-            let ids = [id];
-            let session = c.session.unwrap();
-            let wait = || {
-                let limit = Duration::from_secs(10);
-                c.job_hub.wait(session, Some(&ids), limit, &c.cancel)
-            };
-            let (notices, ..) = wait().await;
-            assert!(notices[0].contains("OUTPUT MATCHED"), "{notices:?}");
-            assert!(notices[0].ends_with("READY"), "{notices:?}");
-            let (notices, ..) = wait().await;
-            assert!(notices.is_empty(), "announced twice: {notices:?}");
-            assert!(!alive(pgid));
-        };
-        let turn_end = async {
-            let (c, hub) = ctx(true);
-            let input = json!({"command": "sleep 30 & echo up", "background": true});
-            let (id, pgid) = start(&c, input).await;
-            finished(&c, &id).await;
-            hub.turn_ended(c.session.unwrap()).await;
-            assert!(!alive(pgid));
-        };
-        let shutdown = async {
-            let (c, hub) = ctx(false);
-            let (id, pgid) = start(&c, service.clone()).await;
-            finished(&c, &id).await;
-            hub.shutdown().await;
-            assert!(!alive(pgid));
-        };
-        tokio::join!(stop, timeout, turn_end, shutdown);
     }
 }

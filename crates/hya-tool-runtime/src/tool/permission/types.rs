@@ -1,5 +1,5 @@
-//! Permission vocabulary and grant matching independent of policy evaluation.
-use super::{Action, Resource, glob_match};
+//! Permission vocabulary, independent of policy evaluation.
+use super::{Action, Resource};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -51,27 +51,12 @@ pub struct ExactSubject {
 }
 #[derive(Clone, Debug)]
 pub struct Invocation {
-    pub(crate) subjects: Vec<ExactSubject>,
-    pub(crate) primary: ExactSubject,
-    pub(crate) fallback: Mode,
-    pub(crate) resource: Option<(Action, Resource)>,
+    pub subjects: Vec<ExactSubject>,
+    pub primary: ExactSubject,
+    pub fallback: Mode,
+    pub resource: Option<(Action, Resource)>,
     /// Text typed into a job's terminal rather than run by `bash -c`.
-    pub(crate) terminal: bool,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvocationDecision {
-    pub mode: Mode,
-    pub subject: ExactSubject,
-}
-#[derive(Clone, Debug)]
-pub struct Rule {
-    pub action: Action,
-    pub resource_pattern: String,
-    pub mode: Mode,
-}
-#[derive(Clone, Debug, Default)]
-pub struct PermissionRules {
-    pub rules: Vec<Rule>,
+    pub terminal: bool,
 }
 impl PermissionModel {
     /// The five built-in modes, in the order clients cycle through them.
@@ -104,7 +89,7 @@ impl PermissionModel {
         }
     }
     /// How an action that would prompt resolves in this mode.
-    pub(crate) fn resolve_ask(self) -> Mode {
+    pub fn resolve_ask(self) -> Mode {
         match self {
             Self::Bypass => Mode::Allow,
             Self::DontAsk => Mode::Deny,
@@ -112,7 +97,7 @@ impl PermissionModel {
         }
     }
     /// Decision for an action no explicit rule matched.
-    pub(crate) fn fallback(self, read_only: bool, file_edit: bool) -> Mode {
+    pub fn fallback(self, read_only: bool, file_edit: bool) -> Mode {
         if read_only || (self == Self::AcceptEdits && file_edit) {
             Mode::Allow
         } else {
@@ -128,7 +113,7 @@ impl ExactSubject {
             value: value.into(),
         }
     }
-    pub(crate) fn permission(&self) -> (Action, Resource) {
+    pub fn permission(&self) -> (Action, Resource) {
         match self.target {
             PermissionTarget::Tool => (Action::Tool, Resource::Tool(self.value.clone())),
             PermissionTarget::Mcp => (Action::Mcp, Resource::Command(self.value.clone())),
@@ -184,12 +169,12 @@ impl Invocation {
         self.resource = Some((a, r));
         self
     }
-    pub(crate) fn permission(&self) -> (Action, Resource) {
+    pub fn permission(&self) -> (Action, Resource) {
         self.resource
             .clone()
             .unwrap_or_else(|| self.primary.permission())
     }
-    pub(crate) fn operation(&self) -> Option<Action> {
+    pub fn operation(&self) -> Option<Action> {
         if let Some((a, _)) = &self.resource {
             return Some(a.clone());
         }
@@ -208,56 +193,4 @@ impl Invocation {
             _ => return None,
         })
     }
-}
-
-impl Rule {
-    pub fn new(action: Action, resource_pattern: impl Into<String>, mode: Mode) -> Self {
-        Self {
-            action,
-            resource_pattern: resource_pattern.into(),
-            mode,
-        }
-    }
-}
-
-impl PermissionRules {
-    pub fn new(rules: Vec<Rule>) -> Self {
-        Self { rules }
-    }
-    pub(crate) fn matching_grant(&self, a: &Action, r: &Resource) -> Option<&Rule> {
-        let t = r.pattern();
-        self.rules.iter().find(|x| {
-            &x.action == a
-                && x.mode == Mode::Allow
-                && if *a == Action::ExternalDirectory {
-                    external_directory_grant_matches(&x.resource_pattern, &t)
-                } else {
-                    glob_match(&x.resource_pattern, &t)
-                }
-        })
-    }
-}
-
-pub fn external_directory_grant_matches(p: &str, t: &str) -> bool {
-    p == "*" || grant_directory(p) == grant_directory(t)
-}
-pub(crate) fn grant_directory(p: &str) -> &str {
-    match p.strip_suffix("/*") {
-        Some("") => "/",
-        Some(d) => d,
-        None => p,
-    }
-}
-
-pub(crate) fn saved_subject(a: &Action, pat: &str) -> Option<ExactSubject> {
-    if pat == "*" {
-        return None;
-    }
-    let t = match a {
-        Action::Tool => PermissionTarget::Tool,
-        Action::Mcp => PermissionTarget::Mcp,
-        Action::Bash => PermissionTarget::Command,
-        _ => return None,
-    };
-    Some(ExactSubject::new(t, pat))
 }

@@ -29,11 +29,10 @@ use hya_backend::engine::{
     RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey, ScopeOverlay,
     SessionEngine,
 };
+use hya_backend::permission::{GrantScope, PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{DevProvider, ProviderRouter};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{
-    Decision, GrantScope, PermissionPlane, PermissionPolicy, Resource, Tool, ToolCtx, ToolError,
-};
+use hya_backend::tool::{Decision, Resource, Tool, ToolCtx, ToolError};
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
     SessionKind, ToolPartState,

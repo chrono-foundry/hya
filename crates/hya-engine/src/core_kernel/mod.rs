@@ -1,3 +1,3 @@
 pub mod kernel;
-pub use crate::tool::output_cap;
+pub mod output_cap;
 pub use hya_bus_host::CoreError;

@@ -37,22 +37,19 @@ pub mod execution;
 pub mod handle;
 pub mod host_runtime;
 pub mod interaction;
-pub mod job_hub;
 pub mod jobs;
 pub mod namespace;
 pub mod nested;
 pub mod output_cap;
 pub mod path;
 pub mod permission;
-pub mod preview;
-pub mod standard;
-#[doc(hidden)]
-pub use permission::batch as permission_batch;
 pub mod post_write;
+pub mod preview;
 pub mod project_scope;
 pub mod rewrite;
 mod scheme;
 mod session_permission_mode;
+pub mod standard;
 mod uri;
 pub use session_permission_mode::SessionPermissionMode;
 pub use uri::{ArtifactId, ArtifactMeta, ArtifactStore};
@@ -75,12 +72,9 @@ pub use nested::{
     NextToolError,
 };
 pub use permission::{
-    Action, ApprovedOutside, AskOutcome, AskRequest, CommandRead, Decision, GrantScope, Invocation,
-    InvocationDecision, Mode, ParsedRule, PermissionError, PermissionGate, PermissionInterceptor,
-    PermissionModel, PermissionPlane, PermissionPolicy, PermissionRuleError, PermissionRuleSpec,
-    PermissionToolCall, ProjectTrust, ProjectTrustStatus, RememberScope, Resource, ScanFilter,
-    ToolPermission, command_reads, external_directory_grant_matches, format_rule_for_grant,
-    glob_match,
+    Action, ApprovedOutside, AskOutcome, Decision, Invocation, Mode, PermissionError,
+    PermissionGate, PermissionInterceptor, PermissionModel, PermissionToolCall, Resource,
+    ScanFilter, ToolPermission, glob_match,
 };
 pub use post_write::{PostWriteNormalizer, PostWriteOutcome, PostWritePlane};
 pub use project_scope::ProjectScope;

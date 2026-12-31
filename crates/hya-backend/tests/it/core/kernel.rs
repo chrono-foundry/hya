@@ -4,7 +4,8 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use hya_backend::tool::{PermissionPlane, Tool, ToolCtx, ToolError};
+use hya_backend::permission::PermissionPlane;
+use hya_backend::tool::{Tool, ToolCtx, ToolError};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;

@@ -1422,8 +1422,9 @@ mod tests {
         use crate::engine::{
             AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
         };
+        use crate::permission::{PermissionPlane, PermissionPolicy};
         use crate::provider_test_support::FakeProvider;
-        use crate::tool::{PermissionPlane, PermissionPolicy, SkillDiscovery, ToolRegistry};
+        use crate::tool::{SkillDiscovery, ToolRegistry};
         use hya_domain::domain::{AgentName, ModelRef, OwnerRunId, SessionKind};
         use hya_store::store::SessionStore;
 

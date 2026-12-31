@@ -16,21 +16,18 @@ use hya_domain::domain::{PermissionRequestId, ToolCallId};
 use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
-use crate::tool::{
-    ToolPermission,
-    permission::{
-        Action, AskRequest, Decision, GrantScope, Invocation, Mode, PermissionError,
-        PermissionModel, PermissionPlane, PermissionRules, PolicyBackend, PolicyView, ProjectTrust,
-        Resource, denied, denied_with_reason, grant_directory,
-        policy::{PathResolver, Pattern, Target, is_file_action, resolve_once},
-        rejected_by_approver,
-        snapshot::{
-            Canonicalize, CompiledPermissionSnapshot, ResolvedSubject, SavedGrants, ScanView,
-            web_origin,
-        },
-    },
-    project_scope::{ProjectScope, Unresolved, resolve_path},
+use super::policy::{PathResolver, Pattern, Target, is_file_action, resolve_once};
+use super::snapshot::{
+    Canonicalize, CompiledPermissionSnapshot, ResolvedSubject, SavedGrants, ScanView, web_origin,
 };
+use super::{
+    AskRequest, GrantScope, PermissionPlane, PermissionRules, PolicyBackend, PolicyView,
+    ProjectTrust, denied, denied_with_reason, grant_directory, rejected_by_approver,
+};
+use crate::tool::permission::{
+    Action, Decision, Invocation, Mode, PermissionError, PermissionModel, Resource, ToolPermission,
+};
+use crate::tool::project_scope::{ProjectScope, Unresolved, resolve_path};
 pub use hya_domain::domain::effects::EffectClass;
 
 type BatchView = Arc<dyn Fn() -> (Arc<CompiledPermissionSnapshot>, PermissionPlane) + Send + Sync>;
@@ -133,14 +130,32 @@ impl ApprovalGroupKey {
         k.operation = Some("legacy".into());
         k
     }
-    getters! {
-        pub fn is_legacy -> bool: |s| s.operation.as_deref() == Some("legacy");
-        pub fn is_shell_prefix -> bool: |s| s.shell_prefix;
-        pub fn effect -> EffectClass: |s| s.effect;
-        pub fn canonical_directory -> Option<&Path>: |s| (s.tool == "ExternalDir").then(|| s.directory.as_deref().map(Path::new)).flatten();
-        pub fn is_web_origin -> bool: |s| s.tool == "WebFetch" && web_origin(&s.pattern).as_deref() == Some(s.pattern.as_str());
-        pub fn file_target -> Option<&Path>: |s| s.directory.as_deref().map(Path::new).or_else(|| s.is_legacy().then(|| Path::new(&s.pattern)));
-        pub fn is_file_directory -> bool: |s| s.tool != "ExternalDir" && s.directory.is_some();
+    pub fn is_legacy(&self) -> bool {
+        self.operation.as_deref() == Some("legacy")
+    }
+    pub fn is_shell_prefix(&self) -> bool {
+        self.shell_prefix
+    }
+    pub fn effect(&self) -> EffectClass {
+        self.effect
+    }
+    pub fn canonical_directory(&self) -> Option<&Path> {
+        (self.tool == "ExternalDir")
+            .then(|| self.directory.as_deref().map(Path::new))
+            .flatten()
+    }
+    pub fn is_web_origin(&self) -> bool {
+        self.tool == "WebFetch"
+            && web_origin(&self.pattern).as_deref() == Some(self.pattern.as_str())
+    }
+    pub fn file_target(&self) -> Option<&Path> {
+        self.directory
+            .as_deref()
+            .map(Path::new)
+            .or_else(|| self.is_legacy().then(|| Path::new(&self.pattern)))
+    }
+    pub fn is_file_directory(&self) -> bool {
+        self.tool != "ExternalDir" && self.directory.is_some()
     }
     fn new(tool: &str, pattern: String, effect: EffectClass) -> Self {
         Self {
@@ -175,9 +190,11 @@ impl ScopedGrant {
             key,
         }
     }
-    getters! {
-        pub fn selector -> &ApprovalGroupKey: |s| &s.key;
-        pub fn directory -> Option<&Path>: |s| s.key.canonical_directory();
+    pub fn selector(&self) -> &ApprovalGroupKey {
+        &self.key
+    }
+    pub fn directory(&self) -> Option<&Path> {
+        self.key.canonical_directory()
     }
     pub fn matches(&self, key: &ApprovalGroupKey) -> bool {
         if self.remaining_budget == Some(0) || self.key.effect != key.effect {
@@ -603,7 +620,9 @@ impl CallConsent {
 }
 
 impl ParkedApproval {
-    getters! { pub fn is_empty -> bool: |s| s.0.is_empty(); }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub async fn wait_until(
         self,
         consent: CallConsent,
@@ -943,8 +962,8 @@ fn group_key(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::tool::permission::PermissionPolicy;
-    use crate::tool::permission::PermissionRuleSpec;
+    use crate::permission::PermissionPolicy;
+    use crate::permission::PermissionRuleSpec;
 
     #[test]
     fn standalone_read_matches_full_resolution_for_each_mode_and_trust() {

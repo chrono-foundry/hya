@@ -1065,6 +1065,7 @@ fn tail_bytes(path: &Path) -> Option<(u64, Vec<u8>)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
@@ -1575,5 +1576,108 @@ mod tests {
                 ..
             } if id == "jrace" && residual_processes.len() == 2 && residual_processes[0].pid == 100
         )));
+    }
+
+    /// Processes a job's shell leaves behind stay under job control: `job`
+    /// op `stop`, `timeout`, a subagent's turn end and shutdown end them, and
+    /// `notify` keeps matching their output.
+    #[tokio::test]
+    async fn processes_left_by_the_shell_stay_under_job_control() {
+        use crate::permission::{PermissionPlane, PermissionPolicy};
+        use crate::tool::{PermissionModel, ToolCtx};
+        use serde_json::{Value, json};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tools = hya_builtins::tools::standard_registry().snapshot();
+        let (bash, job) = ["bash", "job"]
+            .map(|n| tools.resolve(n).unwrap().tool)
+            .into();
+        let ctx = |child: bool| {
+            let policy = PermissionPolicy::with_mode(PermissionModel::Bypass);
+            let mut c = ToolCtx::new(
+                dir.path().to_owned(),
+                PermissionPlane::new(policy).0,
+                CancellationToken::new(),
+            );
+            c.session = Some(SessionId::new());
+            c.parent_session = child.then(SessionId::new);
+            let hub = Arc::new(JobHub::default());
+            c.job_hub = hub.clone();
+            (c, hub)
+        };
+        let start = async |c: &ToolCtx, input: Value| {
+            let out = bash.execute(c, input).await.unwrap();
+            let id = out["job_id"].as_str().unwrap().to_owned();
+            (id, out["metadata"]["pgid"].as_i64().unwrap() as i32)
+        };
+        // A group of only zombies counts as gone (`EPERM` on macOS).
+        let alive = |pgid: i32| unsafe { libc::killpg(pgid, 0) } == 0;
+        let finished = async |c: &ToolCtx, id: &str| {
+            let ids = [id.to_owned()];
+            let (notices, ..) = c
+                .job_hub
+                .wait(
+                    c.session.unwrap(),
+                    Some(&ids),
+                    Duration::from_secs(10),
+                    &c.cancel,
+                )
+                .await;
+            assert!(notices[0].contains("FINISHED · exited 0"), "{notices:?}");
+        };
+        let service = json!({"command": "sleep 30 & echo up", "background": true, "service": true});
+
+        let stop = async {
+            let (c, _) = ctx(false);
+            let (id, pgid) = start(&c, service.clone()).await;
+            finished(&c, &id).await;
+            assert!(alive(pgid));
+            let out = job
+                .execute(&c, json!({"op": "stop", "ids": [id]}))
+                .await
+                .unwrap();
+            let text = out["output"].as_str().unwrap();
+            assert!(text.starts_with(&format!("stopped {id}")), "{text}");
+            assert!(!text.contains("residual"), "{text}");
+            assert!(!alive(pgid));
+        };
+        let timeout = async {
+            let (c, _) = ctx(false);
+            let command = "(sleep 1; echo READY; sleep 30) & echo up";
+            let (id, pgid) = start(
+                &c,
+                json!({"command": command, "background": true, "timeout": 2, "notify": "READY"}),
+            )
+            .await;
+            finished(&c, &id).await;
+            let ids = [id];
+            let session = c.session.unwrap();
+            let wait = || {
+                let limit = Duration::from_secs(10);
+                c.job_hub.wait(session, Some(&ids), limit, &c.cancel)
+            };
+            let (notices, ..) = wait().await;
+            assert!(notices[0].contains("OUTPUT MATCHED"), "{notices:?}");
+            assert!(notices[0].ends_with("READY"), "{notices:?}");
+            let (notices, ..) = wait().await;
+            assert!(notices.is_empty(), "announced twice: {notices:?}");
+            assert!(!alive(pgid));
+        };
+        let turn_end = async {
+            let (c, hub) = ctx(true);
+            let input = json!({"command": "sleep 30 & echo up", "background": true});
+            let (id, pgid) = start(&c, input).await;
+            finished(&c, &id).await;
+            hub.turn_ended(c.session.unwrap()).await;
+            assert!(!alive(pgid));
+        };
+        let shutdown = async {
+            let (c, hub) = ctx(false);
+            let (id, pgid) = start(&c, service.clone()).await;
+            finished(&c, &id).await;
+            hub.shutdown().await;
+            assert!(!alive(pgid));
+        };
+        tokio::join!(stop, timeout, turn_end, shutdown);
     }
 }

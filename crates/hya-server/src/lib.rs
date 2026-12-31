@@ -2,7 +2,7 @@
 #![recursion_limit = "256"]
 
 use hya_app::app;
-use hya_engine::{core_kernel, engine};
+use hya_engine::{core_kernel, engine, permission};
 use hya_install_layout as install_layout;
 use hya_tool_runtime::tool;
 use hya_version as version;

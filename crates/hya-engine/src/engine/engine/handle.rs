@@ -14,11 +14,12 @@ use crate::engine::{
     catalog_scope::RuntimeCatalogRefresh, model_binding::CodeTool,
     runtime_registry::CompiledResourceView, sidecar::SidecarEnvironment, tokens::TokenAccounting,
 };
+use crate::permission::PermissionPlane;
 use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use crate::storage::EngineStorage;
 use crate::store::ports::{EffortPreferences, ProjectCatalog};
 use crate::tool::AgentDef;
-use crate::tool::{InteractionPlane, PermissionPlane, handle::ArtifactPlane};
+use crate::tool::{InteractionPlane, handle::ArtifactPlane};
 use arc_swap::ArcSwap;
 use hya_domain::domain::Event;
 use hya_domain::domain::{ModelRef, OwnerRunId, SessionId};
@@ -122,7 +123,7 @@ impl SessionEngine {
         self.runtime.lease_session_sources(session, sources)
     }
     /// Engine clones, including scoped visitors, share the owner of the turn gate.
-    pub fn job_hub(&self) -> &Arc<crate::tool::job_hub::JobHub> {
+    pub fn job_hub(&self) -> &Arc<crate::jobs::JobHub> {
         &self.turn_gate.jobs
     }
     pub fn job_sink(&self) -> Option<Arc<dyn crate::tool::jobs::JobSink>> {

@@ -5,8 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::tool::{
-    NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, PermissionPlane,
-    PermissionPolicy, ToolOperation,
+    NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, ToolOperation,
 };
 use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture, future::join_all};
@@ -150,7 +149,7 @@ impl Fixture {
         });
         let mut ctx = ToolCtx::new(
             cfg,
-            PermissionPlane::new(PermissionPolicy::default()).0,
+            crate::permission_gate::ALLOW_ALL,
             CancellationToken::new(),
         );
         let host = Arc::new(Host {
@@ -176,7 +175,7 @@ impl Fixture {
         });
         let mut ctx = ToolCtx::new(
             cfg,
-            PermissionPlane::new(PermissionPolicy::default()).0,
+            crate::permission_gate::ALLOW_ALL,
             CancellationToken::new(),
         );
         let host = Arc::new(Host::default());

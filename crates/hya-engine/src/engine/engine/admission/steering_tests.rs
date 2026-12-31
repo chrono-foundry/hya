@@ -12,15 +12,15 @@ use crate::engine::{
     EventBus,
     test_support::{runtime, stand_in_registry},
 };
+use crate::permission::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
 use crate::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::host_runtime::{HookPoint, HostError, NativeHook};
 use crate::tool::{
-    Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, PermissionPolicy,
-    PermissionRuleSpec, PermissionToolCall, Resource, Tool, ToolCtx, ToolError, ToolPermission,
-    host_runtime::TurnStart,
+    Action, Decision, PermissionInterceptor, PermissionModel, PermissionToolCall, Resource, Tool,
+    ToolCtx, ToolError, ToolPermission, host_runtime::TurnStart,
 };
 use hya_domain::domain::{Event, MessageId, Projection, Role, SessionId};
 use hya_domain::domain::{FinishReason, Message, ModelRef, Part};

@@ -22,15 +22,14 @@ use hya_backend::engine::{
     RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
     ProviderRouter,
 };
 use hya_backend::store::{OwnerRunId, SessionStore, StoreError};
 use hya_backend::tool::host_runtime::TurnStart;
-use hya_backend::tool::{
-    PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
-};
+use hya_backend::tool::{Tool, ToolCtx, ToolError, ToolRegistry};
 use hya_native_v3_wire::domain::{
     ActorClaim, ActorEpoch, Envelope, Event, FinishCause, FinishReason, MessageId, ModelRef,
     PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState, ToolSchema,
@@ -1271,7 +1270,7 @@ async fn a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch() {
 }
 
 async fn a_failed_only_call_flushes_its_permission_budget_and_finishes_the_turn() {
-    use hya_backend::tool::permission::batch::{ApprovalScope, ScopedGrant};
+    use hya_backend::permission::{batch::ApprovalScope, batch::ScopedGrant};
     use sqlx::Connection as _;
 
     let provider = Arc::new(ScriptProvider::default());

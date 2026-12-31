@@ -21,7 +21,28 @@ use crate::tool::{
 pub(crate) type PathResolver<'a> = dyn FnMut(&Path) -> Result<PathBuf, Unresolved> + 'a;
 pub type ProjectTrustStatus = Option<ProjectTrust>;
 
-str_enum! { #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ProjectTrust { None => "none", Limited => "limited", All => "all" } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectTrust {
+    None,
+    Limited,
+    All,
+}
+
+impl ProjectTrust {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Limited => "limited",
+            Self::All => "all",
+        }
+    }
+    pub fn parse(v: &str) -> Option<Self> {
+        [Self::None, Self::Limited, Self::All]
+            .into_iter()
+            .find(|t| t.as_str() == v)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PermissionRuleError {
@@ -137,7 +158,9 @@ impl Glob {
             arg_prefix: false,
         }
     }
-    getters! { pub(crate) fn is_exact -> bool: |s| s.prefix_len == s.pattern.len(); }
+    pub(crate) fn is_exact(&self) -> bool {
+        self.prefix_len == self.pattern.len()
+    }
     fn matches(&self, t: &str) -> bool {
         match_glob(&self.pattern, self.prefix_len, t)
     }
@@ -721,7 +744,9 @@ impl PermissionPolicy {
             additional_directories: dirs,
         })
     }
-    getters! { pub fn default_mode -> PermissionModel: |s| s.spec.default_mode; }
+    pub fn default_mode(&self) -> PermissionModel {
+        self.spec.default_mode
+    }
     /// A policy without rules that runs in mode `m`.
     pub fn with_mode(m: PermissionModel) -> Self {
         Self::compile(PermissionRuleSpec {
@@ -729,9 +754,6 @@ impl PermissionPolicy {
             ..Default::default()
         })
         .unwrap_or_else(|e| unreachable!("an empty permission spec compiles: {e}"))
-    }
-    pub fn resolve_subject_path(p: &Path) -> Option<PathBuf> {
-        resolve_path(p).ok()
     }
     pub(crate) fn decision(&self, m: PermissionModel, subs: &[Subject]) -> Option<Mode> {
         self.decision_with_rules(m, subs, |_, _| {})

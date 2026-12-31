@@ -12,7 +12,7 @@ use crate::engine::{
     SessionEngine,
     catalog_scope::{canonical_project_path, resolve_project},
 };
-use crate::tool::ProjectTrust;
+use crate::permission::ProjectTrust;
 use hya_session::store::normalize_project_path;
 
 pub fn canonical_workdir(path: &str) -> Result<String, ApiError> {

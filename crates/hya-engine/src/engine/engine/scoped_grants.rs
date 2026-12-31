@@ -5,10 +5,11 @@ pub(super) struct LiveParentRoots {
     pub(super) workdir: Option<PathBuf>,
 }
 
-use crate::tool::ProjectScope;
-use crate::tool::permission_batch::{
-    ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,
+use crate::permission::{
+    batch::ApprovalGroupKey, batch::ApprovalScope, batch::CallApproval, batch::GrantId,
+    batch::ScopedGrant,
 };
+use crate::tool::ProjectScope;
 use hya_domain::domain::permission::{
     PermissionGrant, PermissionGrantBinding, PermissionGrantRef, PermissionGrantScope,
     PermissionRevocation, PermissionSource,

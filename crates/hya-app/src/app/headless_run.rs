@@ -73,7 +73,7 @@ pub async fn run_headless_lead(
 /// Deliver pending notices and wait for the lead's finite jobs until they
 /// finish, the run is cancelled, or the budget's final window begins.
 async fn await_root_jobs(
-    hub: &crate::tool::job_hub::JobHub,
+    hub: &crate::jobs::JobHub,
     session: SessionId,
     deadline: Option<&RunDeadline>,
     cancel: &CancellationToken,
@@ -512,8 +512,9 @@ mod tests {
     #[tokio::test]
     async fn lead_emits_only_turn_ended_for_each_completed_turn() -> anyhow::Result<()> {
         use crate::engine::{BARE_AGENT_ID, EventBus, RuntimeRegistry};
+        use crate::permission::{PermissionPlane, PermissionPolicy};
+        use crate::tool::ToolRegistry;
         use crate::tool::host_runtime::{HookPoint, HostError, NativeHeadlessRunInput, NativeHook};
-        use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
         use hya_store::store::SessionStore;
         use std::sync::{Arc, Mutex};
 
@@ -627,10 +628,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn finite_job_wait_uses_final_window_or_waits_for_completion() {
-        use crate::tool::{
-            job_hub::JobHub,
-            jobs::{JobEnd, NewJob},
-        };
+        use crate::jobs::JobHub;
+        use crate::tool::jobs::{JobEnd, NewJob};
         use hya_domain::domain::JobEndReason;
 
         let session = SessionId::new();

@@ -34,7 +34,8 @@ use crate::engine::mount_table::{ScopeTier, ToolPriority};
 use crate::engine::{
     CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay, SessionEngine,
 };
-use crate::tool::{Action, PermissionPlane, permission_batch::saved_selector_scope};
+use crate::permission::{PermissionPlane, batch::saved_selector_scope};
+use crate::tool::Action;
 use futures::future::BoxFuture;
 use sha2::Digest as _;
 
@@ -1818,7 +1819,8 @@ async fn project_refresh_before_and_after_creating_config_directory() -> anyhow:
 #[tokio::test]
 async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> anyhow::Result<()> {
     use crate::engine::AgentCatalog;
-    use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+    use crate::permission::{PermissionPlane, PermissionPolicy};
+    use crate::tool::ToolRegistry;
     use hya_domain::domain::ProjectId;
     use std::sync::atomic::Ordering;
 

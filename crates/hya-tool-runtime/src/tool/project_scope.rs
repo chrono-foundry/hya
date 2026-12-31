@@ -4,6 +4,7 @@ use std::{
 };
 
 use crate::tool::path::{absolutize, display_path, normalize};
+use crate::tool::permission::{Action, PermissionError, PermissionGate, Resource};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectScope {
@@ -42,7 +43,7 @@ impl ProjectScope {
         let c = self.workdir.join(path);
         self.contains_resolved(&c, resolve_path(&c).as_deref())
     }
-    pub(crate) fn contains_resolved(&self, cand: &Path, res: Result<&Path, &Unresolved>) -> bool {
+    pub fn contains_resolved(&self, cand: &Path, res: Result<&Path, &Unresolved>) -> bool {
         match res {
             Ok(p) => self.roots.iter().any(|r| p.starts_with(r)),
             Err(Unresolved::Loop) => {
@@ -93,6 +94,21 @@ fn resolve(path: &Path, hops: usize) -> Result<PathBuf, Unresolved> {
         }
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(Unresolved::Loop),
         Err(_) => Err(Unresolved::Other),
+    }
+}
+
+impl ProjectScope {
+    pub async fn authorize(
+        &self,
+        perm: &dyn PermissionGate,
+        p: &Path,
+        pat: impl FnOnce(&Self) -> String,
+    ) -> Result<(), PermissionError> {
+        if self.contains(p) {
+            return Ok(());
+        }
+        perm.assert(Action::ExternalDirectory, Resource::Path(pat(self)))
+            .await
     }
 }
 

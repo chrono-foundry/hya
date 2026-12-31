@@ -10,8 +10,9 @@ use futures::future::BoxFuture;
 use hya_api::v2 as pb;
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::{RuntimeCatalogRefresh, RuntimeRegistry};
+use hya_backend::permission::{AskRequest, GrantScope, RememberScope};
 use hya_backend::server::router;
-use hya_backend::tool::permission::{Action, AskRequest, GrantScope, RememberScope, Resource};
+use hya_backend::tool::{permission::Action, permission::Resource};
 use hya_native_v3_wire::domain::{PermissionRequestId, SessionId};
 use serde_json::json;
 

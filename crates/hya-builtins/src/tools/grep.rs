@@ -6,8 +6,7 @@ use super::arguments::{
 use crate::tool::output_cap::serialized_string_len;
 use crate::tool::path::{display_path, resolve_file};
 use crate::tool::{
-    Action, ApprovedOutside, PermissionPolicy, ProjectScope, Resource, ScanFilter, ToolCtx,
-    ToolError,
+    Action, ApprovedOutside, ProjectScope, Resource, ScanFilter, ToolCtx, ToolError,
 };
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -104,7 +103,9 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .as_deref()
         .map_or_else(|| wd.clone(), |p| resolve_file(&wd, p));
     let permission = ctx.permission.with_workdir(wd.clone());
-    let target = PermissionPolicy::resolve_subject_path(&root).unwrap_or_else(|| root.clone());
+    let target = crate::tool::project_scope::resolve_path(&root)
+        .ok()
+        .unwrap_or_else(|| root.clone());
     let mut scope = ProjectScope::for_ctx(ctx).roots().to_vec();
     let ext = (!scope.iter().any(|b| target.starts_with(b))).then(|| ApprovedOutside {
         directory: target.parent().unwrap_or(Path::new("/")).to_path_buf(),
@@ -899,7 +900,7 @@ fn open_regular(path: &Path) -> Option<File> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::tool::{PermissionPlane, PermissionPolicy};
+    use crate::permission_gate::ALLOW_ALL;
 
     #[tokio::test]
     async fn grep_respects_gitignore_glob_context_binary_skip_and_limit() {
@@ -910,8 +911,7 @@ mod tests {
         fs::write(root.join("ignored.rs"), "needle ignored\n").unwrap();
         fs::write(root.join("bin.dat"), b"\0needle\0").unwrap();
         fs::write(root.join("other.txt"), "needle txt\n").unwrap();
-        let plane = PermissionPlane::new(PermissionPolicy::default()).0;
-        let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(root.to_path_buf(), ALLOW_ALL, CancellationToken::new());
         let out = exec(
             &ctx,
             json!({"pattern": "needle", "glob": "*.rs", "context": 1, "limit": 1}),
@@ -1018,8 +1018,7 @@ mod tests {
     async fn ignore_runs_preserve_negation_order_and_nested_bases() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let plane = PermissionPlane::new(PermissionPolicy::default()).0;
-        let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(root.to_path_buf(), ALLOW_ALL, CancellationToken::new());
         for sub in ["build", "src", "src/build", "src/build/cache"] {
             fs::create_dir_all(root.join(sub)).unwrap();
         }
@@ -1057,8 +1056,11 @@ mod tests {
     #[tokio::test]
     async fn bare_cr_matches_and_context_use_the_same_logical_lines() {
         let dir = tempfile::tempdir().unwrap();
-        let plane = PermissionPlane::new(PermissionPolicy::default()).0;
-        let ctx = ToolCtx::new(dir.path().to_path_buf(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(
+            dir.path().to_path_buf(),
+            ALLOW_ALL,
+            CancellationToken::new(),
+        );
         let log = dir.path().join("log");
         fs::write(
             &log,
@@ -1106,8 +1108,7 @@ mod tests {
     async fn block_scan_preserves_boundaries_line_numbers_and_late_warnings() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let plane = PermissionPlane::new(PermissionPolicy::default()).0;
-        let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
+        let ctx = ToolCtx::new(root.to_path_buf(), ALLOW_ALL, CancellationToken::new());
         let mut data = b"skip\r\n".repeat(10_000);
         data.resize(65533, b'a');
         data.extend_from_slice(b"needle\nno\xffmatch\nneedle\nneedle\n");

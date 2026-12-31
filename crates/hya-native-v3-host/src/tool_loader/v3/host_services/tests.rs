@@ -122,7 +122,7 @@ impl abi::HostRuntime for CountingHost {
 
 #[tokio::test]
 async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
-    use crate::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
+    use crate::tool::ToolCtx;
 
     let id = "third-party/tool";
     let session = SessionId::new();
@@ -134,7 +134,7 @@ async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
     let fence = wire_actor_claim(claim, id);
     let mut ctx = ToolCtx::new(
         std::env::temp_dir(),
-        PermissionPlane::new(PermissionPolicy::default()).0,
+        crate::permission_gate::ALLOW_ALL,
         CancellationToken::new(),
     );
     ctx.session = Some(session);

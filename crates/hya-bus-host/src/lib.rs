@@ -21,3 +21,7 @@ use hya_tool_runtime::tool;
 use hya_version as version;
 #[cfg(feature = "runtime")]
 pub use runtime::*;
+
+#[cfg(all(test, feature = "runtime"))]
+#[path = "../../../tests/fixtures/permission_gate.rs"]
+mod permission_gate;

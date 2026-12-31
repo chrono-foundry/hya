@@ -16,6 +16,7 @@ use crate::engine::{
     AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
     RuntimeRegistry, SessionEngine,
 };
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::host_runtime::{
     BinaryDriverReport, BinaryDriverRequest, DriverRequest, NativeDriver,
@@ -24,7 +25,6 @@ use crate::tool::host_runtime::{
     HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
     ports::{Interactions as _, SessionRead as _},
 };
-use crate::tool::{PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
 use hya_bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
 use hya_native_v3_wire::domain::{
@@ -176,7 +176,7 @@ impl Fixture {
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         ));
         // Starting a subagent prompts only by rule; the hook tests need that prompt.
-        let policy = PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
+        let policy = PermissionPolicy::compile(crate::permission::PermissionRuleSpec {
             ask: vec!["Task".into()],
             ..Default::default()
         });
@@ -1472,10 +1472,11 @@ base_url = "http://127.0.0.1:{}/v1"
 
 #[tokio::test]
 async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
+    use crate::permission::{AskRequest, RememberScope};
     use crate::tool::interaction::{
         QuestionAnswer, QuestionInfo, QuestionKind, QuestionPrompt, QuestionReply, QuestionRequest,
     };
-    use crate::tool::permission::{Action, AskRequest, Decision, RememberScope, Resource};
+    use crate::tool::{permission::Action, permission::Decision, permission::Resource};
     use hya_native_v3_wire::dispatch::host::interactions;
     use hya_native_v3_wire::domain::{
         MessageId, PartId, PermissionRequestId, QuestionRequestId, ToolCallId,

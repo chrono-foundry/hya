@@ -2,14 +2,14 @@
 
 use super::{Agent, Backend, endpoint};
 use crate::engine::{EventBus, RuntimeRegistry, SessionEngine};
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::server::{AppState, router};
 use crate::store::SessionStore;
 use crate::tool::{
-    InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy, QuestionAnswer,
-    QuestionInfo, QuestionKind, QuestionPrompt, Tool, ToolCtx, ToolError, ToolPermission,
-    ToolRegistry,
+    InteractionPlane, PermissionModel, QuestionAnswer, QuestionInfo, QuestionKind, QuestionPrompt,
+    Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
 };
 use agent_client_protocol::{Channel, ConnectTo, TransportFrame};
 use futures::{StreamExt as _, future::BoxFuture};

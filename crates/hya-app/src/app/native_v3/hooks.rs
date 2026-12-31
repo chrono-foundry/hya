@@ -4,10 +4,9 @@ use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 
 use crate::engine::hooks::*;
+use crate::permission::command_reads;
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
-use crate::tool::{
-    Action, AskOutcome, Decision, PermissionToolCall, Resource, command_reads, glob_match,
-};
+use crate::tool::{Action, AskOutcome, Decision, PermissionToolCall, Resource, glob_match};
 use crate::tool_loader::{
     Attachment, EventStager, Slab, v3_event_kind, wire_finish_cause, wire_model_ref,
 };

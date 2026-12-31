@@ -54,6 +54,7 @@ use hya_backend::engine::{
     SourceApi, SourceApis, SourceSchema, TurnBinding, apply_agent_model_preference,
     resolve_configured_agent_model,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
@@ -62,9 +63,8 @@ use hya_backend::provider::{
 use hya_backend::store::StoreHealth;
 use hya_backend::store::{OwnerRunId, SessionStore, StoreError};
 use hya_backend::tool::{
-    AgentDef, PermissionPlane, PermissionPolicy, ResolvedTool, SkillCatalogEntry,
-    SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
-    ToolRegistrySnapshot,
+    AgentDef, ResolvedTool, SkillCatalogEntry, SkillCatalogOrigin, Tool, ToolCtx, ToolError,
+    ToolPermission, ToolRegistry, ToolRegistrySnapshot,
 };
 use hya_native_v3_wire::domain::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,

@@ -26,10 +26,10 @@ use hya_backend::engine::{
     BoundSidecarFactory, CreateSession, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
+use hya_backend::permission::PermissionPolicy;
 use hya_backend::provider::{CompletionRequest, EventStream, Provider, ProviderError};
 use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::PermissionPolicy;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
 };

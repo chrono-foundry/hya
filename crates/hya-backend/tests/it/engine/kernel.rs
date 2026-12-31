@@ -18,6 +18,7 @@ use crate::provider_test_support::{FakeProvider, FakeStep};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::core_kernel::kernel::{self, View, request::AttachmentData};
 use hya_backend::engine::SessionEngine;
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     COMPACT_CONTEXT_MARKER, Capabilities, CompletionRequest, EventStream, OpenAiChatProtocol,
     Protocol, Provider, ProviderError, ProviderRouter, ReasoningEffort, ReasoningReplayPolicy,
@@ -27,7 +28,7 @@ use hya_backend::tool::deadline::{self, Stage};
 use hya_backend::tool::rewrite::{
     ModelWindow, Pressure, RewriteCtx, Rewriter, SessionLog, Transcript,
 };
-use hya_backend::tool::{PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError};
+use hya_backend::tool::{Tool, ToolCtx, ToolError};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_native_v3_wire::domain::{
     AgentName, CompactionStrategy, Envelope, Event, FileState, FinishReason, Message, MessageId,
@@ -203,7 +204,9 @@ impl Fixture {
 
 fn tool_ctx(workdir: &Path, cancel: &CancellationToken) -> ToolCtx {
     let (permission, _rx) = PermissionPlane::new(crate::common::bypass());
-    ToolCtx::new(workdir.to_path_buf(), permission, cancel.clone())
+    let mut ctx = ToolCtx::new(workdir.to_path_buf(), permission, cancel.clone());
+    ctx.job_hub = Arc::new(hya_backend::jobs::JobHub::default());
+    ctx
 }
 
 fn builtin_tool(name: &str) -> Arc<dyn Tool> {
@@ -3026,7 +3029,7 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
 
     let child = SessionId::new();
     let mut cctx = ctx.clone();
-    let hub = Arc::new(hya_backend::tool::job_hub::JobHub::default());
+    let hub = Arc::new(hya_backend::jobs::JobHub::default());
     cctx.job_hub = hub.clone();
     cctx.session = Some(child);
     cctx.parent_session = Some(session);
@@ -3058,7 +3061,7 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
     let session = SessionId::new();
     ctx.session = Some(session);
     ctx.parent_session = Some(SessionId::new());
-    let hub = Arc::new(hya_backend::tool::job_hub::JobHub::default());
+    let hub = Arc::new(hya_backend::jobs::JobHub::default());
     ctx.job_hub = hub.clone();
     ctx.jobs = Some(Arc::new(StoreJobSink {
         store: store.clone(),

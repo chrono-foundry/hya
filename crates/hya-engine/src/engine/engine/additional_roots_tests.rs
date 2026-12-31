@@ -4,9 +4,10 @@ use super::fixture::TestTurn as _;
 use crate::core_kernel::CoreError;
 use crate::engine::{CreateSession, SessionEngine};
 use crate::engine::{EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
-use crate::tool::{Action, Decision, PermissionPlane, PermissionPolicy};
+use crate::tool::{Action, Decision};
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     AgentName, Event, FinishReason, ModelRef, ProjectId, Projection, SessionId, SessionKind,
@@ -239,8 +240,9 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
 
 #[tokio::test]
 async fn additional_roots_keep_grants_local_and_inherit_to_children() {
-    use crate::tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
-    use crate::tool::{GrantScope, Invocation, Mode, Resource, ToolPermission};
+    use crate::permission::GrantScope;
+    use crate::permission::{batch::ApprovalScope, batch::BatchInvocation, batch::ScopedGrant};
+    use crate::tool::{Invocation, Mode, Resource, ToolPermission};
     use hya_domain::domain::ToolCallId;
 
     let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
@@ -296,7 +298,7 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     let call = ToolCallId::new();
     let invocation = Invocation::tool("write", Mode::Ask)
         .with_resource(Action::Edit, Resource::Path(path(&more.join("file"))));
-    let decide = |snapshot: &crate::tool::permission::CompiledPermissionSnapshot| {
+    let decide = |snapshot: &crate::permission::CompiledPermissionSnapshot| {
         snapshot
             .decide_step(
                 &[BatchInvocation {
@@ -377,7 +379,7 @@ async fn engine_on(
     provider: FakeProvider,
 ) -> (
     SessionEngine,
-    tokio::sync::mpsc::UnboundedReceiver<crate::tool::AskRequest>,
+    tokio::sync::mpsc::UnboundedReceiver<crate::permission::AskRequest>,
 ) {
     let (plane, asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = SessionEngine::new(
@@ -469,7 +471,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
 
 #[tokio::test]
 async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
-    use crate::tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
+    use crate::permission::{batch::ApprovalScope, batch::BatchInvocation, batch::ScopedGrant};
     use crate::tool::{Invocation, Mode, Resource, ToolPermission};
     use hya_domain::domain::ToolCallId;
 
@@ -517,7 +519,7 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
             .with_resource(Action::Edit, Resource::Path(path(&file)))
     };
     let (in_cwd, in_more) = (edit(cwd.join("file")), edit(more.join("file")));
-    let decide = |snapshot: &crate::tool::permission::CompiledPermissionSnapshot,
+    let decide = |snapshot: &crate::permission::CompiledPermissionSnapshot,
                   invocation: &Invocation| {
         snapshot
             .decide_step(
@@ -587,8 +589,8 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
 
 #[tokio::test]
 async fn always_under_a_session_root_is_a_listed_revocable_replayed_session_grant() {
+    use crate::permission::{batch::ApprovalGroupKey, batch::ApprovalScope, batch::ScopedGrant};
     use crate::tool::Resource;
-    use crate::tool::permission_batch::{ApprovalGroupKey, ApprovalScope, ScopedGrant};
 
     let store = crate::store::SessionStore::connect_memory().await.unwrap();
     let (engine, mut asks) = engine_on(store.clone(), FakeProvider::scripted_turns(vec![])).await;
@@ -633,23 +635,24 @@ async fn always_under_a_session_root_is_a_listed_revocable_replayed_session_gran
     };
     let resource = Resource::Path(path(&more.join("file")));
     // `Some(session_root)` when the edit asked, `None` when it was allowed without asking.
-    let asked =
-        async |plane: PermissionPlane,
-               asks: &mut tokio::sync::mpsc::UnboundedReceiver<crate::tool::AskRequest>| {
-            let check = plane.assert(Action::Edit, resource.clone());
-            tokio::pin!(check);
-            tokio::select! {
-                biased;
-                allowed = &mut check => { allowed.unwrap(); None }
-                ask = asks.recv() => {
-                    let ask = ask.unwrap();
-                    let session_root = ask.remember.session_root;
-                    ask.reply.send(Decision::Reject { feedback: None }).unwrap();
-                    check.await.unwrap_err();
-                    Some(session_root)
-                }
+    let asked = async |plane: PermissionPlane,
+                       asks: &mut tokio::sync::mpsc::UnboundedReceiver<
+        crate::permission::AskRequest,
+    >| {
+        let check = plane.assert(Action::Edit, resource.clone());
+        tokio::pin!(check);
+        tokio::select! {
+            biased;
+            allowed = &mut check => { allowed.unwrap(); None }
+            ask = asks.recv() => {
+                let ask = ask.unwrap();
+                let session_root = ask.remember.session_root;
+                ask.reply.send(Decision::Reject { feedback: None }).unwrap();
+                check.await.unwrap_err();
+                Some(session_root)
             }
-        };
+        }
+    };
     assert_eq!(
         asked(plane(&engine, root).await, &mut asks).await,
         Some(true)

@@ -32,7 +32,7 @@ mod sigstore_fixture;
 pub use hya_bundle_package::bundle;
 pub use hya_bundle_trust::bundle_trust;
 pub use hya_code_mode::code_mode;
-pub use hya_engine::{core_kernel, engine};
+pub use hya_engine::{core_kernel, engine, jobs, permission};
 pub use hya_plugin_host::plugin;
 pub use hya_providers::provider;
 pub use hya_relay_net::relay_net;

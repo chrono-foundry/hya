@@ -18,11 +18,11 @@ use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef, Part, PartId,
     PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem, TodoStatus,

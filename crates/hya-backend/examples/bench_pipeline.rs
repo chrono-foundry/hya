@@ -20,14 +20,12 @@ use hya_backend::bundle::BundleCatalog;
 use hya_backend::engine::{
     AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{
-    PermissionModel, PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission,
-    ToolRegistry,
-};
+use hya_backend::tool::{PermissionModel, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, SessionKind,
     ToolCallId, ToolName, ToolSchema,

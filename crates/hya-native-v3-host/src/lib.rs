@@ -11,3 +11,7 @@ pub(crate) use hya_version as version;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/tool_schema.rs"]
 mod fixtures;
+
+#[cfg(test)]
+#[path = "../../../tests/fixtures/permission_gate.rs"]
+mod permission_gate;

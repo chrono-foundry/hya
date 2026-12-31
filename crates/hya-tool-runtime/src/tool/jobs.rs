@@ -58,6 +58,61 @@ pub trait JobRegistry: Send + Sync {
     ) -> BoxFuture<'a, Vec<JobInfo>>;
 }
 
+/// The registry of a context whose host runs no background jobs.
+pub struct NoJobs;
+
+impl JobRegistry for NoJobs {
+    fn executions(&self) -> Option<&dyn ExecutionControl> {
+        None
+    }
+    fn reserve_id(&self, _: SessionId) -> Result<String, String> {
+        Err("this host runs no background jobs".into())
+    }
+    fn register(self: Arc<Self>, _: NewJob) -> BoxFuture<'static, JobInfo> {
+        unreachable!("a job needs a reserved id")
+    }
+    fn list(&self, _: SessionId) -> Vec<JobInfo> {
+        Vec::new()
+    }
+    fn owns(&self, _: SessionId, _: &str) -> bool {
+        false
+    }
+    fn is_running(&self, _: SessionId, _: &str) -> bool {
+        false
+    }
+    fn has_live_processes(&self, _: SessionId) -> bool {
+        false
+    }
+    fn output_path(&self, _: SessionId, _: &str) -> Option<PathBuf> {
+        None
+    }
+    fn wait<'a>(
+        &'a self,
+        _: SessionId,
+        _: Option<&'a [String]>,
+        _: Duration,
+        _: &'a CancellationToken,
+    ) -> BoxFuture<'a, JobWait> {
+        Box::pin(async { JobWait::default() })
+    }
+    fn input<'a>(
+        &'a self,
+        _: SessionId,
+        id: &'a str,
+        _: String,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { Err(format!("unknown job `{id}`")) })
+    }
+    fn stop<'a>(
+        &'a self,
+        _: SessionId,
+        _: Option<&'a [String]>,
+        _: JobEndReason,
+    ) -> BoxFuture<'a, Vec<JobInfo>> {
+        Box::pin(async { Vec::new() })
+    }
+}
+
 /// The notices a wait delivered, which are not delivered again, with the
 /// finished and still-running jobs it watched.
 pub type JobWait = (Vec<String>, Vec<JobInfo>, Vec<JobInfo>);

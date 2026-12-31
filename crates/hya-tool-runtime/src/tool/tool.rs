@@ -154,6 +154,7 @@ pub enum ToolViewInject {
 pub use crate::tool::permission::ToolPermission;
 
 impl ToolCtx {
+    /// A context without a session, background jobs, agents or a post-write step.
     pub fn new(
         workdir: PathBuf,
         permission: impl PermissionGate,
@@ -176,7 +177,7 @@ impl ToolCtx {
             agents: None,
             post_write: None,
             guidance: None,
-            job_hub: Arc::new(crate::tool::job_hub::JobHub::default()),
+            job_hub: Arc::new(crate::tool::jobs::NoJobs),
             jobs: None,
         }
     }

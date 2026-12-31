@@ -6,7 +6,7 @@ use hya_bundle_package::bundle;
 use hya_bus_host::plugin;
 #[cfg(all(unix, feature = "native-v3"))]
 use hya_bus_host::tool_loader;
-use hya_engine::{core_kernel, engine};
+use hya_engine::{core_kernel, engine, jobs, permission};
 use hya_providers::provider;
 use hya_session::store;
 use hya_tool_runtime::tool;

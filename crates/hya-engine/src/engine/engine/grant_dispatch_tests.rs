@@ -1,7 +1,7 @@
 //! The engine must finish dispatch after charging the permission grant.
 #![allow(clippy::unwrap_used)]
 use super::{fixture::engine, roots::SessionWorkspace};
-use crate::tool::GrantScope;
+use crate::permission::GrantScope;
 use hya_domain::domain::permission::{
     PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
 };

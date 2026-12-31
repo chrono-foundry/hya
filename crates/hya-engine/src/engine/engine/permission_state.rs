@@ -1,9 +1,10 @@
 //! Session policy snapshots used by tool calls and grouped approvals.
 use super::locks::{lock as mlock, rlock, wlock};
 use crate::engine::{TurnBinding, hooks::HookChain};
-use crate::tool::permission::{CompiledPermissionSnapshot, ScanView};
-use crate::tool::permission_batch::GroupedAsk;
-use crate::tool::{GrantScope, PermissionPlane, ProjectScope};
+use crate::permission::batch::GroupedAsk;
+use crate::permission::{CompiledPermissionSnapshot, ScanView};
+use crate::permission::{GrantScope, PermissionPlane};
+use crate::tool::ProjectScope;
 use hya_domain::domain::SessionId;
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::PathBuf;

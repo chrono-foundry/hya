@@ -25,9 +25,9 @@ use crate::app::pending::PermissionReply;
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
 };
+use crate::permission::batch::GrantId;
 use crate::server::message_cache::MessagesQueryKey;
 use crate::server::{ServerState, SharedState};
-use crate::tool::permission_batch::GrantId;
 
 use super::convert::{message as msg_info, session_grant, to_pb_value, todo_list};
 use super::{

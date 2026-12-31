@@ -660,10 +660,9 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use futures::future::BoxFuture;
     use hya_backend::engine::hooks::{HookChain, HookEntry};
     use hya_backend::engine::{EventBus, SessionEngine};
+    use hya_backend::permission::{PermissionPlane, PermissionPolicy};
     use hya_backend::provider::ProviderRouter;
-    use hya_backend::tool::{
-        PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
-    };
+    use hya_backend::tool::{Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry};
 
     use serde_json::Value;
     use tokio::sync::Barrier;

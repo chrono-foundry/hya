@@ -6310,7 +6310,7 @@ mod tests {
         assert!(tool.schema().description.contains("- `doc://`: docs"));
         let ctx = ToolCtx::new(
             std::env::temp_dir(),
-            crate::tool::PermissionPlane::new(crate::tool::PermissionPolicy::default()).0,
+            crate::permission_gate::ALLOW_ALL,
             tokio_util::sync::CancellationToken::new(),
         );
         assert_eq!(

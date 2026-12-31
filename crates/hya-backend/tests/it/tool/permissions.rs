@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use hya_backend::permission::{
+    AskRequest, GrantScope, PermissionPlane, PermissionPolicy, PermissionRuleSpec, RememberScope,
+};
 use hya_backend::tool::{
-    Action, AskRequest, Decision, GrantScope, Invocation, Mode, PermissionError,
-    PermissionInterceptor, PermissionModel, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
-    PermissionToolCall, ProjectScope, RememberScope, Resource, Tool, ToolCtx, ToolError,
+    Action, Decision, Invocation, Mode, PermissionError, PermissionInterceptor, PermissionModel,
+    PermissionToolCall, ProjectScope, Resource, Tool, ToolCtx, ToolError,
 };
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
@@ -232,7 +234,7 @@ async fn subagents_start_unasked_unless_a_rule_says_otherwise() {
     }
 
     // What "Always allow" saves for a subagent is a rule that matches it again.
-    let saved = hya_backend::tool::format_rule_for_grant(Action::Task, "hya-scout");
+    let saved = hya_backend::permission::format_rule_for_grant(Action::Task, "hya-scout");
     assert_eq!(saved, "Task(hya-scout)");
     let policy = spec_policy(PermissionRuleSpec {
         deny: vec![saved],

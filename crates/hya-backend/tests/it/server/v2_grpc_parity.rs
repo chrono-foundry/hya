@@ -512,7 +512,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     let (engine, _) = engine_on(
         store.clone(),
         parity_provider(),
-        hya_backend::tool::PermissionPolicy::default(),
+        hya_backend::permission::PermissionPolicy::default(),
     );
     let owner = hya_backend::store::OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
@@ -974,7 +974,7 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
     let (engine, _asks) = engine_on(
         store.clone(),
         parity_provider(),
-        hya_backend::tool::PermissionPolicy::default(),
+        hya_backend::permission::PermissionPolicy::default(),
     );
     let state = state_of(store.clone(), engine, &dir).build();
     let app = router(state.clone());

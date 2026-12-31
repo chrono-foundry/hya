@@ -437,9 +437,8 @@ async fn inflight_work_and_late_child_keep_their_generation_while_providers_chan
 #[tokio::test]
 async fn bus_work_skips_skill_discovery_without_changing_regular_work() {
     use crate::engine::{EventBus, SessionEngine};
-    use crate::tool::{
-        PermissionPlane, PermissionPolicy, SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery,
-    };
+    use crate::permission::{PermissionPlane, PermissionPolicy};
+    use crate::tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery};
     use hya_store::store::SessionStore;
 
     // Only this registry installs the counting function. Supplying a real entry

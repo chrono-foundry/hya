@@ -8,7 +8,8 @@ use std::sync::Arc;
 use hya_backend::engine::skill_catalog::{
     discover, discover_skills_from_dirs_with_diagnostics, skill_dirs_for,
 };
-use hya_backend::tool::{PermissionPlane, PermissionPolicy, SkillPlane, ToolCtx, ToolError};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
+use hya_backend::tool::{SkillPlane, ToolCtx, ToolError};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 

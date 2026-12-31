@@ -7,10 +7,8 @@ use crate::app::{
 };
 use crate::core_kernel::CoreError;
 use crate::engine::{AgentSpec, DRAIN_DEADLINE, SessionEngine, TurnDrainReport};
-use crate::tool::{
-    AskRequest, QuestionRequest,
-    host_runtime::{HostRuntime, NativeDriver},
-};
+use crate::permission::AskRequest;
+use crate::tool::{QuestionRequest, host_runtime::HostRuntime, host_runtime::NativeDriver};
 use anyhow::Context as _;
 use hya_domain::domain::{FinishCause, ModelRef, OwnerRunId, SessionId};
 use hya_session::store::application::RuntimeLifecycle;

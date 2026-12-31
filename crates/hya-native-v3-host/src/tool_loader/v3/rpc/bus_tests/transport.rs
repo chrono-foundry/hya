@@ -494,7 +494,7 @@ async fn driver_wait_hands_off_queued_and_running_calls_even_on_early_terminal()
 // expiring the non-conduit tool scope before its terminal callback.
 #[tokio::test]
 async fn advisory_cancel_keeps_non_conduit_tool_scope_until_terminal() {
-    use crate::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
+    use crate::tool::ToolCtx;
 
     let ep = Incoming::for_test(CallOptions::default()).endpoint;
     let driver = Driver::default();
@@ -519,7 +519,7 @@ async fn advisory_cancel_keeps_non_conduit_tool_scope_until_terminal() {
     let tool = Arc::new(ToolScope {
         ctx: ToolCtx::new(
             std::env::temp_dir(),
-            PermissionPlane::new(PermissionPolicy::default()).0,
+            crate::permission_gate::ALLOW_ALL,
             CancellationToken::new(),
         ),
         name: "test".into(),

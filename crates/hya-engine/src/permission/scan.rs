@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 
 use super::{
     Action, ApprovedOutside, CompiledPermissionSnapshot, Invocation, Mode, PermissionError,
-    PermissionGate, PermissionPlane, Resource, ScanFilter, ScanView, policy::PermissionPolicy,
+    PermissionGate, PermissionPlane, Resource, ScanFilter, ScanView,
 };
 
 impl PermissionGate for PermissionPlane {
@@ -44,7 +44,7 @@ impl PermissionGate for PermissionPlane {
                     approved_at: snapshot.generation(),
                     snapshot,
                     workdir: workdir.into(),
-                    canonical_workdir: PermissionPolicy::resolve_subject_path(workdir),
+                    canonical_workdir: crate::tool::project_scope::resolve_path(workdir).ok(),
                     outside,
                 })
             }

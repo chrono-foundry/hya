@@ -1,5 +1,5 @@
 use super::SessionEngine;
-use crate::{core_kernel::CoreError, tool::GrantScope};
+use crate::{core_kernel::CoreError, permission::GrantScope};
 use hya_domain::domain::{Projection, SessionId, SessionKind};
 use std::path::{Component, Path, PathBuf};
 

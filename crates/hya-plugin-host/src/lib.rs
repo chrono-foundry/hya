@@ -3,3 +3,7 @@
 pub mod plugin;
 pub(crate) use hya_tool_runtime::tool;
 pub(crate) use hya_version as version;
+
+#[cfg(test)]
+#[path = "../../../tests/fixtures/permission_gate.rs"]
+mod permission_gate;

@@ -61,19 +61,21 @@ macro_rules! tool_err {
 pub(crate) use {tool_err, tool_ok};
 
 /// A `default`-mode permission policy with `permissions.toml`-style rules.
-pub fn policy(allow: &[&str], deny: &[&str]) -> hya_backend::tool::PermissionPolicy {
+pub fn policy(allow: &[&str], deny: &[&str]) -> hya_backend::permission::PermissionPolicy {
     let list = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect();
-    hya_backend::tool::PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
-        allow: list(allow),
-        deny: list(deny),
-        ..Default::default()
-    })
+    hya_backend::permission::PermissionPolicy::compile(
+        hya_backend::permission::PermissionRuleSpec {
+            allow: list(allow),
+            deny: list(deny),
+            ..Default::default()
+        },
+    )
     .unwrap_or_else(|e| panic!("compile test policy: {e}"))
 }
 
 /// A `bypass`-mode policy: everything not explicitly denied runs unprompted.
-pub fn bypass() -> hya_backend::tool::PermissionPolicy {
-    hya_backend::tool::PermissionPolicy::with_mode(hya_backend::tool::PermissionModel::Bypass)
+pub fn bypass() -> hya_backend::permission::PermissionPolicy {
+    hya_backend::permission::PermissionPolicy::with_mode(hya_backend::tool::PermissionModel::Bypass)
 }
 
 /// Resolve the `hya` binary path, preferring nextest's runtime-remapped

@@ -2003,6 +2003,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.22.1",
+ "brush-parser",
  "bytes",
  "chrono",
  "futures",
@@ -2016,15 +2017,18 @@ dependencies = [
  "hya-store",
  "hya-tool-runtime",
  "libc",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
+ "smallvec",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -2378,7 +2382,6 @@ dependencies = [
 name = "hya-tool-runtime"
 version = "0.0.0"
 dependencies = [
- "brush-parser",
  "futures",
  "hya-domain",
  "hya-model",
@@ -2387,12 +2390,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smallvec",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
- "url",
 ]
 
 [[package]]

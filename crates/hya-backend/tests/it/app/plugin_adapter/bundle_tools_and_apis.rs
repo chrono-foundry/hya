@@ -13,11 +13,12 @@ use hya_backend::engine::hooks::{NativeHook, NativeToolBeforeInput, NativeToolBe
 use hya_backend::engine::{
     ApiMethod, BundleApiProvider, BundleApiRequest, HostSessionReads, UsageScope,
 };
+use hya_backend::permission::PermissionPlane;
 use hya_backend::plugin::config::{PluginSpec, ProcessLaunch};
 use hya_backend::plugin::messages::{ActivationLifecycle, ActivationMetadata, PluginKindWire};
 use hya_backend::plugin::protocol::codes;
 use hya_backend::plugin::{PluginHost, PluginStatus};
-use hya_backend::tool::{PermissionPlane, ToolError};
+use hya_backend::tool::ToolError;
 use hya_native_v3_wire::domain::{MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use serde_json::{Value, json};
 

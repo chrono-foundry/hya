@@ -18,12 +18,12 @@ use crate::common::policy;
 use crate::common::{tool_err, tool_ok};
 use futures::future::BoxFuture;
 use hya_backend::core_kernel::kernel;
+use hya_backend::permission::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
 use hya_backend::tool::handle::SchemeRegistryError;
 use hya_backend::tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
 use hya_backend::tool::{
-    Action, Decision, PermissionError, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
-    SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError, ToolPermission,
-    ToolRegistry, ToolResultPolicy,
+    Action, Decision, PermissionError, SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool,
+    ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
 };
 use hya_native_v3_wire::domain::{SessionId, ToolSchema};
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ fn ctx_with(
     policy: PermissionPolicy,
 ) -> (
     ToolCtx,
-    tokio::sync::mpsc::UnboundedReceiver<hya_backend::tool::AskRequest>,
+    tokio::sync::mpsc::UnboundedReceiver<hya_backend::permission::AskRequest>,
 ) {
     let (permission, asks) = PermissionPlane::new(policy);
     let mut ctx = ToolCtx::new(workdir.to_path_buf(), permission, CancellationToken::new());

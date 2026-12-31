@@ -22,8 +22,9 @@ use crate::engine::{
     RuntimeSourceId, RuntimeSourceKind, RuntimeSourceOwner, SessionEngine, SessionGenerationInfo,
     SessionRebindError,
 };
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
-use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+use crate::tool::ToolRegistry;
 
 const OLD_COMPACT_CONTEXT: u32 = 4_000;
 const OLD_BUNDLE_IDLE: Duration = Duration::from_secs(240);

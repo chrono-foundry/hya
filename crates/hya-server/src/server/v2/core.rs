@@ -17,9 +17,9 @@ use crate::app::commands::CatalogPlace;
 use crate::app::session_reader::{PlacedRow, SessionOwner, SessionReader, SessionStatus};
 use crate::app::vcs::Change;
 use crate::engine::{CatalogScope, context_file_entries};
+use crate::permission::ProjectTrust;
 use crate::server::watchers::Wait;
 use crate::server::{AppState, ServerState, SharedState};
-use crate::tool::ProjectTrust;
 use hya_app::app::projects::canonical_workdir;
 use hya_session::store::{Project, SessionInfo, normalize_project_path};
 

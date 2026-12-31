@@ -19,12 +19,12 @@ use hya_backend::core_kernel::CoreError;
 use hya_backend::core_kernel::kernel::{self, View, request::AttachmentData};
 use hya_backend::engine::hooks::{NativeChatParamsInput, NativeModelFallbackInput};
 use hya_backend::engine::{AgentSpec, EventBus, ModelFailureClass, NativeHook, SessionEngine};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, PartProjection,
     Projection, Role, SessionId, ToolCallId, ToolName,

@@ -8,17 +8,19 @@ use crate::core_kernel::CoreError;
 use crate::engine::TurnBinding;
 use crate::engine::hooks::HookChain;
 use crate::engine::permission_mode::{
-    ModeApprover, PublishedPermissionMode, SessionPermissionMode, builtin_permission_modes,
-    derive_plane, effective_model,
+    PublishedPermissionMode, SessionPermissionMode, builtin_permission_modes,
 };
 use crate::engine::store_bridge::commit_permission_change;
-use crate::tool::permission::ScanView;
-use crate::tool::permission_batch::{
-    ApprovalGroupKey, ApprovalScope, CallApproval, CallConsent, GrantId, GroupedAsk, ScopedGrant,
+use crate::permission::ScanView;
+use crate::permission::mode::{ModeApprover, derive_plane, effective_model};
+use crate::permission::{GrantScope, PermissionPlane};
+use crate::permission::{
+    batch::ApprovalGroupKey, batch::ApprovalScope, batch::CallApproval, batch::CallConsent,
+    batch::GrantId, batch::GroupedAsk, batch::ScopedGrant,
 };
 use crate::tool::{
-    Action, AskOutcome, Decision, GrantScope, Invocation, Mode, PermissionInterceptor,
-    PermissionModel, PermissionPlane, PermissionToolCall, ProjectScope, Resource,
+    Action, AskOutcome, Decision, Invocation, Mode, PermissionInterceptor, PermissionModel,
+    PermissionToolCall, ProjectScope, Resource,
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::{

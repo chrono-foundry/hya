@@ -18,7 +18,7 @@ use hya_native_v3_wire::domain::ToolSchema;
 use serde_json::{Value, json};
 
 use crate::tool::common::{TempDirGuard, ctx_with, tempdir};
-use hya_backend::tool::PermissionPolicy;
+use hya_backend::permission::PermissionPolicy;
 
 #[test]
 fn handle_ref_parses_schemes_projections_and_rejects_paths_and_malformed() {

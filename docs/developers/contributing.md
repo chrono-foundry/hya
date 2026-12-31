@@ -80,10 +80,10 @@ Start with [the change map](#where-should-my-change-go) if you know what you wan
 | `crates/hya-model` | Host (`base`) | Model requests, provider interfaces, routing and shared catalog values. |
 | `crates/hya-session` | Host (`base`) | Session log, projection, replay, storage contracts, predecessor lookup and handoff pins. |
 | `crates/hya-plugin-wire` | Host (`contracts`) | Process plugin protocol shared by the plugin host and provider adapters. |
-| `crates/hya-tool-runtime` | Host (`contracts`) | Tool registry, permissions, project scopes, jobs, deadlines and host capabilities. |
+| `crates/hya-tool-runtime` | Host (`contracts`) | Interfaces between tools, the bus and the engine: `Tool`, `ToolCtx`, the tool registry, the permission vocabulary, project scopes, deadlines and host capabilities. |
 | `crates/hya-bundle-package` | Host (`package`) | Prepare, inspect and package `.hyabundle` archives. |
 | `crates/hya-bus-host` | Host (`catalog`) | Bundle manifests, selection and verified profile snapshots. With the `runtime` feature, the live hya-bus: the loading of built-in tools, bundles, plugins and MCP servers, mounted tools, agents and hooks, generation leases, bundle API dispatch and the session capability directory. |
-| `crates/hya-engine` | Host (`engine`) | Kernel, session orchestration, guarded writes, runtime binding and turn lifecycle. |
+| `crates/hya-engine` | Host (`engine`) | Kernel, permission rules with shell analysis, background jobs, session orchestration, guarded writes, runtime binding and turn lifecycle. |
 
 <details class="guide-detail">
 <summary>Adapters and supporting services</summary>
@@ -287,7 +287,9 @@ actual filesystem tools.
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` and `crates/hya-builtins/src` |
 | How built-in tools, bundles, plugins or MCP servers are loaded | `crates/hya-bus-host/src/load`. The built-in tools and Code Mode enter the bus in `builtin.rs`. A bundle reaches the application through its `HostServices` trait, implemented in `crates/hya-app/src/app/bundle_host.rs`. |
 | Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine`, `crates/hya-bus-host/src/runtime` and `crates/hya-app/src/app` |
-| Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-runtime/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
+| Permission rules, permission modes, or shell command analysis | `crates/hya-engine/src/permission` |
+| Background jobs | `crates/hya-engine/src/jobs.rs`. Tools reach them through `JobRegistry` in `crates/hya-tool-runtime/src/tool/jobs.rs`. |
+| `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-runtime/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-providers/src/provider/route.rs` |
 | Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-model/src/provider`, `crates/hya-providers/src/provider` and `crates/hya-code-mode/src` |

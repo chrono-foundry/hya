@@ -48,8 +48,9 @@ pub use selection::{
 };
 // Preserve the app::runtime path for callers of the server adapter.
 use super::host_info;
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime};
-use crate::tool::{InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy};
+use crate::tool::{InteractionPlane, PermissionModel};
 use hya_engine::storage::{EngineStorage, HostStorage};
 use hya_session::store::application::{AgentModelPreferences, RuntimeLifecycle};
 use hya_session::store::ports::EffortPreferences;

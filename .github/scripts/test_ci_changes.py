@@ -118,6 +118,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-backend/src/frontend.rs",
             "crates/hya-plugin-wire/src/messages.rs",
             "crates/hya-tool-runtime/src/tool/permission/mod.rs",
+            "crates/hya-engine/src/permission/policy.rs",
             "tests/fixtures/hook-wire.json",
             "packages/hya-plugin-protocol/src/stdio.ts",
             "crates/hya-plugin-bun/adapter/src/main.ts",

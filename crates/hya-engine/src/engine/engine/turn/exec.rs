@@ -41,16 +41,17 @@ use crate::engine::hooks::{
     HookChain, HookPoint, ToolVisibilityOutcome, TurnHookGrants, activation_hook_for,
 };
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
+use crate::permission::PermissionPlane;
+use crate::permission::{
+    batch::ApprovalGroupKey, batch::BatchInvocation, batch::CallApproval, batch::CallConsent,
+    batch::GrantId, batch::GroupedAsk, batch::ParkedApproval,
+};
 use crate::tool::effects::{
     Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ToolCallEffects,
 };
-use crate::tool::permission_batch::{
-    ApprovalGroupKey, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk,
-    ParkedApproval,
-};
 use crate::tool::{
-    Invocation, NestedToolPlane, Notices, PermissionError, PermissionPlane, PermissionToolCall,
-    ResolvedTool, ToolCtx, ToolError, ToolOperation, ToolResultPolicy, deadline, tool_host as th,
+    Invocation, NestedToolPlane, Notices, PermissionError, PermissionToolCall, ResolvedTool,
+    ToolCtx, ToolError, ToolOperation, ToolResultPolicy, deadline, tool_host as th,
 };
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 

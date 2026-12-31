@@ -32,7 +32,7 @@ use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachment
 use crate::server::{ServerState, SharedState};
 use crate::server::{busy::SessionListNotice, watchers::WatchGuard};
 
-use crate::tool::permission_batch::{ApprovalScope, GrantId, ScopedGrant};
+use crate::permission::{batch::ApprovalScope, batch::GrantId, batch::ScopedGrant};
 
 pub(crate) use crate::app::session_view::{model_ref, reverted_file, timestamp};
 

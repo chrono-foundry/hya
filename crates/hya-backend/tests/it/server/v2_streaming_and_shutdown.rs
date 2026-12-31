@@ -15,12 +15,12 @@ use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_backend::engine::{EventBus, SessionEngine};
+use hya_backend::permission::PermissionPlane;
 use hya_backend::provider::{
     CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::PermissionPlane;
 use hya_native_v3_wire::domain::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };
