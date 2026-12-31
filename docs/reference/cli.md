@@ -696,7 +696,7 @@ Start with [Connect a model](../getting-started/connect-a-model.md) for a guided
 | Command | Description |
 | --- | --- |
 | `hya auth login` | Choose an enabled bundle’s sign-in method or **Custom API** by number or name. Bundle methods can open a browser, check an external session, or ask for a key directly. Custom setup asks for a protocol, base URL, and masked API key, then saves a new provider. See [terminal setup](../guide/models-and-auth.md#sign-in-from-your-terminal). |
-| `hya auth login <PROVIDER> [--api-key-stdin]` | Save an API key for `<PROVIDER>` in `auth.json` (`0600`). Prompts with hidden echo on a TTY, or reads `stdin` with `--api-key-stdin`. |
+| `hya auth login <PROVIDER> [--api-key-stdin]` | Save an API key for `<PROVIDER>` in `auth.json` (`0600`). Prompts with hidden echo on a TTY, or reads `stdin` with `--api-key-stdin`. A [built-in provider](configuration.md#built-in-provider-presets) missing from `models.toml` is added there. For any other missing name, a warning points to `hya provider add`, because a key alone does not define an endpoint. A disabled entry stays disabled, with a warning. |
 
 </div>
 

@@ -31,7 +31,7 @@ mod login_menu;
 mod providers;
 
 pub(crate) use providers::cmd_provider;
-use providers::{load_catalog, sync_running_backend};
+use providers::{check_provider_id, load_catalog, sync_running_backend};
 
 fn cwd_or(p: Option<PathBuf>) -> std::io::Result<PathBuf> {
     p.map_or_else(std::env::current_dir, Ok)
@@ -1254,6 +1254,43 @@ pub(crate) async fn cmd_acp_login(
     .await
 }
 
+/// Make a saved key usable: a key alone activates nothing. Declares a missing
+/// built-in provider, and says what is missing for any other.
+async fn declare_login_provider(id: &str, flags: &crate::app::RuntimeFlags) -> Result<()> {
+    let models = config::active_models_path()?;
+    match config::provider_entry(id)? {
+        Some((true, _)) => return Ok(()),
+        Some((false, _)) => {
+            eprintln!(
+                "warning: `{id}` is disabled in {}, so its key is not used yet. Set `enabled = true` there",
+                models.display()
+            );
+            return Ok(());
+        }
+        None => {}
+    }
+    if !config::declare_preset_provider(&active_config_path(), id)? {
+        eprintln!(
+            "warning: `{id}` has no entry in {} and is not a built-in provider name, so its key is not used yet. `hya provider add --name {id}` adds the provider",
+            models.display()
+        );
+        return Ok(());
+    }
+    println!("Added provider `{id}` to {}", models.display());
+    let kinds = flags
+        .load_provider_kinds(&crate::app::bundle_registry::installed())
+        .await?;
+    if let Some((kind, ..)) = config::provider_preset(id)
+        && kinds.protocol(kind).is_none()
+    {
+        eprintln!(
+            "warning: `{id}` is not usable yet: {}",
+            config::unknown_kind(kind, &kinds)
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn cmd_auth(
     cmd: AuthCommand,
     db: &str,
@@ -1275,10 +1312,7 @@ pub(crate) async fn cmd_auth(
             api_key_stdin,
             ..
         } => {
-            ensure!(
-                crate::provider::valid_provider_id(&provider),
-                "invalid provider id `{provider}`: use letters, digits, `-`, or `_`"
-            );
+            check_provider_id(&provider).map_err(anyhow::Error::msg)?;
             if let Some(ref lbl) = label {
                 auth::validate_account_label(lbl)?;
             }
@@ -1316,6 +1350,7 @@ pub(crate) async fn cmd_auth(
                     "Saved auth token for provider '{provider}' as account {acc}, now active."
                 ),
             }
+            declare_login_provider(&provider, flags).await?;
             sync_if(provider).await?;
         }
         AuthCommand::Login {

@@ -141,6 +141,21 @@ pub fn ensure_oauth_provider(
     Ok((provider.kind, provider.base_url))
 }
 
+/// Creates `[providers.<id>]` with the built-in kind and base URL when it is
+/// missing. Returns whether it did: `false` for an existing entry, also a
+/// disabled one, and for an ID that is not built in.
+pub fn declare_preset_provider(cfg: &Path, id: &str) -> Result<bool, ConfigEditError> {
+    let Some((kind, url, _)) = provider::preset(id) else {
+        return Ok(false);
+    };
+    let models = LockedModels::open(cfg)?;
+    let (body, _) = models.oauth_entry(id, kind, url, None, None)?;
+    if let Some(body) = &body {
+        save_doc(&models.path, body)?;
+    }
+    Ok(body.is_some())
+}
+
 pub(in crate::app) struct OAuthProviderConfig {
     pub path: PathBuf,
     pub kind: Option<String>,

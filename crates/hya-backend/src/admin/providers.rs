@@ -101,7 +101,7 @@ fn provider_auth_label(id: &str, inline_api_key: bool, json: bool) -> Result<&'s
     Ok(if json { a } else { b })
 }
 
-fn check_provider_id(id: &str) -> Result<(), String> {
+pub(super) fn check_provider_id(id: &str) -> Result<(), String> {
     if crate::provider::valid_provider_id(id) && id != "hya" {
         Ok(())
     } else {

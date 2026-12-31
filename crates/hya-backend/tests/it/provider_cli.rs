@@ -653,6 +653,59 @@ async fn add_with_yes_takes_the_suggested_name() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_saved_key_declares_a_built_in_provider_and_warns_about_others() -> TestResult {
+    let s = Scratch::new("hya-login-preset")?;
+    let login = |id: &str| {
+        let args = ["auth", "login", id, "--api-key-stdin"];
+        with_input(&mut hya(&s), &args, "sk-test\n")
+    };
+    let known = login("openrouter")?;
+    assert_success("login openrouter", &known);
+    assert!(combined_text(&known).contains("Added provider `openrouter`"));
+    let models = config(&s.0);
+    assert!(
+        models.contains("[providers.openrouter]")
+            && models.contains("base_url = \"https://openrouter.ai/api/v1\"")
+            && !models.contains("sk-test"),
+        "{models}"
+    );
+    // An entry the user already has stays as it is.
+    let custom = models.replace("https://openrouter.ai/api/v1", "http://127.0.0.1:9/v1");
+    fs::write(s.0.join("config/hya/models.toml"), &custom)?;
+    assert_success("login again", &login("openrouter")?);
+    assert_eq!(config(&s.0), custom);
+    let listed = String::from_utf8(provider(&s, &["list"], "")?.stdout)?;
+    assert!(
+        listed.contains("openrouter  openai") && !listed.contains("Saved credentials without"),
+        "{listed}"
+    );
+
+    let unknown = login("foo")?;
+    assert_success("login foo", &unknown);
+    let err = String::from_utf8(unknown.stderr)?;
+    assert!(
+        err.contains("`foo`") && err.contains("not a built-in") && err.contains("provider add"),
+        "{err}"
+    );
+    assert_eq!(config(&s.0), custom);
+    let off = custom.replace(
+        "[providers.openrouter]",
+        "[providers.openrouter]\nenabled = false",
+    );
+    fs::write(s.0.join("config/hya/models.toml"), &off)?;
+    let disabled = login("openrouter")?;
+    assert_success("login disabled", &disabled);
+    let err = String::from_utf8(disabled.stderr)?;
+    assert!(
+        err.contains("is disabled") && err.contains("enabled = true"),
+        "{err}"
+    );
+    assert_eq!(config(&s.0), off);
+    assert!(!login("hya")?.status.success());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_model_is_a_declared_one_and_is_reported() -> TestResult {
     let s = Scratch::new("hya-model-default")?;

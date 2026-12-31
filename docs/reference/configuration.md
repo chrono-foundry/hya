@@ -569,7 +569,7 @@ For guided setup before editing this file, see [Connect a model](../getting-star
 
 ### Built-in provider presets
 
-When `<id>` matches a preset below, `kind`, `base_url`, and environment variable lookup work out of the box without declaring a table unless you want custom overrides:
+When `<id>` matches a preset below, `kind`, `base_url`, and environment variable lookup have defaults, and an empty `[providers.<id>]` table is enough. `/key`, `hya auth login <id>`, and `hya provider add` write the table for you:
 
 | Preset ID | Protocol `kind` | Default `base_url` | Auto-detected env vars |
 | --- | --- | --- | --- |
