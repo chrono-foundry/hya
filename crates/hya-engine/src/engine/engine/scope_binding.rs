@@ -11,12 +11,12 @@ use crate::engine::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
 use crate::engine::runtime_registry::TurnBinding;
 use crate::engine::{BundleApiError, RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
 use crate::provider::ModelRouting;
+use hya_bus_host::bundle_apis::{
+    ApiScope, BundleApiCall, BundleApiOutcome, PublishedBundleApis, SourceApis,
+};
 use hya_domain::domain::{
     AgentName, ConfigGeneration, Event, ModelRef, ProjectId, Projection, SessionId as Sid,
     SessionKind, ToolSchema,
-};
-use hya_runtime_catalog::bundle_apis::{
-    ApiScope, BundleApiCall, BundleApiOutcome, PublishedBundleApis, SourceApis,
 };
 use tokio::sync::broadcast;
 

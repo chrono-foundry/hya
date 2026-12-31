@@ -5619,13 +5619,16 @@ mod tests {
         }
     }
 
+    /// The tools that first-party bundles declare.
+    const BUNDLE_TOOLS: &str = "apply_patch archive ask_user edit find glob grep list_agents list_channel ls lsp plan_exit project_activity read report search_agent send task wait webfetch websearch write";
+
     fn registry() -> RuntimeRegistry {
-        let tools = crate::test_support::standard_with_stand_ins(&["read", "edit"]);
+        let tools = hya_builtins::tools::standard_registry();
         let cat = Arc::new(
             AgentCatalog::new(Arc::new(BundleCatalog::from_entries([]).unwrap())).unwrap(),
         );
         let reg = RuntimeRegistry::new(tools, cat);
-        reg.set_known_bundle_tools(crate::test_support::first_party_declared_tools());
+        reg.set_known_bundle_tools(BUNDLE_TOOLS.split(' ').map(str::to_owned).collect());
         reg
     }
 

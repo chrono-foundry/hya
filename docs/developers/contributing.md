@@ -79,11 +79,10 @@ Start with [the change map](#where-should-my-change-go) if you know what you wan
 | `crates/hya-version` | Host (`base`) | Build metadata, session handoff versions, release constants and per-user paths. |
 | `crates/hya-model` | Host (`base`) | Model requests, provider interfaces, routing and shared catalog values. |
 | `crates/hya-session` | Host (`base`) | Session log, projection, replay, storage contracts, predecessor lookup and handoff pins. |
-| `crates/hya-bundle-catalog` | Host (`contracts`) | Prepared manifests, runtime decoding, bundle selection and verified profile snapshots. |
 | `crates/hya-plugin-wire` | Host (`contracts`) | Process plugin protocol shared by the plugin host and provider adapters. |
 | `crates/hya-tool-runtime` | Host (`contracts`) | Tool registry, permissions, project scopes, jobs, deadlines and host capabilities. |
 | `crates/hya-bundle-package` | Host (`package`) | Prepare, inspect and package `.hyabundle` archives. |
-| `crates/hya-runtime-catalog` | Host (`catalog`) | Live catalog snapshots, generation leases, hooks, bundle API dispatch and the session capability directory. |
+| `crates/hya-bus-host` | Host (`catalog`) | Bundle manifests, selection and verified profile snapshots. With the `runtime` feature, the live hya-bus: mounted tools, agents and hooks, generation leases, bundle API dispatch and the session capability directory. |
 | `crates/hya-engine` | Host (`engine`) | Kernel, session orchestration, guarded writes, runtime binding and turn lifecycle. |
 
 <details class="guide-detail">
@@ -251,7 +250,7 @@ code tool.
 
 A host without `native-v3` reports an unavailable native provider and rejects native
 bundle activation before loading a library. Process tools still read their
-declared effects through the bundle catalog's `tool-descriptors` feature.
+declared effects.
 The server forwards those three switches to the application. Set `relay` on
 `hya-server` independently to include the relay host, network and profiles.
 Without it, the server accepts local connections and handoffs and rejects
@@ -286,7 +285,7 @@ actual filesystem tools.
 | Daemon startup and live reload | `crates/hya-backend/src/daemon.rs` and `crates/hya-backend/src/daemon/reload.rs` |
 | Pending permissions or user questions | `crates/hya-app/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` and `crates/hya-builtins/src` |
-| Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine`, `crates/hya-runtime-catalog/src` and `crates/hya-app/src/app` |
+| Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine`, `crates/hya-bus-host/src/runtime` and `crates/hya-app/src/app` |
 | Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-runtime/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-providers/src/provider/route.rs` |

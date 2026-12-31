@@ -179,7 +179,6 @@ fn core_crates_do_not_build_the_native_transport() {
     for package in [
         "hya-session",
         "hya-store",
-        "hya-bundle-catalog",
         "hya-bundle-package",
         "hya-builtins",
         "hya-model",
@@ -190,7 +189,7 @@ fn core_crates_do_not_build_the_native_transport() {
         "hya-providers",
         "hya-daemon",
         "hya-engine",
-        "hya-runtime-catalog",
+        "hya-bus-host",
     ] {
         let dependencies = normal_dependencies(package);
         assert!(
@@ -222,7 +221,7 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
         "hya-model",
         "hya-tool-runtime",
         "hya-engine",
-        "hya-runtime-catalog",
+        "hya-bus-host",
         "hya-native-v3-host",
         "hya-native-v3-transport",
     ] {
@@ -251,15 +250,20 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
 
 #[test]
 fn catalog_binding_has_no_turn_or_session_dependencies() {
-    for dependency in normal_dependencies("hya-runtime-catalog") {
+    for dependency in normal_dependencies("hya-bus-host") {
         assert!(
             !matches!(
                 dependency.as_str(),
                 "hya-session" | "hya-engine" | "hya-app" | "hya-backend"
             ),
-            "hya-runtime-catalog pulled in {dependency}"
+            "hya-bus-host pulled in {dependency}"
         );
     }
+    let manifest = toml_file("crates/hya-native-v3-host/Cargo.toml");
+    assert!(
+        get(&manifest, "dependencies.hya-bus-host").is_none(),
+        "bundles are loaded by the bus, not the other way around"
+    );
 }
 
 #[test]
@@ -267,7 +271,7 @@ fn session_contracts_and_runtime_build_without_sqlite() {
     for package in [
         "hya-install-layout",
         "hya-engine",
-        "hya-runtime-catalog",
+        "hya-bus-host",
         "hya-session",
         "hya-native-v3-host",
         "hya-native-v3-transport",
@@ -284,11 +288,7 @@ fn session_contracts_and_runtime_build_without_sqlite() {
 
 #[test]
 fn packages_and_catalogs_are_separate_from_the_database() {
-    for package in [
-        "hya-bundle-package",
-        "hya-bundle-catalog",
-        "hya-bundle-trust",
-    ] {
+    for package in ["hya-bundle-package", "hya-bus-host", "hya-bundle-trust"] {
         for dep in normal_dependencies(package) {
             assert!(
                 !dep.starts_with("sqlx") && dep != "hya-store",
@@ -299,10 +299,9 @@ fn packages_and_catalogs_are_separate_from_the_database() {
     for package in [
         "hya-store",
         "hya-engine",
-        "hya-runtime-catalog",
+        "hya-bus-host",
         "hya-native-v3-host",
         "hya-native-v3-transport",
-        "hya-bundle-catalog",
     ] {
         for dep in normal_dependencies(package) {
             assert!(
@@ -378,7 +377,6 @@ fn package_registry_does_not_load_packages_or_open_a_session_store() {
                     | "hya-backend"
                     | "hya-daemon"
                     | "hya-engine"
-                    | "hya-runtime-catalog"
                     | "hya-native-v3-host"
                     | "hya-native-v3-transport"
                     | "hya-session"
@@ -414,7 +412,7 @@ fn release_layout_is_independent_of_daemon_and_database() {
 #[test]
 fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
     for (package, allowed) in [
-        ("hya-bundle-catalog", &["tool-descriptors"][..]),
+        ("hya-bus-host", &["runtime"][..]),
         (
             "hya-app",
             &["default", "builtins", "code-mode", "native-v3"][..],
@@ -434,12 +432,14 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
         assert_eq!(names, allowed.iter().copied().collect(), "{package}");
     }
 
-    let tree = normal_tree("hya-engine");
-    assert!(
-        !tree
+    // Packages and the registry read manifests without building the live bus.
+    for (package, live) in [("hya-engine", true), ("hya-bundle-registry", false)] {
+        let row = normal_tree(package)
             .lines()
-            .any(|r| r.starts_with("hya-bundle-catalog ") && r.contains("tool-descriptors"))
-    );
+            .find(|r| r.starts_with("hya-bus-host "))
+            .map(|r| r.contains("runtime"));
+        assert_eq!(row, Some(live), "{package}");
+    }
     for package in ["hya-app", "hya-server"] {
         let default = normal_tree(package);
         assert!(

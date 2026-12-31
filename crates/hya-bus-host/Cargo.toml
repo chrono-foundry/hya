@@ -1,0 +1,55 @@
+[package]
+name = "hya-bus-host"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[[test]]
+name = "it"
+required-features = ["runtime"]
+
+[lints]
+workspace = true
+
+[features]
+# Bundle manifests, selection and validation always build. The live bus adds
+# the registry of tools, agents and hooks.
+runtime = [
+    "dep:arc-swap",
+    "dep:futures",
+    "dep:hashlink",
+    "dep:hya-model",
+    "dep:hya-tool-runtime",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+]
+
+[dependencies]
+arc-swap = { version = "1.7", optional = true }
+base64.workspace = true
+futures = { workspace = true, optional = true }
+hashlink = { version = "0.10", optional = true }
+hex = "0.4"
+hya-domain.workspace = true
+hya-model = { workspace = true, optional = true }
+hya-tool-runtime = { workspace = true, optional = true }
+hya-version.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+hya-builtins.workspace = true
+tempfile = "3"

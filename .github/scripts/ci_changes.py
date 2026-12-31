@@ -161,8 +161,8 @@ ABI_V3_PREFIXES = (
     "crates/xtask/src/abi_v3/",
     "crates/hya-bundle-sdk/",
     "crates/hya-bus/",
-    "crates/hya-runtime-catalog/src/hya_bus",
-    "crates/hya-runtime-catalog/src/runtime_registry/directory",
+    "crates/hya-bus-host/src/runtime/hya_bus",
+    "crates/hya-bus-host/src/runtime/runtime_registry/directory",
     "crates/hya-engine/src/engine/engine/hya_bus",
     "crates/hya-engine/src/engine/generation_tests/hya_bus",
     "crates/hya-app/tests/fixtures/bus/",
@@ -175,7 +175,6 @@ ABI_V3_PREFIXES = (
     "crates/hya-tool-runtime/src/tool/host_runtime",
     "crates/hya-backend/src/bundle_tooling/registry/",
     "crates/hya-backend/tests/fixtures/cli-driver-example/",
-    "crates/hya-bundle-catalog/src/bundle/native_v3",
     ".github/actions/setup-rust/",
 )
 

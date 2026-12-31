@@ -9,13 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use futures::future::BoxFuture;
-use hya_bundle_catalog::bundle::BundleCatalog;
+use hya_bus_host::bundle::BundleCatalog;
+use hya_bus_host::hooks::{HookChain, HookEntry, HookPoint, NativeHook, ScopedHook};
+use hya_bus_host::mount_table::{ExecutionMode, MountNode, MountTopology, ScopeTier};
+use hya_bus_host::{AgentCatalog, BARE_AGENT_ID, RuntimeRegistry, RuntimeSource, RuntimeSourceId};
 use hya_domain::domain::{Envelope, Event, EventSeq, MessageId, PartId, SessionId};
-use hya_runtime_catalog::hooks::{HookChain, HookEntry, HookPoint, NativeHook, ScopedHook};
-use hya_runtime_catalog::mount_table::{ExecutionMode, MountNode, MountTopology, ScopeTier};
-use hya_runtime_catalog::{
-    AgentCatalog, BARE_AGENT_ID, RuntimeRegistry, RuntimeSource, RuntimeSourceId,
-};
 use hya_tool_runtime::tool::ToolRegistry;
 use hya_tool_runtime::tool::host_runtime::HostError;
 use serde_json::Value;

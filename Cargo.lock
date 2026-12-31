@@ -1790,28 +1790,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-bundle-catalog"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "hex",
- "hya-domain",
- "hya-version",
- "ring",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2",
- "thiserror",
-]
-
-[[package]]
 name = "hya-bundle-package"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
- "hya-bundle-catalog",
+ "hya-bus-host",
  "hya-domain",
  "hya-version",
  "ring",
@@ -1889,6 +1873,32 @@ name = "hya-bus"
 version = "5.0.0"
 dependencies = [
  "hya-bundle-sdk",
+]
+
+[[package]]
+name = "hya-bus-host"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "futures",
+ "hashlink",
+ "hex",
+ "hya-builtins",
+ "hya-domain",
+ "hya-model",
+ "hya-tool-runtime",
+ "hya-version",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1993,11 +2003,10 @@ dependencies = [
  "futures",
  "hashlink",
  "hya-builtins",
- "hya-bundle-catalog",
  "hya-bundle-package",
+ "hya-bus-host",
  "hya-domain",
  "hya-model",
- "hya-runtime-catalog",
  "hya-session",
  "hya-store",
  "hya-tool-runtime",
@@ -2265,29 +2274,6 @@ dependencies = [
  "tower",
  "webpki-roots",
  "zeroize",
-]
-
-[[package]]
-name = "hya-runtime-catalog"
-version = "0.0.0"
-dependencies = [
- "arc-swap",
- "futures",
- "hashlink",
- "hya-builtins",
- "hya-bundle-catalog",
- "hya-bundle-package",
- "hya-domain",
- "hya-model",
- "hya-tool-runtime",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

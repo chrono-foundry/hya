@@ -12,14 +12,12 @@ use thiserror::Error;
 pub mod installed;
 pub mod mounts;
 mod native_payload;
-#[cfg(feature = "tool-descriptors")]
 mod tool_descriptor;
 pub use hya_domain::domain::bundle::*;
 pub use mounts::{
     BUILTIN_MOUNT_PEER, MountValidationError, PROTECTED_TOOL_ALIASES, RESERVED_OVERRIDE_TOOLS,
     auto_project_mounts, effective_mounts, validate_explicit_mounts_completeness,
 };
-#[cfg(feature = "tool-descriptors")]
 pub use tool_descriptor::{
     tool_descriptor_aliases, tool_descriptor_value, tool_descriptor_values, tool_effect_selector,
 };
@@ -1144,47 +1142,6 @@ pub fn validate_bundle_mounts(bundle: &Bundle) -> Res<()> {
     })
 }
 
-fn descriptor_aliases_for_override_check(resource: &PreparedResource) -> Vec<String> {
-    #[cfg(feature = "tool-descriptors")]
-    {
-        tool_descriptor::tool_descriptor_aliases(resource).unwrap_or_default()
-    }
-    #[cfg(not(feature = "tool-descriptors"))]
-    {
-        if !resource.source_path.ends_with(".json") {
-            return Vec::new();
-        }
-        let Ok(mut value) =
-            serde_json::from_slice::<serde_json::Value>(resource.content.as_bytes())
-        else {
-            return Vec::new();
-        };
-        let entry = if let Some(tools) = value.get_mut("tools").and_then(|v| v.as_array_mut()) {
-            let Some(found) = tools.iter_mut().find(|v| {
-                v.get("name").and_then(serde_json::Value::as_str) == Some(&resource.local_id)
-            }) else {
-                return Vec::new();
-            };
-            found.take()
-        } else {
-            value
-        };
-        entry
-            .get("aliases")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        item.as_str()
-                            .or_else(|| item.get("name").and_then(serde_json::Value::as_str))
-                            .map(str::to_owned)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-}
-
 pub fn validate_overrides(bid: &str, ov: Option<&str>, tools: &[PreparedResource]) -> Res<()> {
     if let Some(t) = ov {
         validate_override_target(bid, t)?;
@@ -1194,7 +1151,8 @@ pub fn validate_overrides(bid: &str, ov: Option<&str>, tools: &[PreparedResource
             validate_override_target(bid, target)?;
         }
         for a in t.aliases.iter().map(String::as_str).chain(
-            descriptor_aliases_for_override_check(t)
+            tool_descriptor_aliases(t)
+                .unwrap_or_default()
                 .iter()
                 .map(String::as_str),
         ) {

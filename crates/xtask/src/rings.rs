@@ -44,7 +44,8 @@ impl Host {
         match self {
             Base | Support => false,
             Contracts => dependency == Base,
-            Package | Catalog | Adapters => matches!(dependency, Base | Contracts),
+            Package => matches!(dependency, Base | Contracts | Catalog),
+            Catalog | Adapters => matches!(dependency, Base | Contracts),
             Engine => matches!(dependency, Base | Contracts | Catalog),
             Handoff | Relay => matches!(dependency, Base | Support),
             Transport => matches!(

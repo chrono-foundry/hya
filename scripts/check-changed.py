@@ -44,9 +44,9 @@ CONSUMERS = {
     # Changes on either side of the directory must exercise the real cdylibs.
     "crates/hya-bus/*": ("hya-bundle-sdk", "hya-app", "xtask"),
     "crates/hya-bundle-sdk/src/bus*": ("hya-bus", "hya-app"),
-    "crates/hya-runtime-catalog/src/hya_bus.rs": ("hya-engine", "hya-app"),
+    "crates/hya-bus-host/src/runtime/hya_bus.rs": ("hya-engine", "hya-app"),
     "crates/hya-engine/src/engine/*hya_bus*": ("hya-app",),
-    "crates/hya-runtime-catalog/src/runtime_registry/directory.rs": ("hya-app",),
+    "crates/hya-bus-host/src/runtime/runtime_registry/directory.rs": ("hya-app",),
     "crates/hya-app/src/app/native_v3/bus*": ("hya-engine", "hya-native-v3-host"),
     "crates/hya-app/src/app/host_runtime/bus*": ("hya-engine",),
     "crates/hya-app/src/app/native_generation/bus.rs": ("hya-native-v3-host",),
@@ -59,7 +59,7 @@ CONSUMERS = {
     "crates/hya-native-v3-transport/src/*": ("hya-native-v3-host", "hya-abi-v3-conformance"),
     "crates/hya-native-v3-host/src/*": ("hya-app", "hya-backend"),
     "crates/hya-abi-v3-conformance/src/*": ("hya-backend",),
-    "crates/hya-tool-runtime/src/tool/host_runtime*": ("hya-native-v3-host", "hya-app", "hya-backend", "hya-engine", "hya-runtime-catalog"),
+    "crates/hya-tool-runtime/src/tool/host_runtime*": ("hya-native-v3-host", "hya-app", "hya-backend", "hya-engine", "hya-bus-host"),
     "crates/hya-native-v3-wire/src/codec*": ("hya-abi-v3-conformance", "hya-native-v3-host", "hya-native-v3-transport"),
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),
@@ -67,23 +67,23 @@ CONSUMERS = {
     "tests/fixtures/counting_allocator.rs": ("hya-builtins", "hya-store"),
     "tests/fixtures/hook-wire.json": ("hya-backend",),
     "tests/fixtures/event_script.rs": ("hya-backend", "hya-native-v3-wire"),
-    "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine", "hya-runtime-catalog"),
+    "tests/fixtures/stand_ins.rs": ("hya-backend", "hya-engine"),
     "tests/fixtures/sigstore.rs": ("hya-bundle-registry", "hya-backend"),
     "tests/fixtures/offline_catalogs.rs": ("hya-app", "hya-backend", "hya-server"),
     "tests/fixtures/private_home.rs": ("hya-app", "hya-server"),
     "tests/fixtures/native_package.rs": ("hya-bundle-registry", "hya-backend", "hya-bundle-package"),
     "tests/fixtures/tool_schema.rs": (
-        "hya-app", "hya-backend", "hya-engine", "hya-native-v3-host", "hya-runtime-catalog",
+        "hya-app", "hya-backend", "hya-engine", "hya-native-v3-host", "hya-bus-host",
     ),
     "tests/fixtures/memory_journal.rs": ("hya-app", "hya-engine", "hya-server"),
     "tests/fixtures/memory_application.rs": ("hya-app", "hya-server"),
-    "tests/fixtures/engine*.rs": ("hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"),
+    "tests/fixtures/engine*.rs": ("hya-app", "hya-backend", "hya-engine"),
     "tests/fixtures/events.rs": ("hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"),
     "tests/fixtures/store.rs": ("hya-backend", "hya-store"),
     "tests/fixtures/provider_test_support.rs": ("hya-app", "hya-backend",),
     "tests/fixtures/fake_provider.rs": ("hya-app", "hya-backend", "hya-engine"),
     "tests/fixtures/native_library.rs": ("hya-app", "hya-backend", "hya-e2e"),
-    "tests/fixtures/catalogs*": ("hya-backend", "hya-engine", "hya-runtime-catalog", "hya-store"),
+    "tests/fixtures/catalogs*": ("hya-backend", "hya-engine", "hya-store"),
 }
 
 
@@ -163,7 +163,7 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         if crate == "hya-app":
             out.append((".", "cargo build -p hya-app -p hya-abi-v3-conformance --example test_v3_host_peer --example test_v3_provider_peer "
                         "--example test_bus_client --example test_bus_a --example test_bus_b --example test_bus_layer --example test_bus_stream"))
-        features = " --all-features" if crate in {"xtask", "hya-api", "hya-proto-build", "hya-bundle-catalog"} else ""
+        features = " --all-features" if crate in {"xtask", "hya-api", "hya-proto-build", "hya-bus-host"} else ""
         out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
         if crate in {"hya-app", "hya-server"}:
             out.append((".", f"cargo test -p {crate} --no-default-features && cargo clippy -p {crate} --no-default-features --all-targets -- -D warnings"))

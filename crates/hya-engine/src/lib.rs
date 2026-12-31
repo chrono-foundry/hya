@@ -6,7 +6,7 @@ extern crate self as hya_engine;
 pub mod core_kernel;
 pub mod engine;
 
-pub(crate) use hya_bundle_catalog::bundle;
+pub(crate) use hya_bus_host::bundle;
 pub(crate) use hya_model::provider;
 pub mod storage;
 #[cfg(not(test))]

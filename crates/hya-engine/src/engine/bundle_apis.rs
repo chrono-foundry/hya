@@ -4,10 +4,10 @@ use std::sync::Arc;
 use crate::core_kernel::CoreError;
 use crate::storage::UsageReader;
 use futures::future::BoxFuture;
+pub use hya_bus_host::bundle_apis::*;
 use hya_domain::domain::{
     AgentName, ModelRef, OutputSplit, SessionId, SessionUsage, UsagePurpose, UsageTotals,
 };
-pub use hya_runtime_catalog::bundle_apis::*;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_USAGE_REPORT_SESSIONS: usize = 512;

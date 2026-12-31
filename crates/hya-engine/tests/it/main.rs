@@ -10,7 +10,7 @@ mod fixtures;
 pub mod journal;
 
 use fake::{FakeProvider, FakeStep};
-use hya_bundle_catalog::bundle::BundleCatalog;
+use hya_bus_host::bundle::BundleCatalog;
 use hya_domain::domain::{Event, EventSeq, FinishReason, ModelRef, Projection, SessionId};
 use hya_engine::engine::{AgentCatalog, EventBus, RuntimeRegistry, SessionEngine};
 use hya_model::provider::{ModelRouting, ResolvedRoute};

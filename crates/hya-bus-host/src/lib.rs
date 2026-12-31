@@ -1,0 +1,15 @@
+//! The hya-bus of the host: bundle manifests and selection, and with the
+//! `runtime` feature the live table of mounted tools, agents and hooks.
+#![recursion_limit = "256"]
+
+pub mod bundle;
+#[cfg(feature = "runtime")]
+mod runtime;
+
+#[cfg(feature = "runtime")]
+use hya_model::provider;
+#[cfg(feature = "runtime")]
+use hya_tool_runtime::tool;
+use hya_version as version;
+#[cfg(feature = "runtime")]
+pub use runtime::*;

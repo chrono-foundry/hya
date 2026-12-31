@@ -145,8 +145,8 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-app/src/app/native_v3/bus/provider.rs",
             "crates/hya-app/src/app/native_rpc/instance.rs",
             "crates/hya-app/src/app/native_generation/bus.rs",
-            "crates/hya-runtime-catalog/src/hya_bus.rs",
-            "crates/hya-runtime-catalog/src/runtime_registry/directory.rs",
+            "crates/hya-bus-host/src/runtime/hya_bus.rs",
+            "crates/hya-bus-host/src/runtime/runtime_registry/directory.rs",
             "crates/hya-engine/src/engine/engine/hya_bus.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
             "crates/hya-app/src/app/native_rpc.rs",
@@ -158,7 +158,6 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-app/src/app/host_runtime/turns.rs",
             "crates/hya-tool-runtime/src/tool/host_runtime.rs",
             "crates/hya-tool-runtime/src/tool/host_runtime/ports.rs",
-            "crates/hya-bundle-catalog/src/bundle/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
             ".github/scripts/abi-v3-source.py",
             "crates/hya-backend/src/bundle_tooling/registry/source_build/sdk.rs",
@@ -739,8 +738,8 @@ class WorkflowTests(unittest.TestCase):
         for path in (
             "crates/hya-bus/src/lib.rs",
             "crates/hya-bundle-sdk/src/bus/binary.rs",
-            "crates/hya-runtime-catalog/src/hya_bus.rs",
-            "crates/hya-runtime-catalog/src/runtime_registry/directory.rs",
+            "crates/hya-bus-host/src/runtime/hya_bus.rs",
+            "crates/hya-bus-host/src/runtime/runtime_registry/directory.rs",
             "crates/hya-engine/src/engine/engine/hya_bus.rs",
             "crates/hya-app/tests/fixtures/bus/roundtrip.rs",
             "crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs",
@@ -768,7 +767,7 @@ class WorkflowTests(unittest.TestCase):
             "crates/hya-providers/src/provider/registry.json": {"hya-providers"},
             "crates/hya-code-mode/src/code_mode/bridge.js": {"hya-code-mode"},
             "crates/hya-tool-runtime/src/tool/host_runtime/ports.rs": {
-                "hya-tool-runtime", "hya-engine", "hya-native-v3-host", "hya-app", "hya-backend", "hya-runtime-catalog",
+                "hya-tool-runtime", "hya-engine", "hya-native-v3-host", "hya-app", "hya-backend", "hya-bus-host",
             },
             "crates/hya-native-v3-transport/src/conduit.rs": {
                 "hya-native-v3-transport", "hya-native-v3-host", "hya-abi-v3-conformance",
@@ -800,21 +799,21 @@ class WorkflowTests(unittest.TestCase):
             "tests/fixtures/counting_allocator.rs": {"hya-builtins", "hya-store"},
             "tests/fixtures/hook-wire.json": {"hya-backend"},
             "tests/fixtures/event_script.rs": {"hya-backend", "hya-native-v3-wire"},
-            "tests/fixtures/stand_ins.rs": {"hya-backend", "hya-engine", "hya-runtime-catalog"},
+            "tests/fixtures/stand_ins.rs": {"hya-backend", "hya-engine"},
             "crates/hya-protojson/src/lib.rs": {"hya-api", "hya-native-v3-wire", "hya-protojson"},
             "crates/hya-proto-build/src/dispatch.rs": {"hya-proto-build", "hya-native-v3-wire", "xtask"},
             "tests/fixtures/sigstore.rs": {"hya-bundle-registry", "hya-backend"},
             "tests/fixtures/offline_catalogs.rs": {"hya-app", "hya-backend", "hya-server"},
             "tests/fixtures/native_package.rs": {"hya-bundle-registry", "hya-backend", "hya-bundle-package"},
             "tests/fixtures/tool_schema.rs": {
-                "hya-app", "hya-backend", "hya-engine", "hya-native-v3-host", "hya-runtime-catalog",
+                "hya-app", "hya-backend", "hya-engine", "hya-native-v3-host", "hya-bus-host",
             },
-            "tests/fixtures/catalogs.rs": {"hya-backend", "hya-engine", "hya-runtime-catalog", "hya-store"},
+            "tests/fixtures/catalogs.rs": {"hya-backend", "hya-engine", "hya-store"},
             "tests/fixtures/memory_journal.rs": {"hya-app", "hya-engine", "hya-server"},
             "tests/fixtures/memory_application.rs": {"hya-app", "hya-server"},
-            "tests/fixtures/engine.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
-            "tests/fixtures/engine_session.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
-            "tests/fixtures/engine_agents.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
+            "tests/fixtures/engine.rs": {"hya-app", "hya-backend", "hya-engine"},
+            "tests/fixtures/engine_session.rs": {"hya-app", "hya-backend", "hya-engine"},
+            "tests/fixtures/engine_agents.rs": {"hya-app", "hya-backend", "hya-engine"},
             "tests/fixtures/events.rs": {"hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"},
             "tests/fixtures/store.rs": {"hya-backend", "hya-store"},
             "tests/fixtures/provider_test_support.rs": {"hya-app", "hya-backend"},
@@ -844,8 +843,8 @@ class WorkflowTests(unittest.TestCase):
         app = [cmd for _, cmd in commands(["crates/hya-app/src/app/native_v3_tests.rs"])]
         self.assertTrue(any("cargo test -p hya-app --no-default-features --features native-v3" in cmd
                             for cmd in app))
-        self.assertTrue(any("cargo test -p hya-bundle-catalog --all-features" in cmd
-                            for _, cmd in commands(["crates/hya-bundle-catalog/src/bundle/tool_descriptor.rs"])))
+        self.assertTrue(any("cargo test -p hya-bus-host --all-features" in cmd
+                            for _, cmd in commands(["crates/hya-bus-host/src/bundle/tool_descriptor.rs"])))
         codec = "crates/hya-native-v3-wire/src/codec.rs"
         self.assertTrue(any("hya-native-v3-wire --features bundle-runtime --test it" in cmd
                             for _, cmd in commands([codec])))
