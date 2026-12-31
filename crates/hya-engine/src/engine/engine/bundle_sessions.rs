@@ -110,12 +110,39 @@ impl BundleSessions {
         s: SessionId,
         latest: Arc<RuntimeGeneration>,
     ) -> Option<(u64, u64, Vec<SessionId>)> {
+        self.replace_generation(s, latest, |entry| {
+            let idle = entry.active == 0;
+            entry.pending |= !idle;
+            idle
+        })
+    }
+
+    /// As `rebind_generation`, but leaves a busy tree unmarked. With `starting`,
+    /// the caller's own root turn, which started while the tree was idle, does not
+    /// count as work.
+    pub(super) fn rebind_if_idle(
+        &self,
+        root: SessionId,
+        latest: Arc<RuntimeGeneration>,
+        starting: bool,
+    ) -> Option<Vec<SessionId>> {
+        let (_, _, members) = self.replace_generation(root, latest, |entry| {
+            entry.active == usize::from(starting && entry.admission.is_some())
+        })?;
+        Some(members)
+    }
+
+    fn replace_generation(
+        &self,
+        s: SessionId,
+        latest: Arc<RuntimeGeneration>,
+        admit: impl FnOnce(&mut Root) -> bool,
+    ) -> Option<(u64, u64, Vec<SessionId>)> {
         let (prev_id, new_id, members, retired) = {
             let mut st = self.lock();
             let root = st.lineage.get(&s).copied().unwrap_or(s);
             let entry = st.roots.entry(root).or_default();
-            if entry.active > 0 {
-                entry.pending = true;
+            if !admit(entry) {
                 return None;
             }
             let prev_id = entry.generation.as_ref().map_or(latest.id, |g| g.id);

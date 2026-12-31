@@ -19,7 +19,7 @@ A **provider** defines where requests go. An **account** supplies credentials fo
 | Refresh the provider's model list | Press **`r`**. |
 | Replace a key | Check the provider name, then press **`k`**. |
 | Test a model | Press **Enter** on the provider, highlight a model, then press **`t`**. |
-| Switch the current session | Return to chat and run `/model`. |
+| Switch the current session | Return to chat and run `/model`. Models of a provider you just added work without a reload. |
 
 A test sends a short request and may incur charges. A successful response confirms basic inference. Tool support depends on the model and endpoint.
 

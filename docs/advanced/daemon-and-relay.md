@@ -123,7 +123,7 @@ If you see `turn admission hook … is unavailable in this scope` after a bundle
 
 An active turn and any subagents it starts keep using the loaded runtime, even if installed bundles change. After a binary upgrade, the next prompt for an idle session moves its entire tree to the new server. A busy tree returns HTTP `409` with `session_busy`.
 
-The old server forwards turn status, waits, cancellation, and live events after the move. It exits when no pinned sessions remain. Starting a new session with `/new` or interrupting and restarting a session also picks up the new generation.
+The old server forwards turn status, waits, cancellation, and live events after the move. It exits when no pinned sessions remain. Starting a new session with `/new` or interrupting and restarting a session also picks up the new generation. So does an idle session whose model only the new generation can serve, for example after you add a provider and pick one of its models.
 
 An explicit `/reload` in the TUI rebinds the session via `POST /v2/sessions/{session}/reload`, reloads changed TUI extensions in-process, or triggers an exit-75 update reload that refreshes `hya-tui-web` static assets via `SIGHUP` without disconnecting active browser tabs and `execv`s the launcher into the new `current/bin/hya` on the same PID and TTY.
 

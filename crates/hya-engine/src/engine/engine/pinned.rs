@@ -1,9 +1,11 @@
-//! Read the generation pinned to a session tree or the currently published generation.
+//! Read the generation pinned to a session tree or the currently published generation,
+//! and move a session whose model only the published one can serve.
 use super::SessionEngine;
+use crate::core_kernel::{CoreError, kernel::effort_fallback::split_effort};
 use crate::engine::generation::{
     GenerationId, RuntimeGeneration, SessionGenerationInfo, publish_generation,
 };
-use hya_domain::domain::SessionId;
+use hya_domain::domain::{AgentName, ModelRef, Projection, SessionId};
 use std::{sync::Arc, time::Duration};
 
 use super::bundle_sessions::BundleSessions;
@@ -74,5 +76,72 @@ impl SessionEngine {
         session
             .and_then(|s| self.pinned_generation(s))
             .unwrap_or_else(|| self.current_generation())
+    }
+}
+
+impl SessionEngine {
+    /// Rebind `session` to the latest [`RuntimeGeneration`] if only that one can
+    /// serve `model`, such as after its provider was added. A session whose
+    /// pinned providers serve the model keeps them, its bundles and its prompt
+    /// cache. Only an idle root session moves. Returns whether it did.
+    pub async fn rebind_for_model(
+        &self,
+        session: SessionId,
+        model: &ModelRef,
+    ) -> Result<bool, CoreError> {
+        self.rebind_unless_busy(session, model, false).await
+    }
+
+    /// * `starting` - the caller holds the root turn and has not bound its bundles yet.
+    async fn rebind_unless_busy(
+        &self,
+        session: SessionId,
+        model: &ModelRef,
+        starting: bool,
+    ) -> Result<bool, CoreError> {
+        if self.bundle_root(session).await? != session {
+            return Ok(false);
+        }
+        let Some(pinned) = self.pinned_generation(session) else {
+            return Ok(false);
+        };
+        let latest = self.current_generation();
+        if pinned.id == latest.id {
+            return Ok(false);
+        }
+        let base = ModelRef::new(split_effort(model).0);
+        let serves = |g: &RuntimeGeneration| g.provider_router().resolve(&base).is_some();
+        if serves(&pinned) || !serves(&latest) {
+            return Ok(false);
+        }
+        let Some(members) =
+            self.turn_gate
+                .bundle_sessions
+                .rebind_if_idle(session, Arc::clone(&latest), starting)
+        else {
+            return Ok(false);
+        };
+        for member in members {
+            self.store.pin_session_reducers(member, latest.reducers());
+        }
+        Ok(true)
+    }
+
+    /// [`Self::rebind_for_model`] for the models stored in `p`, the projection of
+    /// `session`, whose root turn the caller holds and has not bound yet.
+    pub(super) async fn rebind_for_session_model(
+        &self,
+        session: SessionId,
+        p: &Projection,
+    ) -> Result<(), CoreError> {
+        let s = &p.session;
+        let agent = s.agent.as_ref().map(AgentName::as_str);
+        let own = agent.and_then(|a| s.agent_model_overrides.get(a));
+        for model in own.into_iter().chain(&s.model) {
+            if self.rebind_unless_busy(session, model, true).await? {
+                break;
+            }
+        }
+        Ok(())
     }
 }

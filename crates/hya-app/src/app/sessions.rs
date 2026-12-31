@@ -427,6 +427,8 @@ impl Sessions<'_> {
         }
         if let Some(m) = &model {
             self.engine.switch_model(s, m.clone()).await?;
+            // The model may come from a provider added after this session started.
+            self.engine.rebind_for_model(s, m).await?;
         } else if clear_model {
             self.engine.clear_model(s).await?;
         }

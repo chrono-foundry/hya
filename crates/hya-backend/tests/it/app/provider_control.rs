@@ -2060,3 +2060,55 @@ async fn stale_refresh_pending_does_not_overwrite_concurrent_mutation_or_removal
         .await;
     runtime.finish_shutdown().await.unwrap();
 }
+
+/// Run one prompt turn and return the models the endpoint saw for it.
+async fn turn_models(app: &axum::Router, fake: &Fake, session: &str, text: &str) -> Vec<Value> {
+    fake.seen.lock().unwrap().chat_bodies.clear();
+    let turns = format!("/v2/sessions/{session}/turns");
+    let turn = ok(app, Method::POST, &turns, json!({"prompt": {"text": text}})).await;
+    let turn = turn["turn"]["id"].as_str().unwrap();
+    ok(
+        app,
+        Method::POST,
+        &format!("{turns}/{turn}/wait"),
+        json!({}),
+    )
+    .await;
+    let seen = fake.seen.lock().unwrap();
+    seen.chat_bodies
+        .iter()
+        .map(|body| body["model"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_provider_added_at_run_time_serves_open_and_new_sessions() {
+    crate::common::isolate!(
+        a_provider_added_at_run_time_serves_open_and_new_sessions,
+        Some("app_provider_control_open_session")
+    );
+    let _lock = env_lock().await;
+    let env = env("open-session", None);
+    let (base_url, fake) = fake_provider().await;
+    let (offline, _) = hya_backend::app::offline_router(None);
+    let (app, _) = app(offline).await;
+    let new = json!({"workdir": env.root});
+    let body = ok(&app, Method::POST, "/v2/sessions", new.clone()).await;
+    assert_eq!(body["session"]["model"]["modelId"], "offline", "{body}");
+    let open = body["session"]["id"].as_str().unwrap().to_string();
+    assert!(turn_models(&app, &fake, &open, "hello").await.is_empty());
+
+    ok(
+        &app,
+        Method::PUT,
+        "/v2/providers/gw",
+        json!({"kind": "openai", "baseUrl": base_url, "apiKey": "sk-first"}),
+    )
+    .await;
+
+    // The open session answers with the picked model, without a reload.
+    let uri = format!("/v2/sessions/{open}");
+    ok(&app, Method::PATCH, &uri, json!({"model": "gw/alpha"})).await;
+    let seen = turn_models(&app, &fake, &open, "again").await;
+    assert!(seen.contains(&json!("alpha")), "{seen:?}");
+}

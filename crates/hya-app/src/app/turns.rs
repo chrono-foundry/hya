@@ -660,6 +660,14 @@ async fn spawn_turn_run(
                 }
             },
         };
+        // The turn binds the session's providers before it stores or uses this model.
+        if let Some(m) = &explicit_model
+            && let Err(e) = st.engine.rebind_for_model(session, m).await
+        {
+            drop(run);
+            let _ = tx.send(Err(e.into()));
+            return;
+        }
         let publish = admit(&st, session, admission, &agent, explicit_model.as_ref());
         let steerable = matches!(public, Some((_, true, _)));
         let claimed = match public {

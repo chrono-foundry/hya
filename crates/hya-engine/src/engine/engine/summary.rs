@@ -24,6 +24,7 @@ impl SessionEngine {
         let workdir = projection_workdir(&proj).ok_or_else(|| {
             CoreError::Invalid("session workdir required for summarize_session".into())
         })?;
+        self.rebind_for_session_model(session, &proj).await?;
         let binding = self.bind_session_runtime(session, &workdir).await?;
         let generation = self.generation_for_session(Some(session));
         let model = proj
