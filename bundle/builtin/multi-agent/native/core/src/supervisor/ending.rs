@@ -91,8 +91,13 @@ pub(crate) async fn commit_ending(
 ) -> Result<Finalized, HostError> {
     let supervisor = team.supervisor().ok_or(HostError::Cancelled)?;
     let host = supervisor.host()?;
+    let submitted = match ending {
+        Ending::Reported(pending) => Some((pending.outcome, pending.report.clone())),
+        _ => None,
+    };
     let options = TerminalHandoffOptions {
         max_output_tokens: supervisor.handoff_max_tokens(),
+        report: submitted.clone(),
         ..TerminalHandoffOptions::default()
     };
     let child = claim.actor_id;
@@ -130,7 +135,7 @@ pub(crate) async fn commit_ending(
                 handoff = generate_terminal_handoff(host.as_ref(), child, options, cancel.clone()) => handoff,
             }
         }
-        _ => degraded_terminal_handoff(host.as_ref(), child).await,
+        _ => degraded_terminal_handoff(host.as_ref(), child, submitted.as_ref()).await,
     };
     let (reason, member_status, mut report, mut note, check_gate) = match ending {
         Ending::Reported(pending) => (
@@ -139,7 +144,7 @@ pub(crate) async fn commit_ending(
                 ReportOutcome::Done => MemberRunStatus::Done,
                 ReportOutcome::Failed => MemberRunStatus::Failed,
             },
-            Some((pending.outcome, pending.report.clone())),
+            submitted,
             pending.report.clone(),
             true,
         ),
@@ -606,7 +611,7 @@ impl Supervisor {
         };
         let lease =
             take_over_actor_claim(host.as_ref(), &previous, previous.root, self.owner()?).await?;
-        let handoff = degraded_terminal_handoff(host.as_ref(), actor).await;
+        let handoff = degraded_terminal_handoff(host.as_ref(), actor, None).await;
         let (reason, member_status, note) = ending.forced_fields();
         let finalized = store::finalize(
             host.as_ref(),

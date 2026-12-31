@@ -379,6 +379,11 @@ async fn the_agents_handoff_policy_decides_whether_a_model_writes_the_handoff() 
     let completes = host.completes.lock().unwrap().clone();
     assert_eq!(completes.len(), 1);
     assert_eq!(completes[0].max_tokens, Some(1500));
+    let prompt = format!("{:?}", completes[0].messages.last().unwrap());
+    assert!(
+        prompt.contains("submitted-report outcome") && prompt.contains("done"),
+        "{prompt}"
+    );
     let handoff = |session| TeamState::of(&host.fold(session)).unwrap().handoff.unwrap();
     let (written, deterministic) = (handoff(members[0].session), handoff(members[1].session));
     assert_eq!((written.doc.as_str(), written.degraded), ("HANDOFF", false));
@@ -877,11 +882,6 @@ async fn task_gives_its_members_the_calling_turns_guidance() {
     supervisor.stop(FinishCause::Shutdown).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn stop_returns_at_the_drain_deadline_when_a_turn_never_ends() {
-    let host = FakeHost::new();
-    host.hold_turns.store(true, Ordering::SeqCst);
-    host.ignore_cancel.store(true, Ordering::SeqCst);
 /// A subagent runs on the model its caller's session has now, not on the
 /// default of the daemon.
 #[tokio::test]
@@ -920,6 +920,11 @@ async fn a_task_without_a_model_uses_the_callers_session_model() {
     supervisor.stop(FinishCause::Shutdown).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn stop_returns_at_the_drain_deadline_when_a_turn_never_ends() {
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    host.ignore_cancel.store(true, Ordering::SeqCst);
     let root = host.root("build");
     let supervisor = started(&host).await;
     let member = supervisor

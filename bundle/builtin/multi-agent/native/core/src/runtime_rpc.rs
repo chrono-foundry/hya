@@ -432,23 +432,21 @@ fn decode_lease<M>(
     })
 }
 
-#[async_trait]
-impl HostSessionStore for Runtime {
-    async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
-        Ok(self
-            .call(session_store::SESSION_EXISTS, session_ref(session))
-            .await?
-            .message
-            .exists)
-    }
-
-    async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+impl Runtime {
+    /// Page through a projection, selecting `messages`.
+    async fn projection_pages(
+        &self,
+        session: SessionId,
+        messages: &[&str],
+    ) -> Result<Arc<Projection>, HostError> {
         let mut request = h::ReadProjectionRequest {
             session: session.to_string(),
             field_mask: Some(w::FieldMask {
-                paths: ["session", "extensions", "messages"]
-                    .map(str::to_owned)
-                    .into(),
+                paths: ["session", "extensions"]
+                    .iter()
+                    .chain(messages)
+                    .map(|path| (*path).to_owned())
+                    .collect(),
             }),
             ..Default::default()
         };
@@ -474,6 +472,26 @@ impl HostSessionStore for Runtime {
                 limit: 0,
             });
         }
+    }
+}
+
+#[async_trait]
+impl HostSessionStore for Runtime {
+    async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
+        Ok(self
+            .call(session_store::SESSION_EXISTS, session_ref(session))
+            .await?
+            .message
+            .exists)
+    }
+
+    async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+        self.projection_pages(session, &["messages"]).await
+    }
+
+    async fn read_transcript(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+        self.projection_pages(session, &["messages", "messages.tool_bodies"])
+            .await
     }
 
     async fn read_session_header(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {

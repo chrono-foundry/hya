@@ -5,15 +5,17 @@
 //! any failure or absent model route falls back deterministically to a
 //! projection-derived document flagged `degraded = true`.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::runtime_types::{HostRuntime, ModelCallRequest};
 use hya_bus::{
     Message, MessageId, ModelRef, Part, PartId, PartProjection, Projection, Role, SessionId,
-    TokenUsage, UsagePurpose,
+    TokenUsage, ToolPartState, UsagePurpose,
 };
+use serde_json::Value;
 
-use crate::model::{HandoffProjection, TeamState};
+use crate::model::{HandoffProjection, ReportOutcome, TeamState};
 use tokio_util::sync::CancellationToken;
 
 /// Section structure of a terminal handoff document (ADR-0015).
@@ -30,7 +32,25 @@ empty. Record only current state — never narrate how it came to be:
 6. Next step - the single next action, or `none`.
 
 Preserve exact file paths, identifiers, signatures, and command lines. Prefer \
-terse bullets over paragraphs.";
+terse bullets over paragraphs. The `[tool call: ...]` notes in the conversation \
+are what the agent did, shortened, and older ones may be missing. Work that they \
+or the agent's report show as done is not pending. You have no tools yourself; \
+that says nothing about the agent.";
+
+/// The tool that submits a member's report.
+const REPORT_TOOL: &str = "report";
+
+/// Characters of one tool call's arguments in the handoff request.
+const TOOL_INPUT_CHARS: usize = 1_000;
+
+/// Characters of one tool result in the handoff request.
+const TOOL_RESULT_CHARS: usize = 2_000;
+
+/// Characters of all tool notes in the handoff request (about 8,000 tokens).
+const TOOL_NOTES_BUDGET: usize = 32_000;
+
+/// Characters of the submitted report in the handoff request.
+const REPORT_CHARS: usize = 16_000;
 
 /// The member's previous handoff; an undecodable state counts as none, so
 /// the next handoff degrades instead of failing the archive.
@@ -70,6 +90,8 @@ pub struct TerminalHandoffOptions {
     pub system: Option<String>,
     /// Maximum output tokens for model-backed handoff generation.
     pub max_output_tokens: u32,
+    /// The report that ends the episode, with its outcome.
+    pub report: Option<(ReportOutcome, String)>,
 }
 
 impl Default for TerminalHandoffOptions {
@@ -78,6 +100,7 @@ impl Default for TerminalHandoffOptions {
             model: None,
             system: None,
             max_output_tokens: DEFAULT_HANDOFF_MAX_TOKENS,
+            report: None,
         }
     }
 }
@@ -97,17 +120,27 @@ pub struct TerminalHandoff {
 }
 
 /// Build the request message vector for model-backed terminal handoff generation:
-/// the verbatim transcript plus one trailing prompt anchored on `previous_summary`.
+/// the transcript plus one trailing prompt anchored on `previous_summary` and
+/// the submitted `report`.
 #[must_use]
 pub fn build_handoff_messages(
     messages: &[Message],
     previous_summary: Option<&str>,
+    report: Option<&(ReportOutcome, String)>,
 ) -> Vec<Message> {
     let mut prompt = String::new();
     if let Some(previous) = previous_summary.filter(|s| !s.trim().is_empty()) {
         let _ = write!(
             prompt,
             "<previous-summary>\n{previous}\n</previous-summary>\n\n"
+        );
+    }
+    if let Some((outcome, report)) = report {
+        let _ = write!(
+            prompt,
+            "<submitted-report outcome=\"{}\">\n{}\n</submitted-report>\n\n",
+            outcome.as_str(),
+            clip_middle(report.trim(), REPORT_CHARS)
         );
     }
     let _ = write!(prompt, "{STATE_HANDOFF_TEMPLATE}");
@@ -122,9 +155,14 @@ pub fn build_handoff_messages(
     out
 }
 
-/// Deterministic projection-derived fallback handoff document.
+/// Deterministic fallback handoff document, derived from the projection and the
+/// submitted `report`.
 #[must_use]
-pub fn degraded_handoff_doc(projection: Option<&Projection>, unread: &[String]) -> String {
+pub fn degraded_handoff_doc(
+    projection: Option<&Projection>,
+    unread: &[String],
+    report: Option<&(ReportOutcome, String)>,
+) -> String {
     let texts: Vec<(Role, String)> = projection
         .map(|proj| {
             proj.session
@@ -146,13 +184,16 @@ pub fn degraded_handoff_doc(projection: Option<&Projection>, unread: &[String]) 
         })
         .unwrap_or_default();
 
-    let carry = |number: u8| {
+    let carry = |number: u8, title: &str| {
         let Some(previous) = projection.and_then(handoff_projection) else {
             return "unknown".to_string();
         };
         let prefix = format!("{number}. ");
         let next = format!("\n{}. ", number + 1);
-        let Some(start) = previous.doc.find(&prefix) else {
+        // The sections before this one can hold numbered lists of their own. A
+        // model may decorate the title.
+        let heading = previous.doc.find(&format!("{prefix}{title}"));
+        let Some(start) = heading.or_else(|| previous.doc.find(&prefix)) else {
             return "unknown".to_string();
         };
         let section = previous.doc[start..]
@@ -166,21 +207,28 @@ pub fn degraded_handoff_doc(projection: Option<&Projection>, unread: &[String]) 
         format!("(from generation {}) {content}", previous.generation)
     };
 
-    let files = carry(3);
-    let decisions = carry(4);
+    let files = carry(3, "Files and code");
+    let decisions = carry(4, "Decisions");
     let goal = texts
         .iter()
         .find(|(role, _)| *role == Role::User)
         .map(|(_, text)| text.as_str())
         .or_else(|| unread.first().map(String::as_str))
         .unwrap_or("no work requested in this episode");
-    let current = texts
-        .iter()
-        .rev()
-        .find(|(role, _)| *role == Role::Assistant)
-        .map_or("no work done in this episode", |(_, text)| text.as_str());
+    let current = report
+        .map(|(_, report)| report.as_str())
+        .or_else(|| {
+            texts
+                .iter()
+                .rev()
+                .find(|(role, _)| *role == Role::Assistant)
+                .map(|(_, text)| text.as_str())
+        })
+        .unwrap_or("no work done in this episode");
     let pending_owned;
-    let pending = if unread.is_empty() {
+    let pending = if unread.is_empty() && matches!(report, Some((ReportOutcome::Done, _))) {
+        "none"
+    } else if unread.is_empty() {
         texts
             .iter()
             .rev()
@@ -196,27 +244,43 @@ pub fn degraded_handoff_doc(projection: Option<&Projection>, unread: &[String]) 
     )
 }
 
-/// Convert projected messages into verbatim wire [`Message`]s for handoff calls.
+/// Convert projected messages into wire [`Message`]s for handoff calls: their
+/// text verbatim, and the tool calls as notes within [`TOOL_NOTES_BUDGET`].
+///
+/// The notes are plain text because the call offers no tools, and providers
+/// refuse tool parts without them.
 fn projection_to_messages(projection: &Projection) -> Vec<Message> {
-    projection
+    let mut budget = TOOL_NOTES_BUDGET;
+    let mut messages: Vec<Message> = projection
         .session
         .messages
         .iter()
+        // The latest calls say most about the current state.
+        .rev()
         .filter_map(|msg| {
-            let text: String = msg
+            let mut segments: Vec<Cow<'_, str>> = msg
                 .parts
                 .iter()
+                .rev()
                 .filter_map(|part| match part {
-                    PartProjection::Text { text, .. } => Some(text.as_str()),
+                    PartProjection::Text { text, .. } if !text.trim().is_empty() => {
+                        Some(Cow::Borrowed(text.as_str()))
+                    }
+                    // The request carries the report itself.
+                    PartProjection::Tool { name, .. } if name.as_str() == REPORT_TOOL => None,
+                    PartProjection::Tool { name, state, .. } => {
+                        tool_note(name.as_str(), state, &mut budget).map(Cow::Owned)
+                    }
                     _ => None,
                 })
                 .collect();
-            if text.trim().is_empty() {
+            if segments.is_empty() {
                 return None;
             }
+            segments.reverse();
             let part = Part::Text {
                 id: PartId::new(),
-                text,
+                text: segments.join("\n"),
             };
             match msg.role {
                 Role::User => Some(Message::User {
@@ -242,7 +306,60 @@ fn projection_to_messages(projection: &Projection) -> Vec<Message> {
                 Role::System => None,
             }
         })
-        .collect()
+        .collect();
+    messages.reverse();
+    messages
+}
+
+/// One tool call and its result, or `None` once `budget` is spent.
+fn tool_note(name: &str, state: &ToolPartState, budget: &mut usize) -> Option<String> {
+    let (input, status, result) = match state {
+        ToolPartState::Completed { input, output, .. } => {
+            let output = match output {
+                Value::Null => String::new(),
+                Value::String(text) => text.clone(),
+                output => output["output"]
+                    .as_str()
+                    .map_or_else(|| output.to_string(), str::to_owned),
+            };
+            (input, "ok", output)
+        }
+        ToolPartState::Error { input, message, .. } => (input, "failed", message.clone()),
+        ToolPartState::Pending { input } | ToolPartState::Running { input } => {
+            (input, "unfinished", String::new())
+        }
+    };
+    let input = input.to_string();
+    let input = clip_middle(&input, TOOL_INPUT_CHARS);
+    let result = clip_middle(result.trim(), TOOL_RESULT_CHARS);
+    let mut note = match input.as_ref() {
+        "null" => format!("[tool call: {name}, {status}]"),
+        input => format!("[tool call: {name} {input}, {status}]"),
+    };
+    if !result.is_empty() {
+        let _ = write!(note, "\n{result}\n[end of tool result]");
+    }
+    let left = budget.checked_sub(note.chars().count());
+    // Older calls than the first that does not fit are left out as well.
+    *budget = left.unwrap_or(0);
+    left.map(|_| note)
+}
+
+/// `text` within `max` characters, cut in the middle: a file is identified by
+/// its start, and a command says how it ended last.
+fn clip_middle(text: &str, max: usize) -> Cow<'_, str> {
+    let count = text.chars().count();
+    if count <= max {
+        return Cow::Borrowed(text);
+    }
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let (head, tail) = (at(max / 2), at(count - max / 2));
+    Cow::Owned(format!(
+        "{}\n[{} characters omitted]\n{}",
+        &text[..head],
+        count - max / 2 * 2,
+        &text[tail..]
+    ))
 }
 
 /// Collect unread incoming mail for `session` from its team root projection.
@@ -272,10 +389,16 @@ pub async fn generate_terminal_handoff(
     options: TerminalHandoffOptions,
     cancel: CancellationToken,
 ) -> TerminalHandoff {
-    let Ok(projection) = runtime.session_store().read_projection(session).await else {
+    let store = runtime.session_store();
+    let projection = match store.read_transcript(session).await {
+        // One message can hold more tool output than the host sends at once.
+        Err(_) => store.read_projection(session).await,
+        projection => projection,
+    };
+    let Ok(projection) = projection else {
         return TerminalHandoff {
             generation: 1,
-            doc: degraded_handoff_doc(None, &[]),
+            doc: degraded_handoff_doc(None, &[], options.report.as_ref()),
             degraded: true,
             usage: None,
         };
@@ -289,7 +412,11 @@ pub async fn generate_terminal_handoff(
     let request = ModelCallRequest {
         model: options.model.or_else(|| projection.session.model.clone()),
         system: options.system,
-        messages: build_handoff_messages(&transcript, previous_doc.as_deref()),
+        messages: build_handoff_messages(
+            &transcript,
+            previous_doc.as_deref(),
+            options.report.as_ref(),
+        ),
         tools: Vec::new(),
         temperature: Some(0.0),
         max_tokens: Some(options.max_output_tokens),
@@ -314,7 +441,7 @@ pub async fn generate_terminal_handoff(
     let unread = unread_handoff_mail(runtime, session).await;
     TerminalHandoff {
         generation,
-        doc: degraded_handoff_doc(Some(&projection), &unread),
+        doc: degraded_handoff_doc(Some(&projection), &unread, options.report.as_ref()),
         degraded: true,
         usage,
     }
@@ -324,6 +451,7 @@ pub async fn generate_terminal_handoff(
 pub async fn degraded_terminal_handoff(
     runtime: &dyn HostRuntime,
     session: SessionId,
+    report: Option<&(ReportOutcome, String)>,
 ) -> TerminalHandoff {
     match runtime.session_store().read_projection(session).await {
         Ok(projection) => {
@@ -332,14 +460,14 @@ pub async fn degraded_terminal_handoff(
             let unread = unread_handoff_mail(runtime, session).await;
             TerminalHandoff {
                 generation,
-                doc: degraded_handoff_doc(Some(&projection), &unread),
+                doc: degraded_handoff_doc(Some(&projection), &unread, report),
                 degraded: true,
                 usage: None,
             }
         }
         Err(_) => TerminalHandoff {
             generation: 1,
-            doc: degraded_handoff_doc(None, &[]),
+            doc: degraded_handoff_doc(None, &[], report),
             degraded: true,
             usage: None,
         },

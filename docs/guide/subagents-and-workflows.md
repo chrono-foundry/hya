@@ -69,7 +69,7 @@ Report the test result and any remaining concerns.
 
 Each helper gets a separate context window and returns a summary to the agent that started it. Search output and build logs stay in the helper's session. Delegation supports two levels below the main chat, from child to grandchild.
 
-After reporting back, a helper sleeps without consuming model tokens. A follow-up can wake the same helper and reuse its saved handoff. See [Concurrency, Limits & Diagnostics](../advanced/tuning.md) for pool and team limits.
+After reporting back, a helper sleeps without consuming model tokens. A follow-up can wake the same helper and reuse its saved handoff, which records what the helper did, what it reported and what is still open. See [Concurrency, Limits & Diagnostics](../advanced/tuning.md) for pool and team limits.
 
 </details>
 

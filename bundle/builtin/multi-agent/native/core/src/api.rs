@@ -375,13 +375,9 @@ impl SupervisorApiHandler {
                     crate::supervisor::ActivationResult::Settled { final_text } => {
                         ("done", final_text)
                     }
-                    crate::supervisor::ActivationResult::Reported { outcome, text } => (
-                        match outcome {
-                            crate::model::ReportOutcome::Done => "done",
-                            crate::model::ReportOutcome::Failed => "failed",
-                        },
-                        text,
-                    ),
+                    crate::supervisor::ActivationResult::Reported { outcome, text } => {
+                        (outcome.as_str(), text)
+                    }
                     crate::supervisor::ActivationResult::Ended { status, note, .. } => (
                         if status == crate::model::MemberRunStatus::Cancelled {
                             "cancelled"

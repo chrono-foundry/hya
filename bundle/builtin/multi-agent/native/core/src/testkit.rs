@@ -437,7 +437,36 @@ impl HostSessionStore for FakeHost {
             .remove(0))
     }
 
+    /// Like the host, without the inputs and outputs of tool calls.
     async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+        use hya_bus::{PartProjection, ToolPartState};
+
+        let mut projection = self.fold(session);
+        let parts = projection
+            .session
+            .messages
+            .iter_mut()
+            .flat_map(|message| &mut message.parts);
+        for part in parts {
+            let PartProjection::Tool { state, .. } = part else {
+                continue;
+            };
+            match state {
+                ToolPartState::Completed { input, output, .. } => {
+                    (*input, *output) = (Value::Null, Value::Null);
+                }
+                ToolPartState::Error { input, value, .. } => {
+                    (*input, *value) = (Value::Null, None);
+                }
+                ToolPartState::Pending { input } | ToolPartState::Running { input } => {
+                    *input = Value::Null;
+                }
+            }
+        }
+        Ok(Arc::new(projection))
+    }
+
+    async fn read_transcript(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
         Ok(Arc::new(self.fold(session)))
     }
 
