@@ -69,6 +69,15 @@ describe("Generic ListDetail primitives", () => {
     expect(diff[0]?.path).toBe("src/a.ts")
     expect(diff[0]?.additions).toBe(2)
     expect(diff[0]?.deletions).toBe(1)
+
+    // Git quotes a name with a quote or a control character, whatever core.quotePath says.
+    const names = parseDiff([
+      "diff --git a/src/笔记.txt b/src/笔记.txt", "--- a/src/笔记.txt", "+++ b/src/笔记.txt", "@@ -1 +1 @@", "-a", "+b",
+      'diff --git "a/q\\"t\\tb.txt" "b/q\\"t\\tb.txt"', "--- /dev/null", '+++ "b/q\\"t\\tb.txt"', "@@ -0,0 +1 @@", "+x",
+      'diff --git "a/gone\\\\.txt" "b/gone\\\\.txt"', '--- "a/gone\\\\.txt"', "+++ /dev/null", "@@ -1 +0,0 @@", "-x",
+      'diff --git "a/empty\\001" "b/empty\\001"', "new file mode 100644", "index 0000000..e69de29",
+    ].join("\n"))
+    expect(names.map((f) => f.path)).toEqual(["src/笔记.txt", 'q"t\tb.txt', "gone\\.txt", "empty\x01"])
   })
 })
 

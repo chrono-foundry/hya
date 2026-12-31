@@ -42,7 +42,22 @@ function createViewRunner<S extends { busy?: ViewBusy; notice?: ViewNotice }>(ge
   return { get, set, patch, notify, cancel, close, run }
 }
 const discNotice = (p: string, o?: DiscoveryOutcome): ViewNotice | undefined => !o ? undefined : o.ok ? (Number(o.modelCount ?? 0) > 0 ? { tone: "ok", text: `${p}: ${plural(Number(o.modelCount), "model")} fetched` } : { tone: "info", text: `${p}: the remote model list is empty · m adds a model by hand` }) : { tone: "error", text: `${p}: model fetch failed (${o.result || "error"})${o.errorMessage ? `: ${o.errorMessage}` : ""}` }
-export const parseDiff = (raw: string, dir = ""): DiffFile[] => !raw.trim() ? [] : (() => { const b = dir.replace(/\/+$/, "").replace(/^\/+/, ""), rel = (p: string) => { const t = p.replace(/\/+$/, "").replace(/^\/+/, ""); return b && t.startsWith(`${b}/`) ? t.slice(b.length + 1) : p }; return raw.split(/(?=^diff --git )/m).map((s) => s.replace(/^\n+/, "")).filter(Boolean).map((s) => { const a = /^\+\+\+ (?:b\/)?(.+)$/m.exec(s), r = /^--- (?:a\/)?(.+)$/m.exec(s), h = /^diff --git a\/(.+?) b\/(.+)$/m.exec(s), path = a && a[1] !== "/dev/null" ? rel(a[1]!.trim()) : r && r[1] !== "/dev/null" ? rel(r[1]!.trim()) : h ? rel((h[2] === "/dev/null" ? h[1] : h[2])!.trim()) : "unknown", lines = diffLines(s); return { path, additions: lines.filter((l) => l.tone === "add").length, deletions: lines.filter((l) => l.tone === "remove").length, lines } }) })()
+const cEscapes: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" }
+/** Git C-quotes a path that holds a quote, a backslash or a control character. */
+const diffPath = (raw: string) => {
+  const p = raw.trim(), quoted = /^"(.*)"$/.exec(p)?.[1]
+  return quoted === undefined ? p : quoted.replace(/\\([0-7]{3}|.)/g, (_m, c: string) => c.length === 3 ? String.fromCharCode(parseInt(c, 8)) : cEscapes[c] ?? c)
+}
+export const parseDiff = (raw: string, dir = ""): DiffFile[] => {
+  const base = dir.replace(/\/+$/, "").replace(/^\/+/, "")
+  const rel = (p: string) => { const t = p.replace(/\/+$/, "").replace(/^\/+/, ""); return base && t.startsWith(`${base}/`) ? t.slice(base.length + 1) : p }
+  return raw.split(/(?=^diff --git )/m).map((s) => s.replace(/^\n+/, "")).filter((s) => s.trim()).map((s) => {
+    // The `diff --git` line is ambiguous for names with spaces, so it only names a file without content changes.
+    const sides = [/^\+\+\+ (.+)$/m, /^--- (.+)$/m, /^diff --git (?:"a\/.*"|a\/.+?) ("b\/.*"|b\/.+)$/m].map((re) => diffPath(re.exec(s)?.[1] ?? "/dev/null"))
+    const side = sides.find((p) => p !== "/dev/null"), lines = diffLines(s)
+    return { path: side ? rel(side.replace(/^[ab]\//, "")) : "unknown", additions: lines.filter((l) => l.tone === "add").length, deletions: lines.filter((l) => l.tone === "remove").length, lines }
+  })
+}
 const limitFields = (m?: ModelSummary): FormField[] => ([{ id: "displayName", label: "Display name", kind: "text", value: m?.displayName && m.displayName !== localModelId(m) ? m.displayName : "", optional: true, placeholder: "optional" }, { id: "contextLimit", label: "Context limit", kind: "number", value: m?.contextLimit && m.contextLimit !== "0" ? m.contextLimit : "", optional: true, placeholder: "tokens · optional" }, { id: "outputLimit", label: "Output limit", kind: "number", value: m?.outputLimit && m.outputLimit !== "0" ? m.outputLimit : "", optional: true, placeholder: "tokens · optional" }, { id: "reasoning", label: "Reasoning", kind: "choice", value: m?.reasoning ? "on" : "default", options: [{ id: "default", label: "default", detail: "keep what the provider reports" }, { id: "on", label: "on", detail: "reasoning effort variants" }, { id: "off", label: "off", detail: "no reasoning variants" }] }] as FormField[]).map((f) => ({ ...f, initial: f.value }))
 const setField = (f: FormState, v: string): FormState => ({ ...f, error: undefined, fields: f.fields.map((x, i) => i === f.step ? { ...x, value: v } : x) })
 const setMask = (f: FormState, n: number): FormState => ({ ...f, error: undefined, fields: f.fields.map((x, i) => i === f.step && x.kind === "secret" ? { ...x, masked: n } : x) })
