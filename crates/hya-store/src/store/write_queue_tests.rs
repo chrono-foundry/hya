@@ -510,6 +510,23 @@ async fn permanent_halt_releases_raw_and_both_lanes_admission_waiters() {
 }
 
 #[tokio::test]
+async fn a_lone_session_never_waits_for_writes_to_share_its_commit() {
+    let (_db, store, _external) = Db::open_with_ops(WRITE_TIMEOUT, 16).await;
+    let session = SessionId::new();
+    let before = store.write_queue_metrics().unwrap();
+    // Each append starts right after the previous commit, as at the end of a turn.
+    for i in 0..20 {
+        store
+            .append_events(session, title(session, format!("step {i}")))
+            .await
+            .unwrap();
+    }
+    let after = store.write_queue_metrics().unwrap();
+    assert_eq!(after.writer_groups - before.writer_groups, 20);
+    assert_eq!(after.coalesce_waits, before.coalesce_waits);
+}
+
+#[tokio::test]
 async fn queued_sessions_share_one_commit_with_interactive_priority() {
     const BULK_OPS: u16 = 16;
     let (_db, store, mut external) = Db::open_with_ops(WRITE_TIMEOUT, BULK_OPS).await;
