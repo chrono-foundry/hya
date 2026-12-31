@@ -825,6 +825,12 @@ async fn offline_grants(db: &str, session: SessionId) -> Result<Vec<Value>> {
     }).await?)
 }
 
+fn models_file_invalid(cfg: &Path) -> bool {
+    config::load_existing_layers(cfg, &[]).is_ok_and(|report| {
+        config::validate_models_file(&config::models_path_from_report(cfg, &report)).is_err()
+    })
+}
+
 pub(crate) async fn cmd_doctor(
     db: Result<String>,
     flags: &crate::app::RuntimeFlags,
@@ -849,8 +855,12 @@ pub(crate) async fn cmd_doctor(
         ),
         Err(e) => (
             false,
-            format!("{}: {e}", cfg.display()),
-            Some("fix TOML syntax or schema errors in config.toml"),
+            format!("{}: {e:#}", cfg.display()),
+            Some(if models_file_invalid(&cfg) {
+                "fix TOML syntax or schema errors in models.toml"
+            } else {
+                "fix TOML syntax or schema errors in config.toml"
+            }),
         ),
     };
     let c_auth = match auth::auth_dir() {
