@@ -35,6 +35,8 @@
 - Document that a bundle needs no mount for a hook point that it declares for others to implement (`<bundle-id>:<point>`). Hosts 0.68.1 to 0.68.3 wrongly skip such a bundle.
 - `BundleSummary.state` can be `failed`: the server could not load the bundle, and `error` gives the reason. Hosts up to 0.68.4 report `active`. No field changes.
 - Remove the retired `hya/workflow` bundle and `*.hya.md` workflows from the examples. No API changes.
+- `HydrateTuiRequest.sessionLimit` (`session_limit`) limits the sessions in the response to the most recently updated ones. Without it, or with 0, the response has up to 500 as before. Older JSON servers reject the field with `400 invalid_argument`; send the request again without it. Rust consumers constructing the message can use `..Default::default()` for unused fields.
+- `hya_domain::domain::Projection::head` returns a projection without its messages and file stamps. Existing callers need no changes.
 
 Adds explicit session model clearing to the `hya.v2` update contract and the
 canonical event stream. The public `Event` enum gains `ModelCleared`, and the

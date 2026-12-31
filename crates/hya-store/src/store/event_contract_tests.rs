@@ -293,11 +293,14 @@ async fn unknown_event_tags_and_invalid_session_keys_fail_with_context() {
         .unwrap()
         .as_bytes()
         .to_vec();
-    sqlx::query("INSERT INTO event_log (session_id, ts, payload) VALUES (?, 1, '{}')")
-        .bind(key)
-        .execute(&store.writer_pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, agent, model, workdir, created_at, updated_at) \
+         VALUES (?, 'build', 'fake', '/', 1, 1)",
+    )
+    .bind(key)
+    .execute(&store.writer_pool)
+    .await
+    .unwrap();
     let error = store.list_sessions().await.unwrap_err();
     assert!(matches!(error, StoreError::SessionKeyData(_)), "{error}");
     assert!(error.to_string().contains("hysec_"), "{error}");

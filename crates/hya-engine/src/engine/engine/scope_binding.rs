@@ -704,11 +704,11 @@ impl SessionEngine {
     ) -> R<TurnBinding> {
         let root = self.bundle_root(s).await?;
         let ov = if p.session.parent.is_some() {
-            self.require_proj(root, "session root")
-                .await?
-                .session
-                .agent_model_overrides
-                .clone()
+            let head = self.store.read_session_head_core(root).await?;
+            if head.session.id != Some(root) {
+                return Err(E::Invalid(format!("session root not found: {root}")));
+            }
+            head.session.agent_model_overrides.clone()
         } else {
             p.session.agent_model_overrides.clone()
         };

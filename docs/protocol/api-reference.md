@@ -3592,6 +3592,7 @@ Request for one-round-trip TUI startup hydration.
 | `ensure_project` (9) | `bool` | When true, `!remote`, and the directory is trusted, ensure a Project exists for `directory`. |
 | `create_ephemeral_if_none` (10) | `bool` | When true, `!remote`, trusted, `!resume_picker`, `!continue_session`, and no session was selected, create an initial ephemeral session in the active project so cold startup finishes in one round trip. |
 | `unarchive_initial` (11) | `bool` | When true, unarchive `initial_session` if it was selected as an archived prior session to resume. |
+| `session_limit` (12) | `uint32` | The most sessions to return in `sessions` (0 defaults to 500, the maximum). A client that sets it lists the others with `Session.List`. |
 
 ### `HydrateTuiResponse`
 
@@ -3610,7 +3611,7 @@ One-round-trip TUI startup hydration snapshot.
 | `permission_modes` (9) | `repeated PermissionModeSummary` | Permission modes for the active scope (or `initial_session` when set). |
 | `command_diagnostics` (10) | `repeated CatalogDiagnostic` | Slash-command catalog diagnostics for the active scope. |
 | `skill_diagnostics` (11) | `repeated CatalogDiagnostic` | Skill catalog diagnostics for the active scope. |
-| `sessions` (12) | `repeated SessionInfo` | Non-archived sessions list. |
+| `sessions` (12) | `repeated SessionInfo` | The most recently updated non-archived sessions, at most `session_limit`. |
 | `initial_session` (13) | `SessionInfo` | Selected or newly created initial session, if any. |
 | `initial_session_created` (14) | `bool` | Whether `initial_session` was freshly created as an ephemeral session. |
 | `initial_session_resumed` (15) | `bool` | Whether `initial_session` was resumed from an existing prior or explicit session. |

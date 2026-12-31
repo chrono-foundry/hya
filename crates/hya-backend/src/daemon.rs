@@ -731,14 +731,15 @@ pub(crate) async fn cmd_serve(
         rt.spawn_provider_catalog_refresh(|e| {
             eprintln!("hya: provider catalog refresh failed ({e:#})")
         });
-        let (lis, extra, adopted_relay) = if let Some(mut ho) = adopted.take() {
+        if adopted.is_some() {
             // Execute any deferred SQLite migrations only after all non-DB initialization
             // (config, bundles, engine assembly, permissions) has succeeded, right before
             // HandoffCommit, so pre-commit failures leave sessions.db untouched.
-            if let Err(err) = store.run_pending_migrations().await {
-                abort_successor_handoff(ho.stream, &err.to_string()).await;
-                return Err(err.into());
-            }
+            store.run_pending_migrations().await.context(
+                "upgrade the session store while the old server waits; `hya server restart` upgrades it without a time limit",
+            )?;
+        }
+        let (lis, extra, adopted_relay) = if let Some(mut ho) = adopted.take() {
             let addr = ho.main_lis.local_addr()?;
             let replacement_url = connect_url(addr);
             send_json_with_fds(
@@ -852,12 +853,14 @@ pub(crate) async fn cmd_serve(
     ) = match prep {
         Ok(p) => p,
         Err(e) => {
-            if let Some(ho) = adopted.take() {
-                abort_successor_handoff(ho.stream, &e.to_string()).await;
-            }
             exit_store
                 .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
                 .await;
+            if let Some(ho) = adopted.take() {
+                // The predecessor takes the lock back as soon as it reads the abort.
+                exit_store.abandon_runtime_owner();
+                abort_successor_handoff(ho.stream, &format!("{e:#}")).await;
+            }
             return Err(e);
         }
     };

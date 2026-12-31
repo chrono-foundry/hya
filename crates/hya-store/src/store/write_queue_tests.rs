@@ -2783,38 +2783,88 @@ mod projection_contention {
         assert_eq!(store.projections.render(session, &warm).unwrap(), racing);
     }
 
+    /// The `session` rows, the index and the event log must give one answer,
+    /// for project sessions and for the others.
     #[tokio::test]
-    async fn session_index_seed_adds_its_tail_and_reseeds_after_a_removal() {
-        use crate::store::session_index::SessionSummaryIndex;
-        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
-        let created =
-            |session| crate::events::project_session(session, None, "build", "fake", "/tmp");
-        let [kept, grown, added, removed] = std::array::from_fn(|_| SessionId::new());
-        for session in [kept, grown, removed] {
-            store.append_ok(session, &created(session)).await;
-        }
-        let index = SessionSummaryIndex::new();
-        let seed = index.read_seed(&store.read_pool).await.unwrap();
+    async fn session_list_matches_the_event_log_without_reading_it() {
+        let (dir, store, mut external) = Db::open(WRITE_TIMEOUT).await;
+        let project = hya_domain::domain::ProjectId::new();
+        let created = |session, project| {
+            let mut event = crate::events::project_session(session, None, "build", "fake", "/tmp");
+            if let Event::SessionCreated { project: p, .. } = &mut event {
+                *p = project;
+            }
+            event
+        };
+        let [in_project, loose, late, removed] = std::array::from_fn(|_| SessionId::new());
         store
-            .append_batch_ok(grown, title(grown, "later".into()))
+            .append_ok(in_project, &created(in_project, Some(project)))
             .await;
-        store.append_ok(added, &created(added)).await;
-        index.finish_seed(&store.writer_pool, seed).await.unwrap();
-        let full = SessionSummaryIndex::new();
-        let seed = full.read_seed(&store.read_pool).await.unwrap();
-        full.finish_seed(&store.writer_pool, seed).await.unwrap();
-        let listed = index.list_sessions(None).unwrap();
-        assert_eq!(listed.len(), 4);
-        assert_eq!(index.session_info(grown).unwrap().unwrap().events, 2);
-        assert_eq!(Some(listed), full.list_sessions(None));
-
-        let index = SessionSummaryIndex::new();
-        let seed = index.read_seed(&store.read_pool).await.unwrap();
+        for session in [loose, removed] {
+            store.append_ok(session, &created(session, None)).await;
+        }
+        assert_eq!(store.list_sessions().await.unwrap().len(), 3);
+        // The index is seeded: these writes must reach both it and the rows.
+        store.append_ok(late, &created(late, Some(project))).await;
+        for session in [loose, in_project] {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            store
+                .append_batch_ok(session, title(session, "later".into()))
+                .await;
+        }
         store.delete_session(removed).await.unwrap();
-        index.remove_all([removed]);
-        index.finish_seed(&store.writer_pool, seed).await.unwrap();
-        assert_eq!(index.session_info(removed), Some(None));
-        assert_eq!(index.list_sessions(None).unwrap().len(), 3);
+        let _ = store.drain_for_exit(WRITE_TIMEOUT).await;
+
+        let from_log: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
+            "SELECT session_id, MIN(ts), MAX(ts) FROM event_log GROUP BY session_id \
+             ORDER BY MAX(ts) DESC, session_id DESC",
+        )
+        .fetch_all(&mut external)
+        .await
+        .unwrap();
+        let path = dir.0.join("test.db");
+        let reader = SessionStore::connect_read_only(path.to_str().unwrap())
+            .await
+            .unwrap();
+        for store in [&store, &reader] {
+            let listed = store.list_sessions().await.unwrap();
+            let rows: Vec<_> = listed
+                .iter()
+                .map(|row| {
+                    let key = row.session.storage_key().to_vec();
+                    (key, row.started_millis, row.updated_millis)
+                })
+                .collect();
+            assert_eq!(rows, from_log);
+            assert_eq!(listed[0].session, in_project);
+            assert_eq!(
+                store.session_info(loose).await.unwrap(),
+                listed.iter().find(|row| row.session == loose).cloned()
+            );
+            assert_eq!(store.session_info(removed).await.unwrap(), None);
+            assert_eq!(store.session_event_count(loose).await.unwrap(), 2);
+            let recent = store
+                .list_sessions_in_since(project, 0, 1, Some(in_project))
+                .await
+                .unwrap();
+            assert_eq!(recent.iter().map(|r| r.session).collect::<Vec<_>>(), [late]);
+        }
+
+        // Neither query may walk the log: only its session index is usable.
+        let mut conn = store.read_pool.acquire().await.unwrap();
+        {
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::store::session_index::rows_sql(true, false)
+            ))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            assert!(
+                plan.iter().all(|(.., step)| !step.starts_with("SCAN e")),
+                "{plan:?}"
+            );
+        }
     }
 
     #[tokio::test]

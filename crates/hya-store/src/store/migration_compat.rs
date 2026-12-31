@@ -66,6 +66,11 @@ pub(crate) const STORE_MIGRATIONS: EmbeddedMigrations = &[
         "extension event index",
         include_str!("../../migrations/0009_extension_event_index.sql"),
     ),
+    (
+        10,
+        "session head",
+        include_str!("../../migrations/0010_session_head.sql"),
+    ),
 ];
 
 /// Compatibility classification for every entry in [`STORE_MIGRATIONS`], in
@@ -89,6 +94,8 @@ pub(crate) const STORE_MIGRATION_COMPAT: &[(i64, MigrationCompat)] = &[
     (8, MigrationCompat::OnlineAdditive),
     // 0009_extension_event_index.sql: additive partial expression index for extension lookups.
     (9, MigrationCompat::OnlineAdditive),
+    // 0010_session_head.sql: new cache table; the cascade also covers deletes by older binaries.
+    (10, MigrationCompat::OnlineAdditive),
 ];
 
 // Release staging can compile with the version contract alone. Check the

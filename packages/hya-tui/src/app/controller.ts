@@ -225,13 +225,15 @@ export function createReconnector({ url, generation, probe, reconnect, find, swi
   }
 }
 
+/** The first frame shows the newest sessions. The others follow, so that a large store does not delay it. */
+const HYDRATED_SESSIONS = 50
 const retryHint = "/reconnect to try again"
 export const forkPendingStatus = "Not sent · opening the fork · check the active session before sending again"
 export const notConnectedStatus = `Not sent · the backend is not connected · ${retryHint}`
 export const bridgeExitedStatus = (local: boolean) => `/connect-remote <link> connects again${local ? " · /disconnect-remote goes back to the local backend" : ""}`
 const requireCompatible = (v: string | undefined) => { const err = backendVersionError(v ?? ""); if (err) throw new Error(err) }
-export function createBackendLifecycle(opts: { client: HyaClient; store: AppStore; directory: string; startedRemote: boolean; startup: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint: string; env?: Record<string, string | undefined>; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; startRemoteBridge?: (link: string, flags: BridgeFlags, onLine: (line: string) => void, signal: AbortSignal) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: (sessionId?: string) => void | Promise<void>; onHandoffDone?: () => void; allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>; allowProjectDecisions?: (d: readonly ProjectTrustInfo[], exitOnDecline: boolean, paths?: readonly string[]) => Promise<boolean>; waitForServer?: () => Promise<void>; knownExtensions?: () => Promise<string[]>; loadPreloadedExtensions?: (catalog: unknown[]) => void; markSessionCreated?: (id: string) => void; status: (text: string) => void; isClosing: () => boolean; refresh: () => Promise<void>; refreshMessages: () => Promise<void>; refreshVcs: () => Promise<void>; subscribeFocus: () => void; startGlobalStream: (o?: { skipInitialSync?: boolean }) => void; startStream: (sid: string) => void; stopGlobalStream: () => void; stopSessionStream: () => void; leaveOpenSession: () => Promise<void>; activateProject: (p: ProjectInfo, o?: { skipScopeRefresh?: boolean }) => void; openProjectOverlay: () => void; openSession: (sid: string) => Promise<boolean>; newSession: () => Promise<void>; resume: (id: string | undefined, onCancel?: () => void, o?: { skipRefresh?: boolean }) => Promise<void> }) {
-  const { client, store, directory, startedRemote, startup, connectionHint, env, reconnect, find, onRestarted, startRemoteBridge, home, onScopeChanged, onHandoffDone, status, isClosing, refresh, refreshMessages, refreshVcs, subscribeFocus, startGlobalStream, startStream, stopGlobalStream, stopSessionStream, leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume, allowProject, allowProjectDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated } = opts
+export function createBackendLifecycle(opts: { client: HyaClient; store: AppStore; directory: string; startedRemote: boolean; startup: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint: string; env?: Record<string, string | undefined>; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; startRemoteBridge?: (link: string, flags: BridgeFlags, onLine: (line: string) => void, signal: AbortSignal) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: (sessionId?: string) => void | Promise<void>; onHandoffDone?: () => void; allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>; allowProjectDecisions?: (d: readonly ProjectTrustInfo[], exitOnDecline: boolean, paths?: readonly string[]) => Promise<boolean>; waitForServer?: () => Promise<void>; knownExtensions?: () => Promise<string[]>; loadPreloadedExtensions?: (catalog: unknown[]) => void; markSessionCreated?: (id: string) => void; status: (text: string) => void; isClosing: () => boolean; refresh: () => Promise<void>; refreshMessages: () => Promise<void>; refreshVcs: () => Promise<void>; refreshSessionList: (o?: { keepLoaded?: boolean }) => Promise<void>; subscribeFocus: () => void; startGlobalStream: (o?: { skipInitialSync?: boolean }) => void; startStream: (sid: string) => void; stopGlobalStream: () => void; stopSessionStream: () => void; leaveOpenSession: () => Promise<void>; activateProject: (p: ProjectInfo, o?: { skipScopeRefresh?: boolean }) => void; openProjectOverlay: () => void; openSession: (sid: string) => Promise<boolean>; newSession: () => Promise<void>; resume: (id: string | undefined, onCancel?: () => void, o?: { skipRefresh?: boolean }) => Promise<void> }) {
+  const { client, store, directory, startedRemote, startup, connectionHint, env, reconnect, find, onRestarted, startRemoteBridge, home, onScopeChanged, onHandoffDone, status, isClosing, refresh, refreshMessages, refreshVcs, refreshSessionList, subscribeFocus, startGlobalStream, startStream, stopGlobalStream, stopSessionStream, leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume, allowProject, allowProjectDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated } = opts
   const probe = opts.probe ?? ((url: string) => probeHealth(url, fetch, undefined, bare(url) === client.baseUrl ? client.token : undefined))
   let remote = startedRemote, remoteBridge: Bridge | undefined, bridgeDown = false, connectingRemote: AbortController | undefined, catalogStale = false, starting: Promise<void> | undefined, projectOpeningBlocked = !startedRemote, replacementScope: string | undefined, handoffInFlight: Promise<boolean> | undefined
   const viaBridge = () => remoteBridge !== undefined || bridgeDown || connectingRemote !== undefined
@@ -259,12 +261,13 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       }
     })
   }
+  const listOtherSessions = (h: HydrateTuiResponse) => { if ((h.sessions?.length ?? 0) >= HYDRATED_SESSIONS) void refreshSessionList({ keepLoaded: true }).catch((e: unknown) => status(`Refresh failed: ${String(e)}`)) }
   async function startOnce() {
     subscribeFocus()
     try {
       projectOpeningBlocked = true; if (waitForServer) await waitForServer()
       const known = knownExtensions ? await knownExtensions() : []
-      const req = (): HydrateTuiRequest => ({ directory: remote ? "" : directory, remote, ...(startup.session ? { session: startup.session } : {}), ...(startup.resume?.id ? { resumeSession: startup.resume.id } : {}), ...(startup.resume && !startup.resume.id ? { resumePicker: true } : {}), ...(startup.continue ? { continueSession: true } : {}), tailMessages: 50, knownExtensions: known, ensureProject: !remote, createEphemeralIfNone: !remote && !startup.session && !startup.continue && !startup.resume, unarchiveInitial: true })
+      const req = (): HydrateTuiRequest => ({ directory: remote ? "" : directory, remote, ...(startup.session ? { session: startup.session } : {}), ...(startup.resume?.id ? { resumeSession: startup.resume.id } : {}), ...(startup.resume && !startup.resume.id ? { resumePicker: true } : {}), ...(startup.continue ? { continueSession: true } : {}), tailMessages: 50, knownExtensions: known, ensureProject: !remote, createEphemeralIfNone: !remote && !startup.session && !startup.continue && !startup.resume, unarchiveInitial: true, sessionLimit: HYDRATED_SESSIONS })
       let h = await client.hydrateTui(req()); requireCompatible(h.location?.version ?? h.bootstrap?.location?.version)
       // proto3 omits `trusted: false`, so an untrusted response has no `trusted` field.
       if (!remote && !h.trusted) { const paths = [...new Set([directory, ...(h.activeProject?.roots ?? [])].filter(Boolean))]; const ok = h.trust?.length && allowProjectDecisions ? await allowProjectDecisions(h.trust, true, paths) : await allowProject(paths, true); if (!ok) return; h = await client.hydrateTui(req()) }
@@ -277,7 +280,7 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       if (remote && !store.state.selected) missing += ` · ${noProjectStatus}`
       if (remote && !store.state.remoteVisitor && !store.state.activeProjectId && !startup.resume) openProjectOverlay()
       if (!(!missing && store.state.status.startsWith("Resumed "))) status(webNotice(store.state.web) ?? `Connected to hya ${bootstrap.location?.version ?? h.location?.version ?? ""} · ? or /help for keys and commands${missing}`)
-      startGlobalStream({ skipInitialSync: true })
+      startGlobalStream({ skipInitialSync: true }); listOtherSessions(h)
       if (store.state.remoteVisitor) {
         store.set("startupReady", true)
         loadPreloadedExtensions?.([])
@@ -317,7 +320,7 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     if (paired) {
       applyHydration(paired)
       if (paired.initialSession) startStream(paired.initialSession.id)
-      startGlobalStream({ skipInitialSync: true })
+      startGlobalStream({ skipInitialSync: true }); listOtherSessions(paired)
       await onScopeChanged?.(paired.initialSession?.id)
       if (!store.state.remoteVisitor && !store.state.activeProjectId) openProjectOverlay()
       return { ok: true, detail: "" }
@@ -345,7 +348,7 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       if (child.savedTarget) {
         try {
           const next = new HyaClient(child.url, "", fetch, child.token)
-          paired = await next.hydrateTui({ remote: true, directory: "", tailMessages: 50 })
+          paired = await next.hydrateTui({ remote: true, directory: "", tailMessages: 50, sessionLimit: HYDRATED_SESSIONS })
           requireCompatible(paired.location?.version ?? paired.bootstrap?.location?.version)
         } catch (error) { await child.stop(); throw error }
       }
@@ -480,7 +483,7 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
 
 export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged, refreshExtensions, refreshPinnedCatalog }: { client: HyaClient; store: AppStore; backend: Pick<ReturnType<typeof createBackendLifecycle>, "onStopping" | "onServerGenerationAvailable" | "serverLost" | "reconnectBusy" | "reconnectStopped" | "bridgeDown" | "refreshStaleCatalog">; turns: Pick<TurnRunner, "observe">; status: (t: string) => void; notifyAsk: (id: string, kind: "permission" | "question", detail: string) => void; refreshProjects: () => Promise<void>; refreshVcs: () => Promise<void>; newSession: () => Promise<void>; grantsChanged: (s?: string) => void; refreshExtensions: (sessionId?: string) => Promise<void>; refreshPinnedCatalog: (sessionId?: string) => Promise<void> }) {
   let streamAbort: AbortController | undefined, globalAbort: AbortController | undefined, flushTimer: ReturnType<typeof setTimeout> | undefined, streamReady: Promise<void> = Promise.resolve(), closing = false, readsStarted = 0, readApplied = 0, olderLoading = false, sessionDue = false, quietRefreshDue = false, overlayDirty = false
-  let messagesInFlight: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false
+  let messagesInFlight: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false, sessionsListKeepsLoaded = false
   const activeTools = new Map<string, string>(), selfDeleting = new Set<string>(), pendingSessionPatches = new Map<string, SessionMetaPatch>(), dbOpts = { wait: 120, maxWait: 400 }, treeDbOpts = { wait: 250, maxWait: 1500 }
   async function fetchMessagesOnce(sel: SessionInfo) {
     const ticket = ++readsStarted
@@ -536,14 +539,20 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     })()
     return sessionInFlight
   }
-  function refreshSessionList(): Promise<void> {
-    if (sessionsListInFlight) { sessionsListDirty = true; return sessionsListInFlight }
+  /** `keepLoaded` only adds rows: events keep the loaded ones newer than a long read. */
+  function refreshSessionList(o?: { keepLoaded?: boolean }): Promise<void> {
+    if (sessionsListInFlight) { sessionsListDirty = true; if (!o?.keepLoaded) sessionsListKeepsLoaded = false; return sessionsListInFlight }
+    sessionsListKeepsLoaded = o?.keepLoaded === true
     sessionsListInFlight = (async () => {
       try {
         do {
           sessionsListDirty = false
-          const rows = await client.listSessions()
-          if (!closing) store.setSessions(rows)
+          const keep = sessionsListKeepsLoaded
+          // As in refreshMessages, a queued read survives a failed one.
+          const rows = await client.listSessions().catch((e: unknown) => { if (!sessionsListDirty || closing) throw e; return undefined })
+          if (!rows || closing) continue
+          const sel = store.state.selected, loaded = keep ? new Map([...store.state.sessions, ...(sel ? [sel] : [])].map((r) => [r.id, r])) : undefined
+          store.setSessions(loaded ? rows.map((r) => loaded.get(r.id) ?? r) : rows)
         } while (sessionsListDirty && !closing)
       } finally { sessionsListInFlight = undefined }
     })()
@@ -702,6 +711,8 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (ev.sessionGenerationChanged) { applyGenerationChange(ev); return }
     if (ev.catalogUpdated) { if (ev.catalogUpdated.generation) store.set("serverGeneration", ev.catalogUpdated.generation); catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged?.grant) { grantsChanged(ev.sessionGrantChanged.grant.session); return }
     const sid = ev.session
+    // A list that is being read may lack this change.
+    if (sid && (ev.sessionStarted || ev.sessionDeleted || ev.sessionUpdated?.archived !== undefined || ev.sessionUpdated?.title !== undefined)) sessionsListDirty = true
     if (ev.extensionEvent) { const sel = store.state.selected; if (sel && (!sid || sid === sel.id || sid === sel.parent || store.inSelectedTree(sid))) sessionRefreshLater.schedule(); return }
     if (sid && ev.sessionStarted) { if (!store.state.sessions.some((r) => r.id === sid)) sessionListRefreshLater.schedule(); return }
     if (sid && ev.sessionDeleted) {
@@ -739,7 +750,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
+  return { refreshMessages, refreshSessionList, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`
@@ -1160,7 +1171,7 @@ export function createController({ client, store, directory, remote: startedRemo
   const sendNotification = (kind: NotifyKind, detail: string) => { if (terminal?.notify && shouldNotify({ notifications: store.state.notifications, focused: store.state.focused })) terminal.notify(notificationSequence(notificationBody(kind, detail))) }
   const notifyAsk = (id: string, kind: "permission" | "question", detail: string) => { if (id && !notifiedAsks.has(id)) { notifiedAsks.add(id); sendNotification(kind, detail) } }
   const trust = createProjectTrust({ client, openPicker, status, quit, refresh, onScopeChanged })
-  const backend = createBackendLifecycle({ allowProject: trust.allow, allowProjectDecisions: trust.allowDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated: (id) => keeper.created(id), client, store, directory, startedRemote, startup, connectionHint, env, reconnect, find, onRestarted, probe, startRemoteBridge, home, onScopeChanged, onHandoffDone: () => turns.releaseHandoffHold(), status, isClosing: () => subscriptions.closing, refresh, refreshMessages: () => subscriptions.refreshMessages(), refreshVcs, subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((f) => store.setFocused(f)) }, startGlobalStream: (o) => subscriptions.startGlobalStream(o), startStream: (id) => subscriptions.startStream(id), stopGlobalStream: () => subscriptions.stopGlobalStream(), stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel, o) => resumer.resume(id, onCancel, o) })
+  const backend = createBackendLifecycle({ allowProject: trust.allow, allowProjectDecisions: trust.allowDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated: (id) => keeper.created(id), client, store, directory, startedRemote, startup, connectionHint, env, reconnect, find, onRestarted, probe, startRemoteBridge, home, onScopeChanged, onHandoffDone: () => turns.releaseHandoffHold(), status, isClosing: () => subscriptions.closing, refresh, refreshMessages: () => subscriptions.refreshMessages(), refreshVcs, refreshSessionList: (o) => subscriptions.refreshSessionList(o), subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((f) => store.setFocused(f)) }, startGlobalStream: (o) => subscriptions.startGlobalStream(o), startStream: (id) => subscriptions.startStream(id), stopGlobalStream: () => subscriptions.stopGlobalStream(), stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel, o) => resumer.resume(id, onCancel, o) })
   const turns = createTurnRunner({ store, client, onEnd: (o) => { if (!store.state.focused) store.set("unseenOutcome", o.ok ? "finished" : "failed"); sendNotification(o.ok ? "turnFinished" : "turnFailed", o.ok ? (store.state.selected?.title ?? "") : o.detail) } })
   const subscriptions = createSubscriptions({ store, client, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged: (s) => views.grantsChanged(s), refreshExtensions: refreshExtensions ?? (() => Promise.resolve()), refreshPinnedCatalog })
   const { refreshMessages, loadOlderMessages, scheduleRefresh, startStream, deleteSession } = subscriptions

@@ -90,6 +90,9 @@ pub(super) fn is_open_storage_fault(error: &StoreError) -> bool {
     }
 }
 
+/// How long a migration may hold up a live handoff.
+const HANDOFF_MIGRATION_LIMIT: Duration = Duration::from_secs(12);
+
 impl SessionStore {
     /// Open a plain filesystem path (initialize the schema and enable WAL), or
     /// `""` / `":memory:"` with the keeper-backed in-memory mode.
@@ -283,12 +286,13 @@ impl SessionStore {
             read_timeout,
             config,
             wal_ceiling,
+            Arc::default(),
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn connect_file_inner(
+    pub(super) async fn connect_file_inner(
         paths: DatabasePaths,
         lock: Option<RuntimeOwnerLock>,
         fresh: bool,
@@ -297,8 +301,9 @@ impl SessionStore {
         read_timeout: Duration,
         config: WriteQueueConfig,
         wal_ceiling: u64,
+        unbounded: Arc<wal::Unbounded>,
     ) -> Result<Self, StoreError> {
-        let progress = Arc::new(WalProgress::new(wal_ceiling));
+        let progress = Arc::new(WalProgress::new(wal_ceiling, Arc::clone(&unbounded)));
         let writer_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .create_if_missing(true)
@@ -326,10 +331,17 @@ impl SessionStore {
                     Ok(())
                 })
             });
+        let database = paths.database.clone();
+        let wal_bytes = run_on_detached_thread(move || {
+            wal::wal_bytes(&database).map_err(|error| sqlite(sqlx::Error::Io(error)))
+        })
+        .await?;
+        let recovery = (wal_bytes >= wal_ceiling).then(|| unbounded.begin());
         let writer_pool = writer_pool_options
             .connect_with(writer_opts.clone())
             .await
             .map_err(sqlite)?;
+        drop(recovery);
         let db_display = paths.database.display().to_string();
         if defer_migration && !fresh {
             // Handoff path: validate baseline compatibility read-only without executing
@@ -346,12 +358,12 @@ impl SessionStore {
             .await.map_err(sqlite)?;
             if has_tables == 0 {
                 drop(conn);
-                Self::migrate(&writer_pool, &db_display).await?;
+                Self::migrate(&writer_pool, &db_display, &unbounded).await?;
             } else {
                 Self::check_existing_schema(&mut conn, &migrator, &db_display).await?;
             }
         } else {
-            Self::migrate(&writer_pool, &db_display).await?;
+            Self::migrate(&writer_pool, &db_display, &unbounded).await?;
         }
 
         // Opening has its own timeout. Once open, bound SQLite worker lock
@@ -395,10 +407,8 @@ impl SessionStore {
                 .await
                 .map_err(sqlite)?;
         let pending_resume_nonempty = Arc::new(AtomicBool::new(has_pending_resume != 0));
-        // Avoid a full-log GROUP BY scan at startup on large existing stores:
-        // empty databases enable the in-memory summary index immediately in O(1),
-        // while non-empty databases seed lazily on the first full-listing query
-        // from a read snapshot, adding only the later tail under the writer barrier.
+        // An empty database enables the session index now. Others seed it on
+        // the first list, so that opening does not read the session rows.
         let has_events: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM event_log LIMIT 1)")
             .fetch_one(&writer_pool)
             .await
@@ -433,6 +443,7 @@ impl SessionStore {
             projections,
             placements,
             session_index,
+            stored_heads: Arc::default(),
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty,
             read_only: false,
@@ -467,6 +478,42 @@ impl SessionStore {
     /// read-only (for Tier 2 pre-warm compatibility checks before quiescing a
     /// live predecessor daemon). Returns `Ok(None)` when the file does not exist
     /// or has no migrations table yet.
+    /// Whether an open of `path` still has work that grows with the database.
+    pub async fn upgrade_pending(path: &str) -> bool {
+        let Ok(Some(paths)) = database_paths(path) else {
+            return false;
+        };
+        wal::wal_bytes(&paths.database).is_ok_and(|bytes| bytes >= wal::DEFAULT_CEILING)
+            || matches!(
+                Self::schema_version_read_only(path).await,
+                Ok(Some(version)) if version < Self::compiled_schema_version()
+            )
+    }
+
+    /// Whether another process does the work of [`Self::upgrade_pending`] now.
+    /// That work holds SQLite's write lock from start to end.
+    pub async fn upgrade_running(path: &str) -> bool {
+        use sqlx::{ConnectOptions as _, Connection as _};
+        if !Self::upgrade_pending(path).await {
+            return false;
+        }
+        let Ok(Some(paths)) = database_paths(path) else {
+            return false;
+        };
+        let options = SqliteConnectOptions::new()
+            .filename(&paths.database)
+            .busy_timeout(Duration::ZERO);
+        let Ok(mut conn) = options.connect().await else {
+            return true;
+        };
+        let locked = sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut conn)
+            .await
+            .is_err();
+        let _ = conn.close().await;
+        locked
+    }
+
     pub async fn schema_version_read_only(path: &str) -> Result<Option<i64>, StoreError> {
         let Some(paths) = database_paths(path)
             .map_err(|source| runtime_owner_lock_error(Some(Path::new(path)), source))?
@@ -523,9 +570,10 @@ impl SessionStore {
     }
 
     /// Execute any deferred SQLite schema migrations on a store opened via
-    /// [`Self::connect_runtime_handoff`]. Safe and fast (zero write-lock
-    /// contention on already-migrated stores) to call right before sending
-    /// `HandoffCommit`.
+    /// [`Self::connect_runtime_handoff`], right before sending `HandoffCommit`.
+    /// The predecessor cannot write until then and gives up after 30 s, so a
+    /// migration that takes long or exceeds the WAL ceiling fails and rolls
+    /// back. An ordinary open runs it without these limits.
     pub async fn run_pending_migrations(&self) -> Result<(), StoreError> {
         if self.read_only {
             return Ok(());
@@ -546,11 +594,22 @@ impl SessionStore {
         if let Some(queue) = &self.write_queue {
             let (mut tx, _guard) = queue.acquire_raw_transaction().await?;
             Self::check_existing_schema(&mut tx, &migrator, &db_display).await?;
-            run_migrations_with_compat(&mut tx, &mut migrator, STORE_MIGRATION_COMPAT).await?;
-            tx.commit().await.map_err(sqlite)?;
-            return Ok(());
+            let deadline = std::time::Instant::now() + HANDOFF_MIGRATION_LIMIT;
+            tx.lock_handle()
+                .await
+                .map_err(sqlite)?
+                .set_progress_handler(10_000, move || std::time::Instant::now() < deadline);
+            let migrated =
+                run_migrations_with_compat(&mut tx, &mut migrator, STORE_MIGRATION_COMPAT).await;
+            // The handler must not interrupt the rollback.
+            tx.lock_handle()
+                .await
+                .map_err(sqlite)?
+                .remove_progress_handler();
+            migrated?;
+            return tx.commit().await.map_err(sqlite);
         }
-        Self::migrate(&self.writer_pool, &db_display).await
+        Self::migrate(&self.writer_pool, &db_display, &Arc::default()).await
     }
 
     pub(super) async fn connect_runtime_bounded(
@@ -585,7 +644,8 @@ impl SessionStore {
         let path_owned = path.to_string();
         let resolved_slot = Arc::new(Mutex::new(None));
         let resolved_for_thread = Arc::clone(&resolved_slot);
-        let opened = tokio::time::timeout(open_timeout, async move {
+        let unbounded = Arc::<wal::Unbounded>::default();
+        let mut open = std::pin::pin!(async {
             let (paths, lock, fresh) = run_on_detached_thread(move || {
                 #[cfg(test)]
                 if TEST_STALL_OPEN.load(std::sync::atomic::Ordering::Acquire) {
@@ -628,10 +688,16 @@ impl SessionStore {
                 read_timeout,
                 WriteQueueConfig::default(),
                 wal::DEFAULT_CEILING,
+                Arc::clone(&unbounded),
             )
             .await
-        })
-        .await;
+        });
+        let opened = loop {
+            match tokio::time::timeout(open_timeout, &mut open).await {
+                Err(_) if unbounded.extends_timeout() => {}
+                opened => break opened,
+            }
+        };
         let report_path = resolved_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -801,6 +867,7 @@ impl SessionStore {
             projections: Arc::new(ProjectionCache::new()),
             placements: Arc::default(),
             session_index: Arc::new(SessionSummaryIndex::new()),
+            stored_heads: Arc::default(),
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty: Arc::new(AtomicBool::new(true)),
             read_only: true,
@@ -825,7 +892,7 @@ impl SessionStore {
             .connect_with(opts.clone())
             .await
             .map_err(sqlite)?;
-        Self::migrate(&pool, "<memory>").await?;
+        Self::migrate(&pool, "<memory>", &Arc::default()).await?;
         let interactive_reads = Self::writer_pool_options().connect_lazy_with(opts);
         Ok(Self {
             writer_pool: pool.clone(),
@@ -837,6 +904,7 @@ impl SessionStore {
             projections: Arc::new(ProjectionCache::new()),
             placements: Arc::default(),
             session_index: Arc::new(SessionSummaryIndex::new()),
+            stored_heads: Arc::default(),
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty: Arc::new(AtomicBool::new(true)),
             read_only: false,
@@ -916,7 +984,11 @@ impl SessionStore {
         Ok(())
     }
 
-    async fn migrate(pool: &sqlx::SqlitePool, db_path: &str) -> Result<(), StoreError> {
+    async fn migrate(
+        pool: &sqlx::SqlitePool,
+        db_path: &str,
+        unbounded: &Arc<wal::Unbounded>,
+    ) -> Result<(), StoreError> {
         let mut migrator = embedded_migrator(STORE_MIGRATIONS)
             .await
             .map_err(migration)?;
@@ -932,11 +1004,11 @@ impl SessionStore {
             return Ok(());
         }
         // Serialize baseline inspection with initialization; SQLite sqlx migration locks are a no-op.
-        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(sqlite)?;
-        Self::check_existing_schema(&mut transaction, &migrator, db_path).await?;
-        run_migrations_with_compat(&mut transaction, &mut migrator, STORE_MIGRATION_COMPAT).await?;
-        transaction.commit().await.map_err(sqlite)?;
-        Ok(())
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(sqlite)?;
+        Self::check_existing_schema(&mut tx, &migrator, db_path).await?;
+        let _work = unbounded.begin();
+        run_migrations_with_compat(&mut tx, &mut migrator, STORE_MIGRATION_COMPAT).await?;
+        tx.commit().await.map_err(sqlite)
     }
 
     /// Warm-DB fast path: when `PRAGMA user_version` already matches the latest

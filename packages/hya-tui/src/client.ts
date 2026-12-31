@@ -85,7 +85,7 @@ export type UpdateProgress = { phase?: string; percent?: number; version?: strin
 export type ReloadServerResponse = { generation?: string; instanceId?: string; version?: string; handoffStarted?: boolean; nextUrl?: string; tuiBuildId?: string; errors?: Array<{ bundleId: string; message: string }> }
 export type ReloadSessionResponse = { session?: SessionInfo; previousGeneration?: string; newGeneration?: string; handoffRequired?: boolean; targetUrl?: string }
 export type Bootstrap = { location?: LocationInfo; agents?: AgentSummary[]; models?: ModelSummary[]; providers?: ProviderSummary[]; interactions?: Interaction[]; skills?: SkillSummary[]; commands?: CommandSummary[]; contextFiles?: { path: string; scope?: string; bytes?: string | number }[] }
-export type HydrateTuiRequest = { directory?: string; remote?: boolean; session?: string; resumeSession?: string; resumePicker?: boolean; continueSession?: boolean; tailMessages?: number; knownExtensions?: string[]; ensureProject?: boolean; createEphemeralIfNone?: boolean; unarchiveInitial?: boolean }
+export type HydrateTuiRequest = { directory?: string; remote?: boolean; session?: string; resumeSession?: string; resumePicker?: boolean; continueSession?: boolean; tailMessages?: number; knownExtensions?: string[]; ensureProject?: boolean; createEphemeralIfNone?: boolean; unarchiveInitial?: boolean; sessionLimit?: number }
 export type HydrateTuiResponse = { remoteVisitor?: boolean; location?: LocationInfo; trusted?: boolean; activeProject?: ProjectInfo; projectCreated?: boolean; trust?: ProjectTrustInfo[]; bootstrap?: Bootstrap; projects?: ProjectInfo[]; protocols?: ProviderProtocol[]; permissionModes?: PermissionModeInfo[]; commandDiagnostics?: CatalogDiagnostic[]; skillDiagnostics?: CatalogDiagnostic[]; sessions?: SessionInfo[]; initialSession?: SessionInfo; initialSessionCreated?: boolean; initialSessionResumed?: boolean; initialSessionMissing?: string; initialMessages?: MessageInfo[]; hasOlderMessages?: boolean; olderMessagesCursor?: string; initialTodos?: { items?: TodoItem[] }; tuiExtensions?: unknown[]; bundles?: BundleSummary[]; catalogGeneration?: string }
 export type StreamEvent = { seq?: string; session?: string; messageStarted?: { message: string; role?: string }; messageFinished?: { message: string; finish?: string; cause?: string }; partStarted?: { message: string; part: string; kind?: string; tool?: string; callId?: string }; partAppended?: { message: string; part: string; textDelta?: string }; partDeleted?: { message: string; part: string }; partReplaced?: { message: string; part: string; text?: string }; partCompleted?: { message: string; part: string }; partsAdded?: { message: string; parts: MessagePart[] }; errorReported?: { message?: string; code?: string; errorMessage?: string }; toolStateChanged?: { message: string; part: string } & Partial<ToolCallPart>; extensionEvent?: { sessionId?: string; bundle?: string; kind?: string; payload?: unknown }; permissionRequested?: { interaction?: Interaction }; questionRequested?: { interaction?: Interaction }; interactionResolved?: { request?: string }; sessionGrantChanged?: { grant?: SessionGrant; change?: string }; sessionUpdated?: { title?: string; model?: string; agent?: string; background?: boolean; permissionMode?: string; archived?: boolean; busy?: boolean }; sessionStarted?: { agent?: string; model?: string; workdir?: string }; sessionDeleted?: Record<string, never>; compactionProgress?: { active?: boolean; manual?: boolean }; compactionApplied?: { untilSeq?: string; strategy?: string; message?: string; foldedCount?: number | string; manual?: boolean }; tokensRecorded?: { message?: string; model?: string; usage?: TokenUsage; cost?: number }; sessionCostChanged?: Record<string, never>; todoUpdated?: { items?: TodoItem[] }; jobUpdated?: { job?: BackgroundJob }; sessionReverted?: { messageId?: string; undone?: boolean; files?: RevertedFile[] }; catalogUpdated?: { projectId?: string; generation?: string; bundlesChanged?: boolean }; projectsUpdated?: Record<string, never>; serverStopping?: { reason?: string }; serverGenerationAvailable?: ServerGenerationAvailable; sessionGenerationChanged?: SessionGenerationChanged; updateProgress?: UpdateProgress }
 export type StreamFrame = { event?: StreamEvent; resync?: { lastSeq?: string } }
@@ -184,7 +184,7 @@ export class HyaClient {
   }
   private async paginate<T>(path: string, field: string, extra = "", scoped = false): Promise<{ rows: T[]; diagnostics: CatalogDiagnostic[] }> {
     const rows: T[] = []; let diagnostics: CatalogDiagnostic[] | undefined
-    for (let cursor = "", i = 0; i < 100; i++) {
+    for (let cursor = "", i = 0; i < 2000; i++) {
       const q = `page.limit=500${cursor ? `&page.cursor=${enc(cursor)}` : ""}${extra}`
       const res = await this.get<Record<string, unknown> & { diagnostics?: CatalogDiagnostic[]; page?: PageInfo }>(scoped ? this.scoped(`${path}?${q}`) : `${path}?${q}`)
       if (Array.isArray(res[field])) rows.push(...res[field] as T[]); diagnostics ??= res.diagnostics ?? []
@@ -201,7 +201,13 @@ export class HyaClient {
   }
 
   bootstrap = () => this.get<Bootstrap>(this.scoped("/v2/bootstrap"))
-  hydrateTui = (req: HydrateTuiRequest) => this.post<HydrateTuiResponse>("/v2/tui-hydrate", req)
+  hydrateTui = async (req: HydrateTuiRequest): Promise<HydrateTuiResponse> => {
+    try { return await this.post<HydrateTuiResponse>("/v2/tui-hydrate", req) } catch (e) {
+      // A server from before the field rejects it as unknown, before it does anything.
+      if (req.sessionLimit === undefined || !(e instanceof HttpError && e.status === 400 && e.detail.includes("sessionLimit"))) throw e
+      return this.hydrateTui({ ...req, sessionLimit: undefined })
+    }
+  }
   reloadServer = (o: { binary?: boolean } = {}, sig?: AbortSignal) => this.post<ReloadServerResponse>("/v2/server:reload", { directory: this.scope, ...(o.binary ? { binary: true } : {}) }, sig)
   reloadSession = (s: string, o: { forceCancel?: boolean; refreshContext?: boolean } = {}, sig?: AbortSignal) => this.post<ReloadSessionResponse>(`/v2/sessions/${enc(s)}/reload`, { ...(o.forceCancel ? { forceCancel: true } : {}), refreshContext: o.refreshContext ?? true }, sig)
   checkUpdate = (o: CheckUpdateRequest = {}, sig?: AbortSignal) => {

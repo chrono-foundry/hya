@@ -1,4 +1,5 @@
 //! Shared SQLite handles and the lifetime of a store's runtime claim.
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use super::session_placement::{PlacementFeed, SessionPlacementObserver};
 use super::write_queue::WriteQueue;
 use super::write_routing::WriterHandoffState;
 use super::{OwnerRunId, StoreError};
+use hya_domain::domain::SessionId;
 use hya_install_layout::database::DatabasePaths;
 
 #[derive(Clone, Debug)]
@@ -37,6 +39,9 @@ pub struct SessionStore {
     pub(super) projections: Arc<ProjectionCache>,
     pub(super) placements: Arc<PlacementFeed>,
     pub(super) session_index: Arc<SessionSummaryIndex>,
+    /// The last event and the reducers of each `session_head` row that this
+    /// process saw in SQLite.
+    pub(super) stored_heads: Arc<Mutex<HashMap<SessionId, (u64, u64)>>>,
     pub(super) preferences: Arc<PreferenceCache>,
     pub(super) pending_resume_nonempty: Arc<AtomicBool>,
     pub(super) read_only: bool,
@@ -78,6 +83,12 @@ impl SessionStore {
     /// The caller must have quiesced all writes first.
     pub fn release_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
         self.runtime_owner.release(owner)
+    }
+
+    /// Release the claim of whichever owner holds it, for a process that failed
+    /// to start and has drained its writes.
+    pub fn abandon_runtime_owner(&self) {
+        self.runtime_owner.abandon();
     }
 
     /// Require a matching runtime-owner claim before a startup-only mutation.

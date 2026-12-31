@@ -14,10 +14,13 @@ use hya_daemon::discovery::Discovery;
 use crate::cli_args::RelayFlags;
 use crate::discovery::{holder, running};
 use crate::relay;
-use crate::store::DatabasePaths;
+use crate::store::{DatabasePaths, SessionStore};
 
 /// The launching process retries discovery if the child found an existing writer.
 pub(super) const EXIT_DB_IN_USE: i32 = 75;
+/// How long a started server may stay silent before the launcher looks for a
+/// store upgrade that is still running.
+const UPGRADE_CHECK: Duration = Duration::from_secs(2);
 pub(super) const POLL: Duration = Duration::from_millis(100);
 const READY_FD_ENV: &str = "HYA_READY_FD";
 /// The readiness pipe a spawning `hya server start` passed in
@@ -76,11 +79,12 @@ pub(crate) async fn start_with_relay(
     if let Some(d) = paths.lock.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let (dl, launch) = (
+    let (mut dl, launch) = (
         tokio::time::Instant::now() + wait,
         tokio::time::Instant::now(),
     );
     let (mut child, mut poll) = (None::<Child>, Duration::from_millis(1));
+    let (mut notice, mut next_check) = (UpgradeNotice(false), launch + UPGRADE_CHECK);
     loop {
         if let Some(discovery) = running(&spec.db).await {
             let started = child.as_ref().is_some_and(|c| c.id() == discovery.pid);
@@ -101,14 +105,35 @@ pub(crate) async fn start_with_relay(
             }
         }
         if child.is_none() && holder(&spec.db)?.is_none() {
-            let (ours, read) = spawn(spec, rf, &paths.log, None)?;
-            if let Ok(Ok(Some(discovery))) = tokio::time::timeout_at(dl, read).await {
-                return Ok(started(ours, discovery));
+            let (ours, mut read) = spawn(spec, rf, &paths.log, None)?;
+            let mut check = dl.min(launch + UPGRADE_CHECK);
+            loop {
+                match tokio::time::timeout_at(check, &mut read).await {
+                    Ok(Ok(Some(discovery))) => return Ok(started(ours, discovery)),
+                    Ok(_) => break,
+                    // Stopping the server now would roll the upgrade back.
+                    Err(_) if SessionStore::upgrade_pending(&spec.db).await => {
+                        notice.show(&spec.db);
+                        let now = tokio::time::Instant::now();
+                        (check, dl) = (now + UPGRADE_CHECK, dl.max(now + wait));
+                    }
+                    Err(_) if check >= dl => break,
+                    Err(_) => check = dl,
+                }
             }
             child = Some(ours);
             continue;
         }
-        if tokio::time::Instant::now() >= dl {
+        let now = tokio::time::Instant::now();
+        // The holder may be a server of another launcher.
+        if now >= next_check {
+            if SessionStore::upgrade_running(&spec.db).await {
+                notice.show(&spec.db);
+                dl = dl.max(now + wait);
+            }
+            next_check = tokio::time::Instant::now() + UPGRADE_CHECK;
+        }
+        if now >= dl {
             let h = holder(&spec.db).ok().flatten();
             if let Some(ours) = child {
                 terminate(ours);
@@ -136,6 +161,18 @@ pub(crate) async fn start_with_relay(
             POLL
         };
         poll = (poll * 2).min(cap);
+    }
+}
+
+struct UpgradeNotice(bool);
+
+impl UpgradeNotice {
+    fn show(&mut self, db: &str) {
+        if !std::mem::replace(&mut self.0, true) {
+            eprintln!(
+                "hya: upgrading the session store at {db} once for this version; a large store can take minutes"
+            );
+        }
     }
 }
 
