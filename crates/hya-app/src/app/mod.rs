@@ -101,7 +101,7 @@ pub use bundle_cli::{invoke_read_only_bundle_api_for, invoke_stateless_bundle_ap
 pub use config::builtin_selection_for;
 pub use defaults::builtin_agent_catalog;
 pub use headless::prepare_driver;
-pub use headless_run::run_headless_lead;
+pub use headless_run::{LeadPrompt, run_headless_lead};
 pub use hya_bus_host::load::builtin::bare_tool_registry;
 pub use installed_bundle_refresh::InstalledBundleRefresh;
 pub use installed_source::{InstalledSource, RegistryRead};

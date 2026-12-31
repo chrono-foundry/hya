@@ -135,6 +135,12 @@ Enter these commands one at a time. Quotes keep the focus together as one argume
 
 </div>
 
+Commands also work in a [headless run](../reference/cli.md#hya-exec-and-hya--p). Quote the whole prompt.
+
+```sh
+hya exec "/check-pr focus on null handling and SQL queries"
+```
+
 <details class="guide-detail">
 <summary>How Hya expands command arguments</summary>
 

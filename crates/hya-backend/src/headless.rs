@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{Read as _, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -14,9 +15,12 @@ use hya_domain::domain::{
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{BuiltSessionEngine, RunFlags, open_store, prepare_driver, run_headless_lead};
+use crate::app::commands::{CatalogPlace, CommandCatalog, expand_session_prompt, split_command};
+use crate::app::{
+    BuiltSessionEngine, LeadPrompt, RunFlags, open_store, prepare_driver, run_headless_lead,
+};
 use crate::cli_args::Cli;
-use crate::engine::{AgentSpec, CreateSession};
+use crate::engine::{AgentSpec, CreateSession, SessionEngine};
 use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::tool::deadline::shutdown_background_jobs;
@@ -712,6 +716,67 @@ async fn replay_remote(sdk: &Sdk, id: &str, since: u64) -> Result<(Vec<Envelope>
     Ok((envs, r.next_seq.max(since)))
 }
 
+/// The command turn for a prompt that names a command template or skill of the
+/// session. The server expands it. Other text stays a prompt.
+async fn remote_command(sdk: &Sdk, id: &str, prompt: &str) -> Result<Option<pb::CommandTurn>> {
+    let Some((name, args)) = split_command(prompt) else {
+        return Ok(None);
+    };
+    let mut page = pb::PageRequest::default();
+    loop {
+        let r = sdk
+            .list_session_commands(id, &page)
+            .await
+            .map_err(sdk_err)?;
+        if let Some(c) = r.commands.iter().find(|c| c.name == name) {
+            // A client-side command such as `/compact` has no template.
+            return Ok((!c.template.is_empty()).then(|| pb::CommandTurn {
+                command: name.into(),
+                arguments: args.into(),
+                ..Default::default()
+            }));
+        }
+        match r.page {
+            Some(p) if p.has_more => page.cursor = p.next_cursor,
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// The prompt that opens the run, with a slash command of the session expanded.
+async fn lead_prompt(
+    engine: &Arc<SessionEngine>,
+    session: SessionId,
+    text: String,
+) -> Result<LeadPrompt> {
+    let command = match split_command(&text) {
+        None => None,
+        Some((name, args)) => {
+            let user_root = crate::version::paths::config_dir();
+            let catalog = CommandCatalog {
+                engine,
+                trust_configured: true,
+                user_root: user_root.as_deref(),
+            };
+            let place = CatalogPlace::for_session(catalog, session).await?;
+            expand_session_prompt(catalog, session, &place, name, args)
+                .await
+                .map_err(|e| anyhow::anyhow!("/{name}: {}", e.message))?
+                .map(|expanded| (expanded, (name.to_owned(), args.to_owned())))
+        }
+    };
+    Ok(match command {
+        Some((text, command)) => LeadPrompt {
+            text,
+            command: Some(command),
+        },
+        None => LeadPrompt {
+            text,
+            command: None,
+        },
+    })
+}
+
 async fn routed_exec(
     url: &str,
     prompt: String,
@@ -787,10 +852,13 @@ async fn routed_exec(
         };
         sdk.update_session(req).await.map_err(sdk_err)?;
     }
-    let kind = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
-        text: prompt,
-        ..Default::default()
-    });
+    let kind = match remote_command(&sdk, &id, &prompt).await? {
+        Some(command) => pb::create_turn_request::Kind::Command(command),
+        None => pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
+            text: prompt,
+            ..Default::default()
+        }),
+    };
     // The server keeps the turn open until the jobs and subagents it starts
     // have reported, as `exec` waits for them in process; an older daemon
     // ends it with the model's reply.
@@ -1150,6 +1218,7 @@ async fn cmd_exec(
                 .await
                 .map_err(|e| anyhow::anyhow!("--model {model}: {}", e.message))?;
         }
+        let prompt = lead_prompt(&engine, session, prompt).await?;
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
             .run_work(&mut sigs, &cancel, || {

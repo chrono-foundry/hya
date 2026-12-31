@@ -24,18 +24,25 @@ const LEADS: &str = "now let me|now i'll|now i will|now verify|now check|now run
     我先运行|现在我来|现在我|现在来|接下来我|接下来|下面我|我来|我现在|然后我";
 const NOT_LEADS: &[&str] = &["let me know", "如需", "如果需要"];
 
+/// The text that opens a run.
+pub struct LeadPrompt {
+    pub text: String,
+    /// Name and arguments of the slash command that `text` was expanded from.
+    pub command: Option<(String, String)>,
+}
+
 pub async fn run_headless_lead(
     engine: &SessionEngine,
     session: SessionId,
     agent: &AgentSpec,
     cancel: CancellationToken,
-    prompt: String,
+    LeadPrompt { text, command }: LeadPrompt,
 ) -> anyhow::Result<FinishReason> {
     if let Some(sink) = engine.job_sink() {
         sink.set_auto_wake(false);
     }
     let gate = match crate::tool::deadline::current() {
-        Some(_) => absent_request_paths(&prompt),
+        Some(_) => absent_request_paths(&text),
         None => Vec::new(),
     };
     let id = MessageId::new();
@@ -48,10 +55,19 @@ pub async fn run_headless_lead(
             false,
             None,
             async {
-                engine
-                    .admit_user_prompt_with_attachments(session, id, prompt, Vec::new())
-                    .await
-                    .map(Some)
+                match command {
+                    Some((name, args)) => {
+                        engine
+                            .admit_command_prompt_with_id(session, id, name, args, text)
+                            .await
+                    }
+                    None => {
+                        engine
+                            .admit_user_prompt_with_attachments(session, id, text, Vec::new())
+                            .await
+                    }
+                }
+                .map(Some)
             },
         )
         .await
@@ -574,7 +590,10 @@ mod tests {
             session,
             &agent,
             CancellationToken::new(),
-            "hello".into(),
+            LeadPrompt {
+                text: "hello".into(),
+                command: None,
+            },
         )
         .await?;
         assert_eq!(finish, FinishReason::Stop);

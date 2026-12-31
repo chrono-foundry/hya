@@ -294,3 +294,38 @@ fn a_run_that_declines_a_tool_says_which_flag_allows_it() -> TestResult {
     assert!(file.is_file());
     Ok(())
 }
+
+#[test]
+fn a_known_slash_command_is_expanded_and_other_text_is_not() -> TestResult {
+    let r = Runs::new("hya-exec-command", |_| say("fine"))?;
+    let dir = r.s.0.join("config/hya/commands");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("greet.md"),
+        "---\ndescription: Greet\n---\nGreet $1 politely.\n",
+    )?;
+    let sent = |args: &[&str]| -> Res<String> {
+        r.requests.try_iter().for_each(drop);
+        r.run(args)?;
+        Ok(last(&r.requests.try_recv()?, "user"))
+    };
+    let check = |mode: &str| -> TestResult {
+        let expanded = sent(&["exec", "/greet Ada"])?;
+        assert!(
+            expanded.contains("Greet Ada politely.") && !expanded.contains("/greet"),
+            "{mode}: {expanded}"
+        );
+        for text in [
+            "/etc/hosts  explains\nwhat?",
+            "/unknown Ada",
+            "/compact now",
+        ] {
+            let literal = sent(&["exec", text])?;
+            assert!(literal.contains(text), "{mode}: {literal}");
+        }
+        Ok(())
+    };
+    check("direct")?;
+    let _server = r.server()?;
+    check("routed")
+}

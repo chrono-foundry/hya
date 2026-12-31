@@ -227,6 +227,8 @@ Fresh local headless runs start in `bypass` unless a mode, `allow` or `ask` rule
 
 Run one prompt non-interactively and print the assistant reply (`-` reads the prompt from `stdin`). Standard output holds only the text the assistant writes in this run. Tool calls, notices to the model, and the earlier turns of a resumed session are left out; use `--json` or [`hya session events`](#hya-session) to see them.
 
+A prompt that starts with the name of a [command template](../guide/skills-commands-and-mcp.md#reusable-commands-in-hyacommands) or a skill, such as `/check-pr` or `/skill:<name>`, runs that command. Any other text after a `/`, including commands of the TUI such as `/compact`, is sent to the model as written.
+
 ```sh
 hya exec [OPTIONS] <PROMPT | ->
 hya -p <PROMPT | ->
