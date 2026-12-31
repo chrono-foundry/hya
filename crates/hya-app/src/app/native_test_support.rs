@@ -137,6 +137,16 @@ pub(super) fn mounted_host_peer(copy: bool, reducers: &str) -> PreparedCatalog {
         for at in starts {
             library[at..at + id.len()].copy_from_slice(id.as_bytes());
         }
+        // Changing the embedded ID invalidates the signature restored by strip.
+        // Sign the copy before packaging so the bundle digest covers the final image.
+        #[cfg(target_os = "macos")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("host-copy.dylib");
+            std::fs::write(&path, &library).unwrap();
+            native_library::sign_macos(&path).unwrap();
+            library = std::fs::read(path).unwrap();
+        }
     }
     let own_hook = format!("{id}:custom");
     let hooks = "tool.execute.before tool.execute.after tool.visibility compaction.before compaction.after session.start session.end command.execute.before message.user.before turn.admit experimental.text.complete chat.params model.fallback permission.ask permission.approve event turn.stop session.close.before run.headless session.restore runtime.restored session.idle session.error provider.attempt interaction.requested interaction.resolved provider.select_account";
