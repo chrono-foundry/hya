@@ -219,9 +219,9 @@ printf '%s/5 passed\n' "$passed"
 [ "$passed" -eq 5 ]
 TEST
 
-    result=$(sh test.sh) && status=0 || status=$?
+    result=$(sh test.sh) && code=0 || code=$?
     printf '%s\n' "$result"
-    [ "$status" -eq 1 ]
+    [ "$code" -eq 1 ]
     printf '%s\n' "$result" | grep -Fxq 'FAIL order=$100 expected=$0 actual=$10'
     printf '%s\n' "$result" | grep -Fxq '4/5 passed'
     hya

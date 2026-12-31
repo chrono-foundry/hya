@@ -87,15 +87,19 @@ hya auth login
 
 <div id="local-model" data-tab="Local model">
 
-**Use a running local server.** Start the server with a model available. For Ollama at its default address, add this section to your [Hya model configuration](../guide/models-and-auth.md#local-servers--custom-models-modelstoml) if it's missing.
+**Use a running local server.** Start the server with a model available. For Ollama at its default address, put this in your [Hya model configuration](../guide/models-and-auth.md#local-servers--custom-models-modelstoml), `~/.config/hya/models.toml`. If the file already exists, keep its `schema_version` line and add only the section.
 
 ```toml
+schema_version = 1
+
 [providers.ollama]
 ```
 
 For vLLM or SGLang serving OpenAI Chat Completions, use the following section instead. Replace the example address with your server's base URL.
 
 ```toml
+schema_version = 1
+
 [providers.local]
 kind = "openai"
 base_url = "http://127.0.0.1:8000/v1"
