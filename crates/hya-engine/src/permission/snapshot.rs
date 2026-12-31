@@ -60,7 +60,7 @@ impl ResolvedSubject {
             resource: r.clone(),
             exact: saved_subject(a, &r.pattern()),
             read_only: runs_unasked(a),
-            file_edit: *a == Action::Edit || a.as_str() == "write",
+            file_edit: a.writes_files(),
             own_call: false,
         }
     }
@@ -79,9 +79,7 @@ impl ResolvedSubject {
             subjects: resolved_invocation_subjects(inv, wd, res),
             read_only: matches!(action, Action::Read | Action::Grep | Action::Glob)
                 || (action == Action::Tool && inv.fallback == Mode::Allow),
-            file_edit: inv
-                .operation()
-                .is_some_and(|op| op == Action::Edit || op.as_str() == "write"),
+            file_edit: inv.operation().is_some_and(|op| op.writes_files()),
             exact: Some(inv.primary.clone()),
             action,
             resource,

@@ -421,7 +421,7 @@ pub(crate) fn runs_unasked(a: &Action) -> bool {
 }
 
 pub(crate) fn is_file_action(a: &Action) -> bool {
-    matches!(a, Action::Read | Action::Grep | Action::Glob | Action::Edit) || a.as_str() == "write"
+    matches!(a, Action::Read | Action::Grep | Action::Glob) || a.writes_files()
 }
 
 pub(crate) fn resolve_once(
@@ -898,7 +898,7 @@ impl PermissionPolicy {
         {
             return Mode::Allow;
         }
-        m.fallback(runs_unasked(a), *a == Action::Edit || a.as_str() == "write")
+        m.fallback(runs_unasked(a), a.writes_files())
     }
     pub fn evaluate_resource(&self, a: &Action, r: &Resource, wd: Option<&Path>) -> Mode {
         let m = self.default_mode();
@@ -921,8 +921,7 @@ impl PermissionPolicy {
                 if a == Action::Tool {
                     m.fallback(
                         inv.fallback == Mode::Allow,
-                        inv.operation()
-                            .is_some_and(|op| op == Action::Edit || op.as_str() == "write"),
+                        inv.operation().is_some_and(|op| op.writes_files()),
                     )
                 } else {
                     self.resource_fallback(m, &a, &r)

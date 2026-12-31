@@ -468,7 +468,7 @@ impl SessionEngine {
             return Ok(None);
         }
         if model == PermissionModel::AcceptEdits
-            && (action == Action::Edit || action.as_str() == "write")
+            && action.writes_files()
             && let Resource::Path(path) = resource
             && !path.contains("://")
         {

@@ -11,7 +11,7 @@ use std::{
 };
 
 /// The built-in tool that also serves the URIs of an agent without file access.
-pub const URI_READER: &str = "read";
+pub(crate) const URI_READER: &str = "read";
 
 static CONTRACTS: LazyLock<BTreeMap<&str, Arc<ToolContract>>> = LazyLock::new(|| {
     use TargetAction::{Edit, Glob, Grep, Read, Skill, WebFetch, WebSearch, Write};

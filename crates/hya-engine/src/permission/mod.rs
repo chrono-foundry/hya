@@ -185,7 +185,7 @@ impl PolicyBackend {
             Self::Static(p) => p.resource_fallback(m, a, r),
             Self::Snapshot(_) => m.fallback(
                 matches!(a, Action::Read | Action::Grep | Action::Glob),
-                *a == Action::Edit || a.as_str() == "write",
+                a.writes_files(),
             ),
             Self::Live { current, .. } => {
                 let (_, pl) = current();

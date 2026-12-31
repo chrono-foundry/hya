@@ -21,6 +21,9 @@ macro_rules! action_enum {
             /// Canonical lowercase wire and saved-grant identifier.
             #[must_use]
             pub fn as_str(&self) -> &str { match self { $(Self::$var => $name,)+ Self::Custom(n) => n.as_str() } }
+            /// Whether it changes files: `edit`, or the bundle-owned `write`.
+            #[must_use]
+            pub fn writes_files(&self) -> bool { *self == Self::Edit || self.as_str() == "write" }
         }
     };
 }

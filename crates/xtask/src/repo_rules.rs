@@ -310,6 +310,133 @@ fn the_tool_api_holds_only_interfaces() {
     }
 }
 
+// The mount point `hya.tool/<name>` carries the contract of a name, so nothing
+// else in the core may ask whether a tool is called `bash`.
+const TOOL_NAMES: [&str; 12] = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "grep",
+    "job",
+    "skill",
+    "glob",
+    "apply_patch",
+    "webfetch",
+    "websearch",
+    "lsp",
+];
+
+/// The string literals of `source` outside its tests.
+fn literals(source: proc_macro2::TokenStream, found: &mut BTreeSet<String>) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let mut tokens = source.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                let Some(TokenTree::Group(attribute)) = tokens.peek() else {
+                    continue;
+                };
+                let text = attribute.stream().to_string();
+                let test_only = text == "test"
+                    || text.starts_with("cfg") && text.contains("test") && !text.contains("not");
+                if !test_only {
+                    continue;
+                }
+                // The item ends with its body or a semicolon.
+                for token in tokens.by_ref() {
+                    match token {
+                        TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
+                        TokenTree::Punct(p) if p.as_char() == ';' => break,
+                        _ => {}
+                    }
+                }
+            }
+            TokenTree::Group(group) => literals(group.stream(), found),
+            TokenTree::Literal(literal) => {
+                let text = literal.to_string();
+                let text = text.trim_start_matches(['r', '#']).trim_end_matches('#');
+                if let Some(text) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+                    found.insert(text.to_owned());
+                }
+            }
+            TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+        }
+    }
+}
+
+fn tool_names(source: &str, allowed: &[&str]) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    literals(source.parse().unwrap(), &mut found);
+    let names = TOOL_NAMES.iter().filter(|name| !allowed.contains(name));
+    names
+        .filter(|name| found.contains(**name))
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
+#[test]
+fn the_core_knows_no_tool_by_name() {
+    // The same words with another meaning.
+    let other_meaning = |path: &str| -> &[&str] {
+        match path.split_once("/src/").unwrap() {
+            // Interpreters, and the operations of `todo`.
+            ("crates/hya-engine", "core_kernel/kernel/recovery.rs") => &["bash"],
+            ("crates/hya-engine", "core_kernel/kernel/tools.rs")
+            | ("crates/hya-tool-api", "tool/kernel.rs") => &["edit"],
+            // URI schemes and queries.
+            ("crates/hya-tool-api", "tool/uri.rs") => &["skill", "grep"],
+            // Kinds of permission resources.
+            ("crates/hya-app", "app/native_v3/hooks.rs") => &["skill", "glob"],
+            // Kinds of bundle resources, and the names that no alias may take.
+            ("crates/hya-bus-host", "bundle/mounts.rs") => &["skill", "read"],
+            ("crates/hya-bus-host", _) => &["skill"],
+            _ => &[],
+        }
+    };
+    let mut scanned = 0;
+    for path in tracked_files() {
+        let core = [
+            "crates/hya-engine/src/",
+            "crates/hya-tool-api/src/",
+            "crates/hya-bus-host/src/",
+            "crates/hya-app/src/app/native_v3/",
+        ];
+        let file = path.rsplit('/').next().unwrap();
+        if !core.iter().any(|c| path.starts_with(c))
+            || !path.ends_with(".rs")
+            // Permission rules and shell commands have their own words.
+            || path.starts_with("crates/hya-engine/src/permission/")
+            || path == "crates/hya-bus-host/src/runtime/builtin_contracts.rs"
+            || path.contains("tests")
+            || file == "fixture.rs"
+        {
+            continue;
+        }
+        scanned += 1;
+        let found = tool_names(&read(path), other_meaning(path));
+        assert!(
+            found.is_empty(),
+            "{path} names {found:?}: use the contract of the tool"
+        );
+    }
+    assert!(scanned > 100, "only {scanned} files");
+}
+
+#[test]
+fn the_tool_name_rule_finds_a_name() {
+    let source = r#"
+        // "read"
+        fn f(name: &str) -> bool { matches!(name, "bash" | "x") || name == "apply_patch" }
+        #[test]
+        fn g() { f("edit"); }
+        #[cfg(test)]
+        mod tests { const T: &str = "grep"; }
+    "#;
+    assert_eq!(tool_names(source, &[]), ["bash", "apply_patch"]);
+    assert_eq!(tool_names(source, &["bash"]), ["apply_patch"]);
+}
+
 #[test]
 fn catalog_binding_has_no_engine_dependencies() {
     for dependency in normal_dependencies("hya-bus-host") {
