@@ -61,7 +61,10 @@ impl Runs {
         serve_mock_llm(lis, move |body| {
             let request: Value = serde_json::from_str(&body).unwrap_or_default();
             let answer = reply(&request);
-            let _ = tx.send(request);
+            // The server also asks for the model list, without a body and at any time.
+            if !request.is_null() {
+                let _ = tx.send(request);
+            }
             answer
         });
         let cfg = s.0.join("config/hya");
