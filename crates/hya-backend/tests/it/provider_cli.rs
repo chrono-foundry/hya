@@ -616,6 +616,44 @@ fn guided_login_validates_each_step_and_keeps_existing_providers() -> TestResult
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_with_yes_takes_the_suggested_name() -> TestResult {
+    let s = Scratch::new("hya-provider-add-yes")?;
+    let srv = FakeModels::start("sk-test").await?;
+    let args = |base| {
+        let fixed = ["--protocol", "openai", "--api-key", "sk-test", "-y"];
+        [["add", "--base-url", base].as_slice(), &fixed].concat()
+    };
+    for _ in 0..2 {
+        let added = provider(&s, &args(&srv.base), "")?;
+        assert_success("add -y", &added);
+        assert!(combined_text(&added).contains("Saved provider `local`"));
+    }
+    // The suggestion never replaces a provider at another address.
+    let other = FakeModels::start("sk-test").await?;
+    let taken = provider(&s, &args(&other.base), "")?;
+    assert!(!taken.status.success());
+    let text = combined_text(&taken);
+    assert!(
+        text.contains("`local` already exists") && text.contains("--name"),
+        "{text}"
+    );
+    assert!(config(&s.0).contains(&srv.base));
+    // A trailing slash does not make another address.
+    let slash = config(&s.0).replace(&srv.base, &format!("{}/", srv.base));
+    let path = s.0.join("config/hya/models.toml");
+    fs::write(&path, &slash)?;
+    assert_success("add -y again", &provider(&s, &args(&srv.base), "")?);
+    // Nor does it replace a disabled provider, which would stay unusable.
+    let off = slash.replace("[providers.local]", "[providers.local]\nenabled = false");
+    fs::write(&path, &off)?;
+    let taken = provider(&s, &args(&other.base), "")?;
+    assert!(!taken.status.success());
+    assert!(combined_text(&taken).contains("disabled"));
+    assert_eq!(config(&s.0), off);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_model_is_a_declared_one_and_is_reported() -> TestResult {
     let s = Scratch::new("hya-model-default")?;
     let srv = FakeModels::start("sk-test").await?;

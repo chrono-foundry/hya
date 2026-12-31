@@ -395,6 +395,25 @@ pub fn available_provider_id(
     Ok(id)
 }
 
+/// Whether `[providers.<id>]` of the active `models.toml` is enabled, and its base
+/// URL. `None` without an entry.
+pub fn provider_entry(id: &str) -> anyhow::Result<Option<(bool, String)>> {
+    let file = provider::load_models_at(&super::models_path(&super::active_config_path())?)?;
+    let Some(p) = file.providers.get(id) else {
+        return Ok(None);
+    };
+    let url = p.endpoint(id).map(|(_, url)| url.to_owned());
+    // A disabled entry may lack the URL.
+    Ok(Some((
+        p.enabled,
+        if p.enabled {
+            url?
+        } else {
+            url.unwrap_or_default()
+        },
+    )))
+}
+
 pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
     provider_declarations_at(&super::active_config_path())
 }
