@@ -24,6 +24,7 @@ mod policy;
 mod scan;
 mod shell_ast;
 mod shell_read;
+mod shell_run;
 mod snapshot;
 pub use grants::*;
 pub use policy::{

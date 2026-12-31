@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::OsString,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Action, Invocation, InvocationDecision, Mode, PermissionModel, PermissionTarget, Resource,
-    glob_match, grant_directory, shell_ast,
+    glob_match, grant_directory, shell_ast, shell_run::Placed,
 };
 use crate::tool::{
     path::{absolutize, normalize},
@@ -119,11 +119,26 @@ pub(crate) struct ShellCommand {
     pub(crate) full: String,
     pub(crate) units: Vec<String>,
     inner_units: Vec<String>,
+    /// What those commands run in turn, for `deny` and `ask` rules only.
+    derived: BTreeSet<String>,
     /// Literal arguments and redirection targets, for `Read`, `Edit` and `Write` denies.
-    files: Vec<shell_ast::FileWord>,
+    files: BTreeSet<shell_ast::FileWord>,
+    /// Files that a program puts into a directory, for `Edit` and `Write` denies.
+    placed: Vec<Placed>,
     workdir: Option<PathBuf>,
     requires_explicit_allow: bool,
     unanalyzable: bool,
+    derived_unanalyzable: bool,
+}
+/// How strictly a tier of rules reads a shell command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// The command as written, for `allow` rules.
+    Written,
+    /// Also what the command runs in turn, for `deny` and `ask` rules.
+    Derived,
+    /// Also a command whose analysis failed, which may run anything.
+    FailClosed,
 }
 #[derive(Clone, Debug)]
 pub struct PermissionPolicy {
@@ -437,6 +452,32 @@ pub(crate) fn resolve_once(
     r
 }
 
+/// [`resolve_path`] for many files in one directory: a missing file costs no walk up its parents.
+fn resolve_sibling(
+    paths: &mut HashMap<OsString, Result<PathBuf, Unresolved>>,
+    p: &Path,
+) -> Result<PathBuf, Unresolved> {
+    match (p.parent(), p.file_name(), p.symlink_metadata()) {
+        (Some(parent), Some(name), Err(_)) => {
+            Ok(resolve_once(paths, parent, &resolve_path)?.join(name))
+        }
+        _ => resolve_once(paths, p, &resolve_path),
+    }
+}
+
+/// The path of a literal shell word, whose home directory is written `~`.
+fn expand_home(text: &str) -> PathBuf {
+    let rest = if text == "~" {
+        Some("")
+    } else {
+        text.strip_prefix("~/")
+    };
+    match (rest, std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(text),
+    }
+}
+
 fn clean_absolute(p: &Path) -> bool {
     p.is_absolute() && !p.components().any(|c| c == Component::ParentDir)
 }
@@ -517,10 +558,13 @@ impl ShellCommand {
             full: full.into(),
             units: a.units,
             inner_units: a.inner,
+            derived: a.derived,
             files: a.files,
+            placed: a.placed,
             workdir: wd.map(Path::to_path_buf),
             requires_explicit_allow: !a.literal,
             unanalyzable: a.unanalyzable,
+            derived_unanalyzable: a.derived_unanalyzable,
         }
     }
     fn targets(&self) -> impl Iterator<Item = &str> {
@@ -528,10 +572,15 @@ impl ShellCommand {
             .chain(self.units.iter().map(String::as_str))
             .chain(self.inner_units.iter().map(String::as_str))
     }
+    /// Whether the command may run, in turn, something that `rule` matches.
+    fn may_run(&self, rule: &ParsedRule, reading: Reading) -> bool {
+        (reading != Reading::Written && self.derived.iter().any(|c| rule.matches_command(c)))
+            || (reading == Reading::FailClosed && (self.unanalyzable || self.derived_unanalyzable))
+    }
     /// The rule on files that a literal word of this command names. A `Read` rule covers every
     /// argument, since most programs read what they are given; the rules on changes cover what
-    /// the shell itself writes. This stops plain `cat .env`; a path that is built at run time,
-    /// or opened by a script, passes.
+    /// the shell itself and the programs in [`shell_run`](super::shell_run) write. This stops
+    /// plain `cat .env`; a path that is built at run time, or opened by a script, passes.
     fn named_file<'a>(&self, tier: &'a RuleTier) -> Option<&'a ParsedRule> {
         let [read, edit, write] = [Action::Read, Action::Edit, Action::custom("write")].map(|a| {
             let rules = tier.for_action(&a).iter();
@@ -546,7 +595,8 @@ impl ShellCommand {
         if read.is_empty() && edit.is_empty() && write.is_empty() {
             return None;
         }
-        self.files.iter().find_map(|word| {
+        let workdir = self.workdir.as_deref();
+        let named = self.files.iter().find_map(|word| {
             let mut rules = if word.written {
                 edit.iter().chain(&write)
             } else {
@@ -563,17 +613,31 @@ impl ShellCommand {
                 .into_iter()
                 .flatten()
                 .filter(|t| !t.is_empty())
-                .map(|t| {
-                    let path = match (t.strip_prefix("~/"), std::env::var_os("HOME")) {
-                        (Some(rest), Some(home)) => Path::new(&home).join(rest),
-                        _ => PathBuf::from(t),
-                    };
-                    path_candidates(&path, self.workdir.as_deref(), &mut resolve_path)
-                })
+                .map(|t| path_candidates(&expand_home(t), workdir, &mut resolve_path))
                 .collect();
             rules
                 .find(|r| targets.iter().any(|t| r.matches_target(t)))
                 .copied()
+        });
+        named.or_else(|| {
+            let rules: Vec<_> = edit.into_iter().chain(write).collect();
+            if rules.is_empty() {
+                return None;
+            }
+            let mut resolved = HashMap::new();
+            self.placed.iter().find_map(|placed| {
+                let directory = expand_home(&placed.directory);
+                let is_directory = || workdir.unwrap_or(Path::new("")).join(&directory).is_dir();
+                if !placed.certain && !is_directory() {
+                    return None;
+                }
+                placed.names.iter().find_map(|name| {
+                    let target = path_candidates(&directory.join(name), workdir, &mut |p| {
+                        resolve_sibling(&mut resolved, p)
+                    });
+                    rules.iter().find(|r| r.matches_target(&target)).copied()
+                })
+            })
         })
     }
     fn is_compound(&self) -> bool {
@@ -689,9 +753,9 @@ impl RuleTier {
         self.0.get(a).map_or(&[], Vec::as_slice)
     }
     pub(crate) fn matches(&self, subs: &[Subject]) -> bool {
-        self.matching(subs, true).is_some()
+        self.matching(subs, Reading::FailClosed).is_some()
     }
-    fn matching(&self, subs: &[Subject], restrictive: bool) -> Option<&ParsedRule> {
+    fn matching(&self, subs: &[Subject], reading: Reading) -> Option<&ParsedRule> {
         subs.iter().find_map(|s| {
             let aliased = match &s.action {
                 Action::Grep | Action::Glob => self.for_action(&Action::Read),
@@ -703,10 +767,9 @@ impl RuleTier {
                 _ => &[],
             };
             self.for_action(&s.action).iter().chain(aliased).find(|r| {
-                (restrictive
-                    && r.action == Action::Bash
-                    && matches!(&s.target, Target::Shell(sh) if sh.unanalyzable))
-                    || r.matches_target(&s.target)
+                r.matches_target(&s.target)
+                    || matches!(&s.target, Target::Shell(sh)
+                        if r.action == Action::Bash && sh.may_run(r, reading))
             })
         })
     }
@@ -763,9 +826,12 @@ impl PermissionPolicy {
             return None;
         }
         self.deny
-            .matching(subs, false)
+            .matching(subs, Reading::Derived)
             .map(|rule| (rule, false))
-            .or_else(|| self.deny.matching(subs, true).map(|rule| (rule, true)))
+            .or_else(|| {
+                let failed = self.deny.matching(subs, Reading::FailClosed);
+                failed.map(|rule| (rule, true))
+            })
             .or_else(|| self.denied_file(subs).map(|rule| (rule, false)))
     }
     /// The deny rule on a file that a shell command among `subs` names.
@@ -794,7 +860,7 @@ impl PermissionPolicy {
             matched("deny", &r.selector);
             return Some(Mode::Deny);
         }
-        if let Some(r) = self.ask.matching(subs, true) {
+        if let Some(r) = self.ask.matching(subs, Reading::FailClosed) {
             matched("ask", &r.selector);
             return Some(m.resolve_ask());
         }
@@ -828,7 +894,7 @@ impl PermissionPolicy {
             }
             Some(Mode::Allow)
         } else {
-            let r = self.allow.matching(subs, false)?;
+            let r = self.allow.matching(subs, Reading::Written)?;
             matched("allow", &r.selector);
             Some(Mode::Allow)
         }

@@ -5,6 +5,8 @@
 //! `||`, `|`, or newlines whose words are literal text. The extraction track
 //! walks the whole tree, including nested substitutions and expanding
 //! here-documents, and collects the static commands for `deny` and `ask` rules.
+//! For those rules only, it also reads what a command runs and writes in turn
+//! ([`shell_run`]), such as `/bin/rm`, `env rm`, and `bash -c 'rm'`.
 //!
 //! Extraction covers a practical subset of Bash, parsed with extglob off as
 //! `bash -c` starts. Input outside it is unanalyzable, which fails closed: text
@@ -12,12 +14,16 @@
 //! syntax where Bash and `brush-parser` are known to read different commands.
 //! Without a sandbox, `deny` rules guard against accidental commands; they are
 //! no boundary against obfuscated syntax, differences between Bash versions,
-//! or commands built at run time (`$cmd`, `eval`, scripts).
+//! or commands built at run time (`$cmd`, `eval "$cmd"`, script files).
+
+use std::collections::BTreeSet;
 
 use brush_parser::{
     ParserOptions, Token, ast, parse_tokens, uncached_tokenize_str,
     word::{self, DoubleQuotedTextKind, Parameter, ParameterExpr, WordPiece, WordPieceWithSource},
 };
+
+use super::shell_run::{self, Placed, Runs, Word};
 
 const MAX_SHELL_BYTES: usize = 64 * 1024;
 /// Nested parses: substitutions, parameter words, arithmetic.
@@ -30,6 +36,8 @@ const MAX_PARSED_BYTES: usize = 2 * MAX_SHELL_BYTES;
 /// Bytes read by word parsers across one command: each nested `${`, `$((`,
 /// or subscript reparses the text around it.
 const MAX_WORD_BYTES: usize = 2 * MAX_SHELL_BYTES;
+/// Bytes written out for commands behind wrappers and paths below a target.
+const MAX_DERIVED_BYTES: usize = 4 * MAX_SHELL_BYTES;
 /// Arithmetic texts open around a node, such as nested subscripts.
 const MAX_ARITHMETIC_DEPTH: usize = 4;
 /// Tokens in one parse.
@@ -55,16 +63,21 @@ const MAX_CASE_COUNT: usize = 8;
 pub(super) struct Analysis {
     pub(super) units: Vec<String>,
     pub(super) inner: Vec<String>,
-    pub(super) files: Vec<FileWord>,
+    /// What the commands run in turn, for `deny` and `ask` rules only.
+    pub(super) derived: BTreeSet<String>,
+    pub(super) files: BTreeSet<FileWord>,
+    pub(super) placed: Vec<Placed>,
     pub(super) literal: bool,
     pub(super) unanalyzable: bool,
+    /// A script inside a command (`bash -c '...'`) is unanalyzable.
+    pub(super) derived_unanalyzable: bool,
 }
 
 /// An argument or redirection target that is literal text, so that it may name a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct FileWord {
     pub(super) text: String,
-    /// The shell itself writes it (`> file`).
+    /// The shell (`> file`) or the program (`tee file`) writes it.
     pub(super) written: bool,
 }
 
@@ -84,7 +97,13 @@ enum Quoting {
 #[derive(Default)]
 struct Walker {
     commands: Vec<(bool, String)>,
-    files: Vec<FileWord>,
+    derived: BTreeSet<String>,
+    derived_bytes: usize,
+    derived_unanalyzable: bool,
+    /// Literal scripts that commands run, and their depth.
+    scripts: Vec<(String, usize)>,
+    files: BTreeSet<FileWord>,
+    placed: Vec<Placed>,
     nodes: usize,
     /// Open process substitutions around the current node.
     processes: usize,
@@ -104,13 +123,16 @@ pub(super) fn analyze(src: &str) -> Analysis {
         return Analysis {
             units: Vec::new(),
             inner: Vec::new(),
-            files: Vec::new(),
+            derived: BTreeSet::new(),
+            files: BTreeSet::new(),
+            placed: Vec::new(),
             literal: false,
             unanalyzable: true,
+            derived_unanalyzable: false,
         };
     };
     let (mut units, mut inner) = (literal.clone().unwrap_or_default(), Vec::new());
-    for (top, cmd) in walker.commands {
+    for (top, cmd) in std::mem::take(&mut walker.commands) {
         if units.contains(&cmd) || inner.contains(&cmd) {
             continue;
         }
@@ -120,12 +142,16 @@ pub(super) fn analyze(src: &str) -> Analysis {
             inner.push(cmd);
         }
     }
+    walker.scripts();
     Analysis {
         units,
         inner,
+        derived: walker.derived,
         files: walker.files,
+        placed: walker.placed,
         literal: literal.is_some(),
         unanalyzable: false,
+        derived_unanalyzable: walker.derived_unanalyzable,
     }
 }
 
@@ -668,6 +694,78 @@ impl Walker {
         self.program(&program, false, depth)
     }
 
+    /// Walks the literal scripts found so far and in them. They share the
+    /// limits of the command, and only `derived_unanalyzable` tells of an error,
+    /// which leaves the other scripts readable.
+    fn scripts(&mut self) {
+        while let Some((src, depth)) = self.scripts.pop() {
+            (self.levels, self.processes, self.arithmetic) = (0, 0, 0);
+            self.derived_unanalyzable |= self.script(&src, depth).is_err();
+        }
+        let commands = std::mem::take(&mut self.commands);
+        self.derived
+            .extend(commands.into_iter().map(|(_, cmd)| cmd));
+    }
+
+    /// Notes what a command runs in turn and which of its operands it writes.
+    fn derive(&mut self, words: &[Word], depth: usize) -> Scan {
+        let mut rest = words;
+        while let [program, args @ ..] = rest {
+            let name = shell_run::program_name(&program.text);
+            if rest.len() < words.len() {
+                self.derived_command(&program.text, args)?;
+            }
+            if name != program.text {
+                self.derived_command(name, args)?;
+            }
+            self.written(shell_run::written(name, args))?;
+            match shell_run::runs(name, args) {
+                Some(Runs::Command(command)) => rest = command,
+                Some(Runs::Script(script)) => {
+                    self.scripts.push((script, depth + 1));
+                    break;
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn derived_command(&mut self, name: &str, args: &[Word]) -> Scan {
+        self.charge_derived(name.len() + args.iter().map(|w| 1 + w.text.len()).sum::<usize>())?;
+        let mut command = name.to_owned();
+        for word in args {
+            command.push(' ');
+            command.push_str(&word.text);
+        }
+        self.derived.insert(command);
+        Ok(())
+    }
+
+    /// Notes the files that a program writes, and those it places into a directory.
+    fn written(&mut self, (files, placed): (Vec<&str>, Option<Placed>)) -> Scan {
+        for text in files.into_iter().filter(|text| !text.is_empty()) {
+            self.files.insert(FileWord {
+                text: text.to_owned(),
+                written: true,
+            });
+        }
+        if let Some(placed) = placed.filter(|p| !p.directory.is_empty()) {
+            let path = |name: &String| placed.directory.len() + 1 + name.len();
+            self.charge_derived(placed.names.iter().map(path).sum())?;
+            self.placed.push(placed);
+        }
+        Ok(())
+    }
+
+    fn charge_derived(&mut self, bytes: usize) -> Scan {
+        self.derived_bytes += bytes;
+        if self.derived_bytes > MAX_DERIVED_BYTES {
+            return Err(Unanalyzable);
+        }
+        Ok(())
+    }
+
     fn program(&mut self, program: &ast::Program, top: bool, depth: usize) -> Scan {
         for list in &program.complete_commands {
             self.list(list, top, depth)?;
@@ -908,15 +1006,17 @@ impl Walker {
         }
         let raw: Vec<&str> = argv.iter().map(|(w, _)| *w).collect();
         self.record(top, raw.join(" "));
-        let plain: Vec<String> = argv
+        let words: Vec<Word> = argv
             .iter()
             .map(|(w, pieces)| {
-                pieces
-                    .as_deref()
-                    .and_then(unquoted)
-                    .unwrap_or_else(|| (*w).to_owned())
+                let text = pieces.as_deref().and_then(literal_text);
+                Word {
+                    literal: text.is_some(),
+                    text: text.unwrap_or_else(|| (*w).to_owned()),
+                }
             })
             .collect();
+        let plain: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         self.record(false, plain.join(" "));
         for (_, pieces) in &argv[1..] {
             if let Some(pieces) = pieces {
@@ -937,22 +1037,15 @@ impl Walker {
         {
             return Err(Unanalyzable);
         }
+        // Past the limit the command itself is still known.
+        self.derived_unanalyzable |= self.derive(&words, depth).is_err();
         Ok(())
     }
 
     /// Notes a word that may name a file. One built at run time (`$dir/x`, `*.pem`) is unknown.
     fn file(&mut self, pieces: &[WordPieceWithSource], written: bool) {
-        let home = matches!(
-            pieces.first().map(|p| &p.piece),
-            Some(WordPiece::TildeExpansion(word::TildeExpr::Home))
-        );
-        let Some(text) = unquoted(&pieces[usize::from(home)..]) else {
-            return;
-        };
-        let text = if home { format!("~{text}") } else { text };
-        let word = FileWord { text, written };
-        if !word.text.is_empty() && !self.files.contains(&word) {
-            self.files.push(word);
+        if let Some(text) = literal_text(pieces).filter(|text| !text.is_empty()) {
+            self.files.insert(FileWord { text, written });
         }
     }
 
@@ -1298,6 +1391,21 @@ fn backquoted(raw: &str, double: bool) -> String {
         }
     }
     out
+}
+
+/// The value of a literal word, with the home directory written `~`.
+fn literal_text(pieces: &[WordPieceWithSource]) -> Option<String> {
+    match pieces {
+        [first, rest @ ..]
+            if matches!(
+                first.piece,
+                WordPiece::TildeExpansion(word::TildeExpr::Home)
+            ) =>
+        {
+            unquoted(rest).map(|text| format!("~{text}"))
+        }
+        _ => unquoted(pieces),
+    }
 }
 
 /// The value of a word that is only literal text and quotes.

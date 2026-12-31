@@ -212,9 +212,11 @@ allow = ["WebFetch(domain:docs.rs)", "mcp__github__*"]
 
 </div>
 
-**Shell rules cannot isolate a process.** Hya cannot reliably check commands built at runtime with `$cmd` or `eval`, the contents of scripts, or every Bash syntax variation. Use a sandbox when you need isolation.
+**Shell rules cannot isolate a process.** Deny rules stop common spellings of a command, not a program that tries to get around them. See [what they cannot catch](#what-deny-rules-on-commands-cannot-catch), and use a sandbox when you need isolation.
 
-**File denies also cover paths that a shell command names.** `Read(.env)` in `deny` blocks `cat .env`, `head < .env` and `cp .env copy`, in `bypass` too. `Edit(...)` and `Write(...)` block redirections such as `> .env`. Only literal paths count, resolved from the working directory of the session: `cat $file`, `cat *.env` and a script that opens the file still run. `Read`, `Read(*)` and other rules on every file limit the file tools only.
+**Denies on commands cover other spellings.** `Bash(rm *)` in `deny` or `ask` also applies to `/bin/rm x`, `./rm x`, `env A=1 rm x`, `sudo rm x`, `bash -c 'rm x'` and `eval 'rm x'`. `allow` rules stay as narrow as you write them: `Bash(rm *)` in `allow` approves none of these.
+
+**File denies also cover paths that a shell command names.** `Read(.env)` in `deny` blocks `cat .env`, `head < .env`, `cp .env copy` and `bash -c 'cat .env'`, in `bypass` too. `Edit(...)` and `Write(...)` block redirections such as `> .env` and the files that `tee`, `mv`, `cp`, `ln`, `install`, `dd of=`, `truncate` and `sed -i` write. Only literal paths count, resolved from the working directory of the session: `cat $file`, `cat *.env` and a script that opens the file still run. `Read`, `Read(*)` and other rules on every file limit the file tools only.
 
 <details>
 <summary>Shell patterns and approval limits</summary>
@@ -229,11 +231,32 @@ Prefix allow rules cover plain literal commands and chains separated by `&&`, `|
 
 **Deny and ask** rules inspect commands extracted from the Bash syntax tree, including pipelines, compound commands, function bodies, command and process substitutions, and here-documents with unquoted delimiters. Hya parses a subset of Bash with extglob off, as `bash -c` starts.
 
+They also look at what such a command runs in turn:
+
+- A program given by its path counts by its name: `/bin/rm`, `./rm` and `$dir/rm` are `rm`. A rule that contains the path, such as `Bash(/bin/rm *)`, covers only that path.
+- The command behind `command`, `builtin`, `exec`, `env`, `nohup`, `time`, `nice`, `timeout`, `stdbuf`, `setsid`, `sudo`, `doas`, `xargs` and `busybox`.
+- A script written out as literal text after `bash`, `sh`, `zsh`, `dash` or `ksh` with `-c`, after `eval`, or after `env -S`, including scripts inside it. Hya reads all of them as Bash.
+
 Syntax errors, analysis limits, and unsupported constructs such as `shopt`, `coproc`, and `$[...]` can prevent analysis. Bash allow rules cannot approve these commands. An active Bash deny blocks them unless `bypass` explicitly ignores denies with `bypass_ignores_deny = true`.
 
 Without an active Bash deny, Hya prompts in `default`, `accept_edits`, and `plan`, declines in `dont_ask`, and runs the command in `bypass`.
 
+The same limits apply to a literal script inside a command, such as `bash -c 'shopt -s extglob'`: an active Bash deny blocks the command, and otherwise your allow rules and the mode decide as usual.
+
 </details>
+
+#### What deny rules on commands cannot catch
+
+A command passes a deny on commands or files when what it does is not written out in it:
+
+- text known only when it runs: variables, wildcards, brace expansion, command output, `$'...'` strings, and `bash -c "$cmd"` or `eval "$cmd"`
+- scripts and program code: `./deploy.sh`, `make`, `python -c '...'`, the `w` command of `sed`
+- text piped or redirected into a shell, such as `echo 'rm x' | bash` or `bash <<< 'rm x'`
+- commands started by programs that are not in the list above, such as `find -exec`, `ssh` or `trap`
+- other names for a program: aliases, links, and other letter case on a file system that ignores it
+- options between a program and its subcommand: `Bash(git push *)` does not match `git -C repo push`
+
+File denies also miss a path after `cd` or `env -C` in the same command, a copy into a directory that the same command creates, unless the target ends in `/`, the files inside a directory that a command copies or moves as a whole, and changes by programs that are not listed. Removing a file, or moving it away, is not a write: add `Bash(rm *)` and `Bash(mv *)` to stop that.
 
 <details>
 <summary>File, web, skill, and MCP patterns</summary>
