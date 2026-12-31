@@ -48,12 +48,12 @@ pub(super) fn order_tools(
 
 /// Whether [`order_names`] orders the providers of `point`.
 pub(super) fn is_name(point: &str) -> bool {
-    ["hya.agent/", "hya.skill/"]
+    ["hya.agent/", "hya.skill/", "hya.command/"]
         .iter()
         .any(|kind| point.starts_with(kind))
 }
 
-/// Order the providers of an agent or a skill, highest first: by `ScopeTier`,
+/// Order the providers of an agent, skill or command, highest first: by `ScopeTier`,
 /// then the first installed, where one that replaces another of its tier takes
 /// the place above it. A provider that lost to one of its own tier without a
 /// declaration is a conflict, but one that installing another bundle cannot

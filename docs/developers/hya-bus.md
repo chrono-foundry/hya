@@ -59,7 +59,7 @@ A topology determines whether one provider handles a call, several handlers run 
 
 <div id="bus-stack" data-tab="Stack">
 
-**`ExclusiveStack`** selects one active owner. [Tools](#tools-with-several-providers) and [agents and skills](#agents-and-skills-with-several-providers) have their own order. Other stacks rank by scope, then by `replaces` within a scope.
+**`ExclusiveStack`** selects one active owner. [Tools](#tools-with-several-providers) and [agents, skills and commands](#agents-skills-and-commands-with-several-providers) have their own order. Other stacks rank by scope, then by `replaces` within a scope.
 
 `hya.tool/*`, `hya.api/*`, `hya.provider/*`, `hya.oauth/*`, `hya.uri/*`, `hya.driver/*`, `hya.reducer/*`, `<ns>/<op>`
 
@@ -114,7 +114,7 @@ Use `/bus` or `hya bus inspect hya.tool/read` to see active and unavailable prov
 
 </details>
 
-### Agents and skills with several providers
+### Agents, skills and commands with several providers
 
 A project bundle comes before a global one. In the same scope, the first installed bundle keeps the name, so installing another bundle never changes what an existing name means. A bundle that names it in `overrides`, or in `replaces` of its mount, takes its place.
 
@@ -124,6 +124,7 @@ A project bundle comes before a global one. In the same scope, the first install
 `hya bus conflicts` lists the bundles that lost a name to an earlier one. Everything else they provide works as usual, and `bundle:<bundle>/agent/<id>` and `bundle:<bundle>/skill/<name>` always mean the one of that bundle. A bundle that you copied into `.hya/bundles` by hand has no install time and comes before the others of its scope, by ID.
 
 - **Agents:** An ID in `can_spawn` means the agent of the same bundle first. A replacement elsewhere does not change it. An agent always runs with the tool plane and `deny` list of its own bundle. Settings and permission rules for an agent ID apply to every agent with that ID.
+- **Commands:** A command file of the project or the user comes before those of bundles. The commands of hya itself, such as `/help`, come last.
 - **Skills:** An agent's own skill comes first, then one on disk, then the bundle that has the name. The skills of a bundle with agents are only for these agents and have no mount.
 
 </details>

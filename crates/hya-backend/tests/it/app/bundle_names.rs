@@ -1,4 +1,4 @@
-//! Which bundle an agent and a skill name mean when several provide it.
+//! Which bundle an agent, a skill and a command name mean when several provide it.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -27,12 +27,16 @@ fn temp_path(suffix: &str) -> PathBuf {
 /// The files of `acme/<name>`, whose manifest ends with `rest`.
 fn files(name: &str, version: &str, rest: &str) -> Vec<SourceFile> {
     let skill = format!("---\nname: review\ndescription: review of {name}\n---\nBODY of {name}\n");
+    let commands = format!(
+        "schema_version: 1\ncommands: [{{ name: check, description: listed by {name}, template: check }}]\n"
+    );
     let manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, version: {version}, publisher: acme }}\n{rest}"
     );
     vec![
         SourceFile::new("bundle.yaml", manifest),
         SourceFile::new("review.md", skill),
+        SourceFile::new("commands.yaml", commands),
     ]
 }
 
@@ -303,4 +307,50 @@ async fn a_skill_name_means_the_first_installed_bundle_until_one_replaces_it() {
         skills.contains(&"bundle:acme/alpha/skill/review = review of alpha".to_owned()),
         "{skills:?}"
     );
+}
+
+#[tokio::test]
+async fn a_command_name_means_the_first_installed_bundle_until_one_replaces_it() {
+    let _env = crate::environment::env_read_lock().await;
+    let state = temp_path("commands");
+    let root = temp_path("commands-root");
+    let registry = registry(&state).await;
+    let global_scope = CatalogScope::Directory(root.clone());
+    let point = "hya.command/check";
+    let check = "resources:\n  commands: [{ id: check, path: review.md }]\n";
+    // The other form of a command, which the manifest does not name.
+    let listed =
+        "assets: [{ id: commands, path: commands.yaml }, { id: check, path: review.md }]\n";
+    let with_agent = format!("{check}agents: [{{ id: other, role: main }}]\n");
+    let seen = |binding: &TurnBinding| {
+        let commands = binding.bundle_commands().into_iter();
+        let mut commands: Vec<_> = commands
+            .filter(|c| c.name == "check")
+            .map(|c| c.description.unwrap_or_default())
+            .collect();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        commands.remove(0)
+    };
+
+    install(&registry, "zeta", "1.0.0", listed).await;
+    install(&registry, "alpha", "1.0.0", &with_agent).await;
+    let h = harness(&state, &root).await;
+    let global = h.bind(&global_scope).await;
+    assert_eq!(contest(&global, point), ["acme/zeta", "acme/alpha"]);
+    assert_eq!(seen(&global), "listed by zeta");
+    assert!(global.resolve_agent("other").is_some());
+    let own: Vec<_> = global.builtin_commands().map(|c| c.name).collect();
+    assert_eq!(own, ["help", "model", "clear", "sessions"]);
+
+    copy_into_project(&root, "local", check);
+    let in_project = h.bind(&project(&[&root])).await;
+    assert_eq!(seen(&in_project), "review of local");
+
+    let over = format!("overrides: acme/zeta\n{listed}");
+    install(&registry, "over", "1.0.0", &over).await;
+    let global = h.bind(&global_scope).await;
+    assert_eq!(seen(&global), "listed by over");
+    registry.uninstall("acme/over").await.unwrap();
+    registry.uninstall("acme/zeta").await.unwrap();
+    assert_eq!(seen(&h.bind(&global_scope).await), "review of alpha");
 }

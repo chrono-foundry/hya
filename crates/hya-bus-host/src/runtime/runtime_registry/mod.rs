@@ -158,14 +158,56 @@ pub struct RuntimeSourceExport {
     code_only: bool,
     namespace: Option<Arc<ToolNamespace>>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BundleCommandTemplate {
     pub name: String,
-    pub description: String,
+    pub aliases: Vec<String>,
+    pub description: Option<String>,
+    pub argument_hint: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
     pub template: String,
     pub hints: Vec<String>,
     pub subtask: Option<bool>,
+    /// Whether `${path}` in the template means the working directory.
+    pub names_workdir: bool,
 }
+impl BundleCommandTemplate {
+    /// Every name of the command.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.name)
+            .chain(&self.aliases)
+            .map(String::as_str)
+    }
+}
+/// A command that the clients of hya carry out themselves.
+pub struct BuiltinCommand {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub arguments: &'static [&'static str],
+}
+pub const BUILTIN_COMMANDS: [BuiltinCommand; 4] = [
+    BuiltinCommand {
+        name: "help",
+        description: "show this help",
+        arguments: &[],
+    },
+    BuiltinCommand {
+        name: "model",
+        description: "switch the active model",
+        arguments: &["$ARGUMENTS"],
+    },
+    BuiltinCommand {
+        name: "clear",
+        description: "start a fresh session",
+        arguments: &[],
+    },
+    BuiltinCommand {
+        name: "sessions",
+        description: "switch to another session",
+        arguments: &[],
+    },
+];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceSchema {
     pub scheme: String,
@@ -240,6 +282,8 @@ pub struct RuntimeSource {
     scope_tier: ScopeTier,
     mount_nodes: Vec<MountNode>,
     explicit_mounts: bool,
+    /// The provider that this one replaces where its manifest has no mount.
+    overrides: Option<String>,
     installed_at: i64,
     /// Shared by all clones, so the provider is marked in every scope at once.
     available: Arc<AtomicBool>,
@@ -434,11 +478,31 @@ impl RuntimeSnapshot {
     pub fn published_permission_modes(&self) -> Vec<PublishedPermissionMode> {
         snap_permission_modes(self)
     }
+    /// The commands of bundles, each under every name that the mount table
+    /// gives it.
     pub fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
-        self.sources
-            .values()
-            .flat_map(|s| s.commands.iter().cloned())
-            .collect()
+        let mut out = Vec::new();
+        for source in self.sources.values().filter(|s| !s.commands.is_empty()) {
+            let provider = source.provider_label();
+            for command in &source.commands {
+                let names = command
+                    .names()
+                    .filter(|name| self.command_owner(name) == Some(&provider));
+                out.extend(names.map(|name| BundleCommandTemplate {
+                    name: name.to_owned(),
+                    ..command.clone()
+                }));
+            }
+        }
+        out
+    }
+    /// The commands of hya itself that no bundle replaces.
+    pub fn builtin_commands(&self) -> impl Iterator<Item = &'static BuiltinCommand> {
+        let own = |c: &&BuiltinCommand| self.command_owner(c.name) == Some(BUILTIN_MOUNT_PEER);
+        BUILTIN_COMMANDS.iter().filter(own)
+    }
+    fn command_owner(&self, name: &str) -> Option<&str> {
+        self.mount_table.owner(&format!("hya.command/{name}"))
     }
     #[allow(dead_code)]
     pub fn push_services(&self) -> Vec<Arc<dyn crate::PushService>> {
@@ -766,6 +830,7 @@ impl RuntimeSource {
         with_scope_tier(scope_tier: ScopeTier),
         with_mount_nodes(mount_nodes: Vec<MountNode>),
         with_explicit_mounts(explicit_mounts: bool),
+        with_overrides(overrides: Option<String>),
         with_installed_at(installed_at: i64)
     );
     getters!(val pub is_stateful -> bool : stateful;);
@@ -811,7 +876,9 @@ impl RuntimeSource {
         let declared = self.mount_nodes.iter().find(|m| m.point == point);
         let mut node = declared.cloned().unwrap_or_else(|| {
             let (id, tier) = (String::new(), self.scope_tier);
-            MountNode::new(point, id, MountTopology::ExclusiveStack, mode, tier)
+            let mut node = MountNode::new(point, id, MountTopology::ExclusiveStack, mode, tier);
+            node.replaces.extend(self.overrides.clone());
+            node
         });
         node.provider_id = self.provider_label();
         node.instance_id = self.bus_instance;
@@ -881,6 +948,7 @@ impl RuntimeSource {
             scope_tier: ScopeTier::Global,
             mount_nodes: Vec::new(),
             explicit_mounts: false,
+            overrides: None,
             installed_at: 0,
             available: Arc::new(AtomicBool::new(true)),
         }
@@ -1356,10 +1424,13 @@ impl RuntimeCandidate {
             let own = nodes.iter_mut().filter(|n| n.provider_id == label);
             own.for_each(|node| node.available = false);
         }
-        nodes.extend(skill_nodes(&sources, &agentless));
-        nodes.extend(catalog.core_agent_id().map(|id| {
+        nodes.extend(named_nodes(&sources, &agentless));
+        let own = catalog.core_agent_id().map(|id| format!("hya.agent/{id}"));
+        let commands = BUILTIN_COMMANDS.iter();
+        let commands = commands.map(|c| format!("hya.command/{}", c.name));
+        nodes.extend(own.into_iter().chain(commands).map(|point| {
             MountNode::new(
-                format!("hya.agent/{id}"),
+                point,
                 BUILTIN_MOUNT_PEER,
                 MountTopology::ExclusiveStack,
                 ExecutionMode::Pure,
@@ -1379,10 +1450,7 @@ impl RuntimeCandidate {
         .with_extra_diagnostics(extra_diags);
         let mount_table = Arc::new(mount_table);
         // An agent id names the agent of the bundle that the table elects.
-        let owner = |id: &str| {
-            let stack = mount_table.exclusive(&format!("hya.agent/{id}"))?;
-            stack.active().map(|node| node.provider_id.as_str())
-        };
+        let owner = |id: &str| mount_table.owner(&format!("hya.agent/{id}"));
         let elected = Arc::clone(&catalog).with_agent_owners(owner);
         let gen_num = generation.get();
         for src in sources.values_mut() {
@@ -3059,11 +3127,10 @@ impl TurnBinding {
         self
     }
     pub fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
-        self.snapshot
-            .sources
-            .values()
-            .flat_map(|s| s.commands.iter().cloned())
-            .collect()
+        self.snapshot.bundle_commands()
+    }
+    pub fn builtin_commands(&self) -> impl Iterator<Item = &'static BuiltinCommand> {
+        self.snapshot.builtin_commands()
     }
     pub fn resolve_agent(&self, id: &str) -> Option<AgentDefinition<'_>> {
         self.snapshot
@@ -4319,12 +4386,9 @@ impl TurnBinding {
                 let label = s.provider_label();
                 let serves = |name: &str| {
                     let table = &self.snapshot.mount_table;
-                    let elected = table.exclusive(&format!("hya.skill/{name}"));
                     !own.contains(name)
                         && !disk.contains(name)
-                        && elected
-                            .and_then(|stack| stack.active())
-                            .is_some_and(|n| n.provider_id == label)
+                        && table.owner(&format!("hya.skill/{name}")) == Some(&label)
                 };
                 for sk in &s.skills {
                     let aliases = sk.aliases.iter().filter(|a| serves(a)).cloned().collect();
@@ -5114,21 +5178,28 @@ fn tool_nodes(
     nodes
 }
 
-/// Every provider of every name of a skill that all agents may use.
-fn skill_nodes(
+/// Every provider of every name of a command, and of a skill that all agents
+/// may use.
+fn named_nodes(
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
     agentless: &HashSet<&str>,
 ) -> Vec<MountNode> {
     let mut nodes = Vec::new();
-    for src in sources.values().filter(|src| !is_private(src, agentless)) {
-        for skill in &src.skills {
-            let point = |name: &str| format!("hya.skill/{name}");
-            let node = src.node(point(&skill.local_id), ExecutionMode::Pure);
-            nodes.extend(skill.aliases.iter().map(|alias| MountNode {
-                point: point(alias),
+    for src in sources.values() {
+        let mut add = |kind: &str, name: &str, aliases: &[String]| {
+            let node = src.node(format!("{kind}/{name}"), ExecutionMode::Pure);
+            nodes.extend(aliases.iter().map(|alias| MountNode {
+                point: format!("{kind}/{alias}"),
                 ..node.clone()
             }));
             nodes.push(node);
+        };
+        for command in &src.commands {
+            add("hya.command", &command.name, &command.aliases);
+        }
+        let skills = src.skills.iter();
+        for skill in skills.filter(|_| !is_private(src, agentless)) {
+            add("hya.skill", &skill.local_id, &skill.aliases);
         }
     }
     nodes
@@ -5147,6 +5218,10 @@ fn tool_masks(table: &BusMountTable, host: &HostTools) -> SMap {
         .collect()
 }
 
+/// The mounts that follow from what a source registers. A declaration in its
+/// manifest only adds to them.
+const REGISTERED: [&str; 3] = ["hya.tool/", "hya.skill/", "hya.command/"];
+
 fn build_mount_table(
     mut nodes: Vec<MountNode>,
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
@@ -5158,7 +5233,7 @@ fn build_mount_table(
         for decl in src
             .mount_nodes
             .iter()
-            .filter(|m| !m.point.starts_with("hya.tool/") && !m.point.starts_with("hya.skill/"))
+            .filter(|m| !REGISTERED.iter().any(|kind| m.point.starts_with(kind)))
         {
             declared_points.insert(decl.point.clone());
             let mut node = decl.clone();
@@ -6649,10 +6724,7 @@ mod tests {
         let bad_explicit_cmd = bundle_src("acme/bad-cmd", ScopeTier::Global, 300, vec![])
             .with_commands(vec![BundleCommandTemplate {
                 name: "deploy".into(),
-                description: "Deploy".into(),
-                template: "run deploy".into(),
-                hints: Vec::new(),
-                subtask: None,
+                ..Default::default()
             }])
             .with_explicit_mounts(true);
         // Explicit mounts bundle missing `hya.hook/run.headless`.
@@ -6673,10 +6745,7 @@ mod tests {
             bundle_src("acme/good-explicit", ScopeTier::Global, 300, vec![])
                 .with_commands(vec![BundleCommandTemplate {
                     name: "init".into(),
-                    description: "Init".into(),
-                    template: "run init".into(),
-                    hints: Vec::new(),
-                    subtask: None,
+                    ..Default::default()
                 }])
                 .with_hooks(Arc::new(HeadlessHook))
                 .with_mount_nodes(vec![

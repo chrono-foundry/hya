@@ -23,7 +23,7 @@ mod message_cache;
 mod v2;
 
 pub use crate::app::bundle_control::{BundleControlError, BundleListing};
-pub use crate::app::bundle_runtime::commands_from_bundles;
+pub use crate::app::bundle_runtime::commands_from_bundle;
 pub use crate::app::control::{McpControl, PermissionsControl, ProjectTrustView, StoredRuleView};
 pub use admission::Origin;
 pub use authority::HostPolicy;

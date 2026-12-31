@@ -365,7 +365,7 @@ pub fn auto_project_mounts(bundle: &Bundle) -> PreparedBundleMounts {
                 point,
                 topology: MountTopology::ExclusiveStack,
                 mode: ExecutionMode::Pure,
-                replaces: Vec::new(),
+                replaces: collect_legacy_replaces(bid, bundle_ov, command.overrides.as_deref()),
                 before: Vec::new(),
                 after: Vec::new(),
                 contract: None,

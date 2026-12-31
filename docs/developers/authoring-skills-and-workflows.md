@@ -150,6 +150,8 @@ Hya walks command directories **recursively** (first match wins):
 
 1. **Project commands:** `<workdir>/.hya/commands/**/*.md` (and `.hya/command/**/*.md`), then each additional Project root.
 2. **User commands:** `~/.config/hya/commands/**/*.md` (and `~/.config/hya/command/**/*.md`).
+3. **Bundle commands:** `resources.commands` of the enabled bundles. When several provide a name, [the first installed one keeps it](hya-bus.md#agents-skills-and-commands-with-several-providers).
+4. **Hya's own:** `/help`, `/model`, `/clear` and `/sessions`.
 
 <details class="guide-detail">
 <summary>Nested folders and reserved names</summary>
@@ -161,7 +163,7 @@ Nested folders become slash-separated command names: `.hya/commands/git/release-
 <details class="guide-detail">
 <summary>Optional command metadata</summary>
 
-Frontmatter is optional and supports `description` (shown in autocomplete), `argument-hint` (or `hints`), `name` (explicit command override), and `subtask` (`true` to delegate execution).
+Frontmatter is optional and supports `description` (shown in autocomplete, by default the first line), `argument-hint`, `agent`, `model` and `subtask` (`true` to delegate execution).
 
 </details>
 
@@ -263,7 +265,7 @@ The calling agent needs the `task` tool from `hya/multi-agent` and can start onl
 
 Hya can also store a script by name. Ask it to pass `save_as` with the script, and later to run that name with new `args`.
 
-To share the command, list it under `resources.commands` in a [bundle](bundles.md). The optional [`hya-extra/orchestrator`](https://github.com/chrono-foundry/hya/tree/main/bundle/extra/orchestrator) bundle adds a lead agent that works only through such scripts and stores them by name.
+To share the command, list the same file under `resources.commands` in a [bundle](bundles.md). Its `id` is the command name. The optional [`hya-extra/orchestrator`](https://github.com/chrono-foundry/hya/tree/main/bundle/extra/orchestrator) bundle adds a lead agent that works only through such scripts and stores them by name.
 
 ## Customizing Goal & Loop Evaluators
 

@@ -1,7 +1,7 @@
 //! Prepare immutable bundle process/MCP/native resources before generation publication.
 
 mod commands;
-pub use commands::commands_from_bundles;
+pub use commands::{SKILL_COMMAND_PREFIX, commands_from_bundle, parse_command};
 mod command;
 #[cfg(all(unix, feature = "native-v3"))]
 mod generation;
@@ -577,7 +577,7 @@ pub async fn prepare_source(
     let process = catalog.bundle_process(id);
     let apis = catalog.bundle_apis(id);
     let permission_modes = catalog.bundle_permission_modes(id);
-    let commands = commands_from_bundles([bundle]).map_err(CoreError::Invalid)?;
+    let commands = commands_from_bundle(bundle).map_err(CoreError::Invalid)?;
     let implicit = if !is_native_runtime(bundle) && process.is_none() && bundle.agents().is_empty()
     {
         let eps: BTreeSet<_> = bundle
@@ -1146,7 +1146,8 @@ pub async fn prepare_source(
     .with_stateful(stateful)
     .with_commands(commands)
     .with_mount_nodes(mount_nodes)
-    .with_explicit_mounts(explicit_mounts);
+    .with_explicit_mounts(explicit_mounts)
+    .with_overrides((bundle.overrides().filter(|_| !explicit_mounts)).map(Into::into));
     let publishes_modes = hooks.is_some();
     #[cfg(all(unix, feature = "native-v3"))]
     let publishes_modes = publishes_modes || !native_hooks.is_empty();

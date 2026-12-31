@@ -1460,14 +1460,17 @@ fn prepare_command_resources(
         if let Some((fm, _)) = split_markdown(&r.content) {
             #[derive(Default, Deserialize)]
             #[serde(default, deny_unknown_fields)]
+            #[allow(dead_code)]
             struct CmdFm {
-                #[allow(dead_code)]
-                name: Option<String>,
-                #[allow(dead_code)]
                 description: Option<String>,
-                hints: Option<Value>,
-                #[allow(dead_code)]
+                #[serde(rename = "argument-hint")]
+                argument_hint: Option<String>,
+                agent: Option<String>,
+                model: Option<String>,
                 subtask: Option<bool>,
+                // Accepted for older packages. Nothing reads these two.
+                name: Option<String>,
+                hints: Option<Value>,
             }
             let parsed: CmdFm = serde_norway::from_str(fm).map_err(|e| {
                 invalid_manifest(

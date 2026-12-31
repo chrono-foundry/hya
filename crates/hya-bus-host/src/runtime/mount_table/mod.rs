@@ -160,18 +160,27 @@ impl BusMountTable {
         }
     }
 
+    /// The provider that serves an exclusive mount.
+    #[must_use]
+    pub fn owner(&self, point: &str) -> Option<&str> {
+        let node = self.exclusive(point)?.active()?;
+        Some(&node.provider_id)
+    }
+
     /// All resolved mount entries keyed by mount point.
     #[must_use]
     pub fn entries(&self) -> &BTreeMap<String, ResolvedMount> {
         &self.entries
     }
 
-    /// Each agent and skill with several providers, and the one that it names.
+    /// Each agent and skill with several providers, and the one that has the
+    /// name. A model sees both.
     pub(crate) fn shared_names(&self) -> impl Iterator<Item = (String, &str)> {
         self.entries.iter().filter_map(|(point, mount)| {
             let stack = mount.exclusive().filter(|stack| stack.stack.len() > 1)?;
             let owner = stack.active()?;
-            exclusive::is_name(point).then(|| (point.clone(), owner.provider_id.as_str()))
+            let seen = point.starts_with("hya.agent/") || point.starts_with("hya.skill/");
+            seen.then(|| (point.clone(), owner.provider_id.as_str()))
         })
     }
 
@@ -381,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn agents_and_skills_stay_with_the_first_installed() {
+    fn names_stay_with_the_first_installed() {
         let node = |id: &str, tier, installed_at, replaces: &[&str]| {
             let mut node = tool_node("hya.agent/scout", id, tier);
             node.installed_at = installed_at;

@@ -26,10 +26,11 @@ pub use error::CoreError;
 pub use hooks::*;
 pub use permission_mode::*;
 pub use runtime_registry::{
-    AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
-    IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput, RuntimeRefreshError,
-    RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
-    RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema, ToolOffer, TurnBinding,
+    AgentModelConfiguration, AgentResourcePolicy, BuiltinCommand, BundleCommandTemplate,
+    CatalogPublisher, IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
+    RuntimeRefreshError, RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport,
+    RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema,
+    ToolOffer, TurnBinding,
 };
 pub use sidecar::*;
 pub use source::{PushService, RuntimeSourceOwner};

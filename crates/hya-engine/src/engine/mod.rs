@@ -65,8 +65,8 @@ pub use {
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode, SessionPermissionMode},
     prompt::context_file_entries,
     runtime_registry::{
-        AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
-        IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
+        AgentModelConfiguration, AgentResourcePolicy, BuiltinCommand, BundleCommandTemplate,
+        CatalogPublisher, IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
         RuntimeRefreshError, RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport,
         RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema,
         TurnBinding,
