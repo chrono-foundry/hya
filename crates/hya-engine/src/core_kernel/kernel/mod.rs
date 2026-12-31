@@ -129,9 +129,7 @@ pub trait ToolGate: Send {
     ) -> Res<'a>;
 }
 pub trait Harness: ToolGate {
-    fn offered_tools(&self) -> &[hya_domain::domain::ToolSchema] {
-        &[]
-    }
+    fn offered_tools(&self) -> &[hya_domain::domain::ToolSchema];
     fn before_round<'a>(&'a mut self, projection: &'a Projection) -> Res<'a, bool>;
     fn request<'a, 'b>(&'a mut self, view: &'a View<'b>) -> Res<'a, CompletionRequest>;
     fn open<'a>(
@@ -274,9 +272,14 @@ async fn execute_calls(
 ) -> Result<(), CoreError> {
     let (emit, session, compact_max) = (scope.emit, scope.session, gate.compact_max_context());
     let mut before = vec![finish];
+    // A kernel tool that this round did not offer goes to the harness, which
+    // knows no tool of that name.
+    let kernel: Vec<&str> = tools::RESERVED
+        .into_iter()
+        .filter(|name| tools::is_offered(gate.offered_tools(), name))
+        .collect();
     let del = |c: &ToolCall| {
-        !matches!(c.name.as_str(), tools::REWRITE | tools::TODO)
-            && invalid_tool_arguments(&c.input).is_none()
+        !kernel.contains(&c.name.as_str()) && invalid_tool_arguments(&c.input).is_none()
     };
     let mut rem = calls.iter().filter(|c| del(c)).count();
     let mixed = (rem != 0 && rem < calls.len()).then(|| calls.iter().map(|c| c.call).collect());
@@ -813,7 +816,7 @@ mod tests {
         use futures::StreamExt as _;
         use futures::future::BoxFuture;
         use hya_domain::domain::context::ReasoningReplayPolicy;
-        use hya_domain::domain::{EventSeq, PartId, Role, ToolName, ToolPartState};
+        use hya_domain::domain::{EventSeq, PartId, Role, ToolName, ToolPartState, ToolSchema};
         use hya_session::store::StoreError;
         use hya_session::store::ports::{ProjectionRead, WorkspaceExclusions};
         use std::collections::VecDeque;
@@ -941,6 +944,7 @@ mod tests {
 
         struct FakeHarness {
             preempt: CancellationToken,
+            offered: Vec<ToolSchema>,
             opens: VecDeque<OpenPlan>,
             before_rounds: VecDeque<(bool, bool)>,
             requests: usize,
@@ -964,6 +968,7 @@ mod tests {
             fn new(preempt: CancellationToken) -> Self {
                 Self {
                     preempt,
+                    offered: crate::tool::standard::kernel_tools(),
                     opens: VecDeque::new(),
                     before_rounds: VecDeque::new(),
                     requests: 0,
@@ -1042,6 +1047,9 @@ mod tests {
             }
         }
         impl Harness for FakeHarness {
+            fn offered_tools(&self) -> &[ToolSchema] {
+                &self.offered
+            }
             fn sampling_preempt(&self) -> Option<CancellationToken> {
                 Some(self.preempt.clone())
             }
@@ -1359,6 +1367,46 @@ mod tests {
             let events = journal.events();
             assert_eq!(skipped_calls(&events), vec![t, b]);
             assert!(!events.iter().any(|e| matches!(e, E::TodosUpdated { .. })));
+        }
+
+        #[tokio::test]
+        async fn a_kernel_tool_that_was_not_offered_goes_to_the_harness() {
+            for offered in [true, false] {
+                let (session, message, journal, routing, cancel) = fixture("offered").await;
+                let mut h = FakeHarness::new(CancellationToken::new());
+                h.execute_cancel_preempt = true;
+                if !offered {
+                    h.offered.clear();
+                }
+                let (todo, other) = (ToolCallId::new(), ToolCallId::new());
+                let ops = json!({"ops": [{"op": "add", "content": "x"}]});
+                let calls = vec![
+                    call(todo, PartId::new(), tools::TODO, ops),
+                    call(other, PartId::new(), "alpha", json!({"a": 1})),
+                ];
+                h.opens.push_back(OpenPlan::Stream {
+                    events: vec![Ok(requested(session, message, &calls))],
+                    cancel_at_end: false,
+                });
+                let scope = Scope {
+                    store: &journal as &dyn WorkspaceStorage,
+                    emit: &journal,
+                    complete: None,
+                    provider: &routing,
+                    session,
+                    message,
+                };
+                assert_eq!(drive_ok(drive(&scope, &mut h, &cancel).await), FR::Stop);
+                let run = if offered {
+                    vec![other]
+                } else {
+                    vec![todo, other]
+                };
+                assert_eq!(h.chunks, [run]);
+                let events = journal.events();
+                let changed = events.iter().any(|e| matches!(e, E::TodosUpdated { .. }));
+                assert_eq!(changed, offered);
+            }
         }
 
         #[tokio::test]

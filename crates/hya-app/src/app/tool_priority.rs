@@ -124,6 +124,15 @@ pub(super) fn check_providers(tool: &str, list: &[String]) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Refuse an order for a tool that the kernel runs itself.
+pub(super) fn check_ordered(tool: &str) -> anyhow::Result<()> {
+    ensure!(
+        !crate::tool::is_reserved_kernel_tool(tool),
+        "{tool} is part of the kernel of hya: nothing else can provide it, so it has no order"
+    );
+    Ok(())
+}
+
 /// The entries that the file should have. `order` is the default order of
 /// every tool name, including those with one provider.
 fn resolve(edited: &Edited, record: Option<&Record>, order: &ToolPriority) -> Entries {
@@ -653,6 +662,7 @@ impl ToolPriorityFile {
         tool: &str,
         entry: impl FnOnce(&[String]) -> Option<Entry>,
     ) -> anyhow::Result<()> {
+        check_ordered(tool)?;
         let _lock = lock_for(&self.path)?;
         let raw = read_opt(&self.path)?.unwrap_or_default();
         let edited = parse(&self.path, &raw)?;

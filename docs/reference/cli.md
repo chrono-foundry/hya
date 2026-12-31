@@ -835,7 +835,7 @@ Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The command
 | Command | Description |
 | --- | --- |
 | `hya bus priority <TOOL> [--json]` | Show the order of the tool's providers, who set it (`auto`, `user`, or the current `project`), the active one, and those that are unavailable or not loaded, such as a disabled bundle. |
-| `hya bus priority <TOOL> <PROVIDER>... [--json]` | Set the order, highest first. A provider is a bundle ID, `plugin:<id>`, or `builtin`. Those you leave out follow in the default order. |
+| `hya bus priority <TOOL> <PROVIDER>... [--json]` | Set the order, highest first. A provider is a bundle ID, `plugin:<id>`, or `builtin`. Those you leave out follow in the default order. The kernel tools `todo` and `rewrite` have no order. |
 | `hya bus priority <TOOL> --auto [--json]` | Return the tool to the default order. |
 | `hya bus priority <TOOL> <PROVIDER>...\|--auto --project [--json]` | Set or remove the [Project's own order](configuration.md#the-order-of-a-project). Without `--project`, the command changes your order for all Projects. |
 

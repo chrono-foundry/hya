@@ -18,7 +18,7 @@ hya bus inspect hya.tool/read
 
 Hya reserves `hya.<kind>/<target>` for standard capabilities.
 
-- `hya.tool/<name>` (e.g. `hya.tool/read`, `hya.tool/lsp`; `todo` and `rewrite` are reserved and unoverridable)
+- `hya.tool/<name>` (e.g. `hya.tool/read`, `hya.tool/lsp`; the kernel runs `todo` and `rewrite` itself: they are mounted, but nothing can replace or reorder them)
 - `hya.hook/<point>` (e.g. `hya.hook/tool.execute.before`, `hya.hook/chat.params`, `hya.hook/provider.select_account`)
 - `hya.api/<service>` (e.g. `hya.api/workspace-files`, `hya.api/agent-channels`, `hya.api/multi-agent`)
 

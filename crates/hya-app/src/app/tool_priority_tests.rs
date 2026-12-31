@@ -706,6 +706,7 @@ fn a_refused_order_writes_nothing() {
     let twice = ["builtin", "builtin"];
     assert!(error(h.set("nope", &["acme/a"])).contains("unknown tool \"nope\""));
     assert!(error(h.reset("nope")).contains("unknown tool \"nope\""));
+    assert!(error(h.set("todo", &["builtin"])).contains("todo is part of the kernel"));
     assert!(error(h.set("grep", &["Bad id"])).contains("lists \"Bad id\""));
     assert!(error(h.set("grep", &twice)).contains("twice"));
     assert!(h.set("grep", &[]).is_err());

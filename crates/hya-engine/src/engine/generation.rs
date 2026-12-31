@@ -185,7 +185,7 @@ impl RuntimeGeneration {
     /// Tool schemas offered by this generation.
     #[must_use]
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
-        self.snapshot.tools().schemas()
+        self.snapshot.tool_schemas()
     }
 
     /// Provider router + catalog snapshot belonging to this generation.

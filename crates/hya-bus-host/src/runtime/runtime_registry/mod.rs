@@ -334,7 +334,10 @@ impl RuntimeSnapshot {
         let mounts = self.mount_table.entries().values();
         let layers = mounts.filter_map(ResolvedMount::exclusive);
         let mut nodes: Vec<_> = layers
-            .filter(|stack| stack.point.starts_with("hya.tool/"))
+            .filter(|stack| {
+                let tool = stack.point.strip_prefix("hya.tool/");
+                tool.is_some_and(|tool| !crate::tool::is_reserved_kernel_tool(tool))
+            })
             .flat_map(|stack| &stack.stack)
             .filter(|n| n.provider_id == BUILTIN_MOUNT_PEER || n.provider_id.starts_with("plugin:"))
             .cloned()
@@ -371,6 +374,16 @@ impl RuntimeSnapshot {
     /// The tools of hya itself, whoever serves their names here.
     fn host_tools(&self) -> &ToolRegistrySnapshot {
         host_tools(&self.sources)
+    }
+    /// The tools that the kernel runs itself.
+    pub fn kernel_tools(&self) -> &[ToolSchema] {
+        host(&self.sources).owner.kernel_tools()
+    }
+    /// Every tool of this catalog, with those that the kernel runs itself.
+    pub fn tool_schemas(&self) -> Vec<ToolSchema> {
+        let mut schemas = self.tools.schemas();
+        schemas.extend_from_slice(self.kernel_tools());
+        schemas
     }
     /// Start a catalog from exactly the supplied tools and agents.
     #[must_use]
@@ -822,8 +835,9 @@ impl RuntimeSource {
     /// The source of the tools of hya itself.
     fn host(tools: ToolRegistrySnapshot) -> Self {
         let id = RuntimeSourceId::new(RuntimeSourceKind::Host, BUILTIN_MOUNT_PEER);
-        Self::new(id, [0; 32], Arc::new(HostTools(tools)), Vec::new())
-            .with_scope_tier(ScopeTier::Builtin)
+        let kernel = crate::tool::standard::kernel_tools();
+        let owner = HostTools { tools, kernel };
+        Self::new(id, [0; 32], Arc::new(owner), Vec::new()).with_scope_tier(ScopeTier::Builtin)
     }
     pub fn new(
         id: RuntimeSourceId,
@@ -2189,7 +2203,7 @@ impl RuntimeRegistry {
         Arc::clone(&self.agent_effort_configuration.borrow())
     }
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
-        self.active().tools.schemas()
+        self.active().tool_schemas()
     }
     pub fn set_known_bundle_tools(&self, ts: BTreeSet<String>) {
         self.known_bundle_tools.store(Arc::new(ts));
@@ -2973,7 +2987,12 @@ impl TurnBinding {
         snap_scheme_chain(&self.snapshot, sc)
     }
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
-        self.snapshot.tools.schemas()
+        self.snapshot.tool_schemas()
+    }
+    /// The tools that the kernel runs itself. They are no part of an agent's
+    /// view, so no hook, permission ceiling or script reaches them.
+    pub fn kernel_tools(&self) -> &[ToolSchema] {
+        self.snapshot.kernel_tools()
     }
     pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
         self.snapshot.tools.resolve(n)
@@ -4890,20 +4909,30 @@ fn keeps_protected(tools: &ToolRegistrySnapshot, name: &str, declared: Option<&s
 }
 
 /// The owner of the Host source.
-struct HostTools(ToolRegistrySnapshot);
+struct HostTools {
+    tools: ToolRegistrySnapshot,
+    kernel: Vec<ToolSchema>,
+}
 impl RuntimeSourceOwner for HostTools {
     fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {
-        Some(&self.0)
+        Some(&self.tools)
     }
+    fn kernel_tools(&self) -> &[ToolSchema] {
+        &self.kernel
+    }
+}
+
+fn host(sources: &BTreeMap<RuntimeSourceId, RuntimeSource>) -> &RuntimeSource {
+    let mut sources = sources.values().rev();
+    sources
+        .find(|s| s.id.kind == RuntimeSourceKind::Host)
+        .unwrap_or_else(|| unreachable!("every catalog has a Host source"))
 }
 
 /// The tools of the Host source.
 fn host_tools(sources: &BTreeMap<RuntimeSourceId, RuntimeSource>) -> &ToolRegistrySnapshot {
-    let mut sources = sources.values().rev();
-    sources
-        .find(|s| s.id.kind == RuntimeSourceKind::Host)
-        .and_then(|host| host.owner.native_tools())
-        .unwrap_or_else(|| unreachable!("every catalog has a Host source"))
+    let tools = host(sources).owner.native_tools();
+    tools.unwrap_or_else(|| unreachable!("the Host source has tools"))
 }
 
 /// Every provider of every tool name. A source that declares the mount of a
@@ -4921,6 +4950,10 @@ fn tool_nodes(
                 let effect = Some(effect_class_for_export(ex));
                 nodes.push(src.tool_node(name, &ex.canonical_name, effect));
             }
+        }
+        for tool in src.owner.kernel_tools() {
+            let name = tool.name.as_str();
+            nodes.push(src.tool_node(name, name, Some(EffectClass::SessionControl)));
         }
         let Some(native) = src.owner.native_tools() else {
             continue;
@@ -5897,6 +5930,48 @@ mod tests {
         let v = view(&reg, &[], &[]);
         assert!(v.listed("edit") && v.listed("write") && v.listed("look"));
         assert_eq!(v.binding.masks()["look"], "beta__x");
+    }
+
+    /// Every tool that an unrestricted agent is offered is the active layer of
+    /// its mount point, and every mounted tool is offered.
+    #[test]
+    fn the_mount_table_and_the_offered_tools_agree() {
+        let reg = registry();
+        let alpha = plugin("alpha", "alpha__x", &["edit", "look"]);
+        let beta = plugin("beta", "beta__x", &["look"]);
+        let gamma = plugin("gamma", "gamma__x", &[]);
+        reg.refresh(|c| c.upsert_sources(vec![alpha, beta, gamma]))
+            .unwrap();
+        let v = view(&reg, &[], &[]);
+        let table = v.binding.mount_table();
+        let active = |name: &str| table.exclusive(&format!("hya.tool/{name}"))?.active();
+        // `harness:tool/*` names a tool, not a point.
+        for name in v.compiled.tools.keys().filter(|n| !n.contains(':')) {
+            let layer = v.binding.mount_layer_tool(name, active(name).unwrap());
+            let runs = layer.unwrap().tool.name().to_owned();
+            assert_eq!(v.runs(name), Some(runs), "{name}");
+        }
+        let points = table.entries().keys();
+        let mounted = points.filter_map(|p| p.strip_prefix("hya.tool/"));
+        let rest: Vec<_> = mounted.filter(|name| v.runs(name).is_none()).collect();
+        // An exported tool that wins shared names goes by those, not by its own.
+        // The kernel's tools are no part of the view.
+        assert_eq!(rest, ["alpha__x", "rewrite", "todo"]);
+        let snapshot = v.binding.snapshot_arc();
+        let kernel: Vec<_> = snapshot
+            .kernel_tools()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(kernel, crate::tool::RESERVED_KERNEL_TOOLS);
+        let schemas = v.binding.tool_schemas();
+        for name in kernel {
+            let stack = table.exclusive(&format!("hya.tool/{name}")).unwrap();
+            let providers = stack.stack.iter().map(|n| n.provider_id.as_str());
+            assert_eq!(providers.collect::<Vec<_>>(), [BUILTIN_MOUNT_PEER]);
+            assert!(schemas.iter().any(|s| s.name.as_str() == name));
+            assert!(!snapshot.default_tool_order(Vec::new()).contains_key(name));
+        }
     }
 
     #[test]

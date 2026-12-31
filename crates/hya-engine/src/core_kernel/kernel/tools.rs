@@ -1,15 +1,20 @@
 //! Standard tool contracts and the state transition owned by the kernel.
 use crate::tool::ToolError;
-pub use crate::tool::is_reserved_kernel_tool as is_reserved;
 pub use crate::tool::standard::{
     BASH, JOB, REWRITE, SKILL, SKILL_PROMPT, TODO, action_schemas, check_action,
     check_rewrite_input, rewrite_schema, todo_schema,
 };
+pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
 use hya_domain::domain::{
-    TodoItem, TodoStatus,
+    TodoItem, TodoStatus, ToolSchema,
     tool_error::{FailureKind, ToolFailure},
 };
 use serde_json::Value;
+
+/// Whether `offered` has a tool of this name.
+pub fn is_offered(offered: &[ToolSchema], name: &str) -> bool {
+    offered.iter().any(|t| t.name.as_str() == name)
+}
 
 const OP_HINT: &str = r#"use add, edit, status, or remove; for example {"op":"add","content":"report.json exists and validates"}"#;
 

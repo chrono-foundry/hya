@@ -35,7 +35,6 @@ use crate::engine::hooks::{
 use crate::engine::prompt::{
     PromptEnv, discover_context_files_async, render_environment_and_context, today,
 };
-use crate::engine::runtime_registry::CompiledResourceView;
 use crate::provider::{
     CompletionRequest, ProviderError, ProviderRetryClass, ReasoningEffort, RequestBodyCache,
     router::{BatchEventStream, CompletionRequestView},
@@ -87,7 +86,7 @@ impl SessionEngine {
             effort_fb,
             turn_gen,
         } = start;
-        let (session, message, depth) = (tc.session, tc.message, tc.depth);
+        let (session, message) = (tc.session, tc.message);
         let actor = tc.actor_claim;
         let actor_claim = actor.as_ref();
         let cancel = tc.cancel.clone();
@@ -144,9 +143,7 @@ impl SessionEngine {
             instructions: proj.session.instructions.clone(),
         };
         drop(proj);
-        let tools = self
-            .offered_tools(session, Some(&tc.agent.name), &tc.resources, depth, &model)
-            .await;
+        let tools = self.offered_tools(&tc, &model).await;
         let system = messages::system_prompt(
             &tc.agent,
             &workdir,
@@ -349,15 +346,11 @@ impl SessionEngine {
         }
         Ok(finish)
     }
-    async fn offered_tools(
-        &self,
-        s: SessionId,
-        agent: Option<&AgentName>,
-        res: &Arc<CompiledResourceView>,
-        d: u32,
-        m: &ModelRef,
-    ) -> Vec<ToolSchema> {
-        let vis = self.tool_visibility_outcome(s, agent, res, d).await;
+    async fn offered_tools(&self, tc: &TurnContext, m: &ModelRef) -> Vec<ToolSchema> {
+        let (s, res) = (tc.session, &tc.resources);
+        let vis = self
+            .tool_visibility_outcome(s, Some(&tc.agent.name), res, tc.depth)
+            .await;
         let gen_ = self.generation_for_session(Some(s));
         let code_tool = gen_.code_tool.as_ref();
         if self.action_mode.is_some() {
@@ -368,10 +361,7 @@ impl SessionEngine {
         }
         let build = || {
             let mut tools = messages::filtered_tool_schemas(res, &vis, code_tool, m);
-            tools.extend([
-                kernel::tools::rewrite_schema(),
-                kernel::tools::todo_schema(),
-            ]);
+            tools.extend_from_slice(tc.binding.kernel_tools());
             tools
         };
         if matches!(vis, ToolVisibilityOutcome::Preserve) {
@@ -1062,17 +1052,7 @@ impl EngineHarness<'_> {
         {
             return Ok(());
         }
-        let tools = self
-            .tc
-            .engine
-            .offered_tools(
-                self.tc.session,
-                Some(&self.tc.agent.name),
-                &self.tc.resources,
-                self.tc.depth,
-                &self.model,
-            )
-            .await;
+        let tools = self.tc.engine.offered_tools(&self.tc, &self.model).await;
         if key_ok && tools == self.prompt.tools.as_deref().unwrap_or(&self.s.offered) {
             return Ok(());
         }
@@ -1444,13 +1424,7 @@ impl Harness for EngineHarness<'_> {
                 cancel: Some(&self.cancel),
                 errors: &errors,
             };
-            let todo_offered = self
-                .prompt
-                .tools
-                .as_deref()
-                .unwrap_or(&self.s.offered)
-                .iter()
-                .any(|t| t.name.as_str() == kernel::tools::TODO);
+            let todo_offered = kernel::tools::is_offered(self.offered_tools(), kernel::tools::TODO);
             let cx = RewriteCtx {
                 session: self.session,
                 message: self.message,
@@ -1831,13 +1805,14 @@ impl Harness for EngineHarness<'_> {
                 )
                 .await;
             }
-            if let Some(ran) = self.ran_known_tool.as_deref_mut()
-                && !*ran
-            {
-                *ran = round.tool_calls.iter().any(|c| {
-                    [kernel::tools::REWRITE, kernel::tools::TODO].contains(&c.name.as_str())
+            if self.ran_known_tool.as_deref() == Some(&false) {
+                let known = round.tool_calls.iter().any(|c| {
+                    kernel::tools::is_offered(self.offered_tools(), &c.name)
                         || self.tc.resources.resolve_tool(&c.name).is_some()
                 });
+                if let Some(ran) = self.ran_known_tool.as_deref_mut() {
+                    *ran = known;
+                }
             }
             if let Some(route) = self.explicit_route {
                 route.finalize(None)?;

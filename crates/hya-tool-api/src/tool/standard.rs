@@ -129,6 +129,10 @@ impl StandardTool {
         }
     }
 }
+/// The tools that the kernel runs itself, in the order the model sees them.
+pub fn kernel_tools() -> Vec<ToolSchema> {
+    vec![rewrite_schema(), todo_schema()]
+}
 pub fn rewrite_schema() -> ToolSchema {
     StandardTool::Rewrite.schema()
 }

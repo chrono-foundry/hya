@@ -815,7 +815,10 @@ impl NativeHook for HideHumanAnswerToolsWhenAlone {
                 ToolVisibilityOutcome::Preserve
             } else {
                 ToolVisibilityOutcome::Hide {
-                    tools: vec!["ask_user".to_string(), "plan_exit".to_string()],
+                    // It cannot hide what the kernel runs itself.
+                    tools: ["ask_user", "plan_exit", "todo", "rewrite"]
+                        .map(str::to_owned)
+                        .into(),
                 }
             })
         })
@@ -895,7 +898,9 @@ async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
         let names: Vec<_> = req.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names.contains(&"ask_user"), interactive);
         assert_eq!(names.contains(&"plan_exit"), interactive);
-        assert!(names.contains(&"read"));
+        for kept in ["read", "todo", "rewrite"] {
+            assert!(names.contains(&kept), "{kept}");
+        }
     }
 
     // 4. Model `#variant` overrides agent reasoning; invalid variant sends None.

@@ -12,7 +12,9 @@ use toml_edit::{Array, DocumentMut, Item, Value};
 use super::config::permissions_file::path_for_config;
 use super::config::{read_opt, save_doc};
 use super::files::lock_for;
-use super::tool_priority::{check_providers, edit_providers, link_target, parse, remove_entry};
+use super::tool_priority::{
+    check_ordered, check_providers, edit_providers, link_target, parse, remove_entry,
+};
 use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::mount_table::ToolPriority;
 
@@ -145,6 +147,7 @@ impl ProjectPriorityEdit<'_> {
         trusted: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
     ) -> anyhow::Result<()> {
         let (root, tool) = (self.root, self.tool);
+        check_ordered(tool)?;
         let permissions = path_for_config(config_file)?;
         let _trust =
             lock_for(&permissions).with_context(|| format!("lock {}", permissions.display()))?;

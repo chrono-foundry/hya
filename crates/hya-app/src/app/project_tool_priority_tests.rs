@@ -114,6 +114,7 @@ fn a_change_needs_full_trust_and_a_known_tool() {
     let h = Host::new();
     h.refused(h.apply("grep", Some(&["acme/a"]), &[]), "hya trust all '");
     h.refused(h.set("nope", &["acme/a"]), "unknown tool \"nope\"");
+    h.refused(h.set("todo", &["builtin"]), "todo is part of the kernel");
     h.refused(
         h.set("grep", &["Bad id"]),
         "grep.providers lists \"Bad id\"",
