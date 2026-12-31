@@ -1106,6 +1106,299 @@ async fn file_denies_cover_literal_paths_in_shell_commands() {
     );
 }
 
+/// Bash denies hold for another spelling of the program, and behind programs
+/// and shells that run a command written out in their arguments.
+#[test]
+fn bash_denies_see_through_program_paths_wrappers_and_literal_scripts() {
+    let run = |mode, command: &str| {
+        spec_policy(PermissionRuleSpec {
+            default_mode: mode,
+            deny: vec!["Bash(rm *)".into()],
+            ..Default::default()
+        })
+        .evaluate_resource(&Action::Bash, &Resource::Command(command.into()), None)
+    };
+    let mut failures = Vec::new();
+    for command in [
+        "/bin/rm a",
+        "./rm a",
+        "../../bin/rm a",
+        "'/bin/rm' a",
+        "$D/rm a",
+        "command rm a",
+        "command -p -- rm a",
+        "command command /bin/rm a",
+        "builtin command rm a",
+        "exec rm a",
+        "exec -cl -a name rm a",
+        "exec -aname rm a",
+        "nohup rm a &",
+        "/usr/bin/time -p rm a",
+        "/usr/bin/time -o log --format %e rm a",
+        "env rm a",
+        "/usr/bin/env -i A=1 B=$x rm a",
+        "env -u HOME --chdir=/ rm a",
+        "env - rm a",
+        "env - PATH=/bin rm a",
+        "env - -u HOME rm a",
+        "env -S 'rm a'",
+        "env --split-string='-i rm a'",
+        "nice -n 5 rm a",
+        "nice -5 rm a",
+        "timeout -k 1s 5 rm a",
+        "stdbuf -oL rm a",
+        "setsid rm a",
+        "sudo -u root A=1 rm a",
+        "doas -u root rm a",
+        "ls | xargs -0 -n 1 rm",
+        "ls | xargs -I {} rm {}",
+        "busybox rm a",
+        "bash -c 'rm a'",
+        "bash -c \"rm a\"",
+        "bash -c rm\\ a",
+        "/bin/sh -ec 'cd x && rm a'",
+        "bash --norc -euo pipefail -c 'rm a'",
+        "bash +e -c -x -- 'rm a'",
+        "bash -login -c 'rm a'",
+        "bash -rcfile x -norc -c 'rm a'",
+        "zsh -lc 'echo \"$(rm a)\"'",
+        "bash -c 'rm \"$@\"' _ a",
+        "bash -c \"bash -c 'env rm a'\"",
+        "eval rm a",
+        "eval 'ls;' 'rm a'",
+        "echo $(command rm a)",
+        "f() { exec rm a; }; f",
+    ] {
+        for mode in [PermissionModel::Bypass, PermissionModel::Default] {
+            let got = run(mode, command);
+            if got != Mode::Deny {
+                failures.push(format!("{mode:?} {got:?}: {command}"));
+            }
+        }
+    }
+    for command in [
+        "/bin/rmdir a",
+        "echo rm a",
+        "command -v rm a",
+        "command -V rm a",
+        "echo bash -c 'rm a'",
+        "git commit -m 'rm a'",
+        "bash -c 'echo rm a'",
+        "bash script.sh rm a",
+        "bash -norc 'rm a'",
+        "env -u rm a",
+        "timeout 5 make rm a",
+        // Only known when it runs, as the guide says.
+        "bash -c \"$x\"",
+        "eval \"$x\"",
+        "$x a",
+    ] {
+        let got = run(PermissionModel::Bypass, command);
+        if got != Mode::Allow {
+            failures.push(format!("benign {got:?}: {command}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A script that cannot be analyzed is blocked behind `bash -c` as it is
+/// without it, and only when a Bash deny asks for the analysis.
+#[test]
+fn unanalyzable_literal_scripts_fail_closed_only_for_bash_denies() {
+    for command in [
+        "bash -c 'shopt -s extglob; ls'",
+        "sh -c 'echo ${x'",
+        "eval 'time -- ls'",
+        &format!("{}rm a", "eval ".repeat(20)),
+        &"command ".repeat(1500),
+    ] {
+        let run = |deny: &str, mode| {
+            spec_policy(PermissionRuleSpec {
+                default_mode: mode,
+                deny: vec![deny.into()],
+                allow: vec![format!("Bash({})", command.trim())],
+                ..Default::default()
+            })
+            .evaluate_resource(
+                &Action::Bash,
+                &Resource::Command(command.into()),
+                None,
+            )
+        };
+        assert_eq!(
+            run("Bash(hidden*)", PermissionModel::Bypass),
+            Mode::Deny,
+            "{command:.80}"
+        );
+        // The rules on allowed commands judge the command as it is written.
+        assert_eq!(
+            run("Read(.env)", PermissionModel::DontAsk),
+            Mode::Allow,
+            "{command:.80}"
+        );
+    }
+}
+
+/// Seeing through a spelling makes denies and asks stricter and no allow wider.
+#[test]
+fn allow_rules_judge_the_command_as_written() {
+    let allow = policy(&["Bash(rm *)", "Bash(git status)"], &[]);
+    let eval = |p: &PermissionPolicy, c: &str| {
+        p.evaluate_resource(&Action::Bash, &Resource::Command(c.into()), None)
+    };
+    assert_eq!(eval(&allow, "rm a"), Mode::Allow);
+    for command in [
+        "/bin/rm a",
+        "./rm a",
+        "command rm a",
+        "env rm a",
+        "sudo rm a",
+        "xargs rm a",
+        "bash -c 'rm a'",
+        "eval 'rm a'",
+        "rm a && ./git status",
+    ] {
+        assert_eq!(eval(&allow, command), Mode::Ask, "{command}");
+    }
+    let shells = policy(&["Bash(bash *)", "Bash(env *)"], &[]);
+    for command in ["bash -c 'rm a'", "env rm a"] {
+        assert_eq!(eval(&shells, command), Mode::Allow, "{command}");
+    }
+    let ask = spec_policy(PermissionRuleSpec {
+        allow: vec!["Bash".into()],
+        ask: vec!["Bash(git push *)".into()],
+        ..Default::default()
+    });
+    assert_eq!(eval(&ask, "git status"), Mode::Allow);
+    for command in [
+        "/usr/bin/git push origin",
+        "env GIT_TRACE=1 git push origin",
+        "bash -c 'git push origin'",
+    ] {
+        assert_eq!(eval(&ask, command), Mode::Ask, "{command}");
+    }
+}
+
+/// `Edit` and `Write` denies cover the files that common programs write, and
+/// file denies hold inside a literal script.
+#[test]
+fn file_denies_cover_written_operands_and_literal_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let run = |rule: &str, command: &str| {
+        spec_policy(PermissionRuleSpec {
+            default_mode: PermissionModel::Bypass,
+            deny: vec![rule.into()],
+            ..Default::default()
+        })
+        .evaluate_resource(
+            &Action::Bash,
+            &Resource::Command(command.into()),
+            Some(&root),
+        )
+    };
+    let mut failures = Vec::new();
+    for rule in ["Write(locked.txt)", "Edit(locked.txt)"] {
+        for command in [
+            "echo x | tee locked.txt",
+            "echo x | tee -a out ./locked.txt >/dev/null",
+            "echo x | /usr/bin/tee -- locked.txt",
+            "echo x | sudo tee locked.txt",
+            "mv ok.txt locked.txt",
+            "mv -f -- ok.txt sub/../locked.txt",
+            "mv $x locked.txt",
+            "mv sub/locked.txt .",
+            "mv -t . ok.txt sub/locked.txt",
+            "cp ok.txt locked.txt",
+            "cp --target-directory=. sub/locked.txt",
+            "cp -S .bak ok.txt locked.txt",
+            "ln -sf ok.txt locked.txt",
+            "ln -s sub/locked.txt",
+            "install -m 600 ok.txt locked.txt",
+            "dd if=ok.txt of=locked.txt",
+            "truncate -s 0 locked.txt",
+            "truncate --size=0 locked.txt",
+            "sed -i s/a/b/ locked.txt",
+            "sed -i '' s/a/b/ locked.txt",
+            "sed -i.bak -e s/a/b/ ok.txt locked.txt",
+            "sed -Ei 's/a/b/' locked.txt",
+            "sed --in-place -f script locked.txt",
+            "bash -c 'echo x > locked.txt'",
+            "bash -c 'mv ok.txt locked.txt'",
+            "bash -c 'echo x > locked.txt'; bash -c 'shopt -s nullglob; ls'",
+            "bash -c 'shopt -s nullglob; ls'; bash -c 'echo x > locked.txt'",
+            "env tee locked.txt",
+            "env - tee locked.txt",
+        ] {
+            let got = run(rule, command);
+            if got != Mode::Deny {
+                failures.push(format!("{rule} {got:?}: {command}"));
+            }
+        }
+        for command in [
+            "cat locked.txt",
+            "mv ok.txt other.txt",
+            "cp locked.txt copy.txt",
+            "sed s/a/b/ locked.txt",
+            "sed -n -e p locked.txt",
+            "dd if=locked.txt of=copy.txt",
+            "truncate -r locked.txt ok.txt",
+            "tee locked.txt.bak",
+            "bash -c 'cat locked.txt'",
+            "mv ok.txt \"$x\"",
+        ] {
+            let got = run(rule, command);
+            if got != Mode::Allow {
+                failures.push(format!("benign {rule} {got:?}: {command}"));
+            }
+        }
+    }
+    // The file keeps its name only in a directory.
+    for command in [
+        "cp a.pem sub",
+        "cp a.pem new/",
+        "cp a.pem ..",
+        "cp a.pem ~",
+        "cp a.pem b.txt new",
+        "cp -t new a.pem",
+        "ln -s sub/a.pem",
+    ] {
+        let got = run("Edit(/**/*.pem)", command);
+        if got != Mode::Deny {
+            failures.push(format!("Edit(/**/*.pem) {got:?}: {command}"));
+        }
+    }
+    for command in [
+        "cp a.pem a.pem.bak",
+        "mv sub/a.pem old.txt",
+        "ln -s a.pem link",
+        "install -m 600 a.pem out.txt",
+        "cp a.pem \"$x\"",
+    ] {
+        let got = run("Edit(**/*.pem)", command);
+        if got != Mode::Allow {
+            failures.push(format!("benign Edit(**/*.pem) {got:?}: {command}"));
+        }
+    }
+    for command in [
+        "bash -c 'cat .env'",
+        "bash -c 'cat .env' && zsh -c 'print ${(k)a}'",
+        "sh -c 'wc -l < .env'",
+        "bash -c 'cat \"$1\"' _ .env",
+        "eval 'cat .env'",
+        "command cat .env",
+        "env -S 'cat .env'",
+        "dd if=.env",
+    ] {
+        let got = run("Read(.env)", command);
+        if got != Mode::Deny {
+            failures.push(format!("Read(.env) {got:?}: {command}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[tokio::test]
 async fn bypass_shell_denials_explain_the_rule() {
     let (plane, _asks) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
@@ -2500,6 +2793,27 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
             200,
             format!("if :; then :; {}fi", "elif :; then :; ".repeat(500)),
         ),
+        ("wrapper chain", 200, "command ".repeat(2000)),
+        (
+            "wrapped commands",
+            200,
+            (0..600).map(|i| format!("/bin/env ./x{i};")).collect(),
+        ),
+        (
+            "copies below a long target",
+            200,
+            format!("cp {}{}", "a ".repeat(1500), "b/".repeat(1500)),
+        ),
+        (
+            "literal scripts",
+            200,
+            "bash -c 'eval \"env ls; env ls\"';".repeat(400),
+        ),
+        (
+            "long literal script",
+            200,
+            format!("bash -c '{}'", "echo a b c;".repeat(300)),
+        ),
     ];
     cases.extend(reparse.iter().cloned());
     fn thread_cpu_now() -> Duration {
@@ -2516,11 +2830,27 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         START.get_or_init(std::time::Instant::now).elapsed()
     }
+    // Each copied file gets a path below a target that does not exist.
+    let copies = |files: usize, depth: usize| {
+        let files: String = (0..files).map(|i| format!("f{i} ")).collect();
+        format!("cp {files}{}t", "d/".repeat(depth))
+    };
+    let copies = [copies(1900, 60), copies(514, 240), copies(258, 480)];
     let slow = std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
             let rules = policy(&["Bash(git diff *)"], &["Bash(hidden*)"]);
             let mut slow = Vec::new();
+            let dir = tempfile::tempdir().unwrap();
+            let edits = policy(&[], &["Edit(zz/**)"]);
+            for cmd in copies {
+                let started = thread_cpu_now();
+                edits.evaluate_resource(&Action::Bash, &Resource::Command(cmd), Some(dir.path()));
+                let took = thread_cpu_now().saturating_sub(started);
+                if took > Duration::from_millis(400) {
+                    slow.push(format!("copies into a deep target: {took:?}, limit 400 ms"));
+                }
+            }
             for (name, limit, cmd) in cases {
                 let started = thread_cpu_now();
                 let mode = rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd), None);
