@@ -246,3 +246,78 @@ async fn connect_runtime_handoff_defers_migration_until_run_pending_migrations()
     );
     drop(handoff_store);
 }
+
+/// Everything a database says about its schema, except when each migration ran.
+async fn schema(conn: &mut sqlx::SqliteConnection) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for sql in [
+        "SELECT type || '|' || name || '|' || tbl_name || '|' || coalesce(sql, '') FROM sqlite_schema ORDER BY type, name",
+        "SELECT version || '|' || description || '|' || success || '|' || hex(checksum) FROM _sqlx_migrations ORDER BY version",
+        "SELECT key || '|' || value FROM schema_meta ORDER BY key",
+        "SELECT CAST(user_version AS TEXT) FROM pragma_user_version",
+    ] {
+        rows.extend(
+            sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap(),
+        );
+    }
+    rows
+}
+
+#[tokio::test]
+async fn a_fresh_database_is_the_same_as_one_that_sqlx_migrated() {
+    use sqlx::Connection as _;
+
+    let mut migrator = embedded_migrator(STORE_MIGRATIONS).await.unwrap();
+    let mut fresh = sqlx::SqliteConnection::connect(":memory:").await.unwrap();
+    run_migrations_with_compat(&mut fresh, &mut migrator, STORE_MIGRATION_COMPAT)
+        .await
+        .unwrap();
+
+    let mut migrated = sqlx::SqliteConnection::connect(":memory:").await.unwrap();
+    migrator.run_direct(&mut migrated).await.unwrap();
+    record_migration_compat_metadata(&mut migrated, STORE_MIGRATION_COMPAT)
+        .await
+        .unwrap();
+    let version = SessionStore::compiled_schema_version();
+    sqlx::raw_sql(&std::fmt::format(format_args!(
+        "PRAGMA user_version = {version}"
+    )))
+    .execute(&mut migrated)
+    .await
+    .unwrap();
+    let expected = schema(&mut migrated).await;
+    assert!(expected.len() > STORE_MIGRATIONS.len());
+    assert_eq!(schema(&mut fresh).await, expected);
+
+    // SQLx accepts the result as its own and has nothing left to do.
+    migrator.run_direct(&mut fresh).await.unwrap();
+    assert_eq!(schema(&mut fresh).await, expected);
+}
+
+#[tokio::test]
+async fn a_failed_fresh_schema_leaves_the_database_empty() {
+    use sqlx::Connection as _;
+
+    let broken: hya_sqlite_migrations::EmbeddedMigrations = &[
+        (
+            1,
+            "it's fine",
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT)",
+        ),
+        (2, "broken", "CREATE TABLE schema_meta (key TEXT)"),
+    ];
+    let mut migrator = embedded_migrator(broken).await.unwrap();
+    let mut conn = sqlx::SqliteConnection::connect(":memory:").await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let result = run_migrations_with_compat(&mut tx, &mut migrator, &[]).await;
+    assert!(matches!(result, Err(StoreError::Sqlite(_))), "{result:?}");
+    tx.rollback().await.unwrap();
+    let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(tables, 0);
+}
