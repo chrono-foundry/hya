@@ -1098,9 +1098,14 @@ pub(super) async fn wait_turn(
     AxumPath((id, turn)): AxumPath<(String, String)>,
     headers: HeaderMap,
     Query(q): Query<QMap>,
+    body: axum::body::Bytes,
 ) -> V2Res<pb::TurnInfo> {
-    let req: pb::WaitTurnRequest =
+    let mut req: pb::WaitTurnRequest =
         query_request(&[("session", id.as_str()), ("turn", turn.as_str())], &q)?;
+    // Unset in the query, in either spelling of the field.
+    if req.timeout_ms == 0 {
+        req.timeout_ms = body_or_default::<pb::WaitTurnRequest>(&body)?.timeout_ms;
+    }
     Ok(Json(
         wait_turn_info(&st, req, drain::forwarded(&headers)).await?,
     ))

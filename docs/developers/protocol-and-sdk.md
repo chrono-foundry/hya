@@ -162,7 +162,7 @@ Save `turn.id` from the response as `turn` if you want to wait, cancel or steer.
 <details class="guide-detail">
 <summary>Wait for completion, cancel a turn or handle a busy session</summary>
 
-`CreateTurn` returns immediately while events stream over SSE until `messageFinished` (`409 session_busy` if a turn is already active; `429 overloaded` if admission queues are full). Scripts that prefer blocking over streaming can wait on `POST $base/v2/sessions/$session/turns/$turn/wait?timeoutMs=60000` (or cancel with `POST .../cancel`).
+`CreateTurn` returns immediately while events stream over SSE until `messageFinished` (`409 session_busy` if a turn is already active; `429 overloaded` if admission queues are full). Scripts that prefer blocking over streaming can wait on `POST $base/v2/sessions/$session/turns/$turn/wait?timeoutMs=60000`, or send `{"timeoutMs": 60000}` as the JSON body (or cancel with `POST .../cancel`).
 
 </details>
 

@@ -1505,6 +1505,33 @@ async fn revert_hides_turns_restores_files_commits_and_maps_errors() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn wait_takes_its_timeout_from_the_query_or_the_body() {
+    let gate = Arc::new(Semaphore::new(0));
+    let app = router(
+        state_with_provider(GatedProvider::new(gate.clone()))
+            .await
+            .build(),
+    );
+    let session = create_session(&app, &std::env::temp_dir()).await;
+    let turn = start_turn(&app, &session, json!({"prompt": {"text": "wait"}})).await;
+    let uri = format!("/v2/sessions/{session}/turns/{turn}/wait");
+    for (query, body) in [
+        ("", json!({"timeoutMs": 1})),
+        ("?timeoutMs=1", json!({})),
+        ("?timeout_ms=1", json!({})),
+        ("?timeoutMs=1", json!({"timeoutMs": 600_000})),
+    ] {
+        let waited = ok_post(&app, &format!("{uri}{query}"), body).await;
+        assert_eq!(waited["state"], "TURN_STATE_RUNNING", "{query}");
+    }
+    assert_bad(post(&app, &uri, json!({"timeoutMs": "soon"})).await);
+    gate.add_permits(1);
+    assert_eq!(
+        wait_turn(&app, &session, &turn).await["state"],
+        "TURN_STATE_FINISHED"
+    );
+}
+
 async fn fork_rejects_only_cuts_including_an_unfinished_reply() {
     let gate = Arc::new(Semaphore::new(0));
     let entered = Arc::new(Semaphore::new(0));
@@ -2042,6 +2069,7 @@ async fn v2_sessions_lifecycle_suite_3() {
 #[tokio::test]
 async fn v2_sessions_lifecycle_suite_4() {
     revert_hides_turns_restores_files_commits_and_maps_errors().await;
+    wait_takes_its_timeout_from_the_query_or_the_body().await;
     fork_rejects_only_cuts_including_an_unfinished_reply().await;
     fork_copies_head_or_cut_preserves_metadata_and_maps_errors().await;
     restart_prestart_cancel_failure_and_chained_restore().await;

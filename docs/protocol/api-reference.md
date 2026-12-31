@@ -1193,6 +1193,8 @@ Read the current state of one turn.
 ### `Turn.WaitTurn`
 
 Block until the turn reaches a terminal state or the timeout elapses.
+Over HTTP, `timeoutMs` goes in the query or in the JSON body; the query
+wins. When the timeout elapses, the response is the running turn.
 
 
 ### `Turn.CancelTurn`
