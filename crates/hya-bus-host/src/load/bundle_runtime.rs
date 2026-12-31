@@ -572,6 +572,41 @@ pub fn prepared_bundle_skill_exports(
         .collect()
 }
 
+/// The module that serves a tool or hook of a JavaScript bundle: the resource
+/// itself, or `runtime.entry` when the resource only describes it.
+fn js_module<'a>(bundle: &'a Bundle, resource: &'a PreparedResource) -> &'a str {
+    let path = resource.source_path.as_str();
+    let entry = bundle.runtime().and_then(|rt| rt.entry.as_deref());
+    entry
+        .filter(|_| crate::bundle::is_descriptor(path))
+        .unwrap_or(path)
+}
+
+/// The Bun process that serves the tools and hooks of a bundle that declares no
+/// process itself.
+pub fn managed_js_process(bundle: &Bundle) -> Result<Option<PreparedProcessExtension>, CoreError> {
+    let resources = bundle.tools().iter().chain(bundle.hooks());
+    let modules: BTreeSet<_> = resources.map(|r| js_module(bundle, r)).collect();
+    if is_native_runtime(bundle) || modules.is_empty() {
+        return Ok(None);
+    }
+    let mut command = crate::load::plugins::bundle_sidecar_command().ok_or_else(|| {
+        CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
+    })?;
+    command.extend(["--plugin-id".into(), bundle.namespace().into()]);
+    for path in modules {
+        command.extend([
+            "--bundle-extension".into(),
+            format!("${{BUNDLE_ROOT}}/{path}"),
+        ]);
+    }
+    Ok(Some(PreparedProcessExtension {
+        kind: PreparedProcessKind::Bun,
+        command,
+        timeout_ms: None,
+    }))
+}
+
 pub async fn prepare_source(
     catalog: &PreparedCatalog,
     parts: BundleRuntimeParts<'_>,
@@ -582,30 +617,8 @@ pub async fn prepare_source(
     let apis = catalog.bundle_apis(id);
     let permission_modes = catalog.bundle_permission_modes(id);
     let commands = commands_from_bundle(bundle).map_err(CoreError::Invalid)?;
-    let implicit = if !is_native_runtime(bundle) && process.is_none() && bundle.agents().is_empty()
-    {
-        let eps: BTreeSet<_> = bundle
-            .tools()
-            .iter()
-            .chain(bundle.hooks())
-            .map(|r| r.source_path.as_str())
-            .collect();
-        if eps.is_empty() {
-            None
-        } else {
-            let mut cmd = crate::load::plugins::bundle_sidecar_command().ok_or_else(|| {
-                CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
-            })?;
-            cmd.extend(["--plugin-id".into(), bundle.namespace().into()]);
-            for p in eps {
-                cmd.extend(["--bundle-extension".into(), format!("${{BUNDLE_ROOT}}/{p}")]);
-            }
-            Some(PreparedProcessExtension {
-                kind: PreparedProcessKind::Bun,
-                command: cmd,
-                timeout_ms: None,
-            })
-        }
+    let implicit = if process.is_none() && bundle.agents().is_empty() {
+        managed_js_process(bundle)?
     } else {
         None
     };
@@ -1553,7 +1566,7 @@ pub mod sidecar {
                 })?;
             let matches: Vec<_> = exts
                 .iter()
-                .filter(|e| e.source_path == res.source_path)
+                .filter(|e| e.source_path == selected_module(binding, owner, res))
                 .collect();
             let [ext] = matches.as_slice() else {
                 return Err(CoreError::Invalid(format!(
@@ -1611,22 +1624,33 @@ pub mod sidecar {
             .collect()
     }
 
+    fn selected_module<'a>(
+        binding: &'a TurnBinding,
+        owner: &str,
+        resource: &'a PreparedResource,
+    ) -> &'a str {
+        let mut bundles = binding.bundle_catalog().bundles().iter();
+        bundles
+            .find(|b| b.identity().id == owner)
+            .map_or(&resource.source_path, |b| super::js_module(b, resource))
+    }
+
     fn module_resources<'a>(
         binding: &'a TurnBinding,
         agent: &str,
         kind: ExportKind,
     ) -> Result<Vec<&'a PreparedResource>, CoreError> {
         let (bundle_id, entries) = selected_entries(binding, agent)?;
-        let paths: BTreeSet<_> = entries
+        let modules: BTreeSet<_> = entries
             .into_iter()
-            .map(|(_, r)| r.source_path.as_str())
+            .map(|(owner, r)| selected_module(binding, owner, r))
             .collect();
         Ok(binding
             .bundle_catalog()
             .bundle_resources(bundle_id, kind)
             .into_iter()
             .flatten()
-            .filter(|r| paths.contains(r.source_path.as_str()))
+            .filter(|r| modules.contains(selected_module(binding, bundle_id, r)))
             .collect())
     }
 

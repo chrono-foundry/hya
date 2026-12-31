@@ -8,6 +8,12 @@ use hya_domain::domain::{
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Whether a tool or hook resource is a descriptor and not the module itself.
+pub fn is_descriptor(path: &str) -> bool {
+    let extensions = [".json", ".yaml", ".yml"];
+    extensions.iter().any(|ext| path.ends_with(ext))
+}
+
 /// Resolve a single tool or its named entry in a multi-tool descriptor.
 pub fn tool_descriptor_value(resource: &PreparedResource) -> Result<Value, String> {
     let path = &resource.source_path;
@@ -42,7 +48,7 @@ pub fn tool_descriptor_values(bundle: &Bundle) -> Result<Vec<Value>, String> {
 /// Read the alias names declared by a tool descriptor in a prepared bundle.
 pub fn tool_descriptor_aliases(resource: &PreparedResource) -> Result<Vec<String>, String> {
     let path = resource.source_path.as_str();
-    if !(path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml")) {
+    if !is_descriptor(path) {
         return Ok(Vec::new());
     }
     let val = tool_descriptor_value(resource)?;
@@ -81,7 +87,7 @@ impl ToolDeclaration {
 /// Read what a tool descriptor in a prepared bundle declares.
 pub fn tool_declaration(resource: &PreparedResource) -> Result<ToolDeclaration, String> {
     let path = resource.source_path.as_str();
-    if !(path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml")) {
+    if !is_descriptor(path) {
         return Ok(ToolDeclaration::default());
     }
     serde_json::from_value(tool_descriptor_value(resource)?).map_err(|e| format!("{path}: {e}"))

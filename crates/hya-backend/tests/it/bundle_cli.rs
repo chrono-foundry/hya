@@ -779,6 +779,52 @@ for line in sys.stdin:
 }
 
 #[test]
+fn bundle_verify_protocol_smoke_runs_a_declared_process_without_bun() -> TestResult {
+    let scratch = Scratch::new("hya-bundle-smoke-no-bun")?;
+    let root = &scratch.0;
+    let package = write_pkg(
+        root,
+        "py-hook",
+        vec![
+            (
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/py-hook, version: 0.1.0, publisher: acme }\nresources:\n  hooks: [{ id: tool.execute.before, path: hooks.json }]\nruntime:\n  kind: js\n  mode: process\n  command: [python3, '${BUNDLE_ROOT}/main.py']\nassets:\n  - { id: main, path: main.py }\n",
+            ),
+            (
+                "hooks.json",
+                br#"{"schema_version":1,"hooks":[{"event":"tool.execute.before","handler":{"kind":"rpc","method":"hook/tool.execute.before"}}]}"#,
+            ),
+            (
+                "main.py",
+                br#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    res = {}
+    if req.get("method") == "initialize":
+        res = {"protocol_version": 1, "plugin": {"id": "py-hook", "version": "0.1.0", "kind": "bun"}, "hooks": [{"name": "tool.execute.before"}], "tools": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+    if req.get("method") == "shutdown":
+        break
+"#,
+            ),
+        ],
+    )?;
+    let out = bundle_cmd(root)
+        .env_remove("BUN")
+        .env("PATH", "/usr/bin:/bin")
+        .args(["bundle", "verify", "--protocol-smoke"])
+        .arg(package)
+        .output()?;
+    assert_success("verify a process bundle without Bun", &out);
+    let text = String::from_utf8(out.stdout)?;
+    assert!(
+        text.contains("protocol_smoke=passed (tools=0 hooks=1"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn bundle_profile_setup_enablement_and_cleanup() -> TestResult {
     let scratch = Scratch::new("bundle-profile-setup")?;
     let src = scratch.0.join("src");

@@ -571,7 +571,11 @@ async fn run_protocol_smoke(
     files: Option<&[SourceFile]>,
 ) -> anyhow::Result<String> {
     let id = &b.identity().id;
-    let Some(proc) = prep.bundle_process(id) else {
+    let managed = match prep.bundle_process(id) {
+        Some(_) => None,
+        None => crate::app::bundle_runtime::managed_js_process(b)?,
+    };
+    let Some(proc) = prep.bundle_process(id).or(managed.as_ref()) else {
         return Ok("skipped (no process runtime)".into());
     };
     let tmp = tempfile::tempdir()?;

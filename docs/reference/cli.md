@@ -796,7 +796,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | Command | Description |
 | --- | --- |
 | `hya bundle pack <SOURCE_DIR> <OUTPUT.hyabundle>` | Pack a bundle directory into a deterministic `.hyabundle` archive. |
-| `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run package verification, schema/secret checks (`--strict`), and JS JSON-RPC lifecycle checks (`--protocol-smoke`). Tool parameter arrays without `items` produce a warning, or an error with `--strict`. |
+| `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run package verification, schema/secret checks (`--strict`), and JS JSON-RPC lifecycle checks (`--protocol-smoke`). `--protocol-smoke` starts the bundle's process, so use it only for a bundle whose code you trust. It applies to `mode: managed`, `mode: process` and `mode: claude`; bundles without a process report `skipped`. Tool parameter arrays without `items` produce a warning, or an error with `--strict`. |
 | `hya bundle verify --conformance <CDYLIB>` | Run the [Native ABI v3](../developers/native-abi.md) conformance suite against a compiled shared library in a child process. |
 
 </div>

@@ -436,6 +436,83 @@ async fn claude_plugin_with_agents_guards_the_main_agent() {
     );
 }
 
+/// The managed example of the plugin guide: its tool and hook name JSON descriptors, and the
+/// module is only the runtime entry.
+#[tokio::test]
+async fn managed_bundle_with_descriptors_loads_and_a_broken_module_fails_the_smoke_test() {
+    let env = E2eEnvBuilder::new().build().await.expect("e2e env");
+    let tmp = TempDir::new("managed-descriptors");
+    let guide = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/developers/plugins-and-hooks.md"),
+    )
+    .unwrap();
+    // The code block of the guide that follows `marker`.
+    let block = |marker: &str| {
+        let rest = &guide[guide.find(marker).expect(marker)..];
+        let body = &rest[rest.find("```").unwrap()..];
+        let body = &body[body.find('\n').unwrap() + 1..];
+        body[..body.find("```").unwrap()].to_owned()
+    };
+    let root = tmp.path().join("sql-guard");
+    for (path, marker) in [
+        ("bundle.yaml", "id=\"sidecar-manifest\""),
+        ("extensions/runtime.js", "id=\"sidecar-module\""),
+        ("tools/echo.json", "id=\"sidecar-echo\""),
+        ("hooks/hooks.json", "id=\"sidecar-guard\""),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, block(marker)).unwrap();
+    }
+    let dir = root.to_str().unwrap();
+    let verify = || {
+        env.backend
+            .bundle_cli(&["bundle", "verify", "--strict", "--protocol-smoke", dir])
+            .unwrap()
+    };
+    let verified = verify();
+    crate::common::assert_success(&verified);
+    let report = String::from_utf8_lossy(&verified.stdout).into_owned();
+    assert!(
+        report.contains("passed (tools=1 hooks=1 apis=0)"),
+        "{report}"
+    );
+
+    let package = tmp.path().join("sql-guard.hyabundle");
+    let package = package.to_str().unwrap();
+    for args in [
+        &["bundle", "pack", dir, package][..],
+        &["bundle", "install", "-y", package],
+    ] {
+        crate::common::assert_success(&env.backend.bundle_cli(args).unwrap());
+    }
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("sql-guard__echo", json!({"text": "FROM_THE_GUIDE"})),
+        tool_step("bash", json!({"command": "echo 'DROP DATABASE x'"})),
+        text_step("DONE"),
+    ]);
+    let session = env.create_session().await.unwrap();
+    env.prompt(session, "use the plugin").await.unwrap();
+    let seen = env.fake.request_text_from(before + 2);
+    assert!(
+        seen.contains("Echo: FROM_THE_GUIDE") && seen.contains("Refusing destructive SQL in bash"),
+        "{seen}"
+    );
+
+    std::fs::write(
+        root.join("extensions/runtime.js"),
+        "throw new Error('MODULE_IS_BROKEN')",
+    )
+    .unwrap();
+    let broken = verify();
+    assert!(
+        !broken.status.success(),
+        "a module that cannot start passed: {}",
+        String::from_utf8_lossy(&broken.stdout)
+    );
+}
+
 async fn bundle_process_mcp_hooks_js_and_live_config(env: E2eEnv) -> E2eEnv {
     let tmp = TempDir::new("bundle-process");
     let original_pid = env.backend.pid();
