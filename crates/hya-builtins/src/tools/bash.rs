@@ -378,7 +378,7 @@ async fn start_background(
     let lp = display_path(&log);
     let kind = if service { "service" } else { "background" };
     let mut note = format!(
-        "[{kind} job {id} started · process group {pgid} · output: {lp}]\nThe command runs in the background and {limit}; {wake}. Do not poll it. Read or grep its output file when you need it, call `job` with op `wait` only when you cannot continue without the result, and `job` with op `stop` when it is no longer needed."
+        "[{kind} job {id} started · process group {pgid} · output: {lp}]\nThe command runs in the background and {limit}; {wake}. Do not poll it. Read or grep its output file when you need it. If you have the `job` tool, call it with op `wait` only when you cannot continue without the result, and with op `stop` when the job is no longer needed."
     );
     if let Some(p) = &pattern {
         let _ = write!(
@@ -388,7 +388,7 @@ async fn start_background(
     }
     if tty {
         note.push_str(
-            "\nIt runs in a terminal (TERM=dumb); send it keystrokes with `job` op `input`.",
+            "\nIt runs in a terminal (TERM=dumb); the `job` tool, if you have it, sends it keystrokes with op `input`.",
         );
     }
     cap(json!({

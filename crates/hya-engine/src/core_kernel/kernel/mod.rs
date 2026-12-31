@@ -67,6 +67,7 @@ pub fn empty_turn_events(
     session: SessionId,
     parts: &[PartProjection],
     tokens: Option<u64>,
+    todo_offered: bool,
 ) -> Vec<E> {
     let thoughts: Vec<_> = parts
         .iter()
@@ -75,7 +76,7 @@ pub fn empty_turn_events(
             _ => None,
         })
         .collect();
-    let mut notice = empty_turn_notice(tokens);
+    let mut notice = empty_turn_notice(tokens, todo_offered);
     if !thoughts.is_empty() {
         notice.push_str("\n\nWhere your previous thinking left off:\n");
         notice.push_str(&format_reasoning_excerpt(&thoughts.join("\n\n")));
@@ -819,8 +820,11 @@ mod tests {
         let s = step_error_summary(&mb);
         assert!(s.ends_with('…') && s.chars().count() == 512);
         assert!(is_completion_check(COMPLETION_CHECK));
-        assert!(is_empty_turn_notice(&empty_turn_notice(Some(42))));
-        assert!(!empty_turn_notice(None).contains("output tokens"));
+        assert!(is_empty_turn_notice(&empty_turn_notice(Some(42), true)));
+        assert!(!empty_turn_notice(None, true).contains("output tokens"));
+        assert!(empty_turn_notice(None, true).contains("todo"));
+        let without = empty_turn_notice(None, false);
+        assert!(is_empty_turn_notice(&without) && !without.contains("todo"));
         let cut = DeadlineCut {
             stage: crate::tool::deadline::Stage::WrapUp,
             reasoning: "thought".into(),

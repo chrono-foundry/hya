@@ -1861,7 +1861,8 @@ impl Harness for EngineHarness<'_> {
                 return Ok(false);
             }
             self.s.empty_turns += 1;
-            let evs = kernel::empty_turn_events(self.session, parts, self.s.output_tokens);
+            let todo = kernel::tools::is_offered(self.offered_tools(), kernel::tools::TODO);
+            let evs = kernel::empty_turn_events(self.session, parts, self.s.output_tokens, todo);
             self.emit_batch(evs).await?;
             Ok(true)
         })

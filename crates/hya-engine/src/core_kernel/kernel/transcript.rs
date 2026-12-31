@@ -24,10 +24,15 @@ pub fn is_completion_check(text: &str) -> bool {
 pub fn is_empty_turn_notice(text: &str) -> bool {
     text.split(':').next() == EMPTY_TURN.split(':').next()
 }
-pub(crate) fn empty_turn_notice(tokens: Option<u64>) -> String {
-    match tokens {
+pub(crate) fn empty_turn_notice(tokens: Option<u64>, todo_offered: bool) -> String {
+    let notice = match tokens {
         Some(n) => EMPTY_TURN.replace("{n}", &n.to_string()),
         None => EMPTY_TURN.replace(" (after {n} output tokens)", ""),
+    };
+    if todo_offered {
+        notice
+    } else {
+        notice.replace(" or the todo list", "")
     }
 }
 pub(crate) fn trunc_window(s: &str, head: usize, tail: usize) -> String {

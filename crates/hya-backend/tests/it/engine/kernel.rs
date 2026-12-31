@@ -3151,7 +3151,7 @@ async fn bash_background_job_tty_input_and_notify() {
         json!({"command": "[ -t 0 ] && echo is-tty; read -r a; echo \"got:$a\"; read -r b; echo \"bye:$b\"", "background": true, "tty": true})
     );
     assert_eq!(out["metadata"]["tty"], true);
-    assert!(tool_result_text(&out).contains("`job` op `input`"));
+    assert!(tool_result_text(&out).contains("op `input`"));
     let id = out["job_id"].as_str().unwrap().to_owned();
     let typed = tool_ok!(
         job,
