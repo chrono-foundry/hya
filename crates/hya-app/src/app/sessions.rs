@@ -3,6 +3,7 @@
 pub mod retention;
 
 use super::session_content::TEMP_CHAT;
+use super::session_content::typed_prompt;
 pub use super::session_content::{is_temp_chat, message_text};
 use super::{
     HostControls, PersistentAgentModelControl,
@@ -511,13 +512,11 @@ impl Sessions<'_> {
             return Err(ApiError::session_busy());
         }
         let prompt_text = match at {
-            ForkAt::Message(cut) => proj
-                .session
-                .messages
-                .iter()
-                .find(|m| m.id == cut)
-                .map(|m| message_text(&m.parts))
-                .unwrap_or_default(),
+            ForkAt::Message(cut) => {
+                let messages = &proj.session.messages;
+                let at = messages.iter().position(|m| m.id == cut);
+                typed_prompt(&messages[at.unwrap_or(messages.len())..])
+            }
             _ => String::new(),
         };
         // A source root that is gone, replaced, or no longer trusted is not copied.

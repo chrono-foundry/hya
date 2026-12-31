@@ -44,7 +44,7 @@ pub use {
         StepApprovalBatch, StoreHostAdapter, StreamGovernorPolicy, TurnLease, TurnOutcome,
         TurnOutcomeWatch, fork_cut,
         session_state::{CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES},
-        shell::{ClaimedUserTool, ShellTurnOutcome},
+        shell::{ClaimedUserTool, SHELL_NOTE, ShellTurnOutcome},
         turn::{
             DrivenTurn, DrivenTurnAdmission, ExplicitModelRoute, ExplicitModelRouteCandidate,
             ExplicitTurnRoute,

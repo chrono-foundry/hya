@@ -1193,6 +1193,8 @@ Read the current state of one turn.
 ### `Turn.WaitTurn`
 
 Block until the turn reaches a terminal state or the timeout elapses.
+Over HTTP, `timeoutMs` goes in the query or in the JSON body; the query
+wins. When the timeout elapses, the response is the running turn.
 
 
 ### `Turn.CancelTurn`
@@ -1656,7 +1658,7 @@ Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_o
 |---|---|---|
 | `directory` (1) | `string` | Directory scope (absolute). Ignored when `session` is set. |
 | `session` (2) | `string` | Inspect the snapshot bound to this session. Wins over `directory`. |
-| `kind` (3) | `string` | Optional filter by mount kind (for example `tool`, `api`, `hook`, `contract`). |
+| `kind` (3) | `string` | Optional filter by mount kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`, `events` or `contract`) or by domain as in `BusMountEntry` (for example `hya.tool`). Any other value is an invalid argument. |
 | `conflicts_only` (4) | `bool` | When true, return only mount points with conflicts or fallback conflicts. |
 
 ### `ListMountsResponse`
@@ -4359,7 +4361,7 @@ A pending revert of a session.
 | Field | Type | Description |
 |---|---|---|
 | `message_id` (1) | `string` | The reverted user message (the first hidden message). |
-| `text` (2) | `string` | Text of that user message, e.g. to put it back in the composer. |
+| `text` (2) | `string` | Text of that user message, e.g. to put it back in the composer. For a `!` command, `!` and the command. |
 | `hidden_messages` (3) | `uint32` | Number of hidden messages (the reverted message and every later one). |
 | `files` (4) | `repeated RevertedFile` | Files the revert restored, each as the revert left it. |
 
@@ -4493,7 +4495,7 @@ clears the existing roots. The same validation as for creation applies.
 | Field | Type | Description |
 |---|---|---|
 | `session` (1) | `SessionInfo` | Projection summary of the forked session. |
-| `prompt_text` (2) | `string` | Text of the user message the fork was cut before (`message_id`), e.g. to prefill the composer; empty for a head or `until_seq` fork. |
+| `prompt_text` (2) | `string` | Text of the user message the fork was cut before (`message_id`), e.g. to prefill the composer; empty for a head or `until_seq` fork. For a `!` command, `!` and the command. |
 
 ### `CompactSessionRequest`
 

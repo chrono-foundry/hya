@@ -31,7 +31,7 @@ Use these options when launching Hya without a named subcommand. Some subcommand
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-p, --print <PROMPT>` | — | Single-turn headless shortcut for `hya exec <PROMPT>`. Pass `-` to read from `stdin`. |
-| `-c, --continue` | `false` | Resume the most recent session for the current directory in bare `hya` (conflicts with `-r`). |
+| `-c, --continue` | `false` | In bare `hya`, continue the most recent session of the current Project that is not archived (conflicts with `-r`). |
 | `-r, --resume [<ID>]` | — | Reopen session `<ID>` in bare `hya`, or open the interactive session picker when `<ID>` is omitted. |
 | `--web-port <PORT>` | `3250` | Local browser WebUI port on `127.0.0.1` (`0` picks any free port). |
 | `--allow-host <HOST>` | Loopback only | Extra `Host` header name accepted by an auto-started daemon (repeatable, e.g. `--allow-host hya.lan`). |
@@ -132,9 +132,9 @@ Running `hya` on a TTY connects to (or auto-starts) the background daemon for `-
 
 <div class="docs-tabs" data-label="Launch options">
 
-<div id="start-chat" data-tab="New session">
+<div id="start-chat" data-tab="Start">
 
-Start in the current directory.
+Reopen the latest conversation of the current Project, also one archived by `/exit`. A Project without a conversation gets a new session. Type `/new` for a fresh one.
 
 ```sh
 hya
@@ -144,7 +144,7 @@ hya
 
 <div id="resume-chat" data-tab="Resume">
 
-Continue the latest session in this directory.
+Continue the latest session of this Project that is not archived. `/exit` archives a session, so plain `hya` or `hya -r` reopens it.
 
 ```sh
 hya -c
@@ -195,7 +195,7 @@ For a private relay link, use `hya attach -` and paste it at the hidden prompt. 
 | --- | --- |
 | `<URL \| LINK \| ->` | `http(s)://` server URL, `hya://` relay link, `-` to prompt for a relay link with hidden echo, or omitted to read `$HYA_RELAY_LINK`. |
 | `--web-port <PORT>` | Local WebUI port (`3250` default; `0` picks a free port). |
-| `-c, --continue` | Continue the most recent session for this Project on the target server. |
+| `-c, --continue` | Continue the most recent session for this Project on the target server that is not archived. |
 | `-r, --resume [<ID>]` | Resume a session ID or open the picker. |
 | `--transport <MODE>` | Relay transport binding (`auto`, `grpc`, `ws`; relay links only). |
 | `--ca <PEM>` | Additional trusted TLS root CA PEM file (relay links only). |
@@ -824,7 +824,7 @@ Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The command
 
 | Command | Description |
 | --- | --- |
-| `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with a conflict. |
+| `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with a conflict. `--kind` keeps one kind: `tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`, `events` or `contract`. It also takes a domain as printed, such as `hya.tool` or the namespace of an extension contract. Any other value is an error. |
 | `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show one mount point: its active owner, order, conflicts and candidates (tier, runtime kind, execution mode, lazy state). For a tool such as `hya.tool/read`, this is the full provider order, with unavailable providers marked. |
 | `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List mount conflicts (an agent, skill, command, driver or model protocol name that the first installed bundle keeps, a fallback, or a frozen mount), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
 

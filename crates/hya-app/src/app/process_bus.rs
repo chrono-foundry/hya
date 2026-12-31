@@ -26,7 +26,9 @@ use crate::app::host_runtime::AppHostRuntime;
 use crate::engine::hya_bus::{
     self as bus, Error, LayerReply, Reply, Spec, StreamRequest, StreamTarget,
 };
-use crate::engine::mount_table::{MountStatus, ResolvedExclusiveStack, ResolvedMount};
+use crate::engine::mount_table::{
+    MountStatus, ResolvedExclusiveStack, ResolvedMount, is_process_bus_instance,
+};
 use crate::engine::{BundleApiCall, SourceApis};
 use crate::plugin::messages::{
     BusDiscoverParams, BusDiscoverResult, BusInvokeNextParams, BusInvokeParams, BusInvokeResult,

@@ -16,6 +16,15 @@ use hya_domain::domain::effects::EffectClass;
 /// that it does not list follow.
 pub type ToolPriority = BTreeMap<String, Vec<String>>;
 
+/// The bit that separates the instance IDs of JS `mode: process` bundles from native `bus.id()` values.
+pub const PROCESS_INSTANCE_BIT: u64 = 1 << 63;
+
+/// Whether `instance_id` belongs to a JS `mode: process` bundle generation.
+#[must_use]
+pub const fn is_process_bus_instance(instance_id: u64) -> bool {
+    instance_id & PROCESS_INSTANCE_BIT != 0
+}
+
 /// A single registered mount candidate before adjudication.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountNode {

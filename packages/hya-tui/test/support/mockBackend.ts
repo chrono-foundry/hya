@@ -359,7 +359,7 @@ export class FakeBackend {
     else if (req.session) { initial = byId(req.session); if (!initial) missing = ` · session ${req.session} not found` }
     else if (req.continueSession) {
       initial = project ? newest(this.sessions.filter((s) => !s.parent && !s.archived && s.projectId === project.id)) : undefined
-      if (!initial) missing = !project && req.remote ? " · --continue needs a project" : " · no earlier session in this project"
+      if (!initial) missing = !project && req.remote ? " · --continue needs a project" : project && this.sessions.some((s) => !s.parent && s.projectId === project.id) ? " · every session of this project is archived · /resume reopens one" : " · no earlier session in this project"
     } else if (!req.remote && project) {
       const pRows = this.sessions.filter((s) => s.projectId === project.id), roots = pRows.filter((s) => !s.parent && !s.ephemeral)
       const asked = new Set(this.interactions.flatMap((a) => a.session ? [a.session] : []))

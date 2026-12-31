@@ -112,6 +112,8 @@ Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directl
 | `bypass` | Confirm once when switching in, then skip prompts. Explicit denies still apply by default. |
 | [Auto](auto-review.md) | Let the `hya/auto-review` bundle decide tool requests that would prompt you. Choose the reviewer in `config.toml`. |
 
+**New sessions start in the mode you chose last.** The TUI saves the mode you switch to and applies it to sessions you create with `/new`, also after a restart and in other Projects. `bypass` is the exception: it is never saved, and only later `/new` sessions of the same Project in the same window use it. To declare `bypass` for every new session, set `permission_mode` in [`tui.toml`](../reference/configuration.md#tui-configuration-tuitoml).
+
 **Every mode starts subagents without asking.** Each action of a subagent is still checked. Add `Task` or `Task(<agent>)` to `ask` or `deny` to control which subagents may start, also those started from a REPL Mode script.
 
 **Headless runs can edit files and run commands without a prompt.** Fresh local runs start in `bypass` when no mode, `allow` rule, or `ask` rule applies. Set `default_mode = "dont_ask"` to decline actions that would require approval. This leaves [checkout trust](../advanced/automation.md#headless-checkout-trust-and-permissions) unchanged.

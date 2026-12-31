@@ -140,6 +140,12 @@ impl<'a> SessionReader<'a> {
         })
     }
 
+    /// Sessions of one directory share a binding only on the latest generation.
+    fn on_latest_generation(&self, s: SessionId) -> bool {
+        let g = self.engine.session_generation_info(s);
+        g.runtime_generation == g.latest_generation
+    }
+
     async fn with_live_status(
         &self,
         proj: &Projection,
@@ -466,7 +472,9 @@ impl SessionBatch<'_> {
         if !pending_idle.is_empty() {
             for r in
                 futures::future::join_all(pending_idle.into_iter().map(|(k, s, p)| async move {
-                    if reader.engine.session_bundles_outdated(s, p).await? {
+                    if !reader.on_latest_generation(s)
+                        || reader.engine.session_bundles_outdated(s, p).await?
+                    {
                         return Ok::<_, ApiError>(None);
                     }
                     Ok(Some((
@@ -696,6 +704,7 @@ impl SessionBatch<'_> {
         if let Some(model) = proj.session.model.as_ref() {
             let agent = proj.session.agent.as_ref().map(|a| a.as_str());
             let idle_key = (!outdated
+                && reader.on_latest_generation(session)
                 && !reader.runs.is_busy(session)
                 && proj.session.parent.is_none()
                 && proj.session.agent_model_overrides.is_empty())

@@ -51,6 +51,9 @@ fn git_cmd(w: &Path) -> Command {
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
+        // Name files in patches as they are instead of in octal escapes.
+        "-c",
+        "core.quotePath=false",
         // Inline submodule diffs omit --no-ext-diff and --no-textconv.
         "-c",
         "diff.submodule=short",
@@ -206,12 +209,14 @@ impl VersionControl for Git {
             if !t.is_empty() {
                 chunks.push(t);
             }
+            // Status and tracked patches name files from the repository root.
+            let root = w.join(git_run(w, &["rev-parse", "--show-cdup"])?.trim());
             for (file, code) in git_status_items(w, specs)? {
                 // Lossy decoding mangles a non-UTF-8 name; such a file cannot be named here.
-                if code != "??" || w.join(&file).symlink_metadata().is_err() {
+                if code != "??" || root.join(&file).symlink_metadata().is_err() {
                     continue;
                 }
-                let out = git_cmd(w)
+                let out = git_cmd(&root)
                     .args([
                         "diff",
                         "--no-index",
@@ -220,7 +225,8 @@ impl VersionControl for Git {
                         "--",
                         "/dev/null",
                     ])
-                    .arg(w.join(&file))
+                    // A bare `-` would read standard input.
+                    .arg(if file == "-" { "./-" } else { &file })
                     .output()
                     .map_err(|e| ApiError::internal(e.to_string()))?;
                 if !matches!(out.status.code(), Some(0 | 1)) {
@@ -307,6 +313,41 @@ mod tests {
             diff.lines().any(|line| line == "+initial content"),
             "{diff:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn diff_names_files_as_they_are_from_the_repository_root() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let w = dir.path();
+        git(w, &["init", "-q"])?;
+        std::fs::create_dir_all(w.join("src/深层"))?;
+        std::fs::write(w.join("src/深层/笔记.txt"), "old\n")?;
+        git(w, &["add", "."])?;
+        git(w, &["commit", "-qm", "init"])?;
+        std::fs::write(w.join("src/深层/笔记.txt"), "new\n")?;
+        std::fs::write(w.join("src/新文件.txt"), "x\n")?;
+        std::fs::write(w.join("src/-n.txt"), "x\n")?;
+
+        for at in [w.to_path_buf(), w.join("src")] {
+            let diff = Git.diff(&at, &[]).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let names: Vec<&str> = diff
+                .lines()
+                .filter_map(|line| line.strip_prefix("+++ "))
+                .collect();
+            assert_eq!(
+                names,
+                ["b/src/深层/笔记.txt", "b/src/-n.txt", "b/src/新文件.txt"],
+                "{diff}"
+            );
+        }
+
+        // `git diff --no-index` would read this name as standard input.
+        std::fs::write(w.join("-"), "dash\n")?;
+        let diff = Git
+            .diff(w, &["-".to_owned()])
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(diff.contains("\n+dash\n"), "{diff}");
         Ok(())
     }
 

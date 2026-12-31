@@ -1878,6 +1878,39 @@ async fn project_refresh_before_and_after_creating_config_directory() -> anyhow:
     Ok(())
 }
 
+/// Refresh until one refresh ran in the same input generation as the refresh before
+/// it, and assert that it scanned nothing. `checked` is the generation read before the
+/// refresh before this call; the result is the one the state is now checked at.
+///
+/// macOS can report files that were written before the watch began long after it
+/// began, so another generation is no error here.
+#[cfg(test)]
+async fn refresh_skips_scan(
+    refresh: &ProjectScopeRefresh,
+    runtime: &RuntimeRegistry,
+    scope: &CatalogScope,
+    mut checked: Option<u64>,
+) -> anyhow::Result<Option<u64>> {
+    use std::sync::atomic::Ordering;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let input_gen = refresh.input_generation();
+        let scans = refresh.scope_input_scans.load(Ordering::Relaxed);
+        let changed = refresh.refresh_scope(runtime, scope).await?;
+        let stable = refresh.input_generation() == input_gen;
+        if stable && input_gen == checked {
+            assert!(!changed);
+            assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), scans);
+            return Ok(checked);
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "file events did not settle"
+        );
+        checked = input_gen.filter(|_| stable);
+    }
+}
+
 #[tokio::test]
 async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> anyhow::Result<()> {
     use crate::engine::AgentCatalog;
@@ -1924,9 +1957,8 @@ async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> a
         roots: vec![canon_project.clone()],
     };
     refresh.watch_scope(&runtime, &scope, &canon_project);
-    let gen0 = refresh
-        .input_generation()
-        .ok_or_else(|| anyhow::anyhow!("expected active file watcher generation"))?;
+    let mut gen0 = refresh.input_generation();
+    anyhow::ensure!(gen0.is_some(), "expected active file watcher generation");
 
     // First refresh scans ScopeInputs once and publishes the scope overlay.
     let _ = refresh.refresh_scope(&runtime, &scope).await?;
@@ -1934,37 +1966,34 @@ async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> a
 
     // Repeated non-explicit refreshes with an unchanged input_gen skip ScopeInputs::scan.
     for _ in 0..5 {
-        let changed = refresh.refresh_scope(&runtime, &scope).await?;
-        assert!(!changed);
-        assert_eq!(refresh.input_generation(), Some(gen0));
+        gen0 = refresh_skips_scan(&refresh, &runtime, &scope, gen0).await?;
     }
-    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 1);
 
     // Editing a watched project config file advances input_gen and triggers a fresh scan.
     let notify = refresh.subscribe_notify();
     std::fs::write(&project_config, "# updated\n")?;
     let mut gen1 = refresh.input_generation();
-    if gen1 == Some(gen0) {
+    if gen1 == gen0 {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), notify.notified()).await;
         gen1 = refresh.input_generation();
     }
-    if gen1 == Some(gen0) {
+    if gen1 == gen0 {
         // Fallback if the container filesystem does not deliver inotify promptly.
         refresh.invalidate_inputs();
         gen1 = refresh.input_generation();
     }
-    assert_ne!(gen1, Some(gen0));
+    assert_ne!(gen1, gen0);
+    let scans = refresh.scope_input_scans.load(Ordering::Relaxed);
     let _ = refresh.refresh_scope(&runtime, &scope).await?;
-    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 2);
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), scans + 1);
 
     // Once caught up to the new generation, subsequent non-explicit calls skip scanning again.
-    let changed = refresh.refresh_scope(&runtime, &scope).await?;
-    assert!(!changed);
-    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 2);
+    refresh_skips_scan(&refresh, &runtime, &scope, gen1).await?;
 
     // explicit = true always forces a fresh ScopeInputs::scan even when input_gen is unchanged.
+    let scans = refresh.scope_input_scans.load(Ordering::Relaxed);
     let _ = refresh.refresh_scope_explicit(&runtime, &scope).await?;
-    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 3);
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), scans + 1);
 
     // Simulate the window before the watcher reports an external project edit.
     refresh.changes.set_paths([]);
@@ -1993,11 +2022,10 @@ command = ["example"]
 enabled = false
 "#;
     std::fs::write(&manifest, disabled)?;
+    let checked = refresh.input_generation();
     refresh.refresh_scope_explicit(&runtime, &scope).await?;
+    refresh_skips_scan(&refresh, &runtime, &scope, checked).await?;
     let before = state.lock().await.attempted;
-    let scans = refresh.scope_input_scans.load(Ordering::Relaxed);
-    refresh.refresh_scope(&runtime, &scope).await?;
-    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), scans);
     std::fs::write(&manifest, format!("{disabled}timeout_ms = 1234\n"))?;
     refresh.refresh_scope(&runtime, &scope).await?;
     assert_ne!(state.lock().await.attempted, before);

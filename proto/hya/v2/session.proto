@@ -236,7 +236,8 @@ message ForkSource {
 message SessionRevert {
   // The reverted user message (the first hidden message).
   string message_id = 1;
-  // Text of that user message, e.g. to put it back in the composer.
+  // Text of that user message, e.g. to put it back in the composer. For a `!`
+  // command, `!` and the command.
   string text = 2;
   // Number of hidden messages (the reverted message and every later one).
   uint32 hidden_messages = 3;
@@ -413,7 +414,8 @@ message ForkSessionResponse {
   // Projection summary of the forked session.
   SessionInfo session = 1;
   // Text of the user message the fork was cut before (`message_id`), e.g.
-  // to prefill the composer; empty for a head or `until_seq` fork.
+  // to prefill the composer; empty for a head or `until_seq` fork. For a `!`
+  // command, `!` and the command.
   string prompt_text = 2;
 }
 

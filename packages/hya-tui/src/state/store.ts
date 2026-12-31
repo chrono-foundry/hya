@@ -299,7 +299,7 @@ export const askSessionLabel = (sid: string, sessions: readonly SessionInfo[], p
 export const pendingLines = (s: AppState, width?: number) => { if (!s.interactions.length) return []; const pr = new Set(promptQueue(s.interactions, s).map((i) => i.id)); return s.interactions.filter((i) => !pr.has(i.id)).map((i) => { const l = i.session ? askSessionLabel(i.session, s.sessions, s.activeProjectId) : undefined; return truncate(`${i.type?.includes("QUESTION") ? "?" : "!"} ${i.title}${l ? ` · ${l === i.session ? "saved session" : l}` : ""}`, width) }) }
 export const otherAskNotice = (i: Interaction, ss: readonly SessionInfo[], pid: string | undefined) => { const sid = i.session ?? "", l = askSessionLabel(sid, ss, pid); return `${i.type?.includes("QUESTION") ? "Question" : "Permission needed"} in ${l === sid ? "a saved session" : l} · /pending to review` }
 export const webLabel = (w: WebInfo | undefined) => !w ? undefined : w.url ? `WebUI ${w.url.replace(/\/$/, "")}` : "WebUI unavailable"
-export const webNotice = (w: WebInfo | undefined) => !w || w.url || w.error === undefined ? undefined : `WebUI unavailable: ${w.error} · hya --port <N>`
+export const webNotice = (w: WebInfo | undefined) => !w || w.url || w.error === undefined ? undefined : `WebUI unavailable: ${w.error} · hya --web-port <N>`
 export const todoStatusText = (s: string) => s.replace(/^[A-Z_]*STATUS_/, "").toLowerCase() || "pending"
 export const todoGlyphs: Record<string, string> = { pending: "○", in_progress: "◐", blocked: "✗", completed: "✓" }
 const stratNames: Record<string, string> = { native: "native", local_summarizer: "local summary", snap_compact: "snapshot", handoff: "handoff", rewrite: "rewrite" }
@@ -935,7 +935,8 @@ export function sessionUpdateBanner(s: Pick<AppState, "running" | "selected" | "
     const label = ver ? `hya ${ver} ready` : "new hya server ready"
     return busy ? `${label} · /reload or interrupt+restart to switch` : `${label} · /reload to switch`
   }
-  if (sel && isSessionPinnedToOlderGeneration(sel)) {
+  // An older generation alone is no news: it also rises for provider changes and other Projects.
+  if (sel?.bundlesOutdated) {
     return busy ? "update available · /reload or interrupt+restart to apply" : "newer bundles installed · /reload to use them"
   }
   return undefined

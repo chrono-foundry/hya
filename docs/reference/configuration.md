@@ -929,7 +929,7 @@ trust = "limited"
 | `theme` | `"auto" \| "hya" \| "light" \| "contrast" \| "ember"` | Color theme. |
 | `vim` | `bool` | Enable Vim modal editing in the composer. |
 | `notifications` | `bool` | Desktop notifications when background turns finish or request approval. |
-| `permission_mode` | `string` | Initial TUI permission mode override. |
+| `permission_mode` | `string` | Permission mode for sessions created with `/new`. The mode you last switched to in the TUI replaces it, except `bypass`, which is only used from this file. |
 | `[startup]` | `enabled`, `resources` (`"compact" \| "full"`), `sections` (`context`, `skills`, `commands`, `mcp`, `bundles`, `extensions`), `quiet` | Startup banner visibility and resource summary. |
 
 <details class="guide-detail">

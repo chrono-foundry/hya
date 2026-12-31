@@ -35,7 +35,7 @@ use crate::app::native_rpc::LazyLoaded;
 
 use crate::app::native_generation::bus::{read_spec, write_spec};
 use hya_bus_host::load::native_v3::stream::{conduit, conduit_ref, stream_limits};
-use hya_bus_host::load::process_bus::is_process_bus_instance;
+use hya_bus_host::mount_table::is_process_bus_instance;
 
 static NEXT_BUS_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 

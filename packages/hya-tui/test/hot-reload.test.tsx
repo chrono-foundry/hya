@@ -187,6 +187,27 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
     expect(app.store.state.selected?.runtimeGeneration).toBe("2")
   })
 
+  test("an older generation without a bundle change shows no banner, and the composer keeps its border under one", async () => {
+    app = await renderApp({
+      preset: "statusline", width: 120, height: 36,
+      seed: {
+        generation: "1",
+        sessions: [{ id: "hysec_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", kind: "SESSION_KIND_PROJECT", runtimeGeneration: "1", latestGeneration: "2", reloadPending: true }],
+      },
+      startup: { continue: false, session: "hysec_1" },
+    })
+    await app.waitForText("No messages yet")
+    expect(app.frame()).not.toContain("newer bundles installed")
+
+    const border = () => app!.frame().split("\n").filter((l) => /^\s*[┌╭]─.*[┐╮]\s*$/.test(l)).length
+    const boxes = border()
+    expect(boxes).toBeGreaterThan(0)
+    app.backend.sessions.find((r) => r.id === "hysec_1")!.bundlesOutdated = true
+    app.backend.emitGlobal({ catalogUpdated: { generation: "2", bundlesChanged: true } })
+    await app.waitForText("newer bundles installed · /reload to use them")
+    expect(border()).toBe(boxes)
+  })
+
   test("/reload refuses while busy unless --force, triggers reloadTui on tuiBuildId change, and supports /reload server", async () => {
     const reloadTuiCalls: Array<{ reason?: string; server?: string }> = []
     app = await renderApp({
@@ -198,7 +219,7 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
         tuiBuildId: "build-old",
         sessions: [{
           id: "hysec_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work",
-          kind: "SESSION_KIND_PROJECT", busy: true, runtimeGeneration: "1", latestGeneration: "2", reloadPending: true,
+          kind: "SESSION_KIND_PROJECT", busy: true, runtimeGeneration: "1", latestGeneration: "2", reloadPending: true, bundlesOutdated: true,
         }],
       },
       startup: { continue: false, session: "hysec_1" },

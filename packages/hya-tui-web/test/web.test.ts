@@ -217,6 +217,15 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     ])
   })
 
+  test("a port that another host serves is in use until that host stops", async () => {
+    host = startHost({ command: ["sh", "-c", "true"], port: 0 })
+    const port = Number(new URL(host.url).port)
+    expect((await fetch(`${host.url}input-config`)).status).toBe(200)
+    expect(() => startHost({ command: ["sh", "-c", "true"], port })).toThrow("in use")
+    await host.stop()
+    host = startHost({ command: ["sh", "-c", "true"], port })
+  })
+
   test("host HTTP routes: page, /input-config shiftEnterLf toggle, 404, and cross-origin 403", async () => {
     host = startHost({ command: ["sh", "-c", "true"], port: 0 })
     const pageRes = await fetch(host.url)
