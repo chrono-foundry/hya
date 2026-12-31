@@ -157,7 +157,7 @@ impl BundleAuthor for Goal {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.8");
+hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.9");
 
 #[cfg(test)]
 mod tests;

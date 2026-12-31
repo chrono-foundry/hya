@@ -178,6 +178,48 @@ async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(
             .stdout
             .contains(r#"Achieved { iterations: 1, reason: "verified" }"#)
     );
+    assert_eq!(reply.message.exit_code, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_goal_that_is_not_met_exits_with_a_failure_code() -> Result<(), CallError> {
+    use hya_bus::conversion::json as attach_json;
+    use hya_bus::dispatch::bundle::driver::Handler;
+    use hya_bus::wire::bundle as b;
+
+    let host = TestHost::new(BUNDLE_ID);
+    let session = SessionId::new();
+    host.script(
+        capability_directory::DISCOVER,
+        Err(hya_bus::status::STATUS_NOT_FOUND.into()),
+    )?;
+    #[cfg(hya_bus)]
+    host.script(
+        capability_directory::DISCOVER,
+        Err(hya_bus::status::STATUS_NOT_FOUND.into()),
+    )?;
+    worker_round(&host, session, "tried")?;
+    model_reply(&host, r#"{"met":false,"reason":"no evidence"}"#)?;
+    // The wrap-up pass after the last iteration.
+    worker_round(&host, session, "handed off")?;
+    let mut request = Packet::new(b::RunRequest {
+        session: session.to_string(),
+        ..Default::default()
+    });
+    request.message.args = Some(attach_json(
+        &mut request,
+        &json!({"prompt": "test", "max_iterations": 1}),
+    )?);
+    let reply = NativeGoalDriver::default()
+        .run(&host.context(), request)
+        .await?;
+    assert!(
+        reply.message.stdout.contains("BudgetLimited"),
+        "{:?}",
+        reply.message
+    );
+    assert_eq!(reply.message.exit_code, 1);
     Ok(())
 }
 

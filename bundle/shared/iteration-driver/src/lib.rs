@@ -57,6 +57,20 @@ pub enum DriverRunOutcome {
 }
 
 impl DriverRunOutcome {
+    /// Exit code of a command that ran to this outcome: `0` only when the
+    /// target was reached, so that a script can rely on it.
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        match self {
+            Self::Achieved { .. } => 0,
+            Self::Capped { .. }
+            | Self::BudgetLimited { .. }
+            | Self::Stalled { .. }
+            | Self::InvalidCondition { .. }
+            | Self::Cancelled => 1,
+        }
+    }
+
     /// The outcome in one line, for a person reading a status message.
     #[must_use]
     pub fn describe(&self) -> String {

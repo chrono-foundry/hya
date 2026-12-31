@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/loop
-  version: "0.2.10"
+  version: "0.2.11"
   publisher: hya
 namespace: loop
 runtime:

@@ -476,6 +476,7 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for NativeGoalDriver {
             .await?;
         Ok(Packet::new(b::RunResponse {
             stdout: format!("goal outcome: {outcome:?}\n"),
+            exit_code: outcome.exit_code(),
             ..b::RunResponse::default()
         }))
     }

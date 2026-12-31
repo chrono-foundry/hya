@@ -31,14 +31,13 @@ fn planner_reply(host: &TestHost, directive: &str) -> Result<(), CallError> {
     )
 }
 
-async fn run_driver(host: &TestHost, budget: u32) -> Result<String, CallError> {
+async fn run_driver(host: &TestHost, budget: u32) -> Result<(i32, String), CallError> {
     let driver = NativeLoopDriver::new(Arc::new(LoopService::new()));
     let args = json!({"target": "answer.txt holds 42", "budget": budget});
     let result = driver
         .run(&host.context(), loop_args(SessionId::new(), args)?)
         .await?;
-    assert_eq!(result.message.exit_code, 0, "{:?}", result.message);
-    Ok(result.message.stdout)
+    Ok((result.message.exit_code, result.message.stdout))
 }
 
 #[tokio::test]
@@ -69,7 +68,8 @@ async fn the_verifier_agent_is_started_and_its_verdict_decides_stop_or_continue(
                 .into(),
         ),
     )?;
-    let stdout = run_driver(&host, 5).await?;
+    let (exit_code, stdout) = run_driver(&host, 5).await?;
+    assert_eq!(exit_code, 0, "{stdout}");
     assert!(
         stdout.contains(r#"Achieved { iterations: 2, reason: "satisfied: score 96" }"#),
         "{stdout}"
@@ -138,7 +138,8 @@ async fn a_failed_or_unparseable_review_is_not_satisfied() -> Result<(), CallErr
     planner_reply(&host, "step two")?;
     // The wrap-up pass after the budget is spent.
     script_worker(&host, SessionId::new())?;
-    let stdout = run_driver(&host, 2).await?;
+    let (exit_code, stdout) = run_driver(&host, 2).await?;
+    assert_eq!(exit_code, 1, "a spent budget is not a success: {stdout}");
     assert!(
         stdout.contains(r#"BudgetLimited { iterations: 2, which: "max_iterations" }"#),
         "{stdout}"

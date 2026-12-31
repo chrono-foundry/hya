@@ -264,7 +264,7 @@ See [Projects & Permissions](../guide/projects-and-permissions.md) for rule synt
 
 ## 2. Judge-verified autopilot (`hya goal`)
 
-Use `hya goal` when success depends on several criteria that need independent review. Only an affirmative review completes the goal. The default limit is **six iterations**. Reaching the limit does not mean the goal passed.
+Use `hya goal` when success depends on several criteria that need independent review. Only an affirmative review completes the goal. The default limit is **six iterations**. Reaching the limit does not mean the goal passed: `hya goal` then exits with code `1`, and with `0` only after an affirmative review.
 
 <div class="docs-tabs" data-label="Start a goal">
 
@@ -344,6 +344,8 @@ Use `hya loop` when a shell command can decide whether the target is met. Choose
 | `--while` | Continue | Stop |
 
 **Any other exit code or a timeout aborts the run.** For example, a missing executable can return `127`. Check how your test runner signals a failed test before using it as a loop condition.
+
+`hya loop` exits with code `0` when the target was reached and with `1` when it stopped for any other reason, such as the round limit. A CI job can therefore rely on its exit code.
 
 <div class="docs-tabs" data-label="Loop condition">
 

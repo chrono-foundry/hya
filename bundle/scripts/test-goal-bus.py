@@ -68,7 +68,7 @@ def exercise(args, root):
         answers["judge"] = ('{"met":true,"reason":"fallback model"}'
                             if judge is None else judge)
         output = cli("--bundles", "full", "--yolo", "goal", prompt, "--max-iterations", "1",
-                     fails=route in ("reject", "oversize"))
+                     fails=route in ("reject", "oversize", "malformed"))
         expected = Counter(worker=1, judge=int(route == "fallback model"))
         if route == "malformed":
             expected = Counter(worker=2, judge=1)

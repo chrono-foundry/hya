@@ -430,7 +430,7 @@ leaves the timeout and retry policy unchanged.
 hya goal <GOAL> [--max-iterations <N>]
 ```
 
-Runs iterative worker turns until the goal's reviewer agent confirms `<GOAL>` is satisfied or `--max-iterations` (default `6`) is reached. The worker reports completion with the `goal_complete` tool, and the reviewer then checks the workspace itself. Requires `hya/goal` enabled.
+Runs iterative worker turns until the goal's reviewer agent confirms `<GOAL>` is satisfied or `--max-iterations` (default `6`) is reached. The worker reports completion with the `goal_complete` tool, and the reviewer then checks the workspace itself. Exits `0` only when the reviewer confirmed the goal, and `1` when the run ended for another reason, such as the iteration limit. Requires `hya/goal` enabled.
 
 ### `hya loop` (`[from: hya/loop]`)
 
@@ -445,7 +445,9 @@ The `hya/loop` bundle runs up to 10 rounds by default. Use `--budget` or `--max-
 | `--until <CMD>` | Stop | Continue |
 | `--while <CMD>` | Continue | Stop |
 
-Any other exit code or a timeout aborts the loop. See [command-verified autopilot](../advanced/automation.md#3-command-verified-autopilot-hya-loop) for examples.
+Any other exit code or a timeout aborts the loop.
+
+`hya loop` itself exits `0` only when the target was reached. It exits `1` when the loop hit its limit, made no progress, or was aborted. The `loop outcome:` line names the reason. See [command-verified autopilot](../advanced/automation.md#3-command-verified-autopilot-hya-loop) for examples.
 
 ## Background daemon & remote relay
 
@@ -917,7 +919,7 @@ Official updates require a `cosign sign-blob` message signature on `SHA256SUMS` 
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success (including clean daemon `SIGTERM`/`SIGINT` drain). |
-| `1` | Runtime, validation, provider, verification, or `hya doctor` failure. |
+| `1` | Runtime, validation, provider, verification, or `hya doctor` failure. Also a `hya goal` or `hya loop` run that ended before its target was reached. |
 | `2` | CLI flag or argument parsing error. |
 | `75` | Database locked by another process (`EX_TEMPFAIL`), or per-run flag incompatible with the running daemon. |
 | `130` | Interrupted by `Ctrl+C` (`SIGINT`). |
