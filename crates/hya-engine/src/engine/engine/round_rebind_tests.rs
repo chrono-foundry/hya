@@ -18,12 +18,12 @@ use crate::engine::{
     BoundSidecarFactory, EventBus, HookEntry, NativeHook, RuntimeRegistry, SidecarEnvironment,
     SidecarHandle, SidecarStart, TurnBinding,
 };
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::host_runtime::HookPoint;
-use crate::tool::{PermissionPlane, PermissionPolicy};
 
 /// Records, per model call, whether the activation chain holds a scope pin,
 /// and publishes a new runtime generation during the first round so the

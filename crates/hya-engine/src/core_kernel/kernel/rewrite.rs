@@ -7,8 +7,11 @@ use super::{
     transcript::{CRITERIA_CHECKPOINT, trunc_window},
 };
 use crate::{
-    core_kernel::error::CoreError,
-    tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
+    core_kernel::CoreError,
+    tool::{
+        TargetAction,
+        rewrite::{Contracts, ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
+    },
 };
 use hya_domain::domain::{
     AgentName, CompactionStrategy, Event, FinishReason, Message, MessageId, MessageProjection,
@@ -53,6 +56,7 @@ pub(super) enum Initiator {
 type Tracked = [(Vec<String>, usize); 2];
 struct Plan<'a> {
     proj: &'a Projection,
+    todo_offered: bool,
     /// Refused turns are out of model context, so the summary and marker skip them too.
     refused: HashSet<MessageId>,
     earlier_msgs: &'a [MessageProjection],
@@ -235,6 +239,7 @@ fn plan_rewrite<'a>(
     message: MessageId,
     init: Initiator,
     allow_tail: bool,
+    todo_offered: bool,
 ) -> Result<Option<Plan<'a>>, CoreError> {
     let vis = compacted_messages(proj);
     let at = vis.iter().position(|r| r.id == message).ok_or_else(|| {
@@ -273,6 +278,7 @@ fn plan_rewrite<'a>(
     });
     Ok(Some(Plan {
         proj,
+        todo_offered,
         refused,
         earlier_msgs: &vis[..head],
         earlier_parts,
@@ -314,13 +320,16 @@ async fn commit(
     pressure: Option<Pressure>,
 ) -> Result<Option<usize>, ToolError> {
     let make = |tail| {
-        plan_rewrite(proj, cx.message, Initiator::Harness, tail)
+        plan_rewrite(proj, cx.message, Initiator::Harness, tail, cx.todo_offered)
             .map_err(|e| ToolError::Other(e.to_string()))
     };
     let Some(mut plan) = make(true)? else {
         return Ok(None);
     };
-    let (prior, mut tracked) = (prior_summary(plan.earlier_msgs), collect_tracked(&plan));
+    let (prior, mut tracked) = (
+        prior_summary(plan.earlier_msgs),
+        collect_tracked(cx.contracts, &plan),
+    );
     let needs_full = |plan: &Plan<'_>, tr: &Tracked, sum: Option<(bool, &str)>, pct: u64| {
         !plan.kept_tail.is_empty()
             && cx.window.filter(|w| w.max_context > 0).is_some_and(|w| {
@@ -332,7 +341,7 @@ async fn commit(
         && let Some(full) = make(false)?
     {
         plan = full;
-        tracked = collect_tracked(&plan);
+        tracked = collect_tracked(cx.contracts, &plan);
     }
     let mut spent = Vec::new();
     let mut fresh = summarize(cx, &plan, &mut spent).await;
@@ -341,7 +350,7 @@ async fn commit(
         && let Some(full) = make(false)?
     {
         plan = full;
-        tracked = collect_tracked(&plan);
+        tracked = collect_tracked(cx.contracts, &plan);
         fresh = summarize(cx, &plan, &mut spent).await;
     }
     let sum = chosen(fresh.as_deref(), prior.as_deref());
@@ -405,11 +414,14 @@ pub(super) fn rewrite_events(
     message: MessageId,
     init: Initiator,
     pressure: Option<Pressure>,
+    todo_offered: bool,
 ) -> Result<Option<(Vec<Event>, u32)>, CoreError> {
-    Ok(plan_rewrite(proj, message, init, true)?.map(|p| {
-        let (evs, folded, _) = build_events(session, init, pressure, &p, None, None);
-        (evs, folded)
-    }))
+    Ok(
+        plan_rewrite(proj, message, init, true, todo_offered)?.map(|p| {
+            let (evs, folded, _) = build_events(session, init, pressure, &p, None, None);
+            (evs, folded)
+        }),
+    )
 }
 fn build_events(
     session: SessionId,
@@ -507,7 +519,9 @@ fn render_marker(
         }
     }
     let todos = plan.proj.session.todos.as_deref().unwrap_or_default();
-    let _ = write!(out, "\n\n{}", marker_criteria(todos));
+    if let Some(criteria) = marker_criteria(todos, plan.todo_offered) {
+        let _ = write!(out, "\n\n{criteria}");
+    }
     out
 }
 fn xform_tags(text: &str, escape: bool) -> String {
@@ -669,7 +683,7 @@ fn format_summarizer_prompt(plan: &Plan<'_>) -> String {
         bounded.trim()
     )
 }
-fn collect_tracked(plan: &Plan<'_>) -> Tracked {
+fn collect_tracked(contracts: Contracts<'_>, plan: &Plan<'_>) -> Tracked {
     let m: BTreeSet<String> = plan
         .proj
         .session
@@ -694,8 +708,9 @@ fn collect_tracked(plan: &Plan<'_>) -> Tracked {
                 state: ToolPartState::Completed { input, .. },
                 ..
             } = p
-                && name.as_str() == "read"
-                && let Some(path) = input.get("path").and_then(|v| v.as_str())
+                && let Some(contract) = contracts(name.as_str())
+                && contract.action() == Some(TargetAction::Read)
+                && let Some(path) = contract.target.as_ref().and_then(|t| t.named(input))
                 && !path.is_empty()
                 && !m.contains(path)
             {
@@ -883,11 +898,11 @@ mod tests {
         // Neither a step cut nor a full fold can reintroduce its tool output.
         let proj = log.snap();
         for allow_tail in [true, false] {
-            let plan = plan_rewrite(&proj, refused, Initiator::Harness, allow_tail)
+            let plan = plan_rewrite(&proj, refused, Initiator::Harness, allow_tail, true)
                 .unwrap()
                 .unwrap();
             let prompt = format_summarizer_prompt(&plan);
-            let tracked = collect_tracked(&plan);
+            let tracked = collect_tracked(&hya_bus_host::builtin_contracts::contract, &plan);
             let marker = render_marker(Initiator::Harness, &plan, None, Some(&tracked));
             assert!(prompt.contains("NORMAL-REPLY"));
             for text in [&prompt, &marker] {
@@ -915,11 +930,11 @@ mod tests {
 
         let proj = log.snap();
         assert_eq!(recorded_pressure(&proj, Some(1_000)).unwrap().used, 100);
-        let plan = plan_rewrite(&proj, current, Initiator::Harness, true)
+        let plan = plan_rewrite(&proj, current, Initiator::Harness, true, true)
             .unwrap()
             .unwrap();
         let prompt = format_summarizer_prompt(&plan);
-        let tracked = collect_tracked(&plan);
+        let tracked = collect_tracked(&hya_bus_host::builtin_contracts::contract, &plan);
         let marker = render_marker(Initiator::Harness, &plan, None, Some(&tracked));
         for text in [&prompt, &marker] {
             assert!(text.contains("NORMAL-PROMPT") && text.contains("src/normal.rs"));
@@ -977,9 +992,10 @@ mod tests {
 
         let log2 = MemLog(Mutex::new(Projection::default()));
         let (_, a2b) = seed_two_turns(session, &log2);
-        let (events, count) = rewrite_events(&log2.snap(), session, a2b, Initiator::Model, None)
-            .unwrap()
-            .unwrap();
+        let (events, count) =
+            rewrite_events(&log2.snap(), session, a2b, Initiator::Model, None, true)
+                .unwrap()
+                .unwrap();
         assert!(
             count >= 2
                 && events
@@ -1072,10 +1088,16 @@ mod tests {
             };
             stream_text(PartId::new());
             record_usage(8_500);
-            let (events, _) =
-                rewrite_events(&log.snap(), session, message, Initiator::Harness, None)
-                    .unwrap()
-                    .unwrap();
+            let (events, _) = rewrite_events(
+                &log.snap(),
+                session,
+                message,
+                Initiator::Harness,
+                None,
+                true,
+            )
+            .unwrap()
+            .unwrap();
             for event in events {
                 log.push(event);
             }
@@ -1136,7 +1158,7 @@ mod tests {
             );
             let (_, message) = seed_two_turns(session, &log);
             let proj = log.snap();
-            let plan = plan_rewrite(&proj, message, Initiator::Harness, false)
+            let plan = plan_rewrite(&proj, message, Initiator::Harness, false, true)
                 .unwrap()
                 .unwrap();
             let marker = render_marker(Initiator::Harness, &plan, None, None);
@@ -1171,7 +1193,7 @@ mod tests {
             );
             let (_, message) = seed_two_turns(session, &log);
             let proj = log.snap();
-            let plan = plan_rewrite(&proj, message, Initiator::Harness, false)
+            let plan = plan_rewrite(&proj, message, Initiator::Harness, false, true)
                 .unwrap()
                 .unwrap();
             let prompt = format_summarizer_prompt(&plan);
@@ -1201,7 +1223,7 @@ mod tests {
             log.push_user(session, "λ".into());
             let (_, a2) = seed_two_turns(session, &log);
             let proj = log.snap();
-            let plan = plan_rewrite(&proj, a2, Initiator::Harness, false)
+            let plan = plan_rewrite(&proj, a2, Initiator::Harness, false, true)
                 .unwrap()
                 .unwrap();
             let marker = render_marker(Initiator::Harness, &plan, None, None);
@@ -1227,7 +1249,7 @@ mod tests {
             }
             let (_, a2) = seed_two_turns(session, &log);
             let proj = log.snap();
-            let plan = plan_rewrite(&proj, a2, Initiator::Harness, false)
+            let plan = plan_rewrite(&proj, a2, Initiator::Harness, false, true)
                 .unwrap()
                 .unwrap();
             let marker = render_marker(Initiator::Harness, &plan, None, None);

@@ -1,6 +1,7 @@
-pub use hya_runtime_catalog::{
-    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog, hooks, hya_bus,
-    mount_table, permission_mode, runtime_registry,
+pub use hya_bus_host::{
+    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog,
+    builtin_contracts, hooks, hya_bus, mount_table, permission_mode, runtime_registry, sidecar,
+    skill_catalog,
 };
 pub mod attachments;
 pub mod bundle_apis;
@@ -17,8 +18,6 @@ mod generation_tests;
 mod model_binding;
 pub(crate) mod prompt;
 mod service_activity;
-pub mod sidecar;
-pub mod skill_catalog;
 #[cfg(test)]
 mod storage_tests;
 pub(crate) mod store_bridge;
@@ -57,20 +56,20 @@ pub use {
         SessionRebindError,
     },
     hooks::{HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook},
-    hya_domain::domain::context_tokens as tokens,
-    hya_runtime_catalog::bundle_apis::{
+    hya_bus_host::bundle_apis::{
         ApiMethod, ApiPathTemplate, ApiScope, BundleApiCall, BundleApiError, BundleApiOutcome,
         BundleApiProvider, BundleApiReply, BundleApiRequest, MAX_BUNDLE_API_BODY_BYTES,
         PublishedBundleApis, SourceApi, SourceApis,
     },
+    hya_domain::domain::context_tokens as tokens,
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode, SessionPermissionMode},
     prompt::context_file_entries,
     runtime_registry::{
-        AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
-        IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
+        AgentModelConfiguration, AgentResourcePolicy, BuiltinCommand, BundleCommandTemplate,
+        CatalogPublisher, IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
         RuntimeRefreshError, RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport,
         RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema,
-        TurnBinding,
+        TurnBinding, elected_reducers,
     },
     sidecar::{
         BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,

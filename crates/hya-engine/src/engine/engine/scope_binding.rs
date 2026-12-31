@@ -11,12 +11,12 @@ use crate::engine::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
 use crate::engine::runtime_registry::TurnBinding;
 use crate::engine::{BundleApiError, RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
 use crate::provider::ModelRouting;
+use hya_bus_host::bundle_apis::{
+    ApiScope, BundleApiCall, BundleApiOutcome, PublishedBundleApis, SourceApis,
+};
 use hya_domain::domain::{
     AgentName, ConfigGeneration, Event, ModelRef, ProjectId, Projection, SessionId as Sid,
     SessionKind, ToolSchema,
-};
-use hya_runtime_catalog::bundle_apis::{
-    ApiScope, BundleApiCall, BundleApiOutcome, PublishedBundleApis, SourceApis,
 };
 use tokio::sync::broadcast;
 
@@ -190,7 +190,7 @@ impl SessionEngine {
         self.evict_catalog_scopes();
     }
     pub fn runtime_semantic_fingerprint_v1(&self, b: &TurnBinding) -> Option<[u8; 32]> {
-        b.semantic_fingerprint_v1(b.scoped_permission().unwrap_or(&self.permission))
+        b.semantic_fingerprint_v1(self.binding_permission(b).semantic_identity_v1()?)
     }
     pub(super) fn cancel_admitted_scope_work(&self, s: Sid) -> bool {
         self.scope_invalidations.cancel(s)
@@ -704,11 +704,11 @@ impl SessionEngine {
     ) -> R<TurnBinding> {
         let root = self.bundle_root(s).await?;
         let ov = if p.session.parent.is_some() {
-            self.require_proj(root, "session root")
-                .await?
-                .session
-                .agent_model_overrides
-                .clone()
+            let head = self.store.read_session_head_core(root).await?;
+            if head.session.id != Some(root) {
+                return Err(E::Invalid(format!("session root not found: {root}")));
+            }
+            head.session.agent_model_overrides.clone()
         } else {
             p.session.agent_model_overrides.clone()
         };

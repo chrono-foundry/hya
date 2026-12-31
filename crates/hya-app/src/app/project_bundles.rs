@@ -109,7 +109,7 @@ pub fn install_times(dir: &Path) -> Result<BTreeMap<String, i64>, ProjectBundleE
 pub fn root_bundles_dir(root: &Path) -> PathBuf {
     root.join(".hya/bundles")
 }
-pub fn contained_bundle_root(root: &Path) -> std::io::Result<Option<PathBuf>> {
+pub(crate) fn contained_bundle_root(root: &Path) -> std::io::Result<Option<PathBuf>> {
     let dir = root_bundles_dir(root);
     let canon = match dir.canonicalize() {
         Ok(p) => p,

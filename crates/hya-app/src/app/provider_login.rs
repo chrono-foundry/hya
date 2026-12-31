@@ -456,8 +456,7 @@ pub(super) mod fixture {
                 protocol: Arc::new(TestFlow { local_only }),
                 auth_flow: Some(Arc::new(TestFlow { local_only })),
             },
-        )
-        .unwrap();
+        );
         Arc::new(k)
     }
 

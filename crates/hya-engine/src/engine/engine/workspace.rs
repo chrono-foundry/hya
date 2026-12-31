@@ -21,21 +21,13 @@ struct Workspace<'a> {
 }
 
 impl<'a> Workspace<'a> {
-    fn bound(binding: &'a TurnBinding) -> Result<Option<Self>, CoreError> {
-        let mut drivers = binding.drivers_named(WORKSPACE);
-        let Some((owner, driver)) = drivers.next() else {
-            return Ok(None);
-        };
-        if let Some((other, _)) = drivers.next() {
-            return Err(CoreError::Invalid(format!(
-                "multiple workspace drivers: {owner}, {other}"
-            )));
-        }
-        Ok(Some(Self {
+    fn bound(binding: &'a TurnBinding) -> Option<Self> {
+        let (owner, driver) = binding.driver(WORKSPACE)?;
+        Some(Self {
             owner,
             driver,
             binding,
-        }))
+        })
     }
 
     async fn run(
@@ -103,7 +95,7 @@ pub(super) async fn state(
     session: SessionId,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, CoreError> {
-    let Some(ws) = Workspace::bound(binding)? else {
+    let Some(ws) = Workspace::bound(binding) else {
         return Ok(None);
     };
     let revision = ws.state(session, cancel).await?;
@@ -117,7 +109,7 @@ pub(super) async fn checkpoint(
     kind: &str,
     cancel: &CancellationToken,
 ) -> Result<Option<Event>, CoreError> {
-    let Some(ws) = Workspace::bound(binding)? else {
+    let Some(ws) = Workspace::bound(binding) else {
         return Ok(None);
     };
     let revision = ws.state(session, cancel).await?;
@@ -138,7 +130,7 @@ pub(super) async fn segment_checkpoints(
     opened: MessageId,
     cancel: &CancellationToken,
 ) -> Result<Vec<Event>, CoreError> {
-    let Some(ws) = Workspace::bound(binding)? else {
+    let Some(ws) = Workspace::bound(binding) else {
         return Ok(Vec::new());
     };
     let revision = ws.state(session, cancel).await?;
@@ -244,7 +236,7 @@ impl SessionEngine {
                     .ok_or_else(|| CoreError::Invalid("missing workspace directory".into()))?,
             )
             .await?;
-        let ws = Workspace::bound(&binding)?
+        let ws = Workspace::bound(&binding)
             .filter(|ws| ws.owner == r.owner)
             .ok_or_else(|| {
                 CoreError::Invalid(format!("restore requires workspace driver {}", r.owner))
@@ -393,7 +385,11 @@ mod tests {
             state(&virtual_fs, session, &cancel).await.expect("virtual"),
             Some(format!("{session}:acme/files:revision-1"))
         );
-        assert!(state(&bind(), session, &cancel).await.is_err());
+        // The bundle that came first keeps the workspace.
+        assert_eq!(
+            state(&bind(), session, &cancel).await.expect("both"),
+            Some(format!("{session}:acme/files:revision-1"))
+        );
     }
 
     #[test]

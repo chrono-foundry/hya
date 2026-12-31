@@ -42,13 +42,15 @@ pub fn render_todos(items: &[TodoItem]) -> String {
     }
     out
 }
-/// The goal section of a rewrite or compaction marker.
+/// The goal section of a rewrite or compaction marker. It speaks of the todo
+/// tool only when the model has it.
 #[must_use]
-pub fn marker_criteria(items: &[TodoItem]) -> String {
-    if items.is_empty() {
-        NO_CRITERIA.into()
-    } else {
-        format!("{KEPT_RESULTS}\n\n{}", render_todos(items))
+pub fn marker_criteria(items: &[TodoItem], todo_offered: bool) -> Option<String> {
+    match (items, todo_offered) {
+        ([], false) => None,
+        ([], true) => Some(NO_CRITERIA.into()),
+        (_, false) => Some(render_todos(items)),
+        (_, true) => Some(format!("{KEPT_RESULTS}\n\n{}", render_todos(items))),
     }
 }
 /// A marker body without its trailing goal section.

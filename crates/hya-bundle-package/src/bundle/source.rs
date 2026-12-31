@@ -1,5 +1,5 @@
 //! In-memory source inputs and their manifest closure, independent of compression.
-use hya_bundle_catalog::bundle::{
+use hya_bus_host::bundle::{
     BundleError, PreparedCatalog, Res, all_resources, is_native_v3_metadata,
 };
 use std::{

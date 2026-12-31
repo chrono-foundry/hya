@@ -16,6 +16,7 @@ use hya_api::v2 as pb;
 use hya_backend::app::PersistentAgentModelControl;
 use hya_backend::app::agent_model_config::AgentModelConfigFiles;
 use hya_backend::engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, ModelCatalogSource, Provider, ProviderAuthState,
     ProviderCatalogResult, ProviderCatalogSnapshot, ProviderCatalogSource, ProviderCatalogState,
@@ -23,7 +24,6 @@ use hya_backend::provider::{
 };
 use hya_backend::server::{AppState, router};
 use hya_backend::store::{OwnerRunId, SessionStore};
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };

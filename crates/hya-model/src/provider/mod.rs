@@ -23,3 +23,8 @@ pub use {
     router::{ModelRouting, ProviderRouter, ResolvedRoute},
     types::*,
 };
+
+/// The protocol that hya itself provides.
+pub const CORE_PROTOCOL: &str = "openai";
+/// The other names of [`CORE_PROTOCOL`].
+pub const CORE_PROTOCOL_ALIASES: [&str; 2] = ["openai-compatible", "openai-completion"];

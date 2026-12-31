@@ -15,7 +15,7 @@ async fn load_encoded(
     // Select one of the two real negotiated encodings before attachment.
     // The client still checks the grant on every invocation.
     let lazy = Arc::get_mut(&mut preload.loaded).unwrap();
-    let raw = lazy.loaded_for_test().unwrap();
+    let raw = lazy.loaded_mut().unwrap();
     assert!(raw.description.encodings.contains(&(encoding as i32)));
     raw.encoding = encoding;
     start_peer(f, catalog, preload).await
@@ -37,14 +37,16 @@ async fn start_peer(
         catalog,
         BundleRuntimeParts {
             reads: None,
-            host_runtime: Some(&f.host),
+            host: Some(f.host.clone()),
+            fingerprint: config.fingerprint(bundle, false).unwrap(),
+            config: config.load().unwrap(),
+            config_digest: None,
             official: false,
             preload: Some(Arc::new(preload)),
             preload_process: None,
             defer_cached_services: false,
             skip_services: false,
         },
-        &config,
     )
     .await
     .unwrap();
@@ -130,10 +132,12 @@ async fn hya_bus_legacy_provider_receives_only_inline_requests() {
     // for attached requests when the live peer never advertised it.
     let lazy = Arc::get_mut(&mut preload.loaded).unwrap();
     assert!(lazy.description.bus_attachments);
-    lazy.loaded_for_test().unwrap().description.bus_attachments = false;
+    lazy.loaded_mut().unwrap().description.bus_attachments = false;
     let source = start_peer(&f, &catalog, preload).await;
     let generation = source.native.as_ref().unwrap();
-    let offers = bus::offers(generation).unwrap().contracts;
+    let offers = crate::app::bundle_runtime::offers(generation)
+        .unwrap()
+        .contracts;
     let offer = &offers[0];
     let invoke = async |bytes| {
         let reply = offer
@@ -160,7 +164,9 @@ async fn hya_bus_execute_rejects_provider_faults_and_releases_every_generation()
     for encoding in [w::Encoding::Protobuf, w::Encoding::Protojson] {
         let source = load_encoded(&f, &catalog, encoding).await;
         let generation = source.native.as_ref().unwrap();
-        let offers = bus::offers(generation).unwrap().contracts;
+        let offers = crate::app::bundle_runtime::offers(generation)
+            .unwrap()
+            .contracts;
         let offer = &offers[0];
         let invoke = async |bytes| {
             let reply = offer

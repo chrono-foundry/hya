@@ -1,0 +1,71 @@
+[package]
+name = "hya-bus-host"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[[test]]
+name = "it"
+required-features = ["runtime"]
+
+[lints]
+workspace = true
+
+[features]
+# Bundle manifests, selection and validation always build. The live bus adds
+# the registry of tools, agents and hooks.
+runtime = [
+    "dep:anyhow",
+    "dep:arc-swap",
+    "dep:futures",
+    "dep:hashlink",
+    "dep:hya-model",
+    "dep:hya-plugin-host",
+    "dep:hya-session",
+    "dep:hya-tool-api",
+    "dep:libc",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+]
+# What the live bus is built with.
+builtins = ["runtime", "dep:hya-builtins"]
+code-mode = ["runtime", "dep:hya-code-mode"]
+native-v3 = ["runtime", "dep:hya-native-v3-host", "dep:hya-native-v3-wire"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+arc-swap = { version = "1.7", optional = true }
+base64.workspace = true
+futures = { workspace = true, optional = true }
+hashlink = { version = "0.10", optional = true }
+hex = "0.4"
+hya-builtins = { workspace = true, optional = true }
+hya-code-mode = { workspace = true, optional = true }
+hya-domain.workspace = true
+hya-model = { workspace = true, optional = true }
+hya-native-v3-host = { workspace = true, optional = true }
+hya-native-v3-wire = { workspace = true, optional = true, features = ["bundle-runtime"] }
+hya-plugin-host = { workspace = true, optional = true }
+hya-session = { workspace = true, optional = true }
+hya-tool-api = { workspace = true, optional = true }
+hya-version.workspace = true
+libc = { workspace = true, optional = true }
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["process"] }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+hya-builtins.workspace = true
+tempfile = "3"

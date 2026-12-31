@@ -4,13 +4,15 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use hya_domain::domain::SessionId;
-use serde::Deserialize;
 
+use super::bundle_runtime::parse_command;
 use super::control::ApiError;
 use crate::core_kernel::CoreError;
 use crate::engine::SessionEngine;
 use crate::engine::catalog_scope::{inert_catalog_dirs, trusted_workdir};
-use crate::engine::{BundleRefresh, CatalogScope, TurnBinding};
+use crate::engine::{
+    BuiltinCommand, BundleCommandTemplate, BundleRefresh, CatalogScope, TurnBinding,
+};
 use crate::tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiagnostic};
 use std::sync::Arc;
 
@@ -22,7 +24,7 @@ pub struct CommandCatalog<'a> {
     pub user_root: Option<&'a Path>,
 }
 
-pub const SKILL_COMMAND_PREFIX: &str = "skill:";
+pub use super::bundle_runtime::SKILL_COMMAND_PREFIX;
 
 #[derive(Clone)]
 pub struct CatalogPlace {
@@ -73,16 +75,6 @@ pub struct CommandInfo {
     pub hints: Vec<String>,
     pub subtask: Option<bool>,
     pub scope: &'static str,
-}
-
-#[derive(Default, Deserialize)]
-struct Frontmatter {
-    description: Option<String>,
-    #[serde(rename = "argument-hint")]
-    argument_hint: Option<String>,
-    agent: Option<String>,
-    model: Option<String>,
-    subtask: Option<bool>,
 }
 
 impl CatalogPlace {
@@ -284,19 +276,34 @@ pub async fn session_skill_listing(
 }
 
 impl CommandInfo {
-    fn builtin(name: &str, desc: &str, tpl: &str, hints: &[&str]) -> Self {
+    fn builtin(command: &BuiltinCommand) -> Self {
+        let line = std::iter::once(&command.name).chain(command.arguments);
+        let line = line.copied().collect::<Vec<_>>().join(" ");
+        let template = BundleCommandTemplate {
+            name: command.name.into(),
+            description: Some(command.description.into()),
+            template: format!("/{line}"),
+            hints: command.arguments.iter().map(|s| (*s).into()).collect(),
+            ..Default::default()
+        };
         Self {
-            name: name.into(),
-            description: Some(desc.into()),
-            agent: None,
-            model: None,
-            source: "command",
             expansion: Expansion::None,
-            template: tpl.into(),
-            argument_hint: None,
-            hints: hints.iter().map(|s| (*s).into()).collect(),
-            subtask: None,
-            scope: "builtin",
+            ..Self::from_template(template, "builtin")
+        }
+    }
+    fn from_template(command: BundleCommandTemplate, scope: &'static str) -> Self {
+        Self {
+            name: command.name,
+            description: command.description,
+            agent: command.agent,
+            model: command.model,
+            source: "command",
+            expansion: Expansion::Template,
+            template: command.template,
+            argument_hint: command.argument_hint,
+            hints: command.hints,
+            subtask: command.subtask,
+            scope,
         }
     }
     fn expand(&self, args: &str) -> Option<String> {
@@ -333,33 +340,15 @@ pub async fn command_listing_with_skills(
     place: &CatalogPlace,
     skills: Vec<SkillInfo>,
 ) -> Result<(Vec<CommandInfo>, Vec<CommandDiagnostic>), ApiError> {
-    let (templates, workdir) = (place.bind(st).await?.bundle_commands(), place.workdir());
-    let mut commands: Vec<_> = templates
-        .iter()
-        .map(|c| {
-            let tpl = workdir.map_or_else(
-                || c.template.clone(),
-                |w| c.template.replace("${path}", &w.to_string_lossy()),
-            );
-            CommandInfo {
-                expansion: Expansion::Template,
-                hints: c.hints.clone(),
-                subtask: c.subtask,
-                ..CommandInfo::builtin(&c.name, &c.description, &tpl, &[])
-            }
-        })
-        .collect();
-    commands.extend([
-        CommandInfo::builtin("help", "show this help", "/help", &[]),
-        CommandInfo::builtin(
-            "model",
-            "switch the active model",
-            "/model $ARGUMENTS",
-            &["$ARGUMENTS"],
-        ),
-        CommandInfo::builtin("clear", "start a fresh session", "/clear", &[]),
-        CommandInfo::builtin("sessions", "switch to another session", "/sessions", &[]),
-    ]);
+    let (binding, workdir) = (place.bind(st).await?, place.workdir());
+    let bundles = binding.bundle_commands().into_iter().map(|mut c| {
+        if let Some(dir) = workdir.filter(|_| c.names_workdir) {
+            c.template = c.template.replace("${path}", &dir.to_string_lossy());
+        }
+        CommandInfo::from_template(c, "builtin")
+    });
+    let own = binding.builtin_commands().map(CommandInfo::builtin);
+    let mut commands: Vec<_> = bundles.chain(own).collect();
     let (mut diags, mut disk) = (Vec::new(), Vec::<CommandInfo>::new());
     let proj: Vec<_> = place
         .dirs()
@@ -443,54 +432,21 @@ fn commands_within(
     files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     let mut out = Vec::new();
     for (name, path, source) in files {
-        if name.starts_with(SKILL_COMMAND_PREFIX) {
-            let msg = format!(
-                "{}: `/{name}` is in the reserved skill namespace; skipped",
-                path.display()
-            );
-            diags.push(CommandDiagnostic {
-                path,
-                kind: "reserved",
-                message: msg,
-            });
-            continue;
-        }
         let Ok(content) = std::fs::read_to_string(&source) else {
             continue;
         };
-        let Some((fm, tpl)) = parse_command_file(&content) else {
-            let msg = format!(
-                "{}: the frontmatter does not parse; skipped",
-                path.display()
-            );
-            diags.push(CommandDiagnostic {
+        match parse_command(&name, &content) {
+            Ok(command) => out.push(CommandInfo::from_template(command, scope)),
+            Err(problem) => diags.push(CommandDiagnostic {
+                message: format!("{}: `/{name}` {problem}; skipped", path.display()),
+                kind: if name.starts_with(SKILL_COMMAND_PREFIX) {
+                    "reserved"
+                } else {
+                    "invalid"
+                },
                 path,
-                kind: "invalid",
-                message: msg,
-            });
-            continue;
-        };
-        let description = fm.description.or_else(|| {
-            let l = tpl.lines().map(str::trim).find(|l| !l.is_empty())?;
-            Some(if l.chars().count() <= 100 {
-                l.to_owned()
-            } else {
-                format!("{}…", l.chars().take(99).collect::<String>().trim_end())
-            })
-        });
-        out.push(CommandInfo {
-            name,
-            description,
-            agent: fm.agent,
-            model: fm.model,
-            source: "command",
-            expansion: Expansion::Template,
-            hints: command_hints(&tpl),
-            template: tpl,
-            argument_hint: fm.argument_hint.filter(|h| !h.trim().is_empty()),
-            subtask: fm.subtask,
-            scope,
-        });
+            }),
+        }
     }
     out
 }
@@ -533,49 +489,6 @@ fn collect_md(
         }
     }
     seen.remove(&res);
-}
-
-fn parse_command_file(content: &str) -> Option<(Frontmatter, String)> {
-    let rest = content
-        .strip_prefix("---\n")
-        .or_else(|| content.strip_prefix("---\r\n"));
-    let Some((fm, body)) = rest.and_then(|r| r.split_once("\n---")) else {
-        return Some((Frontmatter::default(), content.trim().to_owned()));
-    };
-    let fm = fm.strip_suffix('\r').unwrap_or(fm);
-    let body = body
-        .strip_prefix("\r\n")
-        .or_else(|| body.strip_prefix('\n'))
-        .unwrap_or(body);
-    let meta = if fm.trim().is_empty() {
-        Frontmatter::default()
-    } else {
-        serde_norway::from_str(fm).ok()?
-    };
-    Some((meta, body.trim().to_owned()))
-}
-
-fn command_hints(tpl: &str) -> Vec<String> {
-    let (mut hints, b, mut i) = (Vec::new(), tpl.as_bytes(), 0);
-    while i < b.len() {
-        if b[i] == b'$' {
-            let s = i;
-            i += 1;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i > s + 1 && !hints.iter().any(|x| x == &tpl[s..i]) {
-                hints.push(tpl[s..i].to_owned());
-                continue;
-            }
-        }
-        i += 1;
-    }
-    hints.sort_unstable();
-    if tpl.contains("$ARGUMENTS") {
-        hints.push("$ARGUMENTS".into());
-    }
-    hints
 }
 
 fn skill_block(name: &str, loc: &str, dir: Option<&str>, body: &str, args: &str) -> String {

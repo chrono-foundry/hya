@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
-use crate::app::{control::lock_unpoison as lock, service_storage::SessionQueries};
+use crate::app::{lock_unpoison as lock, service_storage::SessionQueries};
 use crate::{engine::TurnBinding, provider::ReasoningEffort};
 use hashlink::LinkedHashMap;
 use hya_api::v2 as pb;

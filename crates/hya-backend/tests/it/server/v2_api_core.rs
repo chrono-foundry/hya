@@ -794,7 +794,8 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
                 SourceFile::new("greet.md", format!("Greeting {version} $ARGUMENTS")),
             ],
         )).unwrap();
-        let templates = hya_backend::server::commands_from_bundles(bundle.bundles()).unwrap();
+        let commands = hya_backend::server::commands_from_bundle;
+        let templates = commands(&bundle.bundles()[0]).unwrap();
         runtime
             .refresh(|candidate| {
                 let commands = BundleCatalog::from_verified_catalogs(&[&bundle]).unwrap();
@@ -903,6 +904,61 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
         messages.to_string().contains("Greeting 2 Sam"),
         "{messages}"
     );
+}
+
+async fn a_bundle_command_file_works_like_one_on_disk() {
+    use hya_backend::bundle::{BundleSource, SourceFile};
+    use hya_backend::engine::{RuntimeSource, RuntimeSourceId};
+    let state = hello_state().await.build();
+    let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: acme/kit, version: 1.0.0, publisher: acme }\nresources:\n  commands: [{ id: greet, path: greet.md, aliases: [hi] }, { id: clear, path: clear.md }]\n";
+    let greet = "---\nargument-hint: <name>\n---\nGreet `${path}` and $1.\n";
+    let bundle = hya_backend::bundle::prepare::prepare_package(BundleSource::new(
+        "kit",
+        vec![
+            SourceFile::new("bundle.yaml", manifest),
+            SourceFile::new("greet.md", greet),
+            SourceFile::new("clear.md", "Clear the desk."),
+        ],
+    ))
+    .unwrap();
+    let commands = hya_backend::server::commands_from_bundle(&bundle.bundles()[0]).unwrap();
+    let id = RuntimeSourceId::bundle("acme/kit");
+    let source = RuntimeSource::new(id, [1; 32], Arc::new(()), Vec::new()).with_commands(commands);
+    let runtime = state.engine.runtime_registry();
+    runtime.refresh(|c| c.upsert_sources(vec![source])).unwrap();
+    let app = router(state);
+    let dir = support::tempdir("bundle-command-file");
+    let session = create_session(&app, &dir).await;
+    let url = format!("/v2/commands?session={session}");
+    let listed = ok_get(&app, &url).await;
+    let find = |listed: &Value, name: &str| {
+        let commands = listed["commands"].as_array().unwrap().iter();
+        let mut named: Vec<_> = commands.filter(|c| c["name"] == name).cloned().collect();
+        assert_eq!(named.len(), 1, "{name}");
+        named.remove(0)
+    };
+    for name in ["greet", "hi"] {
+        let command = find(&listed, name);
+        assert_eq!(command["template"], "Greet `${path}` and $1.");
+        assert_eq!(command["description"], "Greet `${path}` and $1.");
+        assert_eq!(command["argumentHint"], "<name>");
+    }
+    // It replaces the one of hya, and leaves the others.
+    assert_eq!(find(&listed, "clear")["template"], "Clear the desk.");
+    assert_eq!(find(&listed, "model")["template"], "/model $ARGUMENTS");
+
+    let command = json!({"command": {"command": "hi", "arguments": "Sam"}});
+    let turn = crate::server::harness::start_turn(&app, &session, command).await;
+    crate::server::harness::wait_turn(&app, &session, &turn).await;
+    let messages = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
+    let messages = messages.to_string();
+    assert!(messages.contains("Greet `${path}` and Sam."), "{messages}");
+
+    let file = std::path::Path::new(&dir).join(".hya/commands/greet.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, "From the disk.").unwrap();
+    let listed = ok_get(&app, &url).await;
+    assert_eq!(find(&listed, "greet")["template"], "From the disk.");
 }
 
 async fn tui_hydrate_and_tail_before_message_pagination() {
@@ -1519,6 +1575,7 @@ async fn v2_api_core_suite_2() {
     catalog_mcp_vcs_bundle_api_pty_and_runtime_schemas().await;
     pagination_preserves_contents_and_cursors().await;
     refresh_bundles_activates_only_the_named_session_tree().await;
+    a_bundle_command_file_works_like_one_on_disk().await;
     tui_hydrate_and_tail_before_message_pagination().await;
 }
 

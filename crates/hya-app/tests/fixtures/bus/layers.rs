@@ -322,6 +322,7 @@ async fn a_native_library_that_does_not_load_leaves_the_call_to_the_next_provide
     let generation = Negotiated::load(catalog.runtime_bundle(), false).unwrap();
     let tools = crate::tool_loader::prepare_v3_tools_lazy(
         catalog.bundle(),
+        &crate::bundle::tool_descriptor_values(catalog.bundle()).unwrap(),
         &generation.loaded.description,
         Arc::new(NoLibrary),
     )

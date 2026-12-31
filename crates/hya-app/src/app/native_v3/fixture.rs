@@ -1,12 +1,19 @@
 //! Real peer fixtures for generation attachment and lazy hook delivery.
 use super::*;
+use crate::app::{
+    native_generation::Negotiated,
+    native_rpc::{LazyLoaded, PeerSource},
+};
+use crate::bundle::Bundle;
+use hya_bus_host::load::native_v3::{Registrations, Service, attach_generation, rewrite};
 
 pub(in crate::app) fn load(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
 ) -> anyhow::Result<(Arc<LoadedV3>, Registrations, Vec<Arc<Service>>)> {
     let generation = Arc::new(Negotiated::load(&bundle.clone().into(), false)?);
-    let (neg, regs, svcs) = attach_generation(bundle, host, false, generation, false)?;
+    let (neg, regs, svcs) =
+        attach_generation(bundle, &(host.clone() as _), false, generation, false)?;
     Ok((
         neg.loaded
             .get_or_load_sync()
@@ -26,7 +33,7 @@ pub(in crate::app) fn attach_without_services(
     host: &Arc<AppHostRuntime>,
     generation: Arc<Negotiated>,
 ) -> anyhow::Result<()> {
-    attach_generation(bundle, host, false, generation, true).map(|_| ())
+    attach_generation(bundle, &(host.clone() as _), false, generation, true).map(|_| ())
 }
 
 #[allow(clippy::unwrap_used)]

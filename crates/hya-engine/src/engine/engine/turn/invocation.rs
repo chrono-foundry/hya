@@ -25,8 +25,8 @@ use crate::tool::effects::{
 };
 use crate::tool::execution::with_shell_job_context;
 use crate::tool::{
-    Action, AgentDef, Notices, ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError,
-    path as tpath, project_scope, tool_host as th,
+    Action, AgentDef, Notices, ProjectScope, ResolvedTool, Resource, TargetAction, ToolCtx,
+    ToolError, path as tpath, project_scope, tool_host as th,
 };
 
 type SpawnChild = fn(
@@ -203,13 +203,9 @@ pub(super) async fn prepare_capture(
     // A link may have moved while the call waited for approval or a bundle slot.
     // Use the same current targets for the snapshot and the tool's reservations.
     let queried = reported.map(|rep| call_effects(binding, resolved, input, Some(rep)));
-    let mut cap = FileCapture::before_with_effects(
-        resolved.tool.name(),
-        input,
-        &ctx.workdir,
-        queried.as_ref(),
-    )
-    .await;
+    let mut cap =
+        FileCapture::before_with_effects(&resolved.contract, input, &ctx.workdir, queried.as_ref())
+            .await;
     if let Some(effects) = &queried {
         capture_reported_writes(&mut cap, ctx, effects).await;
     }
@@ -248,7 +244,7 @@ fn call_effects(
     // A normalizer can restore the original bytes before a concurrent process
     // writes. Reading the file afterward cannot identify which call changed it.
     if ef.write_tracking == WriteTracking::Changed
-        && r.tool.name() == "edit"
+        && r.contract.action() == Some(TargetAction::Edit)
         && !b.post_write().is_empty()
     {
         ef.write_tracking = WriteTracking::Opened;
@@ -317,7 +313,6 @@ async fn capture_reported_writes(cap: &mut FileCapture, ctx: &ToolCtx, effects: 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_body(
     tc: &TurnContext,
-    perm: &ToolPermission,
     resolved: &ResolvedTool,
     ctx: &ToolCtx,
     input: Value,
@@ -326,10 +321,7 @@ pub(super) async fn execute_body(
     exec: &ExecutionContext,
     slot: Option<OwnedSemaphorePermit>,
 ) -> Result<Value, ToolError> {
-    let body = perm.execute_tool(resolved.tool.as_ref(), ctx, input);
-    if resolved.tool.name() == "bash" {
-        return with_shell_job_context(jobs.clone(), body).await;
-    }
+    let body = with_shell_job_context(jobs.clone(), resolved.tool.execute(ctx, input));
     let mutations = TaskTracker::new();
     let stager = ctx
         .session
@@ -372,7 +364,11 @@ pub(super) async fn execute_body(
         }),
     };
     let run = th::CONTEXT.scope(meta, track(mutations.clone(), body));
-    let r = tokio::select! { biased; () = ctx.cancel.cancelled() => Err(ToolError::Cancelled), r = run => r };
+    let r = if resolved.tool.stops_itself() {
+        run.await
+    } else {
+        tokio::select! { biased; () = ctx.cancel.cancelled() => Err(ToolError::Cancelled), r = run => r }
+    };
     mutations.close();
     mutations.wait().await;
     r

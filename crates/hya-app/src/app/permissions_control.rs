@@ -12,7 +12,8 @@ use crate::app::config::{
     inspect_trust_snapshot, list_permission_rules, set_project_trust,
 };
 use crate::engine::{ScopeKey, SessionEngine};
-use crate::tool::{Action, ProjectTrust, format_rule_for_grant};
+use crate::permission::{ProjectTrust, format_rule_for_grant};
+use crate::tool::Action;
 use hya_api::v2::RulePermission;
 
 pub struct PermissionsManager {

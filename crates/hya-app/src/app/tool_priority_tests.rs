@@ -130,6 +130,7 @@ fn runtime() -> RuntimeRegistry {
     for name in ["glob", "grep", "read"] {
         tools.register(Arc::new(Named(name))).unwrap();
     }
+    tools.set_protected("read");
     // Bundles without agents, so that every session sees their tools.
     let bundles = ["acme/a", "acme/b", "acme/c"].map(|id| bundle(id, "grep", ""));
     let bundles: Vec<_> = bundles.iter().collect();
@@ -665,8 +666,6 @@ fn an_order_is_set_and_returned_to_hya() {
     h.set("grep", &["builtin", "acme/b"]).unwrap();
     let read = "read: acme/later builtin (user)";
     h.expect(&["grep: builtin acme/b acme/a (user)", glob, read]);
-    let orders = h.file.read().unwrap();
-    assert!(orders["grep"].by_user && !orders["glob"].by_user);
 
     h.reset("grep").unwrap();
     h.reset("read").unwrap();
@@ -690,7 +689,6 @@ fn setting_one_order_keeps_the_edits_of_others() {
     );
     h.set("grep", &["builtin"]).unwrap();
     assert!(h.text().contains("# mine\n[glob]"), "{}", h.text());
-    assert!(h.file.read().unwrap()["glob"].by_user);
     h.refresh();
     let glob = "glob: builtin acme/a (user)";
     h.expect(&["grep: builtin acme/a (user)", glob]);
@@ -706,6 +704,7 @@ fn a_refused_order_writes_nothing() {
     let twice = ["builtin", "builtin"];
     assert!(error(h.set("nope", &["acme/a"])).contains("unknown tool \"nope\""));
     assert!(error(h.reset("nope")).contains("unknown tool \"nope\""));
+    assert!(error(h.set("todo", &["builtin"])).contains("todo is part of the kernel"));
     assert!(error(h.set("grep", &["Bad id"])).contains("lists \"Bad id\""));
     assert!(error(h.set("grep", &twice)).contains("twice"));
     assert!(h.set("grep", &[]).is_err());

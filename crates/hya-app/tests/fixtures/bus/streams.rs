@@ -309,11 +309,18 @@ async fn hya_bus_stream_acceptance_ends_at_the_deadline() {
     let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(PROVIDER).unwrap());
     let key = (
         PROVIDER.to_owned(),
-        fingerprint(bundle, &config, false).unwrap(),
+        config.fingerprint(bundle, false).unwrap(),
         false,
     );
-    let native = s.refresh.source_cache().get(&key).unwrap().native.unwrap();
-    let streams = bus::offers(&native).unwrap().streams;
+    let native = s
+        .refresh
+        .source_cache()
+        .get(&key)
+        .unwrap()
+        .bundle
+        .native
+        .unwrap();
+    let streams = crate::app::bundle_runtime::offers(&native).unwrap().streams;
     assert_eq!(streams.len(), 2, "revision 1 cannot open streams");
     let stream = streams.iter().find(|h| h.point == POINT).unwrap();
     let open = async |mode: &str, deadline_mono_ns: u64| {

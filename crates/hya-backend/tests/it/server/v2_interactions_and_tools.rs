@@ -15,6 +15,8 @@ use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_backend::engine::{EventBus, SessionEngine};
+use hya_backend::permission::{AskRequest, GrantScope, RememberScope};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
@@ -24,10 +26,10 @@ use hya_backend::tool::interaction::{
     InteractionError, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt,
     QuestionRequest,
 };
-use hya_backend::tool::permission::{
-    Action, AskRequest, Decision, GrantScope, Invocation, Mode, RememberScope, Resource,
+use hya_backend::tool::{
+    permission::Action, permission::Decision, permission::Invocation, permission::Mode,
+    permission::Resource,
 };
-use hya_backend::tool::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part, PermissionRequestId,
     QuestionRequestId, Role, SessionId, ToolCallId,
@@ -738,10 +740,12 @@ async fn bypass_rechecks_pending_and_late_asks_against_explicit_denies() {
     let plane = PermissionPlane::new(PermissionPolicy::default())
         .0
         .with_policy(
-            hya_backend::tool::PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
-                deny: vec!["Bash(blocked)".into()],
-                ..Default::default()
-            })
+            hya_backend::permission::PermissionPolicy::compile(
+                hya_backend::permission::PermissionRuleSpec {
+                    deny: vec!["Bash(blocked)".into()],
+                    ..Default::default()
+                },
+            )
             .unwrap(),
         );
     let store = SessionStore::connect_memory().await.unwrap();

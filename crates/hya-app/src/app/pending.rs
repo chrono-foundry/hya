@@ -25,13 +25,16 @@ use super::service_storage::{PermissionStorage, SessionQueries};
 use super::tasks::TaskGroup;
 use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::{SessionEngine, StepApprovalBatch};
-use crate::tool::permission_batch::{
-    ApprovalGroupKey, ApprovalScope, EffectClass, ScopedGrant, saved_selector_scope,
+use crate::permission::{
+    AskRequest, GrantScope, ParsedRule, PermissionPlane, RememberScope, format_rule_for_grant,
+};
+use crate::permission::{
+    batch::ApprovalGroupKey, batch::ApprovalScope, batch::EffectClass, batch::ScopedGrant,
+    batch::saved_selector_scope,
 };
 use crate::tool::{
-    Action, AskRequest, Decision, GrantScope, InteractionError, ParsedRule, PermissionPlane,
-    QuestionAnswer, QuestionKind, QuestionPrompt, QuestionReply, QuestionRequest, RememberScope,
-    Resource, format_rule_for_grant,
+    Action, Decision, InteractionError, QuestionAnswer, QuestionKind, QuestionPrompt,
+    QuestionReply, QuestionRequest, Resource,
 };
 use hya_session::store::{SavedPermission, StoreError, application::with_interactive_reads};
 #[cfg(test)]
@@ -1842,8 +1845,8 @@ mod tests {
     #[tokio::test]
     async fn only_the_first_listener_reuses_the_initial_queues() {
         use crate::engine::{EventBus, RuntimeRegistry};
+        use crate::permission::PermissionPolicy;
         use crate::provider::ProviderRouter;
-        use crate::tool::PermissionPolicy;
 
         let handlers = TaskGroup::default();
         let store = SessionStore::connect_memory().await.unwrap();

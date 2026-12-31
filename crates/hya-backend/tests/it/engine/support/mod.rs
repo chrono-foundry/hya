@@ -12,11 +12,10 @@ use hya_backend::engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, N
 use hya_backend::engine::{
     AgentCatalog, AgentSpec, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{Provider, ProviderRouter};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{
-    PermissionPlane, PermissionPolicy, SkillDiscovery, Tool, ToolCtx, ToolError, ToolRegistry,
-};
+use hya_backend::tool::{SkillDiscovery, Tool, ToolCtx, ToolError, ToolRegistry};
 use hya_native_v3_wire::domain::{
     AgentName, PartProjection, Role, SessionId, ToolName, ToolSchema,
 };

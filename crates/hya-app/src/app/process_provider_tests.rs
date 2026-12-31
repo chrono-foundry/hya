@@ -313,9 +313,10 @@ assets:
         bundle.identity().id.clone(),
         Arc::new(super::provider_sources::BundleKinds::process(bundle, host)),
     );
-    assert!(kinds.replacement(&rewrapped).unwrap().is_none());
+    let times = BTreeMap::new();
+    assert!(kinds.replacement(&rewrapped, &times).is_none());
     rewrapped.remove(&bundle.identity().id);
-    let reduced = kinds.replacement(&rewrapped).unwrap().unwrap();
+    let reduced = kinds.replacement(&rewrapped, &times).unwrap();
     assert!(reduced.process_provider("mock-proc").is_none());
     drop(rewrapped);
     drop(startup);
@@ -619,6 +620,7 @@ assets:
 #[tokio::test]
 async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoints() {
     use crate::engine::{EventBus, RuntimeRegistry, SessionEngine};
+    use crate::permission::{PermissionPlane, PermissionPolicy};
     use crate::provider::http::{ResolvedAccount, RetryConfig};
     use crate::provider::{
         ProcessProvider, Provider as _, ProviderAccountCandidate, ProviderError, ProviderRouter,
@@ -627,7 +629,6 @@ async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoi
         HookPoint, HostError, NativeHook, NativeProviderAccountSelectInput,
         NativeProviderAccountSelectOutcome, NativeProviderAttemptObservation,
     };
-    use crate::tool::{PermissionPlane, PermissionPolicy};
     use futures::future::BoxFuture;
     use hya_domain::domain::{AgentName, FinishReason, ModelRef, SessionKind};
     use hya_store::store::SessionStore;

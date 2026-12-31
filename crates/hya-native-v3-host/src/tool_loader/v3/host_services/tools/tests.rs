@@ -1,7 +1,7 @@
 use super::*;
 #[tokio::test]
 async fn failed_uri_effect_keeps_only_the_earlier_local_write() {
-    use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy, ToolCtx};
+    use crate::tool::ToolCtx;
 
     let dir = tempfile::tempdir().unwrap();
     let wd = dir.path().canonicalize().unwrap();
@@ -9,7 +9,7 @@ async fn failed_uri_effect_keeps_only_the_earlier_local_write() {
     let scope = ToolScope {
         ctx: ToolCtx::new(
             wd.clone(),
-            PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0,
+            crate::permission_gate::ALLOW_ALL,
             CancellationToken::new(),
         ),
         name: "test".into(),

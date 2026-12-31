@@ -121,7 +121,7 @@ reasoning = "medium"
 | `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600, full_tool_plane = []}` | Installed bundle selection, idle reload interval, third-party bundles with [every tool](#bundlesfull_tool_plane), and inline `[bundles."<publisher>/<name>"]` overrides. |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
 | `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
-| `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core REPL Mode (`repl-mode__run`), its stateless variant and optional Jev classifier settings. |
+| `tools` | `{code?: CodeToolConfig, builtin?: BuiltinToolsConfig}` | `{code = {mode = "normal"}}` | `code`: core REPL Mode (`repl-mode__run`), its stateless variant and optional Jev classifier settings. `builtin`: [tools of hya to leave out](#toolsbuiltin). |
 
 </div>
 
@@ -284,7 +284,7 @@ Configure native TypeScript REPL Mode (`repl-mode__run`) and the optional Jev cl
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"with_tools"` | `"normal"` disables REPL Mode, and is the default of the bare kernel (`--bare`); `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. |
+| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"with_tools"` | `"normal"` disables REPL Mode, and is the default of the bare kernel (`--bare`) and with `tools.builtin.disable_all`; `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. |
 | `tools.code.repl` | `bool` | `true` | `true` keeps variables for the later scripts of a session. `false` selects the traditional Code Mode: the tool is `code-mode__run` instead and every script starts empty. A change applies after a restart. |
 | `tools.code.judge.endpoint` | `string` | `"https://api.typesafe.ai/v1/systemone"` | Non-blank Jev request URL. |
 | `tools.code.judge.model` | `string` | `"jev-1.14.0"` | Non-blank Jev model ID. |
@@ -307,6 +307,33 @@ timeout_ms = 20000
 </details>
 
 Limits on a single run are set by the script itself, see [REPL Mode scripts](tools-and-bundles.md#repl-mode-scripts).
+
+### `tools.builtin`
+
+Leave out tools that hya itself provides. Their schemas and their lines in the system prompt are no longer sent, which saves tokens on every request. A permission rule only refuses the call.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tools.builtin.disable` | `string[]` | `[]` | Built-in tools to leave out: `write`, `edit`, `bash` (and its alias `shell`), `grep`, `job`, `skill`, `todo`, `rewrite`. |
+| `tools.builtin.disable_all` | `bool` | `false` | Leave out every built-in tool except `read`. The script tool goes too, so `tools.code.mode` cannot be `with_tools` or `only`. |
+| `tools.builtin.dangerously_disable_read_and_leave_model_without_any_tools` | `bool` | `false` | Offer no tool at all, including those of bundles, plugins and MCP servers. Needs `disable_all = true`. Providers, hooks and agents still load. |
+
+A change applies after a restart. Set these keys in the user configuration or a profile. A project configuration cannot contain them.
+
+**This is not a security boundary.** A bundle that provides a tool such as `bash` still offers it. Remove the bundle to leave that tool out, and use [permission rules](../guide/projects-and-permissions.md#custom-rules-in-permissionstoml) to refuse calls. Without `todo`, hya also skips the reminder to record criteria when the context is 60% full. Automatic compaction does not change.
+
+<details class="guide-detail">
+<summary>Leave out the shell</summary>
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+[tools.builtin]
+disable = ["bash", "job"]
+```
+
+</details>
 
 ### `plugins.<id>`
 
@@ -520,7 +547,7 @@ webfetch = { enabled = false }
 
 Loaded only from registered Project roots with saved `trust = "all"` (`trust = "none"` on any root blocks opening the Project).
 
-- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
+- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools` (except [`tools.builtin`](#toolsbuiltin)), `context`, `bundles`, and `plugins`.
 - Project files cannot set `permissions_file`, `permission_preset` or permission rules.
 
 <details class="guide-detail">

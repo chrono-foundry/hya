@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Command as ClapCommand;
+use futures::{StreamExt as _, TryStreamExt as _};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2::{ApprovalScope, PageRequest};
-use hya_domain::domain::{SessionId, permission::PermissionGrantScope, session_archive_event};
+use hya_domain::domain::{
+    Event, SessionId, permission::PermissionGrantScope, session_archive_event,
+};
 use serde_json::{Value, json};
 
 use crate::app::config::{
@@ -245,26 +248,42 @@ async fn session_rows(db: &str, all: bool, archived: bool) -> Result<Vec<Session
             .cmp(&a.started_millis)
             .then_with(|| a.session.cmp(&b.session))
     });
-    let mut rows = Vec::new();
-    for row in list {
-        let p = store.read_projection_shared(row.session).await?;
-        let arch = p.session.archived_at_millis();
-        if if archived {
-            arch.is_some()
+    let places = store.session_placements().await?;
+    let shown = list.into_iter().filter_map(|row| {
+        let place = places.get(&row.session)?;
+        let show = if archived {
+            place.archived
         } else {
-            all || (p.session.parent.is_none() && arch.is_none())
-        } {
-            rows.push(SessionRow {
-                profile: None,
-                id: row.session.to_string(),
-                events: row.events,
-                started_ms: row.started_millis,
-                archived_ms: arch,
-                parent: p.session.parent.map(|x| x.to_string()),
-            });
-        }
-    }
-    Ok(rows)
+            all || (place.parent.is_none() && !place.archived)
+        };
+        show.then_some((row, place))
+    });
+    let store = &store;
+    futures::stream::iter(shown.map(|(row, place)| async move {
+        let archived_ms = if place.archived {
+            let after = place.archive_seq.0.saturating_sub(1);
+            let event = store.replay_page(row.session, after, 1).await?.pop();
+            match event.map(|e| e.event) {
+                Some(Event::SessionArchived { archived, .. }) => archived
+                    .as_i64()
+                    .or_else(|| archived.as_f64().map(|ms| ms as i64)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(SessionRow {
+            profile: None,
+            id: row.session.to_string(),
+            events: store.session_event_count(row.session).await?,
+            started_ms: row.started_millis,
+            archived_ms,
+            parent: place.parent.map(|x| x.to_string()),
+        })
+    }))
+    .buffered(8)
+    .try_collect()
+    .await
 }
 
 fn print_session_rows(rows: &[SessionRow], json: bool, archived: bool, place: &str) -> Result<()> {
@@ -393,7 +412,7 @@ pub(crate) fn cmd_config_schema(kind: &str, output: Option<PathBuf>) -> Result<(
     Ok(())
 }
 
-pub(crate) async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>> {
+async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>> {
     let dir = match dir {
         Some(d) => d.canonicalize()?,
         None => std::env::current_dir()?,
@@ -413,7 +432,7 @@ pub(crate) async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<V
 }
 
 /// The `roots` with full trust in `permissions.toml`.
-pub(crate) fn trusted_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+fn trusted_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let permissions = PermissionsStore::open(config::active_permissions_path()?)?;
     Ok(config::effective_roots_trust(&permissions.snapshot(), roots).trusted_all_roots)
 }

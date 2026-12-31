@@ -3,13 +3,15 @@
 
 pub mod tool_loader;
 
-pub(crate) use hya_bundle_catalog::bundle;
-#[cfg(test)]
-pub(crate) use hya_engine::engine;
+pub(crate) use hya_domain::domain::bundle;
 pub(crate) use hya_session::store;
-pub(crate) use hya_tool_runtime::tool;
+pub(crate) use hya_tool_api::tool;
 pub(crate) use hya_version as version;
 
 #[cfg(test)]
-#[path = "../../../tests/fixtures/engine.rs"]
+#[path = "../../../tests/fixtures/tool_schema.rs"]
 mod fixtures;
+
+#[cfg(test)]
+#[path = "../../../tests/fixtures/permission_gate.rs"]
+mod permission_gate;

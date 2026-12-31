@@ -20,8 +20,8 @@ use crate::engine::runtime_registry::{BundleCommandTemplate, RuntimeSnapshot};
 use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use crate::store::ReducerRegistry;
 use crate::tool::ToolRegistrySnapshot;
+use hya_bus_host::bundle_apis::PublishedBundleApis;
 use hya_domain::domain::{ConfigGeneration, ModelRef, ToolSchema};
-use hya_runtime_catalog::bundle_apis::PublishedBundleApis;
 use std::time::Duration;
 
 /// Monotonic identifier of a published [`RuntimeGeneration`].
@@ -185,7 +185,7 @@ impl RuntimeGeneration {
     /// Tool schemas offered by this generation.
     #[must_use]
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
-        self.snapshot.tools().schemas()
+        self.snapshot.tool_schemas()
     }
 
     /// Provider router + catalog snapshot belonging to this generation.

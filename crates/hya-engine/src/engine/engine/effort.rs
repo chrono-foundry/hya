@@ -69,6 +69,7 @@ impl SessionEngine {
         let proj = self.store.read_projection_shared(s).await?;
         let wd = projection_workdir(&proj)
             .ok_or_else(|| CoreError::Invalid(format!("session has no workdir: {s}")))?;
+        let caller = proj.session.agent.clone();
         drop(proj);
         let gen_ = self.generation_for_session(Some(s));
         let router = Arc::clone(gen_.provider_router());
@@ -79,7 +80,8 @@ impl SessionEngine {
                     .await?
             }
         };
-        Ok(b.resolve_agent(agent).map(|def| {
+        let caller = caller.as_ref().map(|agent| agent.as_str());
+        Ok(b.resolve_agent_from(caller, agent).map(|def| {
             side_call_options_from_definition(
                 &def,
                 gen_.model_categories(),
@@ -94,7 +96,12 @@ impl SessionEngine {
         b: Option<&TurnBinding>,
     ) -> Option<ReasoningEffort> {
         b.and_then(|b| b.project_agent_effort(id).flatten())
-            .or_else(|| self.runtime.agent_effort_configuration().get(id).copied())
+            .or_else(|| {
+                self.runtime
+                    .agent_effort_configuration()
+                    .get(crate::bundle::agent_ref_name(id))
+                    .copied()
+            })
     }
     pub async fn agent_effort(
         &self,
@@ -111,6 +118,8 @@ impl SessionEngine {
         b: Option<&TurnBinding>,
         turn: Option<(SessionId, &mut TurnEffortFallback)>,
     ) -> Result<Option<(ReasoningEffort, AgentEffortSource)>, CoreError> {
+        let configured = self.configured_agent_effort(id, b);
+        let id = crate::bundle::agent_ref_name(id);
         let store = &self.preferences;
         let pref = cached_pref(
             store.read_timeout(),
@@ -133,11 +142,7 @@ impl SessionEngine {
             },
         )
         .await?;
-        Ok(agent_effort(
-            pref,
-            self.configured_agent_effort(id, b),
-            authored,
-        ))
+        Ok(agent_effort(pref, configured, authored))
     }
     pub async fn annotate_agent_efforts(
         &self,

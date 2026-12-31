@@ -18,10 +18,10 @@ use hya_backend::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     EventBus, RuntimeSource, RuntimeSourceId, SessionEngine, SourceApi,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, V2Grpc, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
 use tower::ServiceExt;

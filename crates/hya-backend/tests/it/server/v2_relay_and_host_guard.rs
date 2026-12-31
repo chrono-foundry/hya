@@ -467,7 +467,7 @@ async fn relay_binding_releases_the_server_and_engine() {
     let relay = RelayHost::new(RelayHostConfig::default());
     let (builder, _asks, engine) = state_with_rules(
         FakeProvider::scripted(vec![]),
-        hya_backend::tool::PermissionPolicy::default(),
+        hya_backend::permission::PermissionPolicy::default(),
         std::env::temp_dir(),
     )
     .await;
@@ -1425,9 +1425,9 @@ async fn visitor_list_hydrate_and_info_skip_descendant_projection_reads() {
     use crate::journal::Journal;
     use hya_api::sdk::Sdk;
     use hya_backend::engine::{EventBus, SessionEngine};
+    use hya_backend::permission::{PermissionPlane, PermissionPolicy};
     use hya_backend::provider::ProviderRouter;
     use hya_backend::relay_net::device::Device;
-    use hya_backend::tool::{PermissionPlane, PermissionPolicy};
     use hya_domain::domain::{Event, SessionId, TokenUsage, UsagePurpose};
     use hya_session::store::{GuardedAppend, ports::EventWriter as _};
 

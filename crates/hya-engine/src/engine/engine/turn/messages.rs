@@ -5,15 +5,16 @@ use std::path::Path;
 
 use hya_domain::domain::{ModelRef, Projection, Role, ToolSchema};
 
+use super::invocation::TurnContext;
+use crate::core_kernel::kernel::prompt;
 pub(super) use crate::core_kernel::kernel::request::AttachmentData;
 use crate::core_kernel::kernel::request::compacted_messages;
 pub(crate) use crate::core_kernel::kernel::request::map_parts;
-use crate::core_kernel::kernel::tools::{SKILL, SKILL_PROMPT};
-use crate::engine::engine::{AgentSpec, CodeTool};
+use crate::engine::engine::CodeTool;
 use crate::engine::hooks::{ToolVisibilityInput, ToolVisibilityOutcome};
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::provider::ReasoningEffort;
-use crate::tool::{NAMESPACE_SEPARATOR, ToolPermission, ToolRegistrySnapshot};
+use crate::tool::{NAMESPACE_SEPARATOR, TargetAction, TargetSource, ToolPermission};
 use hya_domain::domain::{AgentName, ConfigGeneration, Event, MessageId, SessionId};
 
 pub(super) fn delivery_tool<'a>(
@@ -138,38 +139,58 @@ pub(super) fn attachment_blobs(proj: &Projection) -> impl Iterator<Item = (Strin
         .map(|a| (a.blob, a.mime))
 }
 
+/// The rule against using the shell where a file tool does.
+fn shell_rule(res: &CompiledResourceView, tools: &[ToolSchema]) -> Option<String> {
+    let offered = tools.iter().filter_map(|s| {
+        let name = s.name.as_str();
+        Some((name, res.resolve_tool(name)?))
+    });
+    // The names that hya knows come before those that only a bundle has.
+    let (known, others): (Vec<_>, Vec<_>) =
+        offered.partition(|(name, _)| hya_bus_host::builtin_contracts::contract(name).is_some());
+    let offered = [known, others].concat();
+    let mut runs = offered.iter();
+    let (shell, _) = runs.find(|(_, t)| t.permission == ToolPermission::Command)?;
+    use TargetAction::{Edit, Grep, Read, Write};
+    let files = [Read, Grep, Edit, Write].into_iter().filter_map(|action| {
+        let mut tools = offered.iter();
+        let (name, _) = tools.find(|(_, t)| {
+            // A tool for patches is no plain replacement of the shell.
+            let target = t.contract.target.as_ref();
+            target.is_some_and(|t| t.action == Some(action) && t.source != TargetSource::Patch)
+        })?;
+        Some(*name)
+    });
+    Some(prompt::shell_rule(shell, &files.collect::<Vec<_>>()))
+}
+
 pub(super) fn system_prompt(
-    agent: &AgentSpec,
+    tc: &TurnContext,
     wd: &Path,
     instructions: Option<&str>,
     init: Option<&str>,
     tools: &[ToolSchema],
-    reg: &ToolRegistrySnapshot,
-    actions: bool,
 ) -> String {
+    let (reg, host) = (tc.binding.tools(), tc.binding.host_tools());
     let offered = |n: &str| tools.iter().any(|s| s.name.as_str() == n);
     let lines: Vec<_> = tools
         .iter()
         .filter_map(|s| {
             let n = s.name.as_str();
-            reg.prompt_line(n)
-                .or_else(|| (n == SKILL).then_some(SKILL_PROMPT))
-                .map(|l| (n, l))
+            let line = reg.prompt_line(n).or_else(|| host.prompt_line(n));
+            line.map(|l| (n, l))
         })
         .collect();
-    let kernel = if actions {
-        crate::core_kernel::kernel::prompt::actions(wd)
+    let kernel = if tc.engine.action_mode.is_some() {
+        prompt::actions(wd)
     } else {
-        crate::core_kernel::kernel::prompt::compose(
-            wd,
-            offered,
-            &lines,
-            reg.file_operations_rule(offered),
-        )
+        let rule = reg.file_operations_rule(offered).map(str::to_owned);
+        let rule = rule.or_else(|| shell_rule(&tc.resources, tools));
+        prompt::compose(wd, offered, host.lead_lines(), &lines, rule.as_deref())
     };
     [
         Some(kernel.as_str()),
-        Some(agent.system_prompt.trim_end()),
+        Some(tc.agent.system_prompt.trim_end()),
         instructions,
         init,
     ]
@@ -223,16 +244,15 @@ pub(super) fn filtered_tool_schemas(
     code: Option<&CodeTool>,
     model: &ModelRef,
 ) -> Vec<ToolSchema> {
+    let model = bare_model_name(model);
     let offered: Vec<_> = res
         .tool_schemas()
         .into_iter()
         .filter(|s| {
             let n = s.name.as_str();
-            advertise_tool(n, model)
-                && res
-                    .resolve_tool(n)
-                    .is_some_and(|r| tool_visible_by_outcome(n, r.tool.name(), vis))
-                && res.advertises(n)
+            res.resolve_tool(n).is_some_and(|r| {
+                r.contract.serves_model(&model) && tool_visible_by_outcome(n, r.tool.name(), vis)
+            }) && res.advertises(n)
         })
         .collect();
     let Some(code) = code.filter(|c| offered.iter().any(|s| s.name.as_str() == &*c.name)) else {
@@ -295,19 +315,12 @@ pub(super) fn hidden_behind<'a>(
         .map(|c| &*c.name)
 }
 
-fn advertise_tool(name: &str, model: &ModelRef) -> bool {
-    if name != "apply_patch" {
-        return true;
-    }
-    let id = model
-        .as_str()
-        .split_once('#')
-        .map_or(model.as_str(), |(i, _)| i);
-    let n = id
-        .rsplit_once('/')
-        .map_or(id, |(_, n)| n)
-        .to_ascii_lowercase();
-    n.starts_with("gpt") || n.contains("codex")
+/// The name of a model without its vendor and effort, in lower case.
+fn bare_model_name(model: &ModelRef) -> String {
+    let id = model.as_str();
+    let id = id.split_once('#').map_or(id, |(id, _)| id);
+    let name = id.rsplit_once('/').map_or(id, |(_, name)| name);
+    name.to_ascii_lowercase()
 }
 
 pub(super) fn binding_recorded(

@@ -161,7 +161,7 @@ fn signal(p: &Part) -> Option<Signal<'_>> {
                 outcome: Outcome::Arguments(v.pointer("/error/type")?.as_str()?.to_owned()),
             })
         }
-        ToolPartState::Completed { input, output, .. } if name == "bash" => {
+        ToolPartState::Completed { input, output, .. } => {
             if output.pointer("/metadata/truncated")?.as_bool()?
                 || output.get("timed_out").is_some()
             {

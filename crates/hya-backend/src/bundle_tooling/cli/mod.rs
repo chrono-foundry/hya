@@ -613,7 +613,7 @@ async fn run_protocol_smoke(
             put(&r.source_path, &r.source_bytes()?)?;
         }
     }
-    let (cmd, _) = crate::app::bundle_config::resolve_process_command(
+    let (cmd, _) = crate::app::bundle_runtime::resolve_process_command(
         b.namespace(),
         proc,
         &root,

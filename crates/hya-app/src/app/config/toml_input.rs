@@ -75,6 +75,19 @@ pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
     }
 }
 
+/// Resolve the references in the environment and headers of an MCP server.
+pub(crate) fn resolve_mcp_secrets(
+    mut config: crate::plugin::mcp::McpServerConfig,
+) -> Result<crate::plugin::mcp::McpServerConfig, String> {
+    for v in config.env.iter_mut().flat_map(|e| e.values_mut()) {
+        *v = resolve_secret(v).map_err(|e| format!("MCP_ENV_FAILED: {e:#}"))?;
+    }
+    for v in config.headers.iter_mut().flat_map(|h| h.values_mut()) {
+        *v = resolve_embedded_secrets(v).map_err(|e| format!("MCP_HEADERS_FAILED: {e:#}"))?;
+    }
+    Ok(config)
+}
+
 /// Like [`resolve_secret`], but references may also stand inside the value, as
 /// in `Bearer {env:TOKEN}`. Replaced text is not scanned again.
 pub(crate) fn resolve_embedded_secrets(raw: &str) -> anyhow::Result<String> {

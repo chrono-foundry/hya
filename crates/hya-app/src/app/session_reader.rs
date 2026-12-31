@@ -238,14 +238,15 @@ impl<'a> SessionReader<'a> {
         Ok((placed, tree))
     }
 
-    /// Load the projections of `rows` in order.
+    /// Load the projections of `rows` in order, to render them. They may have
+    /// no messages, so that a page costs its rows and not their transcripts.
     pub async fn load(
         &self,
         rows: impl IntoIterator<Item = SessionInfo>,
     ) -> Result<Vec<ScannedRow>, ApiError> {
-        let engine = self.engine;
+        let queries = self.queries;
         futures::stream::iter(rows.into_iter().map(|r| async move {
-            let p = engine.read_projection_shared(r.session).await?;
+            let p = queries.read_session_head(r.session).await?;
             Ok::<_, ApiError>((r, p))
         }))
         .buffered(12)
@@ -606,7 +607,12 @@ impl SessionBatch<'_> {
         if !to_fetch.is_empty() {
             let queries = self.reader.queries;
             let fetched = futures::stream::iter(to_fetch.into_iter().map(|id| async move {
-                let proj = queries.read_projection_core(id).await?;
+                // Only the full read stores a head. A child whose bundle fails to
+                // render still has a cost.
+                let proj = match queries.read_session_head(id).await {
+                    Ok(proj) => proj,
+                    Err(_) => queries.read_session_head_core(id).await?,
+                };
                 Ok::<_, ApiError>((id, proj.session.cost))
             }))
             .buffered(12)

@@ -72,6 +72,8 @@ pub mod title;
 pub mod todo;
 /// Wire types for token accounting.
 pub mod tokens;
+/// What a tool tells the kernel about its calls.
+pub mod tool_contract;
 /// Shared tool and permission errors.
 pub mod tool_error;
 /// Session-level billed-usage fold.

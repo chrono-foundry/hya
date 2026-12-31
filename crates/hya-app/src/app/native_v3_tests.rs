@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::app::InstalledBundleRefresh;
 use crate::app::bundle_config::BundleConfigResolver;
-use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
+use crate::app::bundle_config::BundleRuntimeConfig;
 use crate::app::native_test_support::{agent_only_catalog, host_catalog, prepare_host_peer};
 use crate::app::test_registry;
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
@@ -16,6 +16,7 @@ use crate::engine::{
     AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
     RuntimeRegistry, SessionEngine,
 };
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::host_runtime::{
     BinaryDriverReport, BinaryDriverRequest, DriverRequest, NativeDriver,
@@ -24,7 +25,6 @@ use crate::tool::host_runtime::{
     HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
     ports::{Interactions as _, SessionRead as _},
 };
-use crate::tool::{PermissionPlane, PermissionPolicy};
 use futures::future::BoxFuture;
 use hya_bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
 use hya_native_v3_wire::domain::{
@@ -43,16 +43,16 @@ use tokio_util::sync::CancellationToken;
 use super::{
     host_runtime::AppHostRuntime,
     native_generation::Negotiated,
-    native_rpc::attach_json,
+    native_rpc::{PeerSource, attach_json},
     native_v3::{
-        PeerSource, bus,
         fixture::{attach_without_services, load, send_observation},
-        load_generation_async,
+        hooks::hook_entries,
     },
 };
 use crate::app::native_generation::{model_provider, reverse_route};
+use crate::tool_loader::LoadedV3;
 use crate::tool_loader::{Attachment, CallOptions, RUNTIME_HOST_INTERFACES, V3Client};
-use crate::tool_loader::{HostRpc, LoadedV3};
+use hya_bus_host::load::native_v3::load_generation;
 use hya_domain::domain::Event;
 use hya_native_v3_wire::dispatch::provider::oauth_host;
 use hya_native_v3_wire::{
@@ -61,7 +61,10 @@ use hya_native_v3_wire::{
     wire::{self as w, bundle as b},
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 const ID: &str = "test/host-peer";
 
@@ -70,7 +73,7 @@ async fn pending_and_attached_generation_route_oauth_independently() {
     let fixture = Fixture::build_without_direct_load().await;
     let bundle = &host_catalog().bundles()[0];
     let generation = Arc::new(Negotiated::load(&bundle.clone().into(), false).unwrap());
-    let oauth = Arc::new(model_provider::Flows::default()).offer();
+    let oauth = OnceLock::from(Arc::new(model_provider::Flows::default()).offer());
     let runtime = &generation.runtime;
     assert!(matches!(
         reverse_route(session_store::ID, &oauth, runtime),
@@ -78,10 +81,10 @@ async fn pending_and_attached_generation_route_oauth_independently() {
     ));
     assert!(std::ptr::eq(
         reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
-        &oauth
+        oauth.get().unwrap()
     ));
     assert!(matches!(
-        reverse_route(oauth_host::ID, &HostRpc::default(), runtime),
+        reverse_route(oauth_host::ID, &OnceLock::new(), runtime),
         Err(STATUS_UNAVAILABLE)
     ));
     attach_without_services(bundle, &fixture.host, generation.clone()).unwrap();
@@ -89,7 +92,7 @@ async fn pending_and_attached_generation_route_oauth_independently() {
     assert!(first.interfaces.starts_with(RUNTIME_HOST_INTERFACES));
     assert!(std::ptr::eq(
         reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
-        &oauth
+        oauth.get().unwrap()
     ));
     let error = attach_without_services(bundle, &fixture.host, generation.clone())
         .err()
@@ -173,7 +176,7 @@ impl Fixture {
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         ));
         // Starting a subagent prompts only by rule; the hook tests need that prompt.
-        let policy = PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
+        let policy = PermissionPolicy::compile(crate::permission::PermissionRuleSpec {
             ask: vec!["Task".into()],
             ..Default::default()
         });
@@ -194,9 +197,7 @@ impl Fixture {
         if install_hooks {
             let loaded = loaded.as_ref().unwrap();
             engine = engine.with_hook_chain(crate::engine::HookChain::new(
-                PeerSource::Eager(loaded)
-                    .hook_entries(bundle, &host, false)
-                    .unwrap(),
+                hook_entries(PeerSource::Eager(loaded), bundle, &host, false).unwrap(),
             ));
         }
         if let Some(hook) = extra_hook {
@@ -356,10 +357,16 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
     let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
     let key = (
         ID.to_owned(),
-        fingerprint(bundle, &config, false).unwrap(),
+        config.fingerprint(bundle, false).unwrap(),
         false,
     );
-    let native = refresh.source_cache().get(&key).unwrap().native.unwrap();
+    let native = refresh
+        .source_cache()
+        .get(&key)
+        .unwrap()
+        .bundle
+        .native
+        .unwrap();
     let loaded = native.loaded.get_if_loaded().unwrap();
     let report = loaded.shutdown_result();
     let peer = loaded.client();
@@ -670,10 +677,16 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
         let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
         let key = (
             ID.to_owned(),
-            fingerprint(bundle, &config, false).unwrap(),
+            config.fingerprint(bundle, false).unwrap(),
             false,
         );
-        let native = refresh.source_cache().get(&key).unwrap().native.unwrap();
+        let native = refresh
+            .source_cache()
+            .get(&key)
+            .unwrap()
+            .bundle
+            .native
+            .unwrap();
         let loaded = native.loaded.get_if_loaded().unwrap();
         let peer = loaded.client();
         let mut shutdown = loaded.shutdown_result();
@@ -791,6 +804,91 @@ async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
 }
 
 // A cold descriptor cache loads the peer eagerly, so there is no deferred START.
+// The library is that of the host peer, so both count the ticks of a bundle.
+#[tokio::test]
+async fn a_declared_reducer_takes_over_the_state_of_another_bundle() {
+    use super::native_test_support::{HOST_PEER_COPY as COPY, mounted_host_peer};
+
+    let f = Fixture::build_without_direct_load().await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = test_registry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(test_registry::source(path))
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone());
+    let runtime = f.engine.runtime_registry();
+    let state = |sha: &str, more: &str| {
+        let sha = sha.repeat(64);
+        format!(
+            "    - {{ point: hya.reducer/{ID}, topology: exclusive, mode: scoped, schema_version: 1, schema_sha256: {sha}{more} }}\n"
+        )
+    };
+    let tick = |bundle: &'static str| {
+        let commits = f.host.ports().commits;
+        async move {
+            let published = commits.publish_extension(f.root, bundle, "tick", Value::Null);
+            published.await.unwrap();
+        }
+    };
+    // Who folds the events of the host peer, and the conflicts about them.
+    let folds = || {
+        f.store.unpin_session_reducers(&[f.root]);
+        let current = f.store.current_reducer_registry();
+        let folder = current.shared().owners()[ID].bundle_id().to_owned();
+        let table = runtime.mount_table();
+        let point = format!("hya.reducer/{ID}");
+        assert_eq!(table.owner(&point), Some(folder.as_str()));
+        assert!(table.conflicts().filter(|d| d.point() == point).count() < 2);
+        (folder, table.conflicts().any(|d| d.point() == point))
+    };
+
+    install_host_peer(&registry, &mounted_host_peer(false, &state("a", "")), 1).await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    tick(ID).await;
+
+    // Another schema: the peer keeps its state, and the copy still has its own.
+    let replaces = format!(", replaces: [{ID}]");
+    install_host_peer(
+        &registry,
+        &mounted_host_peer(true, &state("b", &replaces)),
+        2,
+    )
+    .await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    assert_eq!(refresh.bundle_errors(), BTreeMap::new());
+    assert_eq!(folds(), (ID.to_owned(), true));
+    tick(COPY).await;
+    let before = f.store.read_projection(f.root).await.unwrap();
+    assert_eq!(before.extensions[ID]["count"], 1);
+    assert_eq!(before.extensions[COPY]["count"], 1);
+
+    // The same schema: the copy folds the whole history again.
+    registry.uninstall(COPY).await.unwrap();
+    install_host_peer(
+        &registry,
+        &mounted_host_peer(true, &state("a", &replaces)),
+        3,
+    )
+    .await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    assert_eq!(folds(), (COPY.to_owned(), false));
+    tick(ID).await;
+    let after = f.store.read_projection(f.root).await.unwrap();
+    assert_eq!(after.extensions[ID]["count"], 2);
+    assert_eq!(after.extensions[COPY]["count"], 1);
+
+    // The peer has its state back when the copy is gone.
+    registry
+        .set_bundle_enabled("default", COPY, false)
+        .await
+        .unwrap();
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    assert_eq!(folds(), (ID.to_owned(), false));
+    let back = f.store.read_projection(f.root).await.unwrap();
+    assert_eq!(back.extensions[ID]["count"], 2);
+}
+
 async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
     let bundle = catalog.runtime_bundle();
     if Negotiated::cached(bundle, false).unwrap().is_none() {
@@ -832,9 +930,9 @@ async fn cached_service_observer_is_loaded_before_the_first_event() {
             .unwrap();
         hook.health_service_handle = bound.then_some(service);
         assert!(lazy.get_if_loaded().is_none());
-        let (generation, _, services) = load_generation_async(
+        let (generation, _, services) = load_generation(
             bundle,
-            &f.host,
+            &(f.host.clone() as _),
             false,
             Some(Arc::new(generation)),
             true,
@@ -868,10 +966,16 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
         let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
         let key = (
             ID.to_owned(),
-            fingerprint(bundle, &config, false).unwrap(),
+            config.fingerprint(bundle, false).unwrap(),
             false,
         );
-        refresh.source_cache().get(&key).unwrap().native.unwrap()
+        refresh
+            .source_cache()
+            .get(&key)
+            .unwrap()
+            .bundle
+            .native
+            .unwrap()
     };
     let first = Arc::downgrade(
         native(&refresh, host_catalog())
@@ -1055,10 +1159,16 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
         let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
         let key = (
             ID.to_owned(),
-            fingerprint(bundle, &config, false).unwrap(),
+            config.fingerprint(bundle, false).unwrap(),
             false,
         );
-        let cached = refresh.source_cache().get(&key).unwrap().native.unwrap();
+        let cached = refresh
+            .source_cache()
+            .get(&key)
+            .unwrap()
+            .bundle
+            .native
+            .unwrap();
         assert!(!Arc::ptr_eq(&cached, &failed));
         let peer = cached.loaded.get_if_loaded().unwrap().client();
         assert_eq!(service_calls(&peer).await, (1, 0));
@@ -1087,7 +1197,7 @@ async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
     );
     let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
     assert!(native.loaded.get_if_loaded().is_none());
-    let reducer = native.reducer.clone().unwrap();
+    let reducer = native.reducers[0].clone();
 
     let (lazy, r, root) = (Arc::clone(&native.loaded), Arc::clone(&reducer), f.root);
     std::thread::Builder::new()
@@ -1119,9 +1229,13 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;
     let chain = HookChain::new(
-        PeerSource::Eager(f.loaded())
-            .hook_entries(&host_catalog().bundles()[0], &f.host, false)
-            .unwrap(),
+        hook_entries(
+            PeerSource::Eager(f.loaded()),
+            &host_catalog().bundles()[0],
+            &f.host,
+            false,
+        )
+        .unwrap(),
     );
     for point in HookPoint::ALL {
         assert!(chain.handles(point), "{}", point.name());
@@ -1443,10 +1557,11 @@ base_url = "http://127.0.0.1:{}/v1"
 
 #[tokio::test]
 async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
+    use crate::permission::{AskRequest, RememberScope};
     use crate::tool::interaction::{
         QuestionAnswer, QuestionInfo, QuestionKind, QuestionPrompt, QuestionReply, QuestionRequest,
     };
-    use crate::tool::permission::{Action, AskRequest, Decision, RememberScope, Resource};
+    use crate::tool::{permission::Action, permission::Decision, permission::Resource};
     use hya_native_v3_wire::dispatch::host::interactions;
     use hya_native_v3_wire::domain::{
         MessageId, PartId, PermissionRequestId, QuestionRequestId, ToolCallId,
@@ -1880,9 +1995,13 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
 async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
     use crate::tool::permission::{Action, Resource};
     let f = Fixture::build(vec![], false).await;
-    let entries = PeerSource::Eager(f.loaded())
-        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
-        .unwrap();
+    let entries = hook_entries(
+        PeerSource::Eager(f.loaded()),
+        &host_catalog().bundles()[0],
+        &f.host,
+        false,
+    )
+    .unwrap();
     let hook = entries[0].hook();
     let resource = Resource::Command("echo defer".into());
     let ask = |agent| {
@@ -1904,9 +2023,7 @@ async fn recorded_permission_asks(f: &Fixture, session: SessionId) -> Vec<serde_
 /// Runs one turn in a new session that has the fixture's bundle hooks, including `permission.ask`.
 async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId {
     let bundle = &host_catalog().bundles()[0];
-    let hooks = PeerSource::Eager(f.loaded())
-        .hook_entries(bundle, &f.host, false)
-        .unwrap();
+    let hooks = hook_entries(PeerSource::Eager(f.loaded()), bundle, &f.host, false).unwrap();
     let (apis, provider) = PeerSource::Eager(f.loaded()).apis(bundle).unwrap().unwrap();
     f.engine
         .runtime_registry()
@@ -2000,9 +2117,13 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
     use crate::tool::permission::{Action, Resource};
     use hya_native_v3_wire::domain::ToolCallId;
     let f = Fixture::build(vec![], false).await;
-    let entries = PeerSource::Eager(f.loaded())
-        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
-        .unwrap();
+    let entries = hook_entries(
+        PeerSource::Eager(f.loaded()),
+        &host_catalog().bundles()[0],
+        &f.host,
+        false,
+    )
+    .unwrap();
     let hook = entries[0].hook();
     let path = Resource::Path("notes.md".into());
     let huge = "x".repeat(64 * 1024);
@@ -2011,6 +2132,7 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
         let call = PermissionToolCall {
             call_id: ToolCallId::new(),
             tool: "edit".into(),
+            runs_command: false,
             input: json!({"path": "notes.md", "content": content}),
         };
         let (decision, _) = hook
@@ -2042,9 +2164,13 @@ async fn v3_permission_ask_says_what_a_foreground_command_reads() {
     use crate::tool::permission::{Action, Resource};
     use hya_native_v3_wire::domain::ToolCallId;
     let f = Fixture::build(vec![], false).await;
-    let entries = PeerSource::Eager(f.loaded())
-        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
-        .unwrap();
+    let entries = hook_entries(
+        PeerSource::Eager(f.loaded()),
+        &host_catalog().bundles()[0],
+        &f.host,
+        false,
+    )
+    .unwrap();
     let hook = entries[0].hook();
     let cases = [
         (
@@ -2054,7 +2180,7 @@ async fn v3_permission_ask_says_what_a_foreground_command_reads() {
             json!([[".", false, true]]),
         ),
         (
-            "bash",
+            "acme__shell",
             json!({"command": "cd a && ls b*", "background": false}),
             "cd a && ls b*",
             json!([["a", false, false], ["a/b*", true, false]]),
@@ -2074,6 +2200,7 @@ async fn v3_permission_ask_says_what_a_foreground_command_reads() {
         let call = PermissionToolCall {
             call_id: ToolCallId::new(),
             tool: (*tool).into(),
+            runs_command: *tool != "job",
             input: input.clone(),
         };
         let command = Resource::Command((*command).into());

@@ -16,11 +16,11 @@ use hya_backend::app::bundle_registry::{
 use hya_backend::engine::{
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimeSourceId, SessionEngine, TurnBinding,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter, ReasoningEffort,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::ModelRef;
 use sha2::{Digest, Sha256};
 use sqlx::Connection;

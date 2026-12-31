@@ -61,19 +61,21 @@ macro_rules! tool_err {
 pub(crate) use {tool_err, tool_ok};
 
 /// A `default`-mode permission policy with `permissions.toml`-style rules.
-pub fn policy(allow: &[&str], deny: &[&str]) -> hya_backend::tool::PermissionPolicy {
+pub fn policy(allow: &[&str], deny: &[&str]) -> hya_backend::permission::PermissionPolicy {
     let list = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect();
-    hya_backend::tool::PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
-        allow: list(allow),
-        deny: list(deny),
-        ..Default::default()
-    })
+    hya_backend::permission::PermissionPolicy::compile(
+        hya_backend::permission::PermissionRuleSpec {
+            allow: list(allow),
+            deny: list(deny),
+            ..Default::default()
+        },
+    )
     .unwrap_or_else(|e| panic!("compile test policy: {e}"))
 }
 
 /// A `bypass`-mode policy: everything not explicitly denied runs unprompted.
-pub fn bypass() -> hya_backend::tool::PermissionPolicy {
-    hya_backend::tool::PermissionPolicy::with_mode(hya_backend::tool::PermissionModel::Bypass)
+pub fn bypass() -> hya_backend::permission::PermissionPolicy {
+    hya_backend::permission::PermissionPolicy::with_mode(hya_backend::tool::PermissionModel::Bypass)
 }
 
 /// Resolve the `hya` binary path, preferring nextest's runtime-remapped
@@ -395,9 +397,9 @@ pub(crate) async fn ran_in_child(qualified: &str, key: Option<&str>) -> bool {
 }
 
 // Shared by the ACP and hot-reload integration tests.
-pub(super) fn serve_mock_llm(
+pub(super) fn serve_mock_llm<R: AsRef<str>>(
     lis: std::net::TcpListener,
-    reply: impl Fn(String) -> &'static str + Clone + Send + 'static,
+    reply: impl Fn(String) -> R + Clone + Send + 'static,
 ) {
     use std::io::Write as _;
 
@@ -432,7 +434,8 @@ pub(super) fn serve_mock_llm(
                     body_text = String::from_utf8_lossy(&body).into_owned();
                 }
 
-                let sse = reply(body_text);
+                let reply = reply(body_text);
+                let sse = reply.as_ref();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     sse.len(),

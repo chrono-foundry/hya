@@ -93,9 +93,9 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | `acp` | yes | no | yes | yes | no |
 | `attach` | yes | no | no | no | no |
 | `config show` | yes | yes | `--bare` / `--bundles` | yes | no |
-| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bus *`, `bundle list` | no | no | yes | yes | no |
+| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bundle list` | no | no | yes | yes | no |
 | `agent list`, `bundle search`, `completions` | no | no | yes | no | no |
-| `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
+| `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update`, `bus *` | no | no | no | yes | no |
 | `config schema`, `profile *`, `migrate`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
 </details>
@@ -816,7 +816,7 @@ For a complete transfer checklist, see [Offline Mirrors & Source Builds](../adva
 
 ### `hya bus`
 
-Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The commands ask the running daemon on `--db`. Without one, they show what a new daemon would load for the directory, and `--session` fails:
+Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The commands are clients of the server that is running on `--db`. Without one, they fail; start it with `hya server start` or `hya`. The flags of that server, such as `--bare`, decide what the bus holds:
 
 <div class="docs-tabs" data-label="Bus commands">
 
@@ -824,9 +824,9 @@ Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The command
 
 | Command | Description |
 | --- | --- |
-| `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with an unresolved conflict. |
+| `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with a conflict. |
 | `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show one mount point: its active owner, order, conflicts and candidates (tier, runtime kind, execution mode, lazy state). For a tool such as `hya.tool/read`, this is the full provider order, with unavailable providers marked. |
-| `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List unresolved mount conflicts (fallback or frozen), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
+| `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List mount conflicts (an agent, skill, command, driver or model protocol name that the first installed bundle keeps, a fallback, or a frozen mount), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
 
 </div>
 
@@ -835,14 +835,14 @@ Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The command
 | Command | Description |
 | --- | --- |
 | `hya bus priority <TOOL> [--json]` | Show the order of the tool's providers, who set it (`auto`, `user`, or the current `project`), the active one, and those that are unavailable or not loaded, such as a disabled bundle. |
-| `hya bus priority <TOOL> <PROVIDER>... [--json]` | Set the order, highest first. A provider is a bundle ID, `plugin:<id>`, or `builtin`. Those you leave out follow in the default order. |
+| `hya bus priority <TOOL> <PROVIDER>... [--json]` | Set the order, highest first. A provider is a bundle ID, `plugin:<id>`, or `builtin`. Those you leave out follow in the default order. The kernel tools `todo` and `rewrite` have no order. |
 | `hya bus priority <TOOL> --auto [--json]` | Return the tool to the default order. |
 | `hya bus priority <TOOL> <PROVIDER>...\|--auto --project [--json]` | Set or remove the [Project's own order](configuration.md#the-order-of-a-project). Without `--project`, the command changes your order for all Projects. |
 
 <details class="guide-detail">
 <summary>Priority files, project overrides, and examples</summary>
 
-`hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). If the daemon of `--db` uses the same `config.toml`, the daemon makes the change, and the command succeeds once new turns use the order. Otherwise the command edits the file itself, unless `--pure` is set. An unknown tool, a malformed provider ID or an invalid file is an error, and nothing is written.
+`hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). The server of `--db` makes the change, and the command succeeds once new turns use the order. A server that uses another `config.toml` or runs with `--pure`, an unknown tool, a malformed provider ID and an invalid file are errors, and nothing is written. Without a server, you can edit the file yourself.
 
 The answer is always the order in use in the current directory, or in `--directory <DIR>`. If you change your own order where the Project has one, `hya` saves it and tells you that the Project's order decides there.
 

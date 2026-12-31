@@ -32,6 +32,33 @@ impl AppHostRuntime {
         }
     }
 
+    /// The agent that `name` means to the agent of `session`.
+    pub(super) async fn agent_named_by(
+        &self,
+        session: SessionId,
+        name: &AgentName,
+    ) -> Result<AgentName, HostError> {
+        let meta = ports::SessionRead::session_metadata(self, session).await?;
+        let Some(caller) = meta.and_then(|meta| meta.agent) else {
+            return Ok(name.clone());
+        };
+        let binding = self.session_binding(session).await?;
+        let agent = binding.resolve_agent_from(Some(caller.as_str()), name.as_str());
+        Ok(agent.map_or_else(|| name.clone(), |agent| AgentName::new(agent.stable_id)))
+    }
+
+    async fn session_binding(&self, session: SessionId) -> Result<TurnBinding, HostError> {
+        let engine = self.engine()?;
+        if let Some(binding) = engine.active_turn_binding(session) {
+            return Ok(binding);
+        }
+        let wd = self.session_workdir_strict(session).await?;
+        engine
+            .bind_session_runtime(session, &wd)
+            .await
+            .map_err(map_core)
+    }
+
     pub(super) fn resolve_member(
         &self,
         e: &SessionEngine,
@@ -151,9 +178,12 @@ impl ports::OfflineCatalogRead for AppHostRuntime {
 impl ports::AgentCatalog for AppHostRuntime {
     host_on! { self;
         get_agent(name: &'a AgentName, session: Option<SessionId>) -> Option<PreparedAgent> {
-            let b = match session {
-                Some(s) => self.engine()?.bind_session_runtime(s, &self.session_workdir_strict(s).await?).await.map_err(map_core)?,
-                None => self.engine()?.bind_root_runtime(&self.default_agent.workdir).await.map_err(map_core)?,
+            let (b, name) = match session {
+                Some(s) => {
+                    let b = self.engine()?.bind_session_runtime(s, &self.session_workdir_strict(s).await?).await.map_err(map_core)?;
+                    (b, self.agent_named_by(s, name).await?)
+                }
+                None => (self.engine()?.bind_root_runtime(&self.default_agent.workdir).await.map_err(map_core)?, name.clone()),
             };
             Ok(b.bundle_catalog().resolve_agent(name.as_str()).cloned())
         }
@@ -182,17 +212,16 @@ impl ports::Authorization for AppHostRuntime {
                 return Err(denied(format!("caller `{caller}` does not match session `{session}` agent `{bound}`")));
             }
             let wd = self.session_workdir_strict(session).await?;
-            let b = match engine.active_turn_binding(session) { Some(p) => p, None => engine.bind_session_runtime(session, &wd).await.map_err(map_core)? };
+            let b = self.session_binding(session).await?;
             self.resolve_member(&engine, &b, &wd, Some(caller), agent, None)?;
             Ok(())
         }
         authorize_permission(action: crate::tool::Action, resource: crate::tool::Resource, tool: Option<&'a str>, read_only: bool) -> () {
             let engine = self.engine()?;
             let fb = if read_only { crate::tool::Mode::Allow } else { crate::tool::Mode::Ask };
-            let inv = tool.map(|n| crate::tool::Invocation::tool(n, fb));
+            let inv = tool.map(|n| crate::tool::Invocation::tool(n, fb).with_operation(hya_bus_host::builtin_contracts::operation(n)));
             let binding = match &resource { crate::tool::Resource::Path(p) => Some(engine.bind_root_runtime(Path::new(p)).await.map_err(denied)?), _ => None };
-            let plane = binding.as_ref().and_then(|b| b.scoped_permission()).unwrap_or_else(|| engine.permission_plane());
-            let plane = match &binding { Some(b) => plane.with_permission_workdir(b.workdir().to_path_buf()), None => plane.clone() };
+            let plane = match &binding { Some(b) => engine.binding_permission(b).with_permission_workdir(b.workdir().to_path_buf()), None => engine.permission_plane().clone() };
             plane.check_non_interactive(action, &resource, inv.as_ref()).await.map_err(denied)
         }
     }

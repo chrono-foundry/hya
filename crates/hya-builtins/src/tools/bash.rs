@@ -17,14 +17,14 @@ use std::os::unix::{fs::OpenOptionsExt as _, process::ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
-    LazyLock,
+    Arc, LazyLock,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 use super::capture::{MAX_OUT, Output, private_tempdir};
-use crate::tool::standard::DEFAULT_TIMEOUT_SECS;
+use super::standard::DEFAULT_TIMEOUT_SECS;
 const HEAD_OUT: u64 = 10_000;
 const TAIL_OUT: u64 = MAX_OUT - HEAD_OUT;
 /// Foreground output kept on disk; a command that writes more is stopped.
@@ -345,7 +345,7 @@ async fn start_background(
     let input = pty.map(|p| p.pump(&log)).transpose()?;
     let pattern = notify.as_ref().map(|r| r.as_str().to_owned());
     let cwd_s = display_path(cwd);
-    let info = hub
+    let info = Arc::clone(hub)
         .register(jobs::NewJob {
             session,
             root: ctx.parent_session.is_none(),
@@ -378,7 +378,7 @@ async fn start_background(
     let lp = display_path(&log);
     let kind = if service { "service" } else { "background" };
     let mut note = format!(
-        "[{kind} job {id} started · process group {pgid} · output: {lp}]\nThe command runs in the background and {limit}; {wake}. Do not poll it. Read or grep its output file when you need it, call `job` with op `wait` only when you cannot continue without the result, and `job` with op `stop` when it is no longer needed."
+        "[{kind} job {id} started · process group {pgid} · output: {lp}]\nThe command runs in the background and {limit}; {wake}. Do not poll it. Read or grep its output file when you need it. If you have the `job` tool, call it with op `wait` only when you cannot continue without the result, and with op `stop` when the job is no longer needed."
     );
     if let Some(p) = &pattern {
         let _ = write!(
@@ -388,7 +388,7 @@ async fn start_background(
     }
     if tty {
         note.push_str(
-            "\nIt runs in a terminal (TERM=dumb); send it keystrokes with `job` op `input`.",
+            "\nIt runs in a terminal (TERM=dumb); the `job` tool, if you have it, sends it keystrokes with op `input`.",
         );
     }
     cap(json!({

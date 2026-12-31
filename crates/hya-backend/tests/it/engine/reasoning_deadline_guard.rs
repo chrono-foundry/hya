@@ -15,11 +15,11 @@ use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hya_backend::core_kernel::kernel;
 use hya_backend::engine::BARE_AGENT_ID;
+use hya_backend::permission::PermissionPlane;
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::PermissionPlane;
 use hya_backend::tool::deadline::{self, Stage};
 use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
 use hya_native_v3_wire::domain::{

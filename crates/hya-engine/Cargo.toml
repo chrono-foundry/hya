@@ -15,27 +15,28 @@ workspace = true
 [dependencies]
 arc-swap = "1.7"
 base64 = { workspace = true }
+brush-parser = "0.5"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 futures = { workspace = true }
 hashlink = "0.10"
 hya-domain.workspace = true
-hya-bundle-catalog.workspace = true
-hya-runtime-catalog.workspace = true
+hya-bus-host = { workspace = true, features = ["runtime"] }
 hya-session.workspace = true
 hya-model.workspace = true
-hya-tool-runtime.workspace = true
-hya-version = { workspace = true }
+hya-tool-api.workspace = true
 libc = { workspace = true }
+regex = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_norway = { workspace = true }
 sha2 = { workspace = true }
+smallvec = "1"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+url = "2"
 uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1279,7 +1279,7 @@ async fn hya_bus_process_v2_tool_invoke_next_and_multi_session_als() {
 
     // 1) JS tool `js_grep` (aliased to builtin `grep`) delegates down to builtin `grep` with permission enforcement.
     f.engine.permission_plane().replace_policy(
-        crate::tool::PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
+        crate::permission::PermissionPolicy::compile(crate::permission::PermissionRuleSpec {
             allow: vec!["tool(grep)".into(), "tool(js-reader__js_grep)".into()],
             ..Default::default()
         })

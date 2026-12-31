@@ -10,13 +10,11 @@ use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
 
-use crate::tool::{
-    Action, ParsedRule, PermissionModel as PM, PermissionPolicy, PermissionRuleSpec,
-    SessionPermissionMode as SM,
-};
+use crate::permission::{ParsedRule, PermissionPolicy, PermissionRuleSpec};
+use crate::tool::{Action, PermissionModel as PM, SessionPermissionMode as SM};
 
 pub(crate) use crate::engine::catalog_scope::canonical_project_path as canonical_path;
-pub use crate::tool::{ProjectTrust, ProjectTrustStatus};
+pub use crate::permission::{ProjectTrust, ProjectTrustStatus};
 use ProjectTrust as PT;
 
 super::str_enum!(pub enum RuleBucket { Deny => "deny", Ask => "ask", Allow => "allow" });
@@ -130,7 +128,7 @@ impl RememberedRule {
             || (a == "webfetch_origin" && tool == "WebFetch" && pat.ends_with("/*"));
         let exact = if self.action == Action::ExternalDirectory {
             !pat.contains('\\')
-                && ParsedRule::parse(&crate::tool::format_rule_for_grant(
+                && ParsedRule::parse(&crate::permission::format_rule_for_grant(
                     Action::ExternalDirectory,
                     pat,
                 ))

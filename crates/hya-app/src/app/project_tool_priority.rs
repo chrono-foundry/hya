@@ -12,7 +12,9 @@ use toml_edit::{Array, DocumentMut, Item, Value};
 use super::config::permissions_file::path_for_config;
 use super::config::{read_opt, save_doc};
 use super::files::lock_for;
-use super::tool_priority::{check_providers, edit_providers, link_target, parse, remove_entry};
+use super::tool_priority::{
+    check_ordered, check_providers, edit_providers, link_target, parse, remove_entry,
+};
 use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::mount_table::ToolPriority;
 
@@ -86,7 +88,7 @@ pub fn read_project_priority(root: &Path) -> anyhow::Result<ToolPriority> {
 
 /// The order of a project with several roots. As with its bundles, the first
 /// root that has an entry decides.
-pub fn merge_project_priorities<'a>(
+pub(crate) fn merge_project_priorities<'a>(
     files: impl IntoIterator<Item = &'a ToolPriority>,
 ) -> ToolPriority {
     let mut merged = ToolPriority::new();
@@ -124,7 +126,7 @@ pub(crate) fn untrusted(root: &Path) -> anyhow::Error {
 }
 
 /// A change of one entry in the file of `root`.
-pub struct ProjectPriorityEdit<'a> {
+pub(crate) struct ProjectPriorityEdit<'a> {
     /// All roots of the project, in order.
     pub roots: &'a [PathBuf],
     pub root: &'a Path,
@@ -139,12 +141,13 @@ impl ProjectPriorityEdit<'_> {
     /// Write the change if the project is fully trusted. `trusted` gives the
     /// roots with full trust. The trust cannot be edited between that check and
     /// the write, since both hold the lock of `permissions.toml`.
-    pub fn apply(
+    pub(crate) fn apply(
         &self,
         config_file: &Path,
         trusted: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
     ) -> anyhow::Result<()> {
         let (root, tool) = (self.root, self.tool);
+        check_ordered(tool)?;
         let permissions = path_for_config(config_file)?;
         let _trust =
             lock_for(&permissions).with_context(|| format!("lock {}", permissions.display()))?;

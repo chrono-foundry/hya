@@ -41,16 +41,17 @@ use crate::engine::hooks::{
     HookChain, HookPoint, ToolVisibilityOutcome, TurnHookGrants, activation_hook_for,
 };
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
+use crate::permission::PermissionPlane;
+use crate::permission::{
+    batch::ApprovalGroupKey, batch::BatchInvocation, batch::CallApproval, batch::CallConsent,
+    batch::GrantId, batch::GroupedAsk, batch::ParkedApproval,
+};
 use crate::tool::effects::{
     Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ToolCallEffects,
 };
-use crate::tool::permission_batch::{
-    ApprovalGroupKey, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk,
-    ParkedApproval,
-};
 use crate::tool::{
-    Invocation, NestedToolPlane, Notices, PermissionError, PermissionPlane, PermissionToolCall,
-    ResolvedTool, ToolCtx, ToolError, ToolOperation, ToolResultPolicy, deadline, tool_host as th,
+    Invocation, NestedToolPlane, Notices, PermissionError, PermissionToolCall, ResolvedTool,
+    ToolCtx, ToolError, ToolOperation, ToolResultPolicy, deadline, tool_host as th,
 };
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 
@@ -63,14 +64,13 @@ struct OwnedArtifact {
 }
 
 struct BashArtifactGuard {
-    bash: bool,
+    command: bool,
     artifact: Option<OwnedArtifact>,
 }
 
 impl BashArtifactGuard {
-    async fn capture(tool: &str, output: Option<&Value>, wd: &Path) -> Self {
-        let bash = matches!(tool, "bash" | "shell");
-        let out = output.filter(|_| bash);
+    async fn capture(command: bool, output: Option<&Value>, wd: &Path) -> Self {
+        let out = output.filter(|_| command);
         let output_path = out
             .and_then(|o| o["metadata"]["outputPath"].as_str())
             .map(str::to_owned);
@@ -84,7 +84,7 @@ impl BashArtifactGuard {
             }
             None => None,
         };
-        Self { bash, artifact }
+        Self { command, artifact }
     }
 
     fn retained_by(&self, o: &Value) -> bool {
@@ -94,7 +94,7 @@ impl BashArtifactGuard {
     }
 
     fn remove_unowned_path(&self, o: &mut Value) {
-        if self.bash
+        if self.command
             && !self.retained_by(o)
             && let Some(Value::Object(m)) = o.get_mut("metadata")
         {
@@ -740,10 +740,9 @@ fn batch_inv<'a>(
     BatchInvocation {
         call,
         invocation: inv,
-        tool: r.tool.name(),
-        permission: r.permission,
+        effect: r.assumed_effect(),
         own_call: own,
-        input: Some(input),
+        patched: r.patched(input),
     }
 }
 
@@ -775,6 +774,7 @@ impl StepEnv {
         let tool_call = Arc::new(PermissionToolCall {
             call_id,
             tool: resolved.tool.name().into(),
+            runs_command: resolved.permission == crate::tool::ToolPermission::Command,
             input: input.clone(),
         });
         let (perm, wd) = (self.perm(), ctx.wd());
@@ -1281,6 +1281,7 @@ impl OwnedGate {
                     Arc::new(PermissionToolCall {
                         call_id: slot.call.call,
                         tool: resolved.tool.name().into(),
+                        runs_command: resolved.permission == crate::tool::ToolPermission::Command,
                         input: prep.input.clone(),
                     }),
                 );
@@ -1858,7 +1859,7 @@ impl OwnedGate {
                         session: Some(ctx.session),
                         operation: ToolOperation::from_tool_call(call.call)
                             .with_actor_claim(ctx.actor_claim),
-                        permission: auth.plane.clone(),
+                        permission: Arc::new(auth.plane.clone()),
                         interaction: ctx.engine.interaction.for_session(ctx.session),
                         skills: ctx.resources.skill_plane(),
                         artifacts: ctx.engine.artifacts,
@@ -1933,7 +1934,7 @@ impl OwnedGate {
                                 .await
                             {
                                 Ok(next) => {
-                                    tctx.permission = next.plane.clone();
+                                    tctx.permission = Arc::new(next.plane.clone());
                                     (auth, stale) = (next, false);
                                     continue;
                                 }
@@ -2066,7 +2067,6 @@ impl OwnedGate {
                                     });
                                     let body = staged.scope(execute_body(
                                         ctx.tc.as_ref(),
-                                        perm,
                                         resolved,
                                         &tctx,
                                         run_in,
@@ -2075,13 +2075,17 @@ impl OwnedGate {
                                         &execution,
                                         slot,
                                     ));
-                                    let r = match (resolved.tool.name(), ctx.preview.as_ref()) {
-                                        ("bash", Some(model)) => {
+                                    let r = match ctx.preview.as_ref() {
+                                        Some(model)
+                                            if resolved.permission
+                                                == crate::tool::ToolPermission::Command => {
                                             crate::core_kernel::output_cap::BASH_PREVIEW
                                                 .scope(model.preview.clone(), body)
                                                 .await
                                         }
-                                        ("read", Some(model)) => {
+                                        Some(model)
+                                            if resolved.contract.uri == Some(crate::tool::UriAccess::Read) =>
+                                        {
                                             crate::core_kernel::output_cap::RECENT_ARTIFACTS
                                                 .scope(model.recent.clone(), body)
                                                 .await
@@ -2132,6 +2136,9 @@ impl OwnedGate {
             };
             return Ok(Progress::Parked(Box::new((call, prep, def))));
         }
+        let command = tool
+            .as_ref()
+            .is_ok_and(|(r, _)| r.permission == crate::tool::ToolPermission::Command);
         let result = match tool {
             Err(e) if !cancel.is_cancelled() => Err(e),
             _ => result,
@@ -2142,8 +2149,7 @@ impl OwnedGate {
         if ran_mutating {
             env.fs_gen.fetch_add(1, Ordering::Relaxed);
         }
-        let artifact =
-            BashArtifactGuard::capture(call.name.as_str(), result.as_ref().ok(), ctx.wd()).await;
+        let artifact = BashArtifactGuard::capture(command, result.as_ref().ok(), ctx.wd()).await;
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let may_notify =
             !(ctx.own_call || ends_turn || notices != Notices::Allowed || defer_notices);

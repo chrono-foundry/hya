@@ -376,7 +376,7 @@ async fn cancelled_bundle_api_lease_never_dispatches_to_the_provider() {
     };
     assert!(matches!(
         engine.invoke_bundle_api_with_lease(call, &work).await,
-        Err(BundleApiError::Core(e)) if matches!(e.downcast_ref(), Some(CoreError::Cancelled))
+        Err(BundleApiError::Core(e)) if matches!(e, CoreError::Cancelled)
     ));
 }
 
@@ -437,9 +437,8 @@ async fn inflight_work_and_late_child_keep_their_generation_while_providers_chan
 #[tokio::test]
 async fn bus_work_skips_skill_discovery_without_changing_regular_work() {
     use crate::engine::{EventBus, SessionEngine};
-    use crate::tool::{
-        PermissionPlane, PermissionPolicy, SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery,
-    };
+    use crate::permission::{PermissionPlane, PermissionPolicy};
+    use crate::tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery};
     use hya_store::store::SessionStore;
 
     // Only this registry installs the counting function. Supplying a real entry

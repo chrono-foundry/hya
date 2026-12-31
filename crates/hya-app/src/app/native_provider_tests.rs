@@ -34,25 +34,17 @@ async fn registry_pins_the_serving_generation_and_distinguishes_restarts() {
         panic!("expected a native fixture")
     };
     let weak = Arc::downgrade(generation);
-    let kinds =
-        ProviderKinds::from_bundles(&BTreeMap::from([(id.clone(), Arc::clone(&source))])).unwrap();
-    let same = Arc::new(BundleKinds::negotiated(
-        bundle,
-        false,
-        Arc::clone(generation),
-    ));
-    assert!(
-        kinds
-            .replacement(&BTreeMap::from([(id.clone(), same)]))
-            .unwrap()
-            .is_none()
-    );
-    drop(source);
+    let bundles = BTreeMap::from([(id.clone(), Arc::clone(&source))]);
+    let kinds = ProviderKinds::from_bundles(&bundles, &BTreeMap::new());
+    assert!(kinds.replacement(&bundles, &BTreeMap::new()).is_none());
+    // The order of installation decides who has a name.
+    let later = BTreeMap::from([(id.clone(), 1)]);
+    assert!(kinds.replacement(&bundles, &later).is_some());
+    drop((bundles, source));
     assert!(weak.upgrade().is_some());
     let fresh = Arc::new(BundleKinds::load(bundle, false).unwrap());
     let replacement = kinds
-        .replacement(&BTreeMap::from([(id, fresh)]))
-        .unwrap()
+        .replacement(&BTreeMap::from([(id, fresh)]), &BTreeMap::new())
         .unwrap();
     assert!(replacement.protocol("fixture").is_some());
     drop(kinds);
@@ -61,11 +53,9 @@ async fn registry_pins_the_serving_generation_and_distinguishes_restarts() {
 
 fn kinds() -> ProviderKinds {
     let bundle = &catalog().bundles()[0];
-    ProviderKinds::from_bundles(&BTreeMap::from([(
-        bundle.identity().id.clone(),
-        Arc::new(crate::app::provider_sources::BundleKinds::load(bundle, false).unwrap()),
-    )]))
-    .unwrap()
+    let kinds = crate::app::provider_sources::BundleKinds::load(bundle, false).unwrap();
+    let bundles = BTreeMap::from([(bundle.identity().id.clone(), Arc::new(kinds))]);
+    ProviderKinds::from_bundles(&bundles, &BTreeMap::new())
 }
 
 #[tokio::test]

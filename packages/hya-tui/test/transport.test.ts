@@ -823,6 +823,64 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     ctrl.dispose()
   })
 
+  test("startup lists the other sessions after a full hydration page", async () => {
+    const row = (i: number) => ({ id: `s${i}`, agent: "build", workdir: "/work", title: `Session ${i}` })
+    const rows = Array.from({ length: 60 }, (_, i) => row(i))
+    for (const [hydrated, listed] of [[50, 60], [3, 3]] as const) {
+      const server = Bun.serve({
+        port: 0,
+        fetch(req) {
+          const u = new URL(req.url), location = { version: tuiVersion, directory: "/work" }
+          if (u.pathname === "/v2/tui-hydrate") return Response.json({ location, trusted: true, bootstrap: { location }, sessions: rows.slice(0, hydrated), initialSession: row(0), tuiExtensions: [], bundles: [] })
+          if (u.pathname === "/v2/sessions") return Response.json({ sessions: rows, page: { hasMore: false } })
+          if (u.pathname.endsWith("/events/stream")) return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(": ok\n\n")) } }), { headers: { "Content-Type": "text/event-stream" } })
+          return Response.json({})
+        },
+      })
+      servers.push(server)
+      const store = createAppStore()
+      const ctrl = createController({ client: new HyaClient(server.url.toString(), "/work"), store, directory: "/work", remote: false, quit: () => {}, startup: { continue: false }, preferencesPath: join(tempDir(), "tui.json") })
+      await ctrl.start()
+      for (let i = 0; i < 100 && store.state.sessions.length < listed; i++) await Bun.sleep(5)
+      expect(store.state.sessions).toHaveLength(listed)
+      ctrl.dispose()
+    }
+  })
+
+  test("changes made while startup lists the others stay, also with a server that rejects sessionLimit", async () => {
+    let rows = Array.from({ length: 60 }, (_, i) => ({ id: `s${i}`, agent: "build", workdir: "/work", title: `Session ${i}`, permissionMode: "default" }))
+    let release = () => {}, lists = 0, rejected = 0, push = (_: unknown) => {}
+    const held = new Promise<void>((r) => { release = r })
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const u = new URL(req.url), location = { version: tuiVersion, directory: "/work" }
+        if (u.pathname === "/v2/tui-hydrate" && "sessionLimit" in (await req.json() as object)) { rejected++; return Response.json({ error: { code: "invalid_argument", message: "unknown field `sessionLimit`" } }, { status: 400 }) }
+        if (u.pathname === "/v2/tui-hydrate") return Response.json({ location, trusted: true, bootstrap: { location }, sessions: rows.slice(0, 50), initialSession: rows[0], tuiExtensions: [], bundles: [] })
+        if (u.pathname === "/v2/sessions") { const now = rows; if (++lists === 1) await held; return Response.json({ sessions: now, page: { hasMore: false } }) }
+        if (u.pathname.endsWith("/events/stream")) return new Response(new ReadableStream({ start(c) { const send = (t: string) => c.enqueue(new TextEncoder().encode(t)); send(": ok\n\n"); if (u.pathname === "/v2/events/stream") push = (e) => send(`data: ${JSON.stringify(e)}\n\n`) } }), { headers: { "Content-Type": "text/event-stream" } })
+        return Response.json({})
+      },
+    })
+    servers.push(server)
+    const store = createAppStore()
+    const ctrl = createController({ client: new HyaClient(server.url.toString(), "/work"), store, directory: "/work", remote: false, quit: () => {}, startup: { continue: false }, preferencesPath: join(tempDir(), "tui.json") })
+    const until = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true) }
+    const has = (id: string) => store.state.sessions.some((r) => r.id === id)
+    await ctrl.start()
+    await until(() => lists === 1)
+    expect(rejected).toBe(1)
+    store.applyPermissionMode("bypass")
+    rows = rows.filter((r) => r.id !== "s5")
+    push({ event: { seq: "1", session: "s5", sessionDeleted: {} } })
+    await until(() => !has("s5"))
+    release()
+    await until(() => lists === 2 && store.state.sessions.length === 59)
+    expect(has("s5")).toBe(false)
+    expect(store.state.selected?.permissionMode).toBe("bypass")
+    ctrl.dispose()
+  })
+
   test("HYA_TUI_CONFIG fallback for tuiConfigPath/preferencesPath and startupMark trace contract", () => {
     const legacy = "/tmp/e2e/config/hya/tui.json"
     expect(preferencesPath({ HYA_TUI_CONFIG: legacy })).toBe(legacy)

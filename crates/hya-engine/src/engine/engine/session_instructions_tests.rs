@@ -9,9 +9,9 @@ use sha2::{Digest as _, Sha256};
 use crate::engine::{
     AgentSpec, CreateSession, EventBus, MAX_SESSION_INSTRUCTIONS_BYTES, SessionEngine,
 };
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::FakeProvider;
-use crate::tool::{PermissionPlane, PermissionPolicy};
 
 const OWN: &str = "Built-in agent instructions here.";
 const FIRST: &str = "First client instruction.\nKeep its exact text.";

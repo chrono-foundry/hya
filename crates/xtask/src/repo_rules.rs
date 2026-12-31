@@ -62,7 +62,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-bundle-package",
         "hya-builtins",
         "hya-model",
-        "hya-tool-runtime",
+        "hya-tool-api",
         "hya-bundle-registry",
         "hya-bundle-trust",
         "hya-code-mode",
@@ -179,18 +179,17 @@ fn core_crates_do_not_build_the_native_transport() {
     for package in [
         "hya-session",
         "hya-store",
-        "hya-bundle-catalog",
         "hya-bundle-package",
         "hya-builtins",
         "hya-model",
-        "hya-tool-runtime",
+        "hya-tool-api",
         "hya-code-mode",
         "hya-plugin-host",
         "hya-plugin-wire",
         "hya-providers",
         "hya-daemon",
         "hya-engine",
-        "hya-runtime-catalog",
+        "hya-bus-host",
     ] {
         let dependencies = normal_dependencies(package);
         assert!(
@@ -220,9 +219,9 @@ fn core_crates_do_not_build_the_native_transport() {
 fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
     for package in [
         "hya-model",
-        "hya-tool-runtime",
+        "hya-tool-api",
         "hya-engine",
-        "hya-runtime-catalog",
+        "hya-bus-host",
         "hya-native-v3-host",
         "hya-native-v3-transport",
     ] {
@@ -235,31 +234,225 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
                         | "gif"
                         | "image-webp"
                         | "zune-jpeg"
-                        | "hya-plugin-host"
-                        | "hya-plugin-wire"
                         | "hya-code-mode"
                         | "hya-providers"
-                        | "reqwest"
                         | "rquickjs"
                         | "oxc_parser"
                 ),
+                "{package} pulled in implementation {dependency}"
+            );
+            assert!(
+                matches!(package, "hya-engine" | "hya-bus-host")
+                    || !matches!(
+                        dependency.as_str(),
+                        // MCP servers are reached over HTTP.
+                        "hya-plugin-host" | "hya-plugin-wire" | "reqwest"
+                    ),
                 "{package} pulled in implementation {dependency}"
             );
         }
     }
 }
 
+// The backend is the executable: it cleans up processes that an earlier run left
+// and re-exports the interfaces. Tests may run the built-in tools directly.
 #[test]
-fn catalog_binding_has_no_turn_or_session_dependencies() {
-    for dependency in normal_dependencies("hya-runtime-catalog") {
+fn only_the_bus_depends_on_what_provides_tools() {
+    for path in tracked_files().iter().filter(|p| {
+        p.starts_with("crates/")
+            && p.ends_with("/Cargo.toml")
+            && !matches!(
+                p.as_str(),
+                "crates/hya-bus-host/Cargo.toml"
+                    | "crates/hya-backend/Cargo.toml"
+                    | "crates/hya-abi-v3-conformance/Cargo.toml"
+            )
+    }) {
+        let manifest = toml_file(path);
+        let loaders = ["hya-plugin-host", "hya-native-v3-host"];
+        let tools = ["hya-builtins", "hya-code-mode"];
+        for (table, names) in [
+            ("dependencies", [loaders, tools].concat()),
+            ("dev-dependencies", loaders.to_vec()),
+        ] {
+            for name in names {
+                assert!(
+                    get(&manifest, &format!("{table}.{name}")).is_none(),
+                    "{path} must reach {name} through hya-bus-host"
+                );
+            }
+        }
+    }
+}
+
+// The bottom crate holds the interfaces of tools; the engine holds the rules and
+// the job registry behind them.
+#[test]
+fn the_tool_api_holds_only_interfaces() {
+    for path in tracked_files() {
+        assert!(!path.starts_with("crates/hya-tool-runtime/"), "{path}");
+        if path.starts_with("crates/") && path.ends_with("/Cargo.toml") {
+            assert_eq!(
+                get(&toml_file(path), "dependencies.brush-parser").is_some(),
+                path == "crates/hya-engine/Cargo.toml",
+                "only the engine analyzes shell commands: {path}"
+            );
+        }
+        if path.starts_with("crates/hya-tool-api/src/") {
+            let source = read(path);
+            for name in ["PermissionPolicy", "PermissionPlane", "JobHub"] {
+                assert!(
+                    !source.contains(&format!("struct {name}")),
+                    "{path} must leave {name} to the engine"
+                );
+            }
+        }
+    }
+}
+
+// The mount point `hya.tool/<name>` carries the contract of a name, so nothing
+// else in the core may ask whether a tool is called `bash`.
+const TOOL_NAMES: [&str; 12] = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "grep",
+    "job",
+    "skill",
+    "glob",
+    "apply_patch",
+    "webfetch",
+    "websearch",
+    "lsp",
+];
+
+/// The string literals of `source` outside its tests.
+fn literals(source: proc_macro2::TokenStream, found: &mut BTreeSet<String>) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let mut tokens = source.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                let Some(TokenTree::Group(attribute)) = tokens.peek() else {
+                    continue;
+                };
+                let text = attribute.stream().to_string();
+                let test_only = text == "test"
+                    || text.starts_with("cfg") && text.contains("test") && !text.contains("not");
+                if !test_only {
+                    continue;
+                }
+                // The item ends with its body or a semicolon.
+                for token in tokens.by_ref() {
+                    match token {
+                        TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
+                        TokenTree::Punct(p) if p.as_char() == ';' => break,
+                        _ => {}
+                    }
+                }
+            }
+            TokenTree::Group(group) => literals(group.stream(), found),
+            TokenTree::Literal(literal) => {
+                let text = literal.to_string();
+                let text = text.trim_start_matches(['r', '#']).trim_end_matches('#');
+                if let Some(text) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+                    found.insert(text.to_owned());
+                }
+            }
+            TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+        }
+    }
+}
+
+fn tool_names(source: &str, allowed: &[&str]) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    literals(source.parse().unwrap(), &mut found);
+    let names = TOOL_NAMES.iter().filter(|name| !allowed.contains(name));
+    names
+        .filter(|name| found.contains(**name))
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
+#[test]
+fn the_core_knows_no_tool_by_name() {
+    // The same words with another meaning.
+    let other_meaning = |path: &str| -> &[&str] {
+        match path.split_once("/src/").unwrap() {
+            // Interpreters, and the operations of `todo`.
+            ("crates/hya-engine", "core_kernel/kernel/recovery.rs") => &["bash"],
+            ("crates/hya-engine", "core_kernel/kernel/tools.rs")
+            | ("crates/hya-tool-api", "tool/kernel.rs") => &["edit"],
+            // URI schemes and queries.
+            ("crates/hya-tool-api", "tool/uri.rs") => &["skill", "grep"],
+            // Kinds of permission resources.
+            ("crates/hya-app", "app/native_v3/hooks.rs") => &["skill", "glob"],
+            // Kinds of bundle resources, and the names that no alias may take.
+            ("crates/hya-bus-host", "bundle/mounts.rs") => &["skill", "read"],
+            ("crates/hya-bus-host", _) => &["skill"],
+            _ => &[],
+        }
+    };
+    let mut scanned = 0;
+    for path in tracked_files() {
+        let core = [
+            "crates/hya-engine/src/",
+            "crates/hya-tool-api/src/",
+            "crates/hya-bus-host/src/",
+            "crates/hya-app/src/app/native_v3/",
+        ];
+        let file = path.rsplit('/').next().unwrap();
+        if !core.iter().any(|c| path.starts_with(c))
+            || !path.ends_with(".rs")
+            // Permission rules and shell commands have their own words.
+            || path.starts_with("crates/hya-engine/src/permission/")
+            || path == "crates/hya-bus-host/src/runtime/builtin_contracts.rs"
+            || path.contains("tests")
+            || file == "fixture.rs"
+        {
+            continue;
+        }
+        scanned += 1;
+        let found = tool_names(&read(path), other_meaning(path));
+        assert!(
+            found.is_empty(),
+            "{path} names {found:?}: use the contract of the tool"
+        );
+    }
+    assert!(scanned > 100, "only {scanned} files");
+}
+
+#[test]
+fn the_tool_name_rule_finds_a_name() {
+    let source = r#"
+        // "read"
+        fn f(name: &str) -> bool { matches!(name, "bash" | "x") || name == "apply_patch" }
+        #[test]
+        fn g() { f("edit"); }
+        #[cfg(test)]
+        mod tests { const T: &str = "grep"; }
+    "#;
+    assert_eq!(tool_names(source, &[]), ["bash", "apply_patch"]);
+    assert_eq!(tool_names(source, &["bash"]), ["apply_patch"]);
+}
+
+#[test]
+fn catalog_binding_has_no_engine_dependencies() {
+    for dependency in normal_dependencies("hya-bus-host") {
         assert!(
             !matches!(
                 dependency.as_str(),
-                "hya-session" | "hya-engine" | "hya-app" | "hya-backend"
+                "hya-engine" | "hya-app" | "hya-backend"
             ),
-            "hya-runtime-catalog pulled in {dependency}"
+            "hya-bus-host pulled in {dependency}"
         );
     }
+    let manifest = toml_file("crates/hya-native-v3-host/Cargo.toml");
+    assert!(
+        get(&manifest, "dependencies.hya-bus-host").is_none(),
+        "bundles are loaded by the bus, not the other way around"
+    );
 }
 
 #[test]
@@ -267,7 +460,7 @@ fn session_contracts_and_runtime_build_without_sqlite() {
     for package in [
         "hya-install-layout",
         "hya-engine",
-        "hya-runtime-catalog",
+        "hya-bus-host",
         "hya-session",
         "hya-native-v3-host",
         "hya-native-v3-transport",
@@ -284,11 +477,7 @@ fn session_contracts_and_runtime_build_without_sqlite() {
 
 #[test]
 fn packages_and_catalogs_are_separate_from_the_database() {
-    for package in [
-        "hya-bundle-package",
-        "hya-bundle-catalog",
-        "hya-bundle-trust",
-    ] {
+    for package in ["hya-bundle-package", "hya-bus-host", "hya-bundle-trust"] {
         for dep in normal_dependencies(package) {
             assert!(
                 !dep.starts_with("sqlx") && dep != "hya-store",
@@ -299,10 +488,9 @@ fn packages_and_catalogs_are_separate_from_the_database() {
     for package in [
         "hya-store",
         "hya-engine",
-        "hya-runtime-catalog",
+        "hya-bus-host",
         "hya-native-v3-host",
         "hya-native-v3-transport",
-        "hya-bundle-catalog",
     ] {
         for dep in normal_dependencies(package) {
             assert!(
@@ -378,12 +566,11 @@ fn package_registry_does_not_load_packages_or_open_a_session_store() {
                     | "hya-backend"
                     | "hya-daemon"
                     | "hya-engine"
-                    | "hya-runtime-catalog"
                     | "hya-native-v3-host"
                     | "hya-native-v3-transport"
                     | "hya-session"
                     | "hya-store"
-                    | "hya-tool-runtime"
+                    | "hya-tool-api"
                     | "hya-model"
                     | "hya-providers"
                     | "hya-plugin-host"
@@ -414,7 +601,10 @@ fn release_layout_is_independent_of_daemon_and_database() {
 #[test]
 fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
     for (package, allowed) in [
-        ("hya-bundle-catalog", &["tool-descriptors"][..]),
+        (
+            "hya-bus-host",
+            &["builtins", "code-mode", "native-v3", "runtime"][..],
+        ),
         (
             "hya-app",
             &["default", "builtins", "code-mode", "native-v3"][..],
@@ -434,12 +624,14 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
         assert_eq!(names, allowed.iter().copied().collect(), "{package}");
     }
 
-    let tree = normal_tree("hya-engine");
-    assert!(
-        !tree
+    // Packages and the registry read manifests without building the live bus.
+    for (package, live) in [("hya-engine", true), ("hya-bundle-registry", false)] {
+        let row = normal_tree(package)
             .lines()
-            .any(|r| r.starts_with("hya-bundle-catalog ") && r.contains("tool-descriptors"))
-    );
+            .find(|r| r.starts_with("hya-bus-host "))
+            .map(|r| r.contains("runtime"));
+        assert_eq!(row, Some(live), "{package}");
+    }
     for package in ["hya-app", "hya-server"] {
         let default = normal_tree(package);
         assert!(
@@ -639,7 +831,7 @@ fn native_host_and_conformance_are_assembled_outside_the_engine() {
             &[
                 "hya-native-v3-wire",
                 "hya-native-v3-transport",
-                "hya-tool-runtime",
+                "hya-tool-api",
             ][..],
         ),
         (

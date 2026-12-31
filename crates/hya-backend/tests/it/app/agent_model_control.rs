@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use hya_backend::app::{AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl};
 use hya_backend::engine::{EventBus, SessionEngine};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{DevProvider, ProviderRouter};
 use hya_backend::store::{AgentModelPreference, SessionStore};
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
 
 #[tokio::test]

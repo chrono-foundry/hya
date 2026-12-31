@@ -1,6 +1,7 @@
 //! Headless permission helper for non-interactive backend modes.
 
-use crate::tool::{AskRequest, Decision};
+use crate::permission::AskRequest;
+use crate::tool::Decision;
 
 pub fn spawn_reject_responder(
     mut asks: tokio::sync::mpsc::UnboundedReceiver<AskRequest>,

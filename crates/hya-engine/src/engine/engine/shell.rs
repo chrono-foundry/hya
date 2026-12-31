@@ -34,11 +34,11 @@ impl SessionEngine {
     ) -> Result<ClaimedUserTool, CoreError> {
         self.ensure_external_turn_allowed(s).await?;
         if let Some((tools, revoked)) = &self.visitor {
-            if revoked.is_cancelled() || tools.resolve_tool("bash").is_none() {
+            let Some(tool) = tools.command_tool().filter(|_| !revoked.is_cancelled()) else {
                 return Err(CoreError::Invalid("command execution is disabled".into()));
-            }
+            };
             return Ok(ClaimedUserTool {
-                tool: ToolName::new("bash"),
+                tool: ToolName::new(tool),
                 input: serde_json::json!({"command":cmd}),
             });
         }

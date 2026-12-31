@@ -4,10 +4,9 @@ use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 
 use crate::engine::hooks::*;
+use crate::permission::command_reads;
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
-use crate::tool::{
-    Action, AskOutcome, Decision, PermissionToolCall, Resource, command_reads, glob_match,
-};
+use crate::tool::{Action, AskOutcome, Decision, PermissionToolCall, Resource, glob_match};
 use crate::tool_loader::{
     Attachment, EventStager, Slab, v3_event_kind, wire_finish_cause, wire_model_ref,
 };
@@ -22,8 +21,10 @@ use hya_native_v3_wire::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{AppHostRuntime, PeerSource, lock};
-use crate::app::native_rpc::{Peer, attach_json_val, box_async, decode_json_as};
+use super::AppHostRuntime;
+use crate::app::lock_unpoison as lock;
+use crate::app::native_rpc::{Peer, PeerSource, attach_json_val, decode_json_as};
+use hya_bus_host::box_async;
 
 type Input = b::intercept_request::Input;
 type Outcome = b::intercept_response::Outcome;
@@ -211,108 +212,106 @@ pub(super) mod observe {
 
 use observe::ObservationSink;
 
-impl PeerSource<'_> {
-    fn sink(self, name: &str) -> Result<Arc<ObservationSink>> {
-        match self {
-            Self::Eager(l) => {
-                let id = l
-                    .conduits
-                    .iter()
-                    .find(|g| g.name == name)
-                    .and_then(|g| g.conduit.as_ref())
-                    .ok_or_else(|| bad(format!("missing observe conduit {name:?}")))?
-                    .id;
-                Ok(Arc::new(ObservationSink::new(
-                    l.client()
-                        .take_conduit(id)
-                        .map_err(|c| hook_err(c.into()))?,
-                    l.encoding as u32,
-                )))
+fn sink(peer: PeerSource<'_>, name: &str) -> Result<Arc<ObservationSink>> {
+    match peer {
+        PeerSource::Eager(l) => {
+            let id = l
+                .conduits
+                .iter()
+                .find(|g| g.name == name)
+                .and_then(|g| g.conduit.as_ref())
+                .ok_or_else(|| bad(format!("missing observe conduit {name:?}")))?
+                .id;
+            Ok(Arc::new(ObservationSink::new(
+                l.client()
+                    .take_conduit(id)
+                    .map_err(|c| hook_err(c.into()))?,
+                l.encoding as u32,
+            )))
+        }
+        PeerSource::Lazy(l) => {
+            if !l.description.conduits.iter().any(|c| c.name == name) {
+                return Err(bad(format!("missing observe conduit {name:?}")));
             }
-            Self::Lazy(l) => {
-                if !l.description.conduits.iter().any(|c| c.name == name) {
-                    return Err(bad(format!("missing observe conduit {name:?}")));
-                }
-                Ok(Arc::new(ObservationSink::lazy(
-                    Arc::clone(l),
-                    name.to_owned(),
-                )))
-            }
+            Ok(Arc::new(ObservationSink::lazy(
+                Arc::clone(l),
+                name.to_owned(),
+            )))
         }
     }
-    pub(crate) fn hook_entries(
-        self,
-        bundle: &crate::bundle::Bundle,
-        host: &Arc<AppHostRuntime>,
-        req_appr: bool,
-    ) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
-        let id = &bundle.identity().id;
-        let inv = |e: HostError| {
-            crate::core_kernel::CoreError::Invalid(format!("bundle `{id}` native hooks: {e}"))
+}
+
+pub(in crate::app) fn hook_entries(
+    peer: PeerSource<'_>,
+    bundle: &crate::bundle::Bundle,
+    host: &Arc<AppHostRuntime>,
+    req_appr: bool,
+) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
+    let id = &bundle.identity().id;
+    let inv = |e: HostError| {
+        crate::core_kernel::CoreError::Invalid(format!("bundle `{id}` native hooks: {e}"))
+    };
+    let (mut out, mut has_appr, mut sinks) = (Vec::new(), false, HashMap::new());
+    for reg in &peer.desc().registrations {
+        let Some(w::handshake::registration::Descriptor::Hook(desc)) = &reg.descriptor else {
+            continue;
         };
-        let (mut out, mut has_appr, mut sinks) = (Vec::new(), false, HashMap::new());
-        for reg in &self.desc().registrations {
-            let Some(w::handshake::registration::Descriptor::Hook(desc)) = &reg.descriptor else {
+        if !bundle.runtime().is_some_and(|r| {
+            r.capabilities
+                .contains(&crate::bundle::PreparedNativeCapability::Hooks)
+        }) {
+            return Err(inv(bad("registration requires the hooks capability")));
+        }
+        let hook = Arc::new(Hook::new(id, peer, reg.handle, desc, host, &mut sinks).map_err(inv)?);
+        has_appr |= hook
+            .rows("permission.approve")
+            .iter()
+            .any(|r| r.sink.is_none());
+        let mut tool_hooks = Vec::new();
+        for (pt, rows) in &hook.interests {
+            let Some(pt @ (HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter)) =
+                HookPoint::from_name(pt)
+            else {
                 continue;
             };
-            if !bundle.runtime().is_some_and(|r| {
-                r.capabilities
-                    .contains(&crate::bundle::PreparedNativeCapability::Hooks)
-            }) {
-                return Err(inv(bad("registration requires the hooks capability")));
-            }
-            let hook =
-                Arc::new(Hook::new(id, self, reg.handle, desc, host, &mut sinks).map_err(inv)?);
-            has_appr |= hook
-                .rows("permission.approve")
-                .iter()
-                .any(|r| r.sink.is_none());
-            let mut tool_hooks = Vec::new();
-            for (pt, rows) in &hook.interests {
-                let Some(pt @ (HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter)) =
-                    HookPoint::from_name(pt)
-                else {
-                    continue;
+            for i in rows {
+                let mode = if i.sink.is_some() {
+                    HookMode::Observe
+                } else {
+                    HookMode::Intercept
                 };
-                for i in rows {
-                    let mode = if i.sink.is_some() {
-                        HookMode::Observe
+                let mut row = HostToolHook::new(
+                    pt,
+                    i.tool_matcher.clone(),
+                    mode,
+                    Arc::new(ToolHook {
+                        hook: hook.clone(),
+                        interest: i.clone(),
+                    }),
+                );
+                if i.sink.is_none() {
+                    row = if pt == HookPoint::ToolExecuteBefore {
+                        row.caching_grants()
                     } else {
-                        HookMode::Intercept
+                        row.ordered_completion()
                     };
-                    let mut row = HostToolHook::new(
-                        pt,
-                        i.tool_matcher.clone(),
-                        mode,
-                        Arc::new(ToolHook {
-                            hook: hook.clone(),
-                            interest: i.clone(),
-                        }),
-                    );
-                    if i.sink.is_none() {
-                        row = if pt == HookPoint::ToolExecuteBefore {
-                            row.caching_grants()
-                        } else {
-                            row.ordered_completion()
-                        };
-                    }
-                    tool_hooks.push(row);
                 }
+                tool_hooks.push(row);
             }
-            out.push(
-                HookEntry::new(hook.clone())
-                    .with_tool_hooks(tool_hooks.into())
-                    .with_chat_params_hook(hook.clone())
-                    .with_scoped_hook(hook),
-            );
         }
-        if req_appr && !has_appr {
-            return Err(inv(bad(
-                "permission modes require a permission.approve interceptor",
-            )));
-        }
-        Ok(out)
+        out.push(
+            HookEntry::new(hook.clone())
+                .with_tool_hooks(tool_hooks.into())
+                .with_chat_params_hook(hook.clone())
+                .with_scoped_hook(hook),
+        );
     }
+    if req_appr && !has_appr {
+        return Err(inv(bad(
+            "permission modes require a permission.approve interceptor",
+        )));
+    }
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -444,7 +443,7 @@ impl Hook {
                 b::HookMode::Observe => Some(match sinks.get(&row.observe_conduit) {
                     Some(s) => s.clone(),
                     None => {
-                        let s = src.sink(&row.observe_conduit)?;
+                        let s = sink(src, &row.observe_conduit)?;
                         sinks.insert(row.observe_conduit.clone(), s.clone());
                         s
                     }
@@ -802,7 +801,7 @@ fn perm_input(action: &Action, res: &Resource) -> b::PermissionAskInput {
 /// reads. A background job may type the command into an interactive shell.
 fn call_reads(perm: &b::PermissionAskInput, call: &PermissionToolCall) -> Option<b::CommandReads> {
     let command = perm.resource.as_ref().and_then(|r| r.identifier.as_deref());
-    let runs_it = call.tool == "bash"
+    let runs_it = call.runs_command
         && perm
             .action
             .as_ref()

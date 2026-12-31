@@ -73,11 +73,10 @@ use crate::engine::{
     RuntimeInput, SessionRebindError, bus::EventBus, hooks::NativeTextCompleteInput,
     sidecar::SidecarEnvironment, tokens::TokenAccounting,
 };
+use crate::permission::PermissionPlane;
 use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use crate::storage::StoragePorts;
-use crate::tool::{
-    InteractionPlane, PermissionPlane, ResolvedTool, ToolError, handle::ArtifactPlane,
-};
+use crate::tool::{InteractionPlane, ResolvedTool, ToolError, handle::ArtifactPlane};
 use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use hya_domain::domain::{MessageId, ModelRef, OwnerRunId, PartId, SessionId, ToolCallId};
@@ -116,6 +115,7 @@ async fn authorize_tool_call(
     let call = Arc::new(crate::tool::PermissionToolCall {
         call_id: call,
         tool: r.tool.name().into(),
+        runs_command: r.permission == crate::tool::ToolPermission::Command,
         input: input.clone(),
     });
     loop {

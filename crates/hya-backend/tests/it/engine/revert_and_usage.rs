@@ -21,12 +21,12 @@ use hya_backend::engine::{
     RevertTarget, SessionEngine, StoreSessionReads, TokenAccounting, TokenAccountingMode,
     TokenSource, Tokenizer, UsageScope,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningReplayPolicy,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FileRestore, FileState, FinishReason, Message, MessageId, ModelRef, Part,
     PartId, Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState,

@@ -23,7 +23,7 @@ hya-app = { path = "crates/hya-app", default-features = false }
 hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
 hya-builtins = { path = "crates/hya-builtins" }
-hya-bundle-catalog = { path = "crates/hya-bundle-catalog" }
+hya-bus-host = { path = "crates/hya-bus-host" }
 hya-bundle-package = { path = "crates/hya-bundle-package" }
 hya-bundle-registry = { path = "crates/hya-bundle-registry" }
 hya-bundle-trust = { path = "crates/hya-bundle-trust" }
@@ -37,14 +37,13 @@ hya-proto-build = { path = "crates/hya-proto-build" }
 hya-protojson = { path = "crates/hya-protojson" }
 hya-relay-host = { path = "crates/hya-relay-host" }
 hya-relay-net = { path = "crates/hya-relay-net" }
-hya-runtime-catalog = { path = "crates/hya-runtime-catalog" }
 hya-session = { path = "crates/hya-session" }
 hya-sqlite-migrations = { path = "crates/hya-sqlite-migrations" }
 hya-server = { path = "crates/hya-server" }
 hya-store = { path = "crates/hya-store" }
 hya-install-layout = { path = "crates/hya-install-layout" }
 hya-model = { path = "crates/hya-model" }
-hya-tool-runtime = { path = "crates/hya-tool-runtime" }
+hya-tool-api = { path = "crates/hya-tool-api" }
 hya-code-mode = { path = "crates/hya-code-mode" }
 hya-plugin-wire = { path = "crates/hya-plugin-wire" }
 hya-plugin-host = { path = "crates/hya-plugin-host" }

@@ -306,6 +306,7 @@ async fn load_resources(client: &McpClient, client_name: &str, timeout: Duration
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::permission_gate::{ALLOW_ALL, AllowExcept};
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
@@ -407,17 +408,7 @@ for line in sys.stdin:
         ]
     }
 
-    fn ctx_allowing_mcp(resource: &str) -> crate::tool::ToolCtx {
-        let (permission, _rx) = crate::tool::PermissionPlane::new(
-            crate::tool::PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
-                allow: vec![crate::tool::format_rule_for_grant(
-                    crate::tool::Action::Mcp,
-                    resource,
-                )],
-                ..Default::default()
-            })
-            .unwrap(),
-        );
+    fn ctx_with(permission: AllowExcept) -> crate::tool::ToolCtx {
         crate::tool::ToolCtx::new(
             std::path::PathBuf::from("."),
             permission,
@@ -504,10 +495,7 @@ for line in sys.stdin:
             .unwrap();
         let tool = server.tools().into_iter().next().unwrap();
         assert_eq!(tool.name(), "mcp__good__ping");
-        let out = tool
-            .execute(&ctx_allowing_mcp("mcp__good__ping"), json!({}))
-            .await
-            .unwrap();
+        let out = tool.execute(&ctx_with(ALLOW_ALL), json!({})).await.unwrap();
         assert!(!out.is_null());
     }
 
@@ -654,10 +642,7 @@ for line in sys.stdin:
     /// hya#491: tools whose `mcp__demo__{tool}` name exceeds 64 bytes get a
     /// provider-safe alias, and calls still reach the advertised tool name.
     async fn prepare_aliases_long_tool_names_and_routes_calls() {
-        use crate::tool::{
-            Mode, PermissionModel, PermissionPolicy, PermissionRuleSpec, ResolvedTool,
-            ToolPermission,
-        };
+        use crate::tool::{ResolvedTool, ToolPermission};
 
         let long = |n: usize, tail: &str| format!("{}{tail}", "x".repeat(n - tail.len()));
         let advertised = [
@@ -710,37 +695,18 @@ for line in sys.stdin:
         for (tool, source) in tools.iter().zip(&advertised) {
             assert_eq!(server.source_tool_name(tool.name()), Some(source.as_str()));
             let original = format!("mcp__demo__{source}");
-            let ctx = ctx_allowing_mcp(&original);
             let inv = ResolvedTool::new(tool.clone(), ToolPermission::Mcp)
                 .invocation(&json!({}))
                 .unwrap();
-            for model in [PermissionModel::Default, PermissionModel::DontAsk] {
-                let plane = ctx.permission.with_invocation_model(model);
-                assert_eq!(
-                    plane.evaluate_invocation(&inv).mode,
-                    Mode::Allow,
-                    "{original} {model:?}"
-                );
-            }
-            let deny = PermissionPolicy::compile(PermissionRuleSpec {
-                allow: vec!["mcp__demo__*".into()],
-                deny: vec![original.clone()],
-                ..Default::default()
-            })
-            .unwrap();
-            assert_eq!(
-                deny.evaluate_invocation(&inv, None).mode,
-                Mode::Deny,
-                "{original}"
-            );
-            let out = tool.execute(&ctx, json!({})).await.unwrap();
+            assert_eq!(inv.primary.value, original);
+            let out = tool.execute(&ctx_with(ALLOW_ALL), json!({})).await.unwrap();
             assert_eq!(out["output"], *source, "{}", tool.name());
         }
-        // Permission rules match the original identity, not only the alias.
-        let aliased = &tools[2];
+        // Permission checks name the original identity, not the alias.
+        let original = format!("mcp__demo__{}", advertised[2]);
         assert!(
-            aliased
-                .execute(&ctx_allowing_mcp("mcp__demo__ping"), json!({}))
+            tools[2]
+                .execute(&ctx_with(AllowExcept(vec![original])), json!({}))
                 .await
                 .is_err()
         );

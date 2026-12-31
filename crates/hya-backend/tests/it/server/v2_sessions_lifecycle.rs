@@ -26,10 +26,10 @@ use hya_backend::engine::{
     BoundSidecarFactory, CreateSession, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
+use hya_backend::permission::PermissionPolicy;
 use hya_backend::provider::{CompletionRequest, EventStream, Provider, ProviderError};
 use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::PermissionPolicy;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
 };
@@ -2031,6 +2031,43 @@ async fn v2_sessions_lifecycle_suite_4() {
     undo_after_interruption_drops_pending_restore().await;
 }
 
+/// The first response stays small. It must hold the sessions in recent use.
+#[tokio::test]
+async fn hydration_holds_the_newest_sessions() {
+    let dir_path = support::tempdir("hydration-newest");
+    let dir = dir_path.to_string_lossy().into_owned();
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    let state = state_of(store.clone(), Arc::clone(&engine), &dir_path).build();
+    let sessions: Vec<_> = (0..52).map(|_| SessionId::new()).collect();
+    for &session in &sessions {
+        let created = crate::events::project_session(session, None, "build", "fake", &dir);
+        store.append_ok(session, &created).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let used = sessions[0];
+    store
+        .append_ok(used, &crate::events::title(used, "in use".into()))
+        .await;
+    let app = router(state);
+    let body = json!({ "directory": dir, "resume_picker": true, "session_limit": 50 });
+    let response = ok_post(&app, "/v2/tui-hydrate", body).await;
+    let shown: Vec<_> = response["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut expected: Vec<_> = sessions[3..].iter().map(ToString::to_string).collect();
+    expected.push(used.to_string());
+    assert_eq!(shown, expected);
+
+    // An older client takes the response for the whole list.
+    let body = json!({ "directory": dir, "resume_picker": true });
+    let response = ok_post(&app, "/v2/tui-hydrate", body).await;
+    assert_eq!(response["sessions"].as_array().unwrap().len(), 52);
+}
+
 #[tokio::test]
 async fn batch_descendant_costs_match_baseline_and_avoid_redundant_reads() {
     use hya_domain::domain::{TokenUsage, UsagePurpose};
@@ -2384,7 +2421,7 @@ async fn bench_500_sessions_list_and_hydrate() {
     let _ = ok_post(
         &app,
         "/v2/tui-hydrate",
-        json!({ "directory": dir, "resume_picker": true }),
+        json!({ "directory": dir, "resume_picker": true, "session_limit": 50 }),
     )
     .await;
 
@@ -2413,11 +2450,11 @@ async fn bench_500_sessions_list_and_hydrate() {
             count_descendant_queries(count_projection_reads(ok_post(
                 &app,
                 "/v2/tui-hydrate",
-                json!({ "directory": dir, "resume_picker": true }),
+                json!({ "directory": dir, "resume_picker": true, "session_limit": 50 }),
             )))
             .await;
         hydrate_ms.push(start.elapsed().as_secs_f64() * 1000.0);
-        assert_eq!(resp["sessions"].as_array().unwrap().len(), 500);
+        assert_eq!(resp["sessions"].as_array().unwrap().len(), 50);
         hydrate_proj_reads = proj_reads;
         hydrate_desc_queries = desc_queries;
     }
@@ -2434,7 +2471,7 @@ async fn bench_500_sessions_list_and_hydrate() {
         list_desc_queries,
     );
     eprintln!(
-        "BENCH hydrate_tui(500):   p50={:.2}ms p95={:.2}ms proj_reads={} desc_queries={}",
+        "BENCH hydrate_tui(50):     p50={:.2}ms p95={:.2}ms proj_reads={} desc_queries={}",
         p50(&hydrate_ms),
         p95(&hydrate_ms),
         hydrate_proj_reads,

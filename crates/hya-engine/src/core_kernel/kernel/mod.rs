@@ -15,7 +15,7 @@ mod transcript;
 mod workspace;
 
 use crate::{
-    core_kernel::error::CoreError,
+    core_kernel::CoreError,
     provider::{CompletionRequest, ModelRouting, invalid_tool_arguments, router::BatchEventStream},
     storage::WorkspaceStorage,
     tool::{ToolError, rewrite::SessionLog},
@@ -47,7 +47,15 @@ pub use {
     round::{CompleteText, DeadlineCut, Failure, Round, ToolCall},
     workspace::{ToolFileCheckpoint, WorkspaceWatches},
 };
-const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls or in the todo list.";
+const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls";
+fn reasoning_dropped_notice(todo_offered: bool) -> String {
+    let list = if todo_offered {
+        " or in the todo list"
+    } else {
+        ""
+    };
+    format!("{REASONING_DROPPED_NOTICE}{list}.")
+}
 const fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
@@ -59,6 +67,7 @@ pub fn empty_turn_events(
     session: SessionId,
     parts: &[PartProjection],
     tokens: Option<u64>,
+    todo_offered: bool,
 ) -> Vec<E> {
     let thoughts: Vec<_> = parts
         .iter()
@@ -67,7 +76,7 @@ pub fn empty_turn_events(
             _ => None,
         })
         .collect();
-    let mut notice = empty_turn_notice(tokens);
+    let mut notice = empty_turn_notice(tokens, todo_offered);
     if !thoughts.is_empty() {
         notice.push_str("\n\nWhere your previous thinking left off:\n");
         notice.push_str(&format_reasoning_excerpt(&thoughts.join("\n\n")));
@@ -129,9 +138,7 @@ pub trait ToolGate: Send {
     ) -> Res<'a>;
 }
 pub trait Harness: ToolGate {
-    fn offered_tools(&self) -> &[hya_domain::domain::ToolSchema] {
-        &[]
-    }
+    fn offered_tools(&self) -> &[hya_domain::domain::ToolSchema];
     fn before_round<'a>(&'a mut self, projection: &'a Projection) -> Res<'a, bool>;
     fn request<'a, 'b>(&'a mut self, view: &'a View<'b>) -> Res<'a, CompletionRequest>;
     fn open<'a>(
@@ -141,7 +148,11 @@ pub trait Harness: ToolGate {
     fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError>;
     fn reclaim_request(&mut self, request: CompletionRequest);
     fn failed<'a>(&'a mut self, failure: &'a Failure) -> Res<'a, bool>;
-    fn collected<'a>(&'a mut self, round: &'a Round) -> Res<'a>;
+    fn collected<'a>(
+        &'a mut self,
+        round: &'a Round,
+        offered: &'a [hya_domain::domain::ToolSchema],
+    ) -> Res<'a>;
     fn before_end<'a>(&'a mut self) -> Res<'a, bool>;
     fn done(&self) -> bool;
     fn served_price(&mut self, _model: &ModelRef) -> Option<crate::provider::ModelCost> {
@@ -274,9 +285,14 @@ async fn execute_calls(
 ) -> Result<(), CoreError> {
     let (emit, session, compact_max) = (scope.emit, scope.session, gate.compact_max_context());
     let mut before = vec![finish];
+    // A kernel tool that this round did not offer goes to the harness, which
+    // knows no tool of that name.
+    let kernel: Vec<&str> = tools::RESERVED
+        .into_iter()
+        .filter(|name| tools::is_offered(gate.offered_tools(), name))
+        .collect();
     let del = |c: &ToolCall| {
-        !matches!(c.name.as_str(), tools::REWRITE | tools::TODO)
-            && invalid_tool_arguments(&c.input).is_none()
+        !kernel.contains(&c.name.as_str()) && invalid_tool_arguments(&c.input).is_none()
     };
     let mut rem = calls.iter().filter(|c| del(c)).count();
     let mixed = (rem != 0 && rem < calls.len()).then(|| calls.iter().map(|c| c.call).collect());
@@ -326,7 +342,14 @@ async fn execute_calls(
             .hint("Call the tool again with its arguments as one valid JSON object.")
             .retryable(false))
         } else if call.name == tools::REWRITE {
-            model_rewrite(scope, model, compact_max, &call).await?
+            model_rewrite(
+                scope,
+                model,
+                compact_max,
+                &call,
+                kernel.contains(&tools::TODO),
+            )
+            .await?
         } else {
             let proj = scope.store.read_projection_shared(session).await?;
             let cur = proj.session.todos.as_deref().unwrap_or_default();
@@ -594,7 +617,7 @@ pub async fn drive(
                 step += 1;
             }
         };
-        harness.collected(&round).await?;
+        harness.collected(&round, &req.tools).await?;
         // A refusal or error the provider already sent ends the turn; a steer never masks it.
         let ended = matches!(round.finish, FR::Refusal | FR::Error);
         if !cancel.is_cancelled() && !ended && (preempted(pre) || round.preempted) {
@@ -730,7 +753,8 @@ pub async fn drive(
             return Ok(FR::Stop);
         }
         if notify {
-            pending_notice = Some(emit_sys(emit, session, REASONING_DROPPED_NOTICE.into()).await?);
+            let todo = tools::is_offered(harness.offered_tools(), tools::TODO);
+            pending_notice = Some(emit_sys(emit, session, reasoning_dropped_notice(todo)).await?);
         }
         prev = had_calls.then_some(this);
         step += 1;
@@ -741,6 +765,7 @@ async fn model_rewrite(
     model: &ModelRef,
     compact_max: u32,
     call: &ToolCall,
+    todo_offered: bool,
 ) -> Result<Result<Value, ToolFailure>, CoreError> {
     if let Err(e) = tools::check_rewrite_input(&call.input) {
         return Ok(Err(e.failure()));
@@ -751,7 +776,14 @@ async fn model_rewrite(
         .capabilities(model)
         .map(|c| crate::tool::rewrite::effective_compact_window(c.max_context, compact_max));
     let (pressure, s) = (rewrite::recorded_pressure(&proj, cap), scope.session);
-    let evs = rewrite::rewrite_events(&proj, s, scope.message, Initiator::Model, pressure)?;
+    let evs = rewrite::rewrite_events(
+        &proj,
+        s,
+        scope.message,
+        Initiator::Model,
+        pressure,
+        todo_offered,
+    )?;
     let Some((events, removed)) = evs else {
         return Ok(Err(ToolFailure::new(
             FailureKind::Conflict,
@@ -792,8 +824,11 @@ mod tests {
         let s = step_error_summary(&mb);
         assert!(s.ends_with('…') && s.chars().count() == 512);
         assert!(is_completion_check(COMPLETION_CHECK));
-        assert!(is_empty_turn_notice(&empty_turn_notice(Some(42))));
-        assert!(!empty_turn_notice(None).contains("output tokens"));
+        assert!(is_empty_turn_notice(&empty_turn_notice(Some(42), true)));
+        assert!(!empty_turn_notice(None, true).contains("output tokens"));
+        assert!(empty_turn_notice(None, true).contains("todo"));
+        let without = empty_turn_notice(None, false);
+        assert!(is_empty_turn_notice(&without) && !without.contains("todo"));
         let cut = DeadlineCut {
             stage: crate::tool::deadline::Stage::WrapUp,
             reasoning: "thought".into(),
@@ -813,7 +848,7 @@ mod tests {
         use futures::StreamExt as _;
         use futures::future::BoxFuture;
         use hya_domain::domain::context::ReasoningReplayPolicy;
-        use hya_domain::domain::{EventSeq, PartId, Role, ToolName, ToolPartState};
+        use hya_domain::domain::{EventSeq, PartId, Role, ToolName, ToolPartState, ToolSchema};
         use hya_session::store::StoreError;
         use hya_session::store::ports::{ProjectionRead, WorkspaceExclusions};
         use std::collections::VecDeque;
@@ -941,6 +976,7 @@ mod tests {
 
         struct FakeHarness {
             preempt: CancellationToken,
+            offered: Vec<ToolSchema>,
             opens: VecDeque<OpenPlan>,
             before_rounds: VecDeque<(bool, bool)>,
             requests: usize,
@@ -964,6 +1000,7 @@ mod tests {
             fn new(preempt: CancellationToken) -> Self {
                 Self {
                     preempt,
+                    offered: crate::tool::kernel::kernel_tools(),
                     opens: VecDeque::new(),
                     before_rounds: VecDeque::new(),
                     requests: 0,
@@ -1042,6 +1079,9 @@ mod tests {
             }
         }
         impl Harness for FakeHarness {
+            fn offered_tools(&self) -> &[ToolSchema] {
+                &self.offered
+            }
             fn sampling_preempt(&self) -> Option<CancellationToken> {
                 Some(self.preempt.clone())
             }
@@ -1123,7 +1163,11 @@ mod tests {
                 let retry = !self.failed_gives_up;
                 Box::pin(async move { Ok(retry) })
             }
-            fn collected<'a>(&'a mut self, _: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
+            fn collected<'a>(
+                &'a mut self,
+                _: &'a Round,
+                _: &'a [ToolSchema],
+            ) -> BoxFuture<'a, Result<(), CoreError>> {
                 Box::pin(async { Ok(()) })
             }
             fn before_end<'a>(&'a mut self) -> BoxFuture<'a, Result<bool, CoreError>> {
@@ -1359,6 +1403,46 @@ mod tests {
             let events = journal.events();
             assert_eq!(skipped_calls(&events), vec![t, b]);
             assert!(!events.iter().any(|e| matches!(e, E::TodosUpdated { .. })));
+        }
+
+        #[tokio::test]
+        async fn a_kernel_tool_that_was_not_offered_goes_to_the_harness() {
+            for offered in [true, false] {
+                let (session, message, journal, routing, cancel) = fixture("offered").await;
+                let mut h = FakeHarness::new(CancellationToken::new());
+                h.execute_cancel_preempt = true;
+                if !offered {
+                    h.offered.clear();
+                }
+                let (todo, other) = (ToolCallId::new(), ToolCallId::new());
+                let ops = json!({"ops": [{"op": "add", "content": "x"}]});
+                let calls = vec![
+                    call(todo, PartId::new(), tools::TODO, ops),
+                    call(other, PartId::new(), "alpha", json!({"a": 1})),
+                ];
+                h.opens.push_back(OpenPlan::Stream {
+                    events: vec![Ok(requested(session, message, &calls))],
+                    cancel_at_end: false,
+                });
+                let scope = Scope {
+                    store: &journal as &dyn WorkspaceStorage,
+                    emit: &journal,
+                    complete: None,
+                    provider: &routing,
+                    session,
+                    message,
+                };
+                assert_eq!(drive_ok(drive(&scope, &mut h, &cancel).await), FR::Stop);
+                let run = if offered {
+                    vec![other]
+                } else {
+                    vec![todo, other]
+                };
+                assert_eq!(h.chunks, [run]);
+                let events = journal.events();
+                let changed = events.iter().any(|e| matches!(e, E::TodosUpdated { .. }));
+                assert_eq!(changed, offered);
+            }
         }
 
         #[tokio::test]

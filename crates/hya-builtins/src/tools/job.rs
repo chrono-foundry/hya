@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::tool::standard::DEFAULT_INPUT_SECS;
-use crate::tool::standard::DEFAULT_WAIT_SECS;
-use crate::tool::standard::MAX_WAIT_SECS;
+use super::standard::DEFAULT_INPUT_SECS;
+use super::standard::DEFAULT_WAIT_SECS;
+use super::standard::MAX_WAIT_SECS;
 /// Output that `input` returns at most; the rest stays in the output file.
 const MAX_INPUT_OUTPUT: u64 = 16_000;
 /// `input` returns once output was quiet this long after it started.
@@ -104,7 +104,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             json!({"title": "job", "output": "No background jobs: this call has no session.", "metadata": {"jobs": []}}),
         );
     };
-    let hub = &ctx.job_hub;
+    let hub = &*ctx.job_hub;
     let ids = ids.filter(|v| !v.is_empty());
     let executions = hub.executions();
     let detached = executions

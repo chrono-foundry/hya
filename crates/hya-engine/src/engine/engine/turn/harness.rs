@@ -35,7 +35,6 @@ use crate::engine::hooks::{
 use crate::engine::prompt::{
     PromptEnv, discover_context_files_async, render_environment_and_context, today,
 };
-use crate::engine::runtime_registry::CompiledResourceView;
 use crate::provider::{
     CompletionRequest, ProviderError, ProviderRetryClass, ReasoningEffort, RequestBodyCache,
     router::{BatchEventStream, CompletionRequestView},
@@ -87,7 +86,7 @@ impl SessionEngine {
             effort_fb,
             turn_gen,
         } = start;
-        let (session, message, depth) = (tc.session, tc.message, tc.depth);
+        let (session, message) = (tc.session, tc.message);
         let actor = tc.actor_claim;
         let actor_claim = actor.as_ref();
         let cancel = tc.cancel.clone();
@@ -144,17 +143,13 @@ impl SessionEngine {
             instructions: proj.session.instructions.clone(),
         };
         drop(proj);
-        let tools = self
-            .offered_tools(session, Some(&tc.agent.name), &tc.resources, depth, &model)
-            .await;
+        let tools = self.offered_tools(&tc, &model).await;
         let system = messages::system_prompt(
-            &tc.agent,
+            &tc,
             &workdir,
             prompt_context.instructions.as_deref(),
             prompt_context.initial.as_deref(),
             &tools,
-            tc.binding.tools(),
-            self.action_mode.is_some(),
         );
         let prompt = RoundPrompt::new(
             tc.binding.generation(),
@@ -349,29 +344,22 @@ impl SessionEngine {
         }
         Ok(finish)
     }
-    async fn offered_tools(
-        &self,
-        s: SessionId,
-        agent: Option<&AgentName>,
-        res: &Arc<CompiledResourceView>,
-        d: u32,
-        m: &ModelRef,
-    ) -> Vec<ToolSchema> {
-        let vis = self.tool_visibility_outcome(s, agent, res, d).await;
+    async fn offered_tools(&self, tc: &TurnContext, m: &ModelRef) -> Vec<ToolSchema> {
+        let (s, res) = (tc.session, &tc.resources);
+        let vis = self
+            .tool_visibility_outcome(s, Some(&tc.agent.name), res, tc.depth)
+            .await;
         let gen_ = self.generation_for_session(Some(s));
         let code_tool = gen_.code_tool.as_ref();
         if self.action_mode.is_some() {
             // This per-run subset must never enter the normal shared cache.
-            return kernel::tools::action_schemas(messages::filtered_tool_schemas(
-                res, &vis, code_tool, m,
-            ));
+            let schemas = messages::filtered_tool_schemas(res, &vis, code_tool, m);
+            let narrow = |s: ToolSchema| res.resolve_tool(s.name.as_str())?.action_schema(s);
+            return schemas.into_iter().filter_map(narrow).collect();
         }
         let build = || {
             let mut tools = messages::filtered_tool_schemas(res, &vis, code_tool, m);
-            tools.extend([
-                kernel::tools::rewrite_schema(),
-                kernel::tools::todo_schema(),
-            ]);
+            tools.extend_from_slice(tc.binding.kernel_tools());
             tools
         };
         if matches!(vis, ToolVisibilityOutcome::Preserve) {
@@ -1062,17 +1050,7 @@ impl EngineHarness<'_> {
         {
             return Ok(());
         }
-        let tools = self
-            .tc
-            .engine
-            .offered_tools(
-                self.tc.session,
-                Some(&self.tc.agent.name),
-                &self.tc.resources,
-                self.tc.depth,
-                &self.model,
-            )
-            .await;
+        let tools = self.tc.engine.offered_tools(&self.tc, &self.model).await;
         if key_ok && tools == self.prompt.tools.as_deref().unwrap_or(&self.s.offered) {
             return Ok(());
         }
@@ -1080,15 +1058,8 @@ impl EngineHarness<'_> {
             initial: init.map(str::to_owned),
             instructions: self.prompt.context.instructions.clone(),
         };
-        let sys = messages::system_prompt(
-            &self.tc.agent,
-            wd,
-            context.instructions.as_deref(),
-            init,
-            &tools,
-            self.tc.binding.tools(),
-            self.tc.engine.action_mode.is_some(),
-        );
+        let sys =
+            messages::system_prompt(&self.tc, wd, context.instructions.as_deref(), init, &tools);
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(
             gen_id,
@@ -1444,13 +1415,8 @@ impl Harness for EngineHarness<'_> {
                 cancel: Some(&self.cancel),
                 errors: &errors,
             };
-            let todo_offered = self
-                .prompt
-                .tools
-                .as_deref()
-                .unwrap_or(&self.s.offered)
-                .iter()
-                .any(|t| t.name.as_str() == kernel::tools::TODO);
+            let todo_offered = kernel::tools::is_offered(self.offered_tools(), kernel::tools::TODO);
+            let binding = &self.binding;
             let cx = RewriteCtx {
                 session: self.session,
                 message: self.message,
@@ -1466,6 +1432,7 @@ impl Harness for EngineHarness<'_> {
                 models: Some(&models),
                 hooks: Some(&self.engine),
                 todo_offered,
+                contracts: &|name| Some(binding.resolve_tool(name)?.contract),
             };
             kernel::before_round_cached(cx, self.binding.rewriters(), &self.s.transcript)
                 .await
@@ -1573,7 +1540,10 @@ impl Harness for EngineHarness<'_> {
             // Actions owns a lossless JSON/table view of successful commands.
             // Only select excerpts when the model can also request a reread.
             self.s.preview = (self.tc.engine.action_mode.is_none()
-                && req.tools.iter().any(|tool| tool.name.as_str() == "read"))
+                && req.tools.iter().any(|tool| {
+                    let tool = self.tc.resources.resolve_tool(tool.name.as_str());
+                    tool.is_some_and(|t| t.contract.uri == Some(crate::tool::UriAccess::Read))
+                }))
             .then(|| {
                 let window =
                     self.routes.resolve(&self.model).as_deref().map(|route| {
@@ -1806,7 +1776,11 @@ impl Harness for EngineHarness<'_> {
         })
     }
 
-    fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
+    fn collected<'a>(
+        &'a mut self,
+        round: &'a Round,
+        offered: &'a [ToolSchema],
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             self.s.stream_permit = None;
             self.record_opened_effort().await?;
@@ -1831,13 +1805,14 @@ impl Harness for EngineHarness<'_> {
                 )
                 .await;
             }
-            if let Some(ran) = self.ran_known_tool.as_deref_mut()
-                && !*ran
-            {
-                *ran = round.tool_calls.iter().any(|c| {
-                    [kernel::tools::REWRITE, kernel::tools::TODO].contains(&c.name.as_str())
+            if self.ran_known_tool.as_deref() == Some(&false) {
+                let known = round.tool_calls.iter().any(|c| {
+                    kernel::tools::is_offered(offered, &c.name)
                         || self.tc.resources.resolve_tool(&c.name).is_some()
                 });
+                if let Some(ran) = self.ran_known_tool.as_deref_mut() {
+                    *ran = known;
+                }
             }
             if let Some(route) = self.explicit_route {
                 route.finalize(None)?;
@@ -1890,7 +1865,8 @@ impl Harness for EngineHarness<'_> {
                 return Ok(false);
             }
             self.s.empty_turns += 1;
-            let evs = kernel::empty_turn_events(self.session, parts, self.s.output_tokens);
+            let todo = kernel::tools::is_offered(self.offered_tools(), kernel::tools::TODO);
+            let evs = kernel::empty_turn_events(self.session, parts, self.s.output_tokens, todo);
             self.emit_batch(evs).await?;
             Ok(true)
         })

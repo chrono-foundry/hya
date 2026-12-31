@@ -180,7 +180,7 @@ my-bundle/
 | `kind` / `schema_version` | Required: `kind: Bundle` and `schema_version: 2`. |
 | `identity` | Required `{ id: "<publisher>/<name>", version: "<semver>", publisher: "<name>" }`. |
 | `namespace` | Optional tool/schema prefix (defaults to `<name>`; cannot be `mcp`, `harness`, `builtin`, or `plugin`). |
-| `requires` / `overrides` | Prerequisite `<publisher>/<name>` bundle IDs, or the bundle ID whose tools/commands this bundle replaces (e.g. `overrides: hya/bare`; `todo` and `rewrite` are reserved). |
+| `requires` / `overrides` | Prerequisite `<publisher>/<name>` bundle IDs, or the bundle ID whose tools, agents, skills, commands and drivers this bundle replaces (e.g. `overrides: hya/bare`; `todo` and `rewrite` are reserved). |
 | `default_agent` | Optional ID of a non-private `role: main` agent in this bundle to make the default primary agent. |
 | `profile` | Optional `{ name, description?, default_agent?, config? }` for a dedicated [configuration profile](../advanced/profiles-and-bundles.md#set-up-a-profile-from-a-bundle). The name uses ASCII letters, digits, dots, underscores or hyphens. It must be nonempty, cannot start with a dot, cannot contain `..`, and cannot be `default`. The optional default agent is a non-private main agent of this bundle. `config` is a map of TOML-compatible values written under the bundle ID. |
 
@@ -215,7 +215,7 @@ my-bundle/
 | `apis` / `schemas` | Custom `hya.v2` HTTP/gRPC routes (`scope: global \| session`, `method`, `path`, optional JSON schemas) and custom URI schemes (`scheme`, `tool`, `writable?`). |
 | `permission_modes` | Custom `/permissions` modes (`[{ id, title, description? }]`) backed by `hook/permission.approve`. |
 | `cli` | Custom `hya` CLI subcommands (`name`, optional `parent: [...]`, `driver:` or `api:`, `database: false \| true \| read`, `args`). Displayed in `--help` with `[from: <publisher/name>]`. |
-| `mounts` | Optional `{ exports: [...] }` declaring unified [hya-bus](hya-bus.md) mount points (`point`, `topology`: `exclusive \| pipeline \| fan_out`, `mode`: `pure \| scoped`, `replaces`, `before`, `after`, `contract`, `streams`). Calling another bundle needs no declaration. Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically on load (`todo` and `rewrite` remain reserved and cannot be replaced). |
+| `mounts` | Optional `{ exports: [...] }` declaring unified [hya-bus](hya-bus.md) mount points (`point`, `topology`: `exclusive \| pipeline \| fan_out`, `mode`: `pure \| scoped`, `replaces`, `before`, `after`, `contract`, `streams`, and `schema_version` and `schema_sha256` for the [state of a bundle](hya-bus.md#drivers-and-bundle-state-with-several-providers)). Calling another bundle needs no declaration. Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically on load (`todo` and `rewrite` remain reserved and cannot be replaced). |
 
 </div>
 
@@ -307,6 +307,36 @@ Both JS and Native bundles declare tools, hooks, and MCP servers with the same s
 <summary>Array schemas and strict verification</summary>
 
 Hya sends `parameters` to the model provider exactly as written, so give every `"type": "array"` an `items` schema, including nested arrays. Gemini rejects the whole request when any array omits `items`. `hya bundle verify` warns about each array without `items`, and `hya bundle verify --strict` fails on the first one.
+
+</details>
+
+<details class="guide-detail">
+<summary>Permission rules, undo and URIs for your own tool names</summary>
+
+Hya knows what `read`, `write`, `edit`, `bash`, `grep`, `glob`, `apply_patch`, `job`, `lsp`, `skill`, `webfetch` and `websearch` do, whichever bundle serves them. A tool with another name is a plain tool unless its descriptor says more:
+
+- `"permission": "command"`: the tool runs its `command` argument in a shell. `Bash(...)` rules apply to that argument.
+- `"contract"`: what a call works on.
+
+```json
+{
+  "name": "patch_file",
+  "description": "Change one file.",
+  "contract": {
+    "target": { "source": { "fields": ["file"] }, "action": "edit" }
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `target.source` | `{ "fields": [...] }` lists the arguments that may name the resource, the preferred one first. `"patch"` takes the files from a patch in `patchText` or `patch`. |
+| `target.action` | `read`, `grep`, `glob`, `edit`, `write`, `skill`, `web_fetch` or `web_search`. It selects the permission rules, such as `Edit(...)`. Without it no path rule applies. The files still count as read, or as changed if a patch names them. |
+| `uri` | `read` or `write`: the target also takes URIs such as `artifact://`. |
+| `reports_matches` | `true` if `metadata.display.groups` of the result lists the files it read. |
+| `models` | Lower-case patterns such as `gpt*`. Only matching models get the tool. |
+
+With `edit` or `write`, Hya records the file before and after the call, so undo restores it. A contract for one of the names above is ignored. Hya versions without this field refuse the descriptor, so publish such a bundle with an `hya_version_req` that excludes them.
 
 </details>
 
@@ -482,6 +512,8 @@ Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runt
 <summary>When several bundles provide the same tool</summary>
 
 Two bundles can provide a tool with the same name. This never blocks an install. The order of a [fully trusted Project](../reference/configuration.md#the-order-of-a-project) comes first, then the user's order in [`tool-priority.toml`](../reference/configuration.md#tool-provider-order-tool-prioritytoml), then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. `replaces` has no effect on tools. The next provider serves only while a higher one cannot be called. A call, alias or `allow` entry that names a provider, such as `harness:tool/acme__search`, never falls back to another one. A tool that comes first for several names is offered under each of them.
+
+For other names, see [agents, skills and commands](hya-bus.md#agents-skills-and-commands-with-several-providers) and [model protocols](hya-bus.md#model-protocols-with-several-providers).
 
 </details>
 

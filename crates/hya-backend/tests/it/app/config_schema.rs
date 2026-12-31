@@ -154,6 +154,8 @@ webfetch.enabled = false
 [admission]
 streams = [1000, 200, 100]
 queue_capacity = 0
+[tools.builtin]
+disable = ["bash", "job"]
 [tools.code]
 mode = "only"
 repl = false
@@ -175,6 +177,8 @@ timeout_ms = 20000
                 "schema_version = 3\n[permission]\nmodel = 'default'",
                 "schema_version = 3\n[mcp.remote]\nheaders = { X-Team = 1 }",
                 "schema_version = 3\n[tools.code]\nmode = 'typo'",
+                "schema_version = 3\n[tools.builtin]\ndisable = 'bash'",
+                "schema_version = 3\n[tools.builtin]\noff = true",
                 "schema_version = 3\n[tools.code]\nrepl = 'yes'",
                 "schema_version = 3\n[tools.code.judge]",
                 "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\napi_key_file = '/key'",

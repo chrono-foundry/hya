@@ -1,7 +1,7 @@
 //! Native bundle tool and stateful reducer adapters.
 
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -10,6 +10,7 @@ use crate::bundle::{Bundle, PreparedNativeCapability};
 use crate::store::{ReducerBatch, ReducerState, StateHandle, StatefulReducer, StoreError};
 use crate::tool::{Notices, Tool, ToolCtx, ToolError, ToolRegistry, ToolResultPolicy};
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
+use hya_domain::domain::bus_mount::{MountPoint, SystemMountKind};
 use hya_domain::domain::{Envelope, SessionId, ToolSchema};
 use hya_native_v3_wire::{
     dispatch::bundle::{reducer, tool},
@@ -63,45 +64,35 @@ impl<T> LazyTarget<T> {
 }
 
 impl LoadedV3 {
-    /// Bind this generation's reducer descriptor to the store interface.
-    pub fn stateful_reducer(&self) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-        self.stateful_reducer_with_digest(None)
-    }
-
-    /// Bind this generation's reducer descriptor with a bundle digest so
-    /// upgrades keeping the same `schema_version` never reuse stale snapshots.
-    pub fn stateful_reducer_with_digest(
+    /// The reducer of this generation, once for each namespace that it folds.
+    pub fn stateful_reducers(
         &self,
-        digest: Option<String>,
-    ) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-        make_reducer(&self.description, digest, |h| {
+        bundle: &Bundle,
+    ) -> Result<Vec<Arc<dyn StatefulReducer>>, StoreError> {
+        make_reducers(bundle, &self.description, |h| {
             LazyTarget::eager(ReducerCalls::new(self, h))
         })
     }
 }
 
-/// Bind a reducer descriptor lazily from a cached [`DescribeResponse`].
-pub fn stateful_reducer_lazy(
+/// [`LoadedV3::stateful_reducers`] from a cached [`DescribeResponse`].
+pub fn stateful_reducers_lazy(
+    bundle: &Bundle,
     description: &DescribeResponse,
-    loader: Arc<dyn LazyV3Loader>,
-) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-    stateful_reducer_lazy_with_digest(description, loader, None)
+    loader: &Arc<dyn LazyV3Loader>,
+) -> Result<Vec<Arc<dyn StatefulReducer>>, StoreError> {
+    make_reducers(bundle, description, |_| {
+        LazyTarget::lazy(Arc::clone(loader))
+    })
 }
 
-/// Bind a reducer descriptor lazily with an optional implementation digest.
-pub fn stateful_reducer_lazy_with_digest(
-    description: &DescribeResponse,
-    loader: Arc<dyn LazyV3Loader>,
-    digest: Option<String>,
-) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-    make_reducer(description, digest, |_| LazyTarget::lazy(loader))
-}
-
-fn make_reducer(
+/// Every bundle folds its own events. A `hya.reducer/<bundle>` mount in its
+/// manifest offers to fold those of another one too.
+fn make_reducers(
+    bundle: &Bundle,
     desc: &DescribeResponse,
-    digest: Option<String>,
-    target: impl FnOnce(u64) -> LazyTarget<Arc<ReducerCalls>>,
-) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
+    target: impl Fn(u64) -> LazyTarget<Arc<ReducerCalls>>,
+) -> Result<Vec<Arc<dyn StatefulReducer>>, StoreError> {
     let mut it = desc
         .registrations
         .iter()
@@ -110,29 +101,60 @@ fn make_reducer(
             _ => None,
         });
     let Some((handle, d)) = it.next() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let b = &desc.bundle_id;
+    let invalid = |why: &str| StoreError::Reducer(format!("{b}: {why}"));
     if it.next().is_some()
         || d.owner_bundle != *b
         || d.schema_version == 0
         || d.observed_bundles.iter().any(String::is_empty)
     {
-        return Err(StoreError::Reducer(format!(
-            "{b}: invalid reducer registration"
-        )));
+        return Err(invalid("invalid reducer registration"));
     }
-    Ok(Some(Arc::new(NativeReducer {
-        descriptor: d.clone(),
-        digest,
-        handle,
-        target: target(handle),
-    })))
+    let mut namespaces = BTreeMap::from([(b.as_str(), None)]);
+    for export in bundle.mounts().into_iter().flat_map(|m| &m.exports) {
+        let MountPoint::System {
+            kind: SystemMountKind::Reducer,
+            target,
+        } = &export.point
+        else {
+            continue;
+        };
+        if export.schema_version.is_some_and(|v| v != d.schema_version) {
+            return Err(invalid(&format!(
+                "the `schema_version` of `{}` is not that of the registered reducer, {}",
+                export.point, d.schema_version
+            )));
+        }
+        let mut sha = [0; 32];
+        let valid = export
+            .schema_sha256
+            .as_ref()
+            .is_some_and(|hex| hex::decode_to_slice(hex, &mut sha).is_ok());
+        namespaces.insert(target, valid.then_some(sha));
+    }
+    Ok(namespaces
+        .into_iter()
+        .map(|(namespace, schema_sha256)| {
+            Arc::new(NativeReducer {
+                descriptor: d.clone(),
+                namespace: namespace.to_owned(),
+                schema_sha256,
+                digest: bundle.digest().to_owned(),
+                handle,
+                target: target(handle),
+            }) as Arc<dyn StatefulReducer>
+        })
+        .collect())
 }
 
 struct NativeReducer {
     descriptor: b::ReducerRegistration,
-    digest: Option<String>,
+    /// The bundle whose events it folds.
+    namespace: String,
+    schema_sha256: Option<[u8; 32]>,
+    digest: String,
     handle: u64,
     target: LazyTarget<Arc<ReducerCalls>>,
 }
@@ -315,11 +337,17 @@ impl StatefulReducer for NativeReducer {
     fn bundle_id(&self) -> &str {
         &self.descriptor.owner_bundle
     }
+    fn target_namespace(&self) -> &str {
+        &self.namespace
+    }
     fn schema_version(&self) -> u32 {
         self.descriptor.schema_version
     }
+    fn schema_sha256(&self) -> Option<[u8; 32]> {
+        self.schema_sha256
+    }
     fn digest(&self) -> Option<&str> {
-        self.digest.as_deref()
+        Some(&self.digest)
     }
     fn observed_bundles(&self) -> &[String] {
         &self.descriptor.observed_bundles
@@ -499,8 +527,13 @@ impl NativeTools {
 }
 
 /// Prepare all declared tool exports from a negotiated native bundle.
-pub fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTools, String> {
-    prepare_tools(bundle, &loaded.description, || {
+/// `descriptors` holds the decoded descriptor of each entry of `bundle.tools()`.
+pub fn prepare_v3_tools(
+    bundle: &Bundle,
+    descriptors: &[Value],
+    loaded: &LoadedV3,
+) -> Result<NativeTools, String> {
+    prepare_tools(bundle, descriptors, &loaded.description, || {
         LazyTarget::eager((loaded.client(), loaded.encoding as u32))
     })
 }
@@ -508,14 +541,18 @@ pub fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTool
 /// Prepare all declared tool exports lazily from a cached [`DescribeResponse`].
 pub fn prepare_v3_tools_lazy(
     bundle: &Bundle,
+    descriptors: &[Value],
     desc: &DescribeResponse,
     loader: Arc<dyn LazyV3Loader>,
 ) -> Result<NativeTools, String> {
-    prepare_tools(bundle, desc, || LazyTarget::lazy(Arc::clone(&loader)))
+    prepare_tools(bundle, descriptors, desc, || {
+        LazyTarget::lazy(Arc::clone(&loader))
+    })
 }
 
 fn prepare_tools(
     bundle: &Bundle,
+    descriptors: &[Value],
     desc: &DescribeResponse,
     mk: impl Fn() -> LazyTarget<(V3Client, u32)>,
 ) -> Result<NativeTools, String> {
@@ -546,12 +583,12 @@ fn prepare_tools(
             .schema
             .as_ref()
             .ok_or_else(|| format!("{id}: missing v3 tool schema"))?;
-        let res = bundle
+        let (_, d) = bundle
             .tools()
             .iter()
-            .find(|r| r.local_id == s.name)
+            .zip(descriptors)
+            .find(|(r, _)| r.local_id == s.name)
             .ok_or_else(|| format!("{id}: undeclared tool {}", s.name))?;
-        let d = crate::bundle::tool_descriptor_value(res)?;
         let policy = match b::ToolResultPolicy::try_from(t.result_policy) {
             Ok(b::ToolResultPolicy::Unspecified | b::ToolResultPolicy::Default) => {
                 ToolResultPolicy::Default
@@ -589,7 +626,7 @@ fn prepare_tools(
     let reg = ToolRegistry::default();
     let mut nt = NativeTools {
         bundle: id.clone(),
-        declared: crate::tool_loader::tool_descriptors::declared_tools(bundle)?,
+        declared: crate::tool_loader::tool_descriptors::declared_tools(bundle, descriptors)?,
         tools: list,
         exports: reg.snapshot(),
     };

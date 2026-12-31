@@ -79,12 +79,11 @@ Start with [the change map](#where-should-my-change-go) if you know what you wan
 | `crates/hya-version` | Host (`base`) | Build metadata, session handoff versions, release constants and per-user paths. |
 | `crates/hya-model` | Host (`base`) | Model requests, provider interfaces, routing and shared catalog values. |
 | `crates/hya-session` | Host (`base`) | Session log, projection, replay, storage contracts, predecessor lookup and handoff pins. |
-| `crates/hya-bundle-catalog` | Host (`contracts`) | Prepared manifests, runtime decoding, bundle selection and verified profile snapshots. |
 | `crates/hya-plugin-wire` | Host (`contracts`) | Process plugin protocol shared by the plugin host and provider adapters. |
-| `crates/hya-tool-runtime` | Host (`contracts`) | Tool registry, permissions, project scopes, jobs, deadlines and host capabilities. |
+| `crates/hya-tool-api` | Host (`contracts`) | Interfaces between tools, the bus and the engine: `Tool`, `ToolCtx`, the tool registry, the permission vocabulary, project scopes, deadlines and host capabilities. |
 | `crates/hya-bundle-package` | Host (`package`) | Prepare, inspect and package `.hyabundle` archives. |
-| `crates/hya-runtime-catalog` | Host (`catalog`) | Live catalog snapshots, generation leases, hooks, bundle API dispatch and the session capability directory. |
-| `crates/hya-engine` | Host (`engine`) | Kernel, session orchestration, guarded writes, runtime binding and turn lifecycle. |
+| `crates/hya-bus-host` | Host (`catalog`) | Bundle manifests, selection and verified profile snapshots. With the `runtime` feature, the live hya-bus: the loading of built-in tools, bundles, plugins and MCP servers, mounted tools, agents and hooks, generation leases, bundle API dispatch and the session capability directory. |
+| `crates/hya-engine` | Host (`engine`) | Kernel, permission rules with shell analysis, background jobs, session orchestration, guarded writes, runtime binding and turn lifecycle. |
 
 <details class="guide-detail">
 <summary>Adapters and supporting services</summary>
@@ -109,7 +108,7 @@ Start with [the change map](#where-should-my-change-go) if you know what you wan
 
 | Path | Ring / Role | What lives here |
 | --- | --- | --- |
-| `crates/hya-app` | Host (`application`) | Session bootstrap, provider management, host controls, scope refresh and native generations. |
+| `crates/hya-app` | Host (`application`) | Session bootstrap, provider management, host controls, scope refresh and the services that loaded bundles call. |
 | `crates/hya-server` | Host (`transport`) | HTTP, gRPC, PTY and Relay over a prepared application, with optional host controls. |
 | `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP and server assembly. |
 
@@ -234,7 +233,7 @@ Add `features = ["builtins"]` to either entry to include the standard tool
 executors without enabling native bundles or scripts. Combine any subset of the
 three features. To replace the base tool set on one application, set
 `runtime.settings = runtime.settings.with_base_tools(registry)` before
-`PreparedServer::build`. Supply a `hya_tool_runtime::tool::ToolRegistry`,
+`PreparedServer::build`. Supply a `hya_tool_api::tool::ToolRegistry`,
 including an empty one if needed. Refresh keeps this choice. Additional sources
 are independent. An empty base registry alone does not isolate the process.
 
@@ -251,7 +250,7 @@ code tool.
 
 A host without `native-v3` reports an unavailable native provider and rejects native
 bundle activation before loading a library. Process tools still read their
-declared effects through the bundle catalog's `tool-descriptors` feature.
+declared effects.
 The server forwards those three switches to the application. Set `relay` on
 `hya-server` independently to include the relay host, network and profiles.
 Without it, the server accepts local connections and handoffs and rejects
@@ -286,8 +285,11 @@ actual filesystem tools.
 | Daemon startup and live reload | `crates/hya-backend/src/daemon.rs` and `crates/hya-backend/src/daemon/reload.rs` |
 | Pending permissions or user questions | `crates/hya-app/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` and `crates/hya-builtins/src` |
-| Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine`, `crates/hya-runtime-catalog/src` and `crates/hya-app/src/app` |
-| Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-runtime/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
+| How built-in tools, bundles, plugins or MCP servers are loaded | `crates/hya-bus-host/src/load`. The built-in tools and Code Mode enter the bus in `builtin.rs`. A bundle reaches the application through its `HostServices` trait, implemented in `crates/hya-app/src/app/bundle_host.rs`. |
+| Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine`, `crates/hya-bus-host/src/runtime` and `crates/hya-app/src/app` |
+| Permission rules, permission modes, or shell command analysis | `crates/hya-engine/src/permission` |
+| Background jobs | `crates/hya-engine/src/jobs.rs`. Tools reach them through `JobRegistry` in `crates/hya-tool-api/src/tool/jobs.rs`. |
+| `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-api/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-providers/src/provider/route.rs` |
 | Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-model/src/provider`, `crates/hya-providers/src/provider` and `crates/hya-code-mode/src` |
@@ -303,14 +305,14 @@ actual filesystem tools.
 <summary>Shared values, native integration and host capabilities</summary>
 
 Import shared values from `hya_domain::domain`. The native loader and the engine
-compile independently. Use `hya_native_v3_host::tool_loader` for native
-integration. The application binds bundle identity, host services and lifetime
-to each loaded generation. Use `hya_abi_v3_conformance::conformance` for
+compile independently. Use `hya_bus_host::tool_loader` for native
+integration. The bus binds bundle identity, host services and lifetime to each
+loaded generation. Use `hya_abi_v3_conformance::conformance` for
 supervised library checks. Both depend on `hya-native-v3-transport` and
 can be built separately. The CLI calls the verification runner directly.
 
 For host operations, define the narrow capability in
-`crates/hya-tool-runtime/src/tool/host_runtime/ports.rs`. Implement it under
+`crates/hya-tool-api/src/tool/host_runtime/ports.rs`. Implement it under
 `crates/hya-app/src/app/host_runtime/` and pass only the required ports to
 the matching RPC handler under `crates/hya-native-v3-host/src/tool_loader/v3/host_services/`.
 The full host retains a weak engine reference. Choose the existing execution
@@ -327,7 +329,7 @@ correct Tokio runtime, including inside an event observer.
 adapter `HostPorts::from_runtime` accepts partial hosts at the compatibility
 boundary. The offline CLI overrides only `OfflineCatalogRead` on `NoHost`.
 For Rust implementations of `list_interactions` and `respond_interaction`,
-use `PendingInteraction` and `InteractionResponse` from `hya_tool_runtime::tool::host_runtime`.
+use `PendingInteraction` and `InteractionResponse` from `hya_tool_api::tool::host_runtime`.
 The loader converts generated v3 messages at the RPC boundary. The SDK and
 native ABI signatures are unchanged.
 

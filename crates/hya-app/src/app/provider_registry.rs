@@ -3,11 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::engine::mount_table::ProviderClaim;
 use crate::provider::http::host_codec::HostProtocol;
 use crate::provider::process::ProcessProviderKind;
-use crate::provider::{
-    KindConflict, Protocol, ProviderKindEntry, ProviderKinds as AbiProviderKinds,
-};
+use crate::provider::{Protocol, ProviderKindEntry, ProviderKinds as AbiProviderKinds};
 
 #[derive(Clone)]
 pub struct ProviderKinds {
@@ -17,7 +16,8 @@ pub struct ProviderKinds {
     process_kinds: BTreeMap<String, Arc<ProcessProviderKind>>,
     // Readers keep each contributing generation alive, including a provider
     // bundle that currently exports no kinds. Only startup can reuse a host.
-    pub(super) leases: BTreeMap<String, Arc<dyn Send + Sync>>,
+    // The install time decides who has a name.
+    pub(super) leases: BTreeMap<String, (i64, Arc<dyn Send + Sync>)>,
 }
 impl std::fmt::Debug for ProviderKinds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -29,15 +29,6 @@ impl std::ops::Deref for ProviderKinds {
     type Target = AbiProviderKinds;
     fn deref(&self) -> &Self::Target {
         &self.kinds
-    }
-}
-
-fn conflict(src: &str, name: &str, existing: &str) -> KindConflict {
-    KindConflict {
-        what: "kind",
-        name: name.into(),
-        bundle: src.into(),
-        existing: existing.into(),
     }
 }
 
@@ -79,37 +70,18 @@ impl ProviderKinds {
         }
     }
 
-    pub fn register(&mut self, src: &str, entry: ProviderKindEntry) -> Result<(), KindConflict> {
-        for l in
-            std::iter::once(entry.protocol.kind()).chain(entry.protocol.aliases().iter().copied())
-        {
-            if let Some(ex) = self.aliases.get(l) {
-                return Err(conflict(src, l, ex));
-            }
-        }
-        self.kinds.register(src, entry)
+    /// Give the protocol its names. The bus has settled who has them.
+    pub fn register(&mut self, src: &str, entry: ProviderKindEntry) {
+        self.kinds.register(src, entry);
     }
 
-    fn register_aliased(
-        &mut self,
-        src: &str,
-        entry: ProviderKindEntry,
-        aliases: &[String],
-    ) -> Result<String, KindConflict> {
-        let kind = entry.protocol.kind().to_owned();
-        let mut seen = std::collections::HashSet::from([kind.as_str()]);
-        for l in aliases {
-            if !seen.insert(l.as_str()) {
-                return Err(conflict(src, l, src));
-            }
-            if let Some(ex) = self.protocol(l) {
-                return Err(conflict(src, l, ex.kind()));
-            }
-        }
-        self.register(src, entry)?;
+    fn register_claimed(&mut self, src: &str, mut entry: ProviderKindEntry, claim: ProviderClaim) {
+        entry.auth_flow = entry.auth_flow.filter(|_| claim.oauth.is_some());
+        self.register(src, entry);
+        let kind = claim.protocol;
+        let aliases = claim.aliases.into_iter();
         self.aliases
-            .extend(aliases.iter().map(|l| (l.clone(), kind.clone())));
-        Ok(kind)
+            .extend(aliases.map(|alias| (alias, kind.clone())));
     }
 
     #[cfg(all(unix, feature = "native-v3"))]
@@ -117,26 +89,26 @@ impl ProviderKinds {
         &mut self,
         src: &str,
         entry: ProviderKindEntry,
-        aliases: &[String],
         codec: Arc<dyn HostProtocol>,
-    ) -> Result<(), KindConflict> {
-        let kind = self.register_aliased(src, entry, aliases)?;
-        self.codecs.insert(kind, codec);
-        Ok(())
+        claim: ProviderClaim,
+    ) {
+        self.codecs.insert(claim.protocol.clone(), codec);
+        self.register_claimed(src, entry, claim);
     }
 
-    pub(crate) fn register_process(
+    pub(super) fn register_process(
         &mut self,
         src: &str,
         k: &Arc<ProcessProviderKind>,
-    ) -> Result<(), KindConflict> {
+        claim: ProviderClaim,
+    ) {
         let entry = ProviderKindEntry {
             protocol: k.protocol_facts(),
             auth_flow: k.auth_flow(),
         };
-        let kind = self.register_aliased(src, entry, k.aliases())?;
-        self.process_kinds.insert(kind, Arc::clone(k));
-        Ok(())
+        self.process_kinds
+            .insert(claim.protocol.clone(), Arc::clone(k));
+        self.register_claimed(src, entry, claim);
     }
 
     fn canon<'a>(&'a self, label: &'a str) -> &'a str {
@@ -173,9 +145,11 @@ impl ProviderKinds {
     /// HTTP form. A registered OAuth flow already has a sign-in entry.
     pub fn endpointless_providers(&self) -> impl Iterator<Item = &ProcessProviderKind> {
         self.process_kinds
-            .values()
-            .map(Arc::as_ref)
-            .filter(|p| p.info().oauth.is_none() && !p.info().effective_endpoint().is_required())
+            .iter()
+            .filter(|(kind, p)| {
+                !self.supports_oauth(kind) && !p.info().effective_endpoint().is_required()
+            })
+            .map(|(_, p)| p.as_ref())
     }
 
     pub(crate) fn supports_oauth(&self, l: &str) -> bool {

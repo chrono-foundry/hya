@@ -8,11 +8,10 @@ use std::sync::{Arc, OnceLock, Weak};
 use crate::tool::host_runtime::HostProcessKind;
 
 use super::installed_source::{InstalledSource, RegistryRead, Target};
-use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
+use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver, BundleRuntimeConfig};
 #[cfg(all(unix, feature = "native-v3"))]
 use crate::app::bundle_runtime::NativeGeneration;
-use crate::app::bundle_runtime::{BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource};
-use crate::app::provider_registry::ProviderKinds;
+use crate::app::bundle_runtime::{BundleRuntimeParts, CachedBundleSource};
 use crate::app::provider_sources::{BundleKinds, StartupProviders};
 use crate::app::{ProviderManager, lock_unpoison};
 use crate::bundle::installed::{BundleProfileOverrides, VerifiedRegistrySnapshot};
@@ -30,7 +29,7 @@ pub(crate) struct PreloadedRegistry {
     target: Target,
     profile: String,
     registry: Arc<dyn RegistryRead>,
-    loaded: Arc<VerifiedRegistrySnapshot>,
+    pub(super) loaded: Arc<VerifiedRegistrySnapshot>,
 }
 
 impl PreloadedRegistry {
@@ -67,7 +66,7 @@ pub(crate) struct SourceCache {
 #[derive(Default)]
 struct SourceCacheState {
     startup_providers: Option<Arc<StartupProviders>>,
-    entries: HashMap<SourceKey, (CachedBundleSource, usize)>,
+    entries: HashMap<SourceKey, (LoadedBundle, usize)>,
     base: BTreeSet<SourceKey>,
     scopes: HashMap<ScopeKey, BTreeSet<SourceKey>>,
 }
@@ -79,9 +78,27 @@ pub(crate) struct BaseCatalogs {
     pub(crate) registry: Option<Arc<VerifiedRegistrySnapshot>>,
     unreadable_errors: Vec<(String, String)>,
 }
+/// A loaded bundle with the provider kinds that its peer registered.
+#[derive(Clone)]
+pub(crate) struct LoadedBundle {
+    pub(crate) bundle: CachedBundleSource,
+    pub(crate) providers: Option<Arc<BundleKinds>>,
+}
+
+impl LoadedBundle {
+    /// Neither the install time nor the providers are part of the cached source:
+    /// a bundle can be installed anew with the same content.
+    fn source(&self, id: &str, installed_at: &BTreeMap<String, i64>) -> RuntimeSource {
+        let time = installed_at.get(id).copied().unwrap_or_default();
+        let claims = self.providers.as_ref().map(|p| p.claims());
+        let source = self.bundle.source.clone().with_installed_at(time);
+        source.with_provider_claims(claims.unwrap_or_default())
+    }
+}
+
 pub(crate) struct Composition {
     pub(crate) bundles: Arc<BundleCatalog>,
-    pub(crate) sources: BTreeMap<SourceKey, CachedBundleSource>,
+    pub(crate) sources: BTreeMap<SourceKey, LoadedBundle>,
     pub(crate) watched: Vec<(BundleConfigLocation, Option<[u8; 32]>)>,
 }
 pub struct InstalledBundleRefresh {
@@ -135,19 +152,6 @@ impl Drop for EarlyReducers {
             self.engine.store().set_reducer_registry(previous);
         }
     }
-}
-
-#[cfg(all(unix, feature = "native-v3"))]
-fn insert_early_reducer(
-    reducers: &mut BTreeMap<String, Arc<dyn crate::store::StatefulReducer>>,
-    reducer: Arc<dyn crate::store::StatefulReducer>,
-) -> bool {
-    let namespace = reducer.target_namespace().to_owned();
-    let changed = reducers
-        .get(&namespace)
-        .is_none_or(|old| !Arc::ptr_eq(old, &reducer));
-    reducers.insert(namespace, reducer);
-    changed
 }
 
 macro_rules! opt_builders {
@@ -514,8 +518,7 @@ async fn compose_with_options(
             watched.push((config.location().clone(), config.digest()));
         }
         let official = bundles.is_official(id);
-        let fp =
-            crate::app::bundle_runtime::fingerprint(bundle, &config, official).map_err(attr)?;
+        let fp = config.fingerprint(bundle, official).map_err(attr)?;
         // Project scopes can keep a copy of an installed bundle after retirement.
         // Their services never start, so keep those generations separate.
         let project_services = proj_bundles.iter().any(|b| &b.identity().id == id)
@@ -528,28 +531,39 @@ async fn compose_with_options(
                 && matches!(process_kind, HostProcessKind::Cli));
         let key = (id.clone(), fp, skip_services);
         let source = match cache.get(&key) {
-            Some(s) if !s.failed() => s,
+            Some(s) if !s.bundle.failed() => s,
             _ => {
-                let parts = {
-                    let cache = cache.lock();
-                    let startup = cache.startup_providers.as_ref();
-                    BundleRuntimeParts {
-                        reads,
-                        host_runtime,
-                        official,
-                        #[cfg(all(unix, feature = "native-v3"))]
-                        preload: startup.and_then(|k| k.preloaded(bundle, official)),
-                        preload_process: startup
-                            .and_then(|k| k.preloaded_process(bundle, config.digest(), official)),
-                        #[cfg(all(unix, feature = "native-v3"))]
-                        defer_cached_services,
-                        #[cfg(all(unix, feature = "native-v3"))]
-                        skip_services,
-                    }
+                let startup = cache.lock().startup_providers.clone();
+                let startup = startup.as_deref();
+                let parts = BundleRuntimeParts {
+                    reads,
+                    host: host_runtime.map(|h| Arc::clone(h) as _),
+                    fingerprint: fp,
+                    config: config.load().map_err(attr)?,
+                    config_digest: config.digest(),
+                    official,
+                    #[cfg(all(unix, feature = "native-v3"))]
+                    preload: startup.and_then(|k| k.preloaded(bundle, official)),
+                    preload_process: startup
+                        .and_then(|k| k.preloaded_process(bundle, config.digest(), official)),
+                    #[cfg(all(unix, feature = "native-v3"))]
+                    defer_cached_services,
+                    #[cfg(all(unix, feature = "native-v3"))]
+                    skip_services,
                 };
-                crate::app::bundle_runtime::prepare_source(owner, parts, &config)
+                let mut loaded = crate::app::bundle_runtime::prepare_source(owner, parts)
                     .await
-                    .map_err(attr)?
+                    .map_err(attr)?;
+                let providers = loaded
+                    .provider
+                    .take()
+                    .map(|peer| BundleKinds::from_peer(bundle, official, peer, startup))
+                    .transpose()
+                    .map_err(|e| attr(CoreError::Invalid(e.to_string())))?;
+                LoadedBundle {
+                    bundle: loaded,
+                    providers,
+                }
             }
         };
         sources.insert(key, source);
@@ -565,13 +579,13 @@ impl SourceCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, SourceCacheState> {
         lock_unpoison(&self.state)
     }
-    pub(crate) fn get(&self, key: &SourceKey) -> Option<CachedBundleSource> {
+    pub(crate) fn get(&self, key: &SourceKey) -> Option<LoadedBundle> {
         self.lock().entries.get(key).map(|(s, _)| s.clone())
     }
     fn commit_slot(
         &self,
         scope: Option<ScopeKey>,
-        sources: BTreeMap<SourceKey, CachedBundleSource>,
+        sources: BTreeMap<SourceKey, LoadedBundle>,
         live: &[ScopeKey],
     ) {
         let dropped = {
@@ -589,7 +603,7 @@ impl SourceCache {
     }
     pub(crate) fn commit_base(
         &self,
-        sources: BTreeMap<SourceKey, CachedBundleSource>,
+        sources: BTreeMap<SourceKey, LoadedBundle>,
         live: &[ScopeKey],
     ) {
         self.commit_slot(None, sources, live);
@@ -597,12 +611,12 @@ impl SourceCache {
     pub(crate) fn commit_scope(
         &self,
         scope: ScopeKey,
-        sources: BTreeMap<SourceKey, CachedBundleSource>,
+        sources: BTreeMap<SourceKey, LoadedBundle>,
         live: &[ScopeKey],
     ) {
         self.commit_slot(Some(scope), sources, live);
     }
-    pub(crate) fn detach_scope(&self, key: &ScopeKey) -> Vec<CachedBundleSource> {
+    pub(crate) fn detach_scope(&self, key: &ScopeKey) -> Vec<LoadedBundle> {
         let mut s = self.lock();
         let old = s.scopes.remove(key).unwrap_or_default();
         s.release_sources(old)
@@ -613,7 +627,7 @@ impl SourceCache {
 }
 
 impl SourceCacheState {
-    fn collect(&mut self, live: &[ScopeKey]) -> Vec<CachedBundleSource> {
+    fn collect(&mut self, live: &[ScopeKey]) -> Vec<LoadedBundle> {
         let stale: Vec<_> = self
             .scopes
             .keys()
@@ -630,7 +644,7 @@ impl SourceCacheState {
     }
     fn retain_sources(
         &mut self,
-        sources: BTreeMap<SourceKey, CachedBundleSource>,
+        sources: BTreeMap<SourceKey, LoadedBundle>,
     ) -> BTreeSet<SourceKey> {
         sources
             .into_iter()
@@ -642,7 +656,7 @@ impl SourceCacheState {
                     Entry::Occupied(mut e) => {
                         let (cur, n) = e.get_mut();
                         // `compose` prepared a replacement for a generation that failed to start.
-                        if cur.failed() {
+                        if cur.bundle.failed() {
                             *cur = v;
                         }
                         *n += 1;
@@ -652,7 +666,7 @@ impl SourceCacheState {
             })
             .collect()
     }
-    fn release_sources(&mut self, sources: BTreeSet<SourceKey>) -> Vec<CachedBundleSource> {
+    fn release_sources(&mut self, sources: BTreeSet<SourceKey>) -> Vec<LoadedBundle> {
         sources
             .into_iter()
             .filter_map(|k| {
@@ -668,18 +682,20 @@ impl SourceCacheState {
 }
 
 impl Composition {
+    fn providers(&self) -> BTreeMap<String, Arc<BundleKinds>> {
+        let sources = self.sources.iter();
+        sources
+            .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
+            .collect()
+    }
+
     pub(crate) fn runtime_sources(
         &self,
         installed_at: &BTreeMap<String, i64>,
     ) -> Vec<RuntimeSource> {
         let sources = self.sources.iter();
         sources
-            .map(|((id, ..), cached)| {
-                // Not part of the cached source: a bundle can be installed anew
-                // with the same content.
-                let time = installed_at.get(id).copied().unwrap_or_default();
-                cached.source.clone().with_installed_at(time)
-            })
+            .map(|((id, ..), cached)| cached.source(id, installed_at))
             .collect()
     }
 }
@@ -998,28 +1014,9 @@ impl InstalledBundleRefresh {
             let c = self.sources.lock();
             c.base
                 .iter()
-                .filter_map(|k| Some((k.0.clone(), c.entries[k].0.native.clone()?)))
+                .filter_map(|k| Some((k.0.clone(), c.entries[k].0.bundle.native.clone()?)))
                 .collect()
         };
-        let previous_providers: BTreeMap<String, Arc<BundleKinds>> = {
-            let c = self.sources.lock();
-            c.base
-                .iter()
-                .filter_map(|k| Some((k.0.clone(), c.entries[k].0.providers.clone()?)))
-                .collect()
-        };
-        let mut provider_candidates: BTreeMap<String, Arc<BundleKinds>> = installed
-            .iter()
-            .filter_map(|c| {
-                let bundle = c.bundle();
-                let id = &bundle.identity().id;
-                let ok = profile_overrides.allows_bundle(&self.profile, bundle)
-                    && self.builtin_selection.is_enabled(id);
-                ok.then(|| previous_providers.get(id).cloned())
-                    .flatten()
-                    .map(|p| (id.clone(), p))
-            })
-            .collect();
         let mut watched = Vec::new();
         let mut slots = Vec::with_capacity(installed.len());
         for catalog in installed {
@@ -1077,49 +1074,21 @@ impl InstalledBundleRefresh {
             match (active, comp) {
                 (None, _) => resolved.push(Slot::Skip(cat)),
                 (Some(id), Some(Ok(c))) => {
-                    let provs = c.sources.values().find_map(|s| s.providers.as_ref());
-                    let valid = if let Some(next) = provs
-                        && !provider_candidates
-                            .get(&id)
-                            .is_some_and(|o| Arc::ptr_eq(o, next))
-                    {
-                        let mut upd = provider_candidates.clone();
-                        upd.insert(id.clone(), Arc::clone(next));
-                        ProviderKinds::from_bundles(&upd)
-                            .map(|_| Some(upd))
-                            .map_err(|e| CoreError::Invalid(e.to_string()))
-                    } else {
-                        Ok(None)
-                    };
-                    match valid {
-                        Ok(upd) => {
-                            #[cfg(all(unix, feature = "native-v3"))]
-                            let to_start = c
-                                .sources
-                                .values()
-                                .filter_map(|s| {
-                                    let n = s.native.as_ref()?;
-                                    let is_new = !previous_native
-                                        .get(&id)
-                                        .is_some_and(|o| Arc::ptr_eq(o, n));
-                                    (is_new && !n.services.is_empty()).then(|| Arc::clone(n))
-                                })
-                                .collect();
-                            if let Some(u) = upd {
-                                provider_candidates = u;
-                            } else if provs.is_none() {
-                                provider_candidates.remove(&id);
-                            }
-                            #[cfg(all(unix, feature = "native-v3"))]
-                            resolved.push(Slot::Ok(cat, id, c, to_start));
-                            #[cfg(not(all(unix, feature = "native-v3")))]
-                            resolved.push(Slot::Ok(cat, id, c));
-                        }
-                        Err(e) => {
-                            errors.push((id.clone(), e.to_string()));
-                            resolved.push(Slot::Fail(id));
-                        }
-                    }
+                    #[cfg(all(unix, feature = "native-v3"))]
+                    let to_start = c
+                        .sources
+                        .values()
+                        .filter_map(|s| {
+                            let n = s.bundle.native.as_ref()?;
+                            let is_new =
+                                !previous_native.get(&id).is_some_and(|o| Arc::ptr_eq(o, n));
+                            (is_new && !n.services.is_empty()).then(|| Arc::clone(n))
+                        })
+                        .collect();
+                    #[cfg(all(unix, feature = "native-v3"))]
+                    resolved.push(Slot::Ok(cat, id, c, to_start));
+                    #[cfg(not(all(unix, feature = "native-v3")))]
+                    resolved.push(Slot::Ok(cat, id, c));
                 }
                 (Some(id), Some(Err(e))) => {
                     errors.push((id.clone(), e.to_string()));
@@ -1160,25 +1129,24 @@ impl InstalledBundleRefresh {
                 // claims of a killed process). Without the reducer the store returns raw events.
                 if let (Some(engine), Some(_)) = (&engine, self.host_runtime()) {
                     let store = engine.store();
-                    let mut reducers: BTreeMap<String, _> = previous_native
-                        .values()
-                        .filter_map(|n| n.reducer.clone())
-                        .map(|r| (r.target_namespace().to_owned(), r))
-                        .collect();
-                    let mut early_reducers_changed = false;
+                    let mut sources: BTreeMap<_, _> = {
+                        let c = self.sources.lock();
+                        let base = c.base.iter().map(|k| (&k.0, &c.entries[k].0));
+                        base.map(|(id, s)| (id.clone(), s.source(id, &installed_at)))
+                            .collect()
+                    };
                     for slot in &resolved {
-                        let Slot::Ok(_, _, _, to_start) = slot else {
-                            continue;
-                        };
-                        for r in to_start.iter().filter_map(|n| n.reducer.clone()) {
-                            early_reducers_changed |= insert_early_reducer(&mut reducers, r);
+                        if let Slot::Ok(_, id, c, to_start) = slot
+                            && !to_start.is_empty()
+                        {
+                            let new = c.runtime_sources(&installed_at).into_iter();
+                            sources.extend(new.map(|source| (id.clone(), source)));
                         }
                     }
-                    if early_reducers_changed {
-                        let reg = crate::store::ReducerRegistry::new(
-                            reducers.into_values().collect::<Vec<_>>(),
-                        )
+                    let sources: Vec<_> = sources.into_values().collect();
+                    let reg = crate::engine::elected_reducers(&sources)
                         .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                    if !reg.same_reducers(&store.current_reducer_registry()) {
                         early_reducers = Some(EarlyReducers {
                             engine: Arc::clone(engine),
                             previous: Some(store.current_reducer_registry()),
@@ -1211,31 +1179,30 @@ impl InstalledBundleRefresh {
         let svc_results: Vec<Option<Result<(), CoreError>>> = vec![None; resolved.len()];
         let mut published = Vec::with_capacity(resolved.len());
         let mut sources = BTreeMap::new();
-        let fallback =
-            |id: &str,
-             pub_out: &mut Vec<Arc<PreparedCatalog>>,
-             src_out: &mut BTreeMap<SourceKey, CachedBundleSource>| {
-                let Some(old) = previous
-                    .installed
-                    .iter()
-                    .find(|o| o.bundle().identity().id == id)
-                else {
-                    return;
-                };
-                let c = self.sources.lock();
-                let old_sources: Vec<_> = c
-                    .base
-                    .iter()
-                    .filter(|k| k.0 == id)
-                    .filter_map(|k| Some((k.clone(), c.entries.get(k)?.0.clone())))
-                    .collect();
-                // A generation that failed to start is shut down: drop the bundle instead.
-                if old_sources.iter().any(|(_, s)| s.failed()) {
-                    return;
-                }
-                pub_out.push(Arc::clone(old));
-                src_out.extend(old_sources);
+        let fallback = |id: &str,
+                        pub_out: &mut Vec<Arc<PreparedCatalog>>,
+                        src_out: &mut BTreeMap<SourceKey, LoadedBundle>| {
+            let Some(old) = previous
+                .installed
+                .iter()
+                .find(|o| o.bundle().identity().id == id)
+            else {
+                return;
             };
+            let c = self.sources.lock();
+            let old_sources: Vec<_> = c
+                .base
+                .iter()
+                .filter(|k| k.0 == id)
+                .filter_map(|k| Some((k.clone(), c.entries.get(k)?.0.clone())))
+                .collect();
+            // A generation that failed to start is shut down: drop the bundle instead.
+            if old_sources.iter().any(|(_, s)| s.bundle.failed()) {
+                return;
+            }
+            pub_out.push(Arc::clone(old));
+            src_out.extend(old_sources);
+        };
         for (slot, sres) in resolved.into_iter().zip(svc_results) {
             match (slot, sres) {
                 (Slot::Skip(c), _) => published.push(c),
@@ -1275,7 +1242,7 @@ impl InstalledBundleRefresh {
                 !composition
                     .sources
                     .values()
-                    .filter_map(|s| s.native.as_ref())
+                    .filter_map(|s| s.bundle.native.as_ref())
                     .any(|n| Arc::ptr_eq(old, n))
             })
             .cloned()
@@ -1286,14 +1253,12 @@ impl InstalledBundleRefresh {
                 .map_err(CoreError::bundle)?,
         );
         let providers = self.providers.get().and_then(Weak::upgrade);
-        let provider_pub = match &providers {
+        let mut provider_pub = match &providers {
             Some(providers) => {
-                let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
-                    .sources
-                    .iter()
-                    .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
-                    .collect();
-                providers.prepare_bundle_publication(bundles).await?
+                let bundles = composition.providers();
+                providers
+                    .prepare_bundle_publication(&bundles, &installed_at)
+                    .await?
             }
             None => None,
         };
@@ -1338,23 +1303,16 @@ impl InstalledBundleRefresh {
                             .sources
                             .iter()
                             .filter(|((id, ..), _)| !isolated_ids.contains(id))
-                            .filter_map(|(_, s)| s.native.as_ref())
-                            .collect();
-                        let reducers: Vec<_> =
-                            gens.iter().filter_map(|n| n.reducer.clone()).collect();
-                        let old_r: Vec<_> = previous_native
-                            .values()
-                            .filter_map(|n| n.reducer.as_ref())
+                            .filter_map(|(_, s)| s.bundle.native.as_ref())
                             .collect();
                         let pub_err = |e: &dyn std::fmt::Display| {
                             crate::engine::RuntimeRefreshError::InvalidCandidate(e.to_string())
                         };
-                        let changed = early_reducers.is_some()
-                            || reducers.len() != old_r.len()
-                            || reducers.iter().zip(old_r).any(|(a, b)| !Arc::ptr_eq(a, b));
-                        if changed {
-                            let reg = crate::store::ReducerRegistry::new(reducers)
-                                .map_err(|e| pub_err(&e))?;
+                        let mut sources = composition.runtime_sources(&installed_at);
+                        sources.retain(|s| !isolated_ids.contains(&s.provider_label()));
+                        let reg =
+                            crate::engine::elected_reducers(&sources).map_err(|e| pub_err(&e))?;
+                        if !reg.same_reducers(&engine.store().current_reducer_registry()) {
                             engine.store().set_reducer_registry(&reg);
                         }
                         for g in retired_native.iter().filter_map(|n| n.governor.as_ref()) {
@@ -1362,7 +1320,7 @@ impl InstalledBundleRefresh {
                         }
                         for ((id, ..), s) in &composition.sources {
                             if isolated_ids.contains(id)
-                                && let Some(n) = &s.native
+                                && let Some(n) = &s.bundle.native
                             {
                                 if let Some(g) = &n.governor {
                                     g.retire();
@@ -1384,7 +1342,7 @@ impl InstalledBundleRefresh {
                             .retain_owner(&active_bundles)
                             .map_err(|e| pub_err(&e))?;
                         for g in gens.iter().filter_map(|n| n.governor.as_ref()) {
-                            host.governor().publish(g).map_err(|e| pub_err(&e))?;
+                            g.publish().map_err(|e| pub_err(&e))?;
                         }
                     }
                     if isolated_ids.is_empty()
@@ -1413,7 +1371,7 @@ impl InstalledBundleRefresh {
             #[cfg(all(unix, feature = "native-v3"))]
             for ((id, ..), s) in &composition.sources {
                 if isolated_ids.contains(id)
-                    && let Some(n) = &s.native
+                    && let Some(n) = &s.bundle.native
                 {
                     n.retire();
                     retired_native.push(Arc::clone(n));
@@ -1427,12 +1385,13 @@ impl InstalledBundleRefresh {
                 errors.push((iso.provider_id, iso.reason));
             }
             if let Some(providers) = &providers {
-                let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
-                    .sources
-                    .iter()
-                    .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
-                    .collect();
-                if let Some(pub_upd) = providers.prepare_bundle_publication(bundles).await? {
+                let bundles = composition.providers();
+                // It holds the lock that the next line takes.
+                provider_pub = None;
+                if let Some(pub_upd) = providers
+                    .prepare_bundle_publication(&bundles, &installed_at)
+                    .await?
+                {
                     pub_upd.publish();
                     routes_published = true;
                 }
@@ -1538,86 +1497,6 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
 mod snapshot_tests {
     use super::*;
     use crate::app::test_registry;
-
-    #[cfg(all(unix, feature = "native-v3"))]
-    struct TestReducer {
-        owner: &'static str,
-        namespace: &'static str,
-    }
-
-    #[cfg(all(unix, feature = "native-v3"))]
-    impl crate::store::StatefulReducer for TestReducer {
-        fn bundle_id(&self) -> &str {
-            self.owner
-        }
-
-        fn target_namespace(&self) -> &str {
-            self.namespace
-        }
-
-        fn schema_version(&self) -> u32 {
-            1
-        }
-
-        fn observed_bundles(&self) -> &[String] {
-            &[]
-        }
-
-        fn create_initial(
-            &self,
-            _: hya_domain::domain::SessionId,
-        ) -> Result<crate::store::ReducerState, crate::store::StoreError> {
-            Err(crate::store::StoreError::Reducer("unused".into()))
-        }
-
-        fn restore_snapshot(
-            &self,
-            _: hya_domain::domain::SessionId,
-            _: u64,
-            _: &[u8],
-        ) -> Result<crate::store::ReducerState, crate::store::StoreError> {
-            Err(crate::store::StoreError::Reducer("unused".into()))
-        }
-
-        fn apply_batch(
-            &self,
-            _: crate::store::StateHandle,
-            _: &[&hya_domain::domain::Envelope],
-        ) -> Result<crate::store::ReducerBatch, crate::store::StoreError> {
-            Err(crate::store::StoreError::Reducer("unused".into()))
-        }
-
-        fn snapshot(
-            &self,
-            _: crate::store::StateHandle,
-        ) -> Result<Arc<serde_json::value::RawValue>, crate::store::StoreError> {
-            Err(crate::store::StoreError::Reducer("unused".into()))
-        }
-
-        fn release_states(&self, _: &[crate::store::StateHandle]) {}
-    }
-
-    #[cfg(all(unix, feature = "native-v3"))]
-    #[test]
-    fn starting_reducer_replaces_previous_same_namespace() {
-        let old: Arc<dyn crate::store::StatefulReducer> = Arc::new(TestReducer {
-            owner: "old",
-            namespace: "shared",
-        });
-        let new: Arc<dyn crate::store::StatefulReducer> = Arc::new(TestReducer {
-            owner: "new",
-            namespace: "shared",
-        });
-        let mut reducers = BTreeMap::from([("shared".to_owned(), Arc::clone(&old))]);
-
-        assert!(insert_early_reducer(&mut reducers, Arc::clone(&new)));
-        assert!(
-            reducers
-                .get("shared")
-                .is_some_and(|reducer| Arc::ptr_eq(reducer, &new))
-        );
-        assert!(!insert_early_reducer(&mut reducers, Arc::clone(&new)));
-    }
 
     async fn snapshot(
         state: &mut RefreshState,

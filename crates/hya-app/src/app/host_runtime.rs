@@ -10,8 +10,6 @@ use crate::tool::host_runtime::{
     HostError, HostRuntimeContext, NativeDriver, TurnStartRequest, TurnStatus, ports,
 };
 use futures::future::BoxFuture;
-#[cfg(all(unix, feature = "native-v3"))]
-use hya_domain::domain::Envelope;
 use hya_domain::domain::{Event, OwnerRunId, SessionId};
 use hya_engine::storage::HostStorage;
 #[cfg(test)]
@@ -24,8 +22,6 @@ use std::pin::Pin;
 use std::sync::PoisonError;
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
-#[cfg(all(unix, feature = "native-v3"))]
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 fn bad(m: impl Into<String>) -> HostError {
@@ -160,13 +156,6 @@ impl AppHostRuntime {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(pts.iter().cloned());
-    }
-    #[cfg(all(unix, feature = "native-v3"))]
-    pub(crate) fn subscribe_native_events(
-        &self,
-        interest: Arc<dyn Fn(&Envelope) -> bool + Send + Sync>,
-    ) -> Result<broadcast::Receiver<Envelope>, HostError> {
-        Ok(self.engine()?.bus().subscribe_filtered(interest))
     }
     pub(crate) fn attach_engine(&self, engine: &Arc<SessionEngine>) {
         let _ = self.engine.set(Arc::downgrade(engine));

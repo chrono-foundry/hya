@@ -409,7 +409,7 @@ async fn peek(agent: &str, native: bool, lower: ToolPermission) -> Value {
         FakeStep::text_round("done"),
     ]);
     let (permissions, _) =
-        crate::tool::PermissionPlane::new(crate::tool::PermissionPolicy::default());
+        crate::permission::PermissionPlane::new(crate::permission::PermissionPolicy::default());
     let engine = Arc::new(crate::engine::SessionEngine::new(
         store,
         provider.router(),

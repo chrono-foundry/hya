@@ -19,10 +19,10 @@ use hya_backend::engine::{
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimePermissionMode, RuntimeRegistry,
     RuntimeSource, RuntimeSourceId, ScopeOverlay, SessionEngine, SourceApi,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
@@ -1747,7 +1747,7 @@ async fn logical_apis_run_in_the_catalog_of_their_directory() {
 }
 
 struct TestPermissions {
-    trust: std::sync::Mutex<Option<hya_backend::tool::ProjectTrust>>,
+    trust: std::sync::Mutex<Option<hya_backend::permission::ProjectTrust>>,
     rules: std::sync::Mutex<Vec<hya_backend::server::StoredRuleView>>,
 }
 
@@ -1766,7 +1766,7 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
     fn set_project_trust<'a>(
         &'a self,
         path: &'a Path,
-        trust: hya_backend::tool::ProjectTrust,
+        trust: hya_backend::permission::ProjectTrust,
     ) -> BoxFuture<'a, Result<PathBuf, String>> {
         Box::pin(async move {
             *self.trust.lock().unwrap() = Some(trust);

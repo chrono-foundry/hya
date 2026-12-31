@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{BundleSource, SourceFile, closure_paths, prepare};
-use hya_bundle_catalog::bundle::*;
+use hya_bus_host::bundle::*;
 
 pub fn inspect_public_package(b: &[u8]) -> Res<PreparedCatalog> {
     read_public_package(b).map(|(p, _)| p)

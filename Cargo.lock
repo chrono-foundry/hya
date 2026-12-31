@@ -1647,20 +1647,17 @@ dependencies = [
  "hex",
  "http-body-util",
  "hya-api",
- "hya-builtins",
  "hya-bundle-package",
  "hya-bundle-registry",
- "hya-code-mode",
+ "hya-bus-host",
  "hya-domain",
  "hya-engine",
  "hya-model",
- "hya-native-v3-host",
  "hya-native-v3-wire",
- "hya-plugin-host",
  "hya-providers",
  "hya-session",
  "hya-store",
- "hya-tool-runtime",
+ "hya-tool-api",
  "hya-version",
  "hyper",
  "hyper-util",
@@ -1671,7 +1668,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "serde_norway",
  "sha2",
  "tempfile",
  "thiserror",
@@ -1721,7 +1717,7 @@ dependencies = [
  "hya-server",
  "hya-session",
  "hya-store",
- "hya-tool-runtime",
+ "hya-tool-api",
  "hya-version",
  "hyper",
  "hyper-util",
@@ -1773,7 +1769,7 @@ dependencies = [
  "futures",
  "gif",
  "hya-domain",
- "hya-tool-runtime",
+ "hya-tool-api",
  "image-webp",
  "libc",
  "memchr",
@@ -1790,28 +1786,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-bundle-catalog"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "hex",
- "hya-domain",
- "hya-version",
- "ring",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2",
- "thiserror",
-]
-
-[[package]]
 name = "hya-bundle-package"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
- "hya-bundle-catalog",
+ "hya-bus-host",
  "hya-domain",
  "hya-version",
  "ring",
@@ -1892,6 +1872,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-bus-host"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "base64 0.22.1",
+ "futures",
+ "hashlink",
+ "hex",
+ "hya-builtins",
+ "hya-code-mode",
+ "hya-domain",
+ "hya-model",
+ "hya-native-v3-host",
+ "hya-native-v3-wire",
+ "hya-plugin-host",
+ "hya-session",
+ "hya-tool-api",
+ "hya-version",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hya-cli-driver-example"
 version = "0.0.0"
 dependencies = [
@@ -1905,7 +1918,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-domain",
- "hya-tool-runtime",
+ "hya-tool-api",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -1988,31 +2001,32 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.22.1",
+ "brush-parser",
  "bytes",
  "chrono",
  "futures",
  "hashlink",
  "hya-builtins",
- "hya-bundle-catalog",
  "hya-bundle-package",
+ "hya-bus-host",
  "hya-domain",
  "hya-model",
- "hya-runtime-catalog",
  "hya-session",
  "hya-store",
- "hya-tool-runtime",
- "hya-version",
+ "hya-tool-api",
  "libc",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
- "serde_norway",
  "sha2",
+ "smallvec",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -2055,15 +2069,11 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "hex",
- "hya-bundle-catalog",
  "hya-domain",
- "hya-engine",
- "hya-model",
  "hya-native-v3-transport",
  "hya-native-v3-wire",
  "hya-session",
- "hya-store",
- "hya-tool-runtime",
+ "hya-tool-api",
  "hya-version",
  "libc",
  "prost",
@@ -2120,7 +2130,7 @@ dependencies = [
  "futures",
  "hya-domain",
  "hya-plugin-wire",
- "hya-tool-runtime",
+ "hya-tool-api",
  "hya-version",
  "libc",
  "reqwest",
@@ -2272,29 +2282,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-runtime-catalog"
-version = "0.0.0"
-dependencies = [
- "arc-swap",
- "futures",
- "hashlink",
- "hya-builtins",
- "hya-bundle-catalog",
- "hya-bundle-package",
- "hya-domain",
- "hya-model",
- "hya-tool-runtime",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "hya-server"
 version = "0.0.0"
 dependencies = [
@@ -2313,7 +2300,7 @@ dependencies = [
  "hya-install-layout",
  "hya-relay-host",
  "hya-session",
- "hya-tool-runtime",
+ "hya-tool-api",
  "hya-version",
  "hyper",
  "hyper-util",
@@ -2390,10 +2377,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-tool-runtime"
+name = "hya-tool-api"
 version = "0.0.0"
 dependencies = [
- "brush-parser",
  "futures",
  "hya-domain",
  "hya-model",
@@ -2402,12 +2388,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smallvec",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
- "url",
 ]
 
 [[package]]

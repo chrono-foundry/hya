@@ -21,11 +21,9 @@ use hya_engine::engine::{
     AgentCatalog, AgentSpec, ApiMethod, BundleApiCall, BundleApiError, CatalogScope, EventBus,
     RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine,
 };
+use hya_engine::permission::{PermissionPlane, PermissionPolicy};
 use hya_server::server::{AppState, V2Grpc, router};
-use hya_tool_runtime::tool::{
-    PermissionPlane, PermissionPolicy, SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery,
-    ToolRegistry,
-};
+use hya_tool_api::tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery, ToolRegistry};
 use serde_json::json;
 use tower::ServiceExt as _;
 

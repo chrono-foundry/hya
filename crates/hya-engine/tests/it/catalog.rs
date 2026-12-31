@@ -2,7 +2,7 @@
 use super::*;
 use hya_domain::domain::ToolSchema;
 use hya_engine::engine::{CatalogPublisher, RuntimeRefreshError, RuntimeSnapshot};
-use hya_tool_runtime::tool::{Tool, ToolCtx, ToolError};
+use hya_tool_api::tool::{Tool, ToolCtx, ToolError};
 use std::sync::RwLock;
 
 pub struct LocalCatalog(RwLock<Arc<RuntimeSnapshot>>);
@@ -12,6 +12,7 @@ impl LocalCatalog {
         Self(RwLock::new(Arc::new(RuntimeSnapshot::initial(
             ToolRegistry::default().snapshot(),
             Arc::new(agents),
+            Default::default(),
         ))))
     }
 }
@@ -75,7 +76,12 @@ async fn rejected_catalog_changes_have_no_side_effects_and_accepted_changes_resp
     );
     assert!(!prepared.load(std::sync::atomic::Ordering::Relaxed));
     assert!(Arc::ptr_eq(&initial, &engine.current_generation()));
-    assert!(engine.tool_schemas().is_empty());
+    let only_kernel = |engine: &SessionEngine| {
+        let schemas = engine.tool_schemas();
+        let mut names = schemas.iter().map(|s| s.name.as_str());
+        names.all(hya_tool_api::tool::is_reserved_kernel_tool)
+    };
+    assert!(only_kernel(&engine));
     let next = engine
         .refresh_runtime(|candidate| candidate.register_tool(Arc::new(Marker("local_tool"))))
         .unwrap();

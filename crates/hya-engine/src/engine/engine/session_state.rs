@@ -330,7 +330,7 @@ impl SessionEngine {
                     );
                     self.capture_session_bundle_hooks(id, &binding, &stable_agent_id)
                         .await;
-                    let plane = binding.scoped_permission().unwrap_or(&self.permission);
+                    let plane = self.binding_permission(&binding);
                     if let Some(mode) = plane.default_bundle_mode()
                         && let Err(error) = self.set_permission_mode(id, &mode).await
                     {

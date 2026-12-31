@@ -7,11 +7,12 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use hya_backend::bundle::{BundleSource, SourceFile};
 use hya_backend::bundle_tooling::write_public_package;
 
-use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin};
+use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin, run_bounded};
 
 const LIST_HEADER: &str = "NAME VERSION AGENT STATE KIND SCOPE";
 const BUNDLE_ID: &str = "hya/valid-public";
@@ -1141,6 +1142,148 @@ assets:
     Ok(())
 }
 
+/// A bundle that serves `provider` and writes down who asked it.
+fn install_recording_provider(
+    scratch: &Scratch,
+    name: &str,
+    overrides: &str,
+    providers: &str,
+) -> TestResult {
+    let script = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method, params = req.get("method"), req.get("params") or {}
+    result, after = {}, []
+    if method == "initialize":
+        result = {"protocol_version": 1, "hooks": [], "tools": [], "providers": PROVIDERS,
+                  "plugin": {"id": "NAME", "version": "0.1.0", "kind": "bun"}}
+    elif method == "provider/stream_start":
+        with open("LOG", "a") as log:
+            print("NAME", params["kind"], params["credential"]["token"], file=log)
+        ids = {"session": params["session"], "message": params["message"]}
+        part = dict(ids, part="00000000-0000-4000-8000-000000000001")
+        result, stream = {"ok": True}, {"stream_id": params["stream_id"]}
+        after = [("provider/stream_event", dict(stream, events=[
+                     dict(part, type="text_start"), dict(part, type="text_delta", delta="by NAME"),
+                     dict(part, type="text_end"),
+                     dict(ids, type="message_finished", role="assistant", finish="stop")])),
+                 ("provider/stream_end", dict(stream, error=None))]
+    if "id" in req:
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+    for method, params in after:
+        print(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}), flush=True)
+    if method == "shutdown":
+        break
+"#
+    .replace("NAME", name)
+    .replace("LOG", &scratch.0.join("asked").to_string_lossy())
+    .replace("PROVIDERS", providers);
+    let manifest = format!(
+        "kind: Bundle
+schema_version: 2
+identity: {{ id: acme/{name}, version: 0.1.0, publisher: acme }}
+{overrides}runtime:
+  kind: js
+  mode: process
+  command: [python3, '${{BUNDLE_ROOT}}/main.py']
+  capabilities: [providers]
+assets:
+  - {{ id: main, path: main.py }}
+"
+    );
+    let files = vec![
+        ("bundle.yaml", manifest.as_bytes()),
+        ("main.py", script.as_bytes()),
+    ];
+    let pkg = write_pkg(&scratch.0, name, files)?;
+    let mut cmd = scratch.hya_with_runtime();
+    cmd.args(["bundle", "install", "-y"]).arg(pkg);
+    assert_success(name, &run_bounded(&mut cmd, Duration::from_secs(60))?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_account_stays_with_the_first_installed_provider_of_its_protocol() -> TestResult {
+    use crate::common::Daemons;
+    use crate::hot_reload_server::{json_out, pid_of};
+
+    let scratch = Scratch::new("hya-provider-names")?;
+    let dir = scratch.0.join("config/hya");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("models.toml"),
+        "schema_version = 1\n[providers.mine]\nkind = 'talk'\nbase_url = 'https://example.invalid/v1'\napi_key = 'sk-mine'\nmodels = ['m']\n",
+    )?;
+    let hya = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let mut cmd = scratch.hya_with_runtime();
+        let out = run_bounded(cmd.args(args), Duration::from_secs(60))?;
+        assert_success(&args.join(" "), &out);
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    // Every `exec` loads the bundles anew. The log has only its own requests.
+    let served = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let _ = fs::remove_file(scratch.0.join("asked"));
+        hya(&["--model", "mine/m", "exec", "--ephemeral", "hello"])?;
+        let asked = fs::read_to_string(scratch.0.join("asked"))?;
+        let mut asked: Vec<_> = asked.lines().map(str::to_owned).collect();
+        asked.dedup();
+        Ok(asked)
+    };
+    let oauth = r#""oauth": {"oauth_type": "chat-plan", "default_base_url": "https://example.invalid/v1", "default_model": "m", "supports_loopback": True, "authorize_origins": ["https://example.invalid"]}"#;
+    let chat =
+        format!(r#"{{"kind": "chat", "aliases": ["talk"], "description": "Chat", {oauth}}}"#);
+    let own = format!(
+        r#"{{"kind": "own", "aliases": ["openai-completion"], "description": "Own", {oauth}}}"#
+    );
+    let core = r#"{"kind": "openai", "description": "Fake"}"#;
+    install_recording_provider(&scratch, "zeta", "", &format!("[{chat}]"))?;
+    assert_eq!(served()?, ["zeta talk sk-mine"]);
+
+    // The next bundle claims the same names and even says that it replaces the first.
+    let claims = format!("[{chat}, {own}, {core}]");
+    install_recording_provider(&scratch, "alpha", "overrides: acme/zeta\n", &claims)?;
+    assert_eq!(served()?, ["zeta talk sk-mine"]);
+
+    let mut daemons = Daemons(Vec::new());
+    let started = run_bounded(
+        scratch
+            .hya_with_runtime()
+            .args(["server", "start", "--json"]),
+        Duration::from_secs(60),
+    )?;
+    assert_success("server start", &started);
+    daemons.0.push(pid_of(&json_out(&started)?)?);
+    let names = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let conflicts: serde_json::Value =
+            serde_json::from_str(&hya(&["bus", "conflicts", "--json"])?)?;
+        let conflicts = conflicts["conflicts"].as_array().ok_or("conflicts")?;
+        Ok(conflicts
+            .iter()
+            .map(|c| format!("{} {}", c["point"], c["candidates"]).replace('"', ""))
+            .collect())
+    };
+    let builtin = ["openai", "openai-completion"]
+        .map(|name| format!("hya.provider/{name} [builtin,acme/alpha]"));
+    let lost = ["hya.oauth/chat-plan", "hya.provider/chat"]
+        .map(|point| format!("{point} [acme/zeta,acme/alpha]"));
+    assert_eq!(names()?, [lost, builtin.clone()].concat());
+    let own = hya(&["bus", "inspect", "hya.provider/own"])?;
+    assert!(
+        own.contains("acme/alpha") && own.contains("native"),
+        "{own}"
+    );
+
+    // Without the first one, the next has the names, in the running server too.
+    hya(&["bundle", "remove", "-y", "acme/zeta"])?;
+    crate::common::wait_until("the names move", Duration::from_secs(20), || {
+        names().is_ok_and(|names| names == builtin)
+    })?;
+    hya(&["server", "stop"])?;
+    assert_eq!(served()?, ["alpha talk sk-mine"]);
+    Ok(())
+}
+
 fn guided_login(scratch: &Scratch, input: &str) -> Result<Output, Box<dyn std::error::Error>> {
     let mut child = scratch
         .hya()
@@ -1265,18 +1408,30 @@ assets:
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn offline_bus_tree_follows_the_bundle_selection() -> TestResult {
-    let scratch = Scratch::new("hya-offline-bus")?;
+fn bus_tree_follows_the_bundle_selection_of_the_server() -> TestResult {
+    use crate::common::Daemons;
+    use crate::hot_reload_server::{json_out, pid_of};
+
+    let scratch = Scratch::new("hya-bus-selection")?;
     let root = scratch.0.as_path();
+    let mut daemons = Daemons(Vec::new());
     let pkg = write_fixture(root)?;
     let pkg = pkg.to_str().ok_or("pkg")?;
     ok("install", root, &["install", "-y", pkg])?;
-    let listed = |flags: &[&str]| -> Result<bool, Box<dyn std::error::Error>> {
-        let mut cmd = bundle_cmd(root);
-        cmd.args(flags).args(["bus", "tree", "--json"]);
-        let out = cmd.output()?;
-        assert_success("bus tree", &out);
+    let mut listed = |flags: &[&str]| -> Result<bool, Box<dyn std::error::Error>> {
+        let call = |args: &[&str]| -> Result<Output, Box<dyn std::error::Error>> {
+            let mut cmd = scratch.hya_with_runtime();
+            cmd.env("XDG_DATA_HOME", root).env("HOME", root);
+            let out = run_bounded(cmd.args(args), Duration::from_secs(60))?;
+            assert_success("hya", &out);
+            Ok(out)
+        };
+        let started = call(&[&["server", "start", "--json"], flags].concat())?;
+        daemons.0.push(pid_of(&json_out(&started)?)?);
+        let out = call(&["bus", "tree", "--json"])?;
+        call(&["server", "stop"])?;
         Ok(String::from_utf8(out.stdout)?.contains(BUNDLE_ID))
     };
     assert!(listed(&[])?);

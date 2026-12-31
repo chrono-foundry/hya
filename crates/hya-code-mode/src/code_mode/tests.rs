@@ -5,8 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::tool::{
-    NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, PermissionPlane,
-    PermissionPolicy, ToolOperation,
+    NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, ToolOperation,
 };
 use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture, future::join_all};
@@ -150,7 +149,7 @@ impl Fixture {
         });
         let mut ctx = ToolCtx::new(
             cfg,
-            PermissionPlane::new(PermissionPolicy::default()).0,
+            crate::permission_gate::ALLOW_ALL,
             CancellationToken::new(),
         );
         let host = Arc::new(Host {
@@ -176,7 +175,7 @@ impl Fixture {
         });
         let mut ctx = ToolCtx::new(
             cfg,
-            PermissionPlane::new(PermissionPolicy::default()).0,
+            crate::permission_gate::ALLOW_ALL,
             CancellationToken::new(),
         );
         let host = Arc::new(Host::default());
@@ -874,6 +873,7 @@ const h = tools.call_async('echo', {value: 'twice'});
 return [
   await tools.call('echo', empty),
   await tools.call('mcp__srv__read_file', {path: 'by-id'}),
+  await tools.call('functions.echo', {value: 'prefixed'}),
   await tools.call(...call),
   await tools.search({pattern: 'real tool'}),
   searchTools('echo').length,
@@ -886,7 +886,7 @@ return [
     );
     contains(
         &out,
-        r#"[{"echoed":{}},{"echoed":{"path":"by-id"}},{"echoed":{"value":"spread"}},{"echoed":{"pattern":"real tool"}},1,{"echoed":{"value":"twice"}},{"echoed":{"value":"twice"}},"tools.call: unknown tool `missing`"]"#,
+        r#"[{"echoed":{}},{"echoed":{"path":"by-id"}},{"echoed":{"value":"prefixed"}},{"echoed":{"value":"spread"}},{"echoed":{"pattern":"real tool"}},1,{"echoed":{"value":"twice"}},{"echoed":{"value":"twice"}},"tools.call: unknown tool `missing`"]"#,
     );
     assert!(!f.host.methods().contains(&"missing".to_owned()));
     for call in [
@@ -1267,6 +1267,8 @@ fn static_checker_syntax_tools_scopes_and_ts_erasure() {
             .iter()
             .any(|d| d.message.contains("unknown argument `cmd`"))
     );
+    let prefixed = diags("tools.call('functions.bash', {cmd:'ls'});", false);
+    assert_eq!(prefixed.len(), helper_args.len());
     assert!(diags("const name = 'read'; tools[name]({path:'a'});", false).is_empty());
     assert!(diags("const fetch = 1; fetch; typeof process;", false).is_empty());
     assert!(!diags("fetch('x'); import('y');", false).is_empty());

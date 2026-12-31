@@ -415,7 +415,7 @@ Native tools participate in [per-session batch scheduling](plugins-and-hooks.md#
 <div id="abi-effects" data-tab="Effects">
 
 - **Effect classification (`Effects`):** Given up to 128 candidate call argument attachments and the session `workdir`, return one side-effect-free `EffectFootprint` per call (`effect_class` such as `ReadOnly`, `WorkspaceWrite`, `ProcessExec`, or `NetworkExternal`, plus `read_set`, `write_set`, and `exclusive`).
-- **Virtual workspaces:** A tool reporting only URI targets in a nonempty effect footprint supplies its own observations. Hya skips the name-based host filesystem snapshot for that call. When the combined declaration and query include both URIs and local writes, Hya captures local write targets and named files under declared directories once per resolved path. Report the same URI for the same logical file so conflicting reads and writes are ordered.
+- **Virtual workspaces:** A tool reporting only URI targets in a nonempty effect footprint supplies its own observations. Hya skips its own snapshot of the files that the [contract](bundles.md) of the tool names. When the combined declaration and query include both URIs and local writes, Hya captures local write targets and named files under declared directories once per resolved path. Report the same URI for the same logical file so conflicting reads and writes are ordered.
 
 </div>
 
@@ -466,7 +466,7 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 <details class="guide-detail">
 <summary>Reducer failures and ownership changes</summary>
 
-**Failure isolation & cross-bundle takeover:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start. By default `Event::Extension` replay stays isolated by `owner_bundle`; a replacement bundle takes over a reducer view only when it explicitly mounts `hya.reducer/<namespace>` with a matching `(schema_version, schema_sha256)` contract digest.
+**Failure isolation & cross-bundle takeover:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start. By default `Event::Extension` replay stays isolated by `owner_bundle`; a replacement bundle [takes over the state](hya-bus.md#drivers-and-bundle-state-with-several-providers) only with an explicit `hya.reducer/<bundle ID>` mount of the same schema.
 
 </details>
 
@@ -813,7 +813,7 @@ because one call can start several runs. Treat `arguments` as untrusted model ou
 larger than 64 KiB are not attached: `arguments` is absent and `tool_input_truncated` is set.
 
 From `Hook` revision `4`, `command_reads` is present when the host parsed a foreground
-`bash` command and established that it only reads. An absent field means unknown,
+command of `bash`, or of another tool with `"permission": "command"`, and established that it only reads. An absent field means unknown,
 including on older hosts. The host does not judge which files may be read. `paths` lists the files and
 directories that it names, with `cd` applied. Expand the wildcards of an entry with `glob` and
 treat the command as unknown if a match starts with `-`. Resolve links, and take an entry with
@@ -836,7 +836,7 @@ when the input was truncated. `OBSERVE` rows on these points receive only `actio
 
 <div id="abi-provider" data-tab="Provider">
 
-**Provider wire codecs (`provider.Protocol`):** Declare `capabilities: [providers]` and register a `ProtocolRegistration` (e.g. `kind = "acme-messages"`). The host owns HTTP, TLS, credentials, and raw SSE framing; your bundle implements stateful `Encode` (reusing unchanged prompt/history `body_slices` across turns), lossless-conduit `OpenDecoder` / `DecodeRead` (emitting normalized model events per upstream read and flushing at `eof`), `CatalogRequest` / `CatalogParse`, and optional `CompactRequest` / `CompactReply`. Users then select your `kind` in `models.toml`:
+**Provider wire codecs (`provider.Protocol`):** Declare `capabilities: [providers]` and register a `ProtocolRegistration` (e.g. `kind = "acme-messages"`). The host owns HTTP, TLS, credentials, and raw SSE framing; your bundle implements stateful `Encode` (reusing unchanged prompt/history `body_slices` across turns), lossless-conduit `OpenDecoder` / `DecodeRead` (emitting normalized model events per upstream read and flushing at `eof`), `CatalogRequest` / `CatalogParse`, and optional `CompactRequest` / `CompactReply`. A protocol belongs to the [first installed bundle](hya-bus.md#model-protocols-with-several-providers) that provides it. Users then select your `kind` in `models.toml`:
 
 ```toml
 schema_version = 1

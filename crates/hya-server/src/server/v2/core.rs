@@ -17,9 +17,9 @@ use crate::app::commands::CatalogPlace;
 use crate::app::session_reader::{PlacedRow, SessionOwner, SessionReader, SessionStatus};
 use crate::app::vcs::Change;
 use crate::engine::{CatalogScope, context_file_entries};
+use crate::permission::ProjectTrust;
 use crate::server::watchers::Wait;
 use crate::server::{AppState, ServerState, SharedState};
-use crate::tool::ProjectTrust;
 use hya_app::app::projects::canonical_workdir;
 use hya_session::store::{Project, SessionInfo, normalize_project_path};
 
@@ -457,12 +457,18 @@ pub(super) async fn hydrate_tui(
         saved_rules,
     )
     .await;
-    let active: Vec<SessionInfo> = placed
+    let session_limit = match req.session_limit {
+        0 => 500,
+        limit => limit.min(500) as usize,
+    };
+    let mut active: Vec<SessionInfo> = placed
         .iter()
+        .rev()
         .filter(|(_, p)| !p.as_ref().is_some_and(|p| p.archived))
-        .take(500)
+        .take(session_limit)
         .map(|(r, _)| r.clone())
         .collect();
+    active.reverse();
     let active_rows = reader.load(active).await?;
     let mut sessions = info_ctx
         .render(&active_rows.iter().collect::<Vec<_>>())
@@ -841,9 +847,9 @@ pub(super) async fn acp_session_defaults(
     let (_, model) = st
         .session_defaults()
         .resolve_agent_model(&binding, None, model)?;
-    let permission_mode = binding
-        .scoped_permission()
-        .unwrap_or_else(|| st.engine.permission_plane())
+    let permission_mode = st
+        .engine
+        .binding_permission(&binding)
         .invocation_model()
         .as_str()
         .to_owned();

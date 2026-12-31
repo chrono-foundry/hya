@@ -74,7 +74,11 @@ impl SessionEngine {
             transcript: &WindowTranscript,
             models: Some(&models),
             hooks: Some(self),
-            todo_offered: false,
+            todo_offered: crate::core_kernel::kernel::tools::is_offered(
+                binding.kernel_tools(),
+                crate::core_kernel::kernel::tools::TODO,
+            ),
+            contracts: &|name| Some(binding.resolve_tool(name)?.contract),
         };
         let agent = proj.session.agent.as_ref().map_or(
             binding.agent_catalog().default_agent_id(),

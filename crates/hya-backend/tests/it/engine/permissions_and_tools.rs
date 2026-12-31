@@ -31,14 +31,14 @@ use hya_backend::engine::{
     AgentCatalog, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry, RuntimeSource,
     RuntimeSourceId, SessionEngine,
 };
+use hya_backend::permission::{AskRequest, PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{
-    Action, AskRequest, Decision, InteractionPlane, PermissionModel, PermissionPlane,
-    PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
+    Action, Decision, InteractionPlane, PermissionModel, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_native_v3_wire::domain::permission::PermissionSource;
 use hya_native_v3_wire::domain::{
@@ -480,8 +480,8 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
     let dir = support::TestDir::new("permission-snapshot-race");
     let (permission, mut asks) = PermissionPlane::new(PermissionPolicy::default());
     let permission = permission.with_policy(
-        hya_backend::tool::PermissionPolicy::compile(
-            hya_backend::tool::PermissionRuleSpec::default(),
+        hya_backend::permission::PermissionPolicy::compile(
+            hya_backend::permission::PermissionRuleSpec::default(),
         )
         .unwrap(),
     );
@@ -631,7 +631,7 @@ async fn sessions_start_in_the_default_bundle_mode() {
     ] {
         let dir = support::TestDir::new("perm-default-bundle-mode");
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let policy = PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
+        let policy = PermissionPolicy::compile(hya_backend::permission::PermissionRuleSpec {
             default_bundle_mode: Some(default.into()),
             ..Default::default()
         })
@@ -815,7 +815,10 @@ impl NativeHook for HideHumanAnswerToolsWhenAlone {
                 ToolVisibilityOutcome::Preserve
             } else {
                 ToolVisibilityOutcome::Hide {
-                    tools: vec!["ask_user".to_string(), "plan_exit".to_string()],
+                    // It cannot hide what the kernel runs itself.
+                    tools: ["ask_user", "plan_exit", "todo", "rewrite"]
+                        .map(str::to_owned)
+                        .into(),
                 }
             })
         })
@@ -859,20 +862,11 @@ async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
     let registry = hya_builtins::tools::standard_registry();
     for tool in hya_builtins::tools::builtin() {
         let name = tool.name();
-        if [
-            hya_backend::core_kernel::kernel::tools::REWRITE,
-            hya_backend::core_kernel::kernel::tools::TODO,
-        ]
-        .contains(&name)
-        {
-            assert!(registry.get(name).is_none(), "{name}");
-        } else {
-            assert_eq!(
-                registry.builtin_bundle_origin(name),
-                Some("hya/bare"),
-                "{name}"
-            );
-        }
+        let origin = registry.builtin_bundle_origin(name);
+        assert_eq!(origin, Some("hya/bare"), "{name}");
+    }
+    for name in hya_backend::tool::RESERVED_KERNEL_TOOLS {
+        assert!(registry.get(name).is_none(), "{name}");
     }
 
     // 2. `apply_patch` offered to GPT-family models only; `websearch` offered for every provider.
@@ -895,7 +889,9 @@ async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
         let names: Vec<_> = req.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names.contains(&"ask_user"), interactive);
         assert_eq!(names.contains(&"plan_exit"), interactive);
-        assert!(names.contains(&"read"));
+        for kept in ["read", "todo", "rewrite"] {
+            assert!(names.contains(&kept), "{kept}");
+        }
     }
 
     // 4. Model `#variant` overrides agent reasoning; invalid variant sends None.
@@ -1075,7 +1071,7 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
         Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog())),
         crate::common::policy(
             &["Tool(nester)", "Tool(probe)", "Edit(**)"],
-            &[&hya_backend::tool::format_rule_for_grant(
+            &[&hya_backend::permission::format_rule_for_grant(
                 Action::Edit,
                 &denied.to_string_lossy(),
             )],

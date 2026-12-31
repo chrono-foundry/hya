@@ -1,8 +1,8 @@
 use crate::core_kernel::CoreError;
 use crate::engine::runtime_registry::RuntimeRegistry;
 use futures::future::BoxFuture;
-pub use hya_runtime_catalog::catalog_scope::*;
-pub use hya_runtime_catalog::runtime_registry::ScopeOverlay;
+pub use hya_bus_host::catalog_scope::*;
+pub use hya_bus_host::runtime_registry::ScopeOverlay;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

@@ -15,9 +15,10 @@ use hya_backend::bundle::{BundleSource, SourceFile};
 use hya_backend::engine::{
     EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
 };
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::ProviderRouter;
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
+use hya_backend::tool::ToolCtx;
 use sha2::{Digest, Sha256};
 use sqlx::Connection;
 

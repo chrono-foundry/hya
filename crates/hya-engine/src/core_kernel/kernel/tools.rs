@@ -1,15 +1,42 @@
-//! Standard tool contracts and the state transition owned by the kernel.
+//! The tools and the state transition owned by the kernel.
 use crate::tool::ToolError;
-pub use crate::tool::is_reserved_kernel_tool as is_reserved;
-pub use crate::tool::standard::{
-    BASH, JOB, REWRITE, SKILL, SKILL_PROMPT, TODO, action_schemas, check_action,
-    check_rewrite_input, rewrite_schema, todo_schema,
-};
+pub use crate::tool::kernel::{REWRITE, TODO, check_rewrite_input, rewrite_schema, todo_schema};
+pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
 use hya_domain::domain::{
-    TodoItem, TodoStatus,
+    TodoItem, TodoStatus, ToolSchema,
     tool_error::{FailureKind, ToolFailure},
 };
 use serde_json::Value;
+
+/// Whether `offered` has a tool of this name.
+pub fn is_offered(offered: &[ToolSchema], name: &str) -> bool {
+    offered.iter().any(|t| t.name.as_str() == name)
+}
+
+/// Check a call of a narrow form that `hya exec --actions` offers.
+pub fn check_action(offered: &[ToolSchema], name: &str, input: &Value) -> Result<(), ToolError> {
+    let Some(schema) = offered.iter().find(|t| t.name.as_str() == name) else {
+        return Err(ToolError::Input(format!("unavailable action: {name}")));
+    };
+    let required = schema.input_schema["required"].as_array();
+    let fields: Vec<_> = required
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !input.as_object().is_some_and(|m| {
+        m.len() == fields.len()
+            && fields
+                .iter()
+                .all(|f| m.get(*f).is_some_and(Value::is_string))
+    }) {
+        return Err(ToolError::Input(format!(
+            "{name} requires only these string fields: {}",
+            fields.join(", ")
+        )));
+    }
+    Ok(())
+}
 
 const OP_HINT: &str = r#"use add, edit, status, or remove; for example {"op":"add","content":"report.json exists and validates"}"#;
 
@@ -143,5 +170,43 @@ mod tests {
             apply_todo(json!({"ops":[{"op":"edit","id":"1"}]}), &items, 1),
             Err(ToolError::Input(_))
         ));
+    }
+
+    #[test]
+    fn actions_offer_and_check_only_the_narrow_forms() {
+        let registry = hya_builtins::tools::standard_registry();
+        let narrow = |name: &str| {
+            let tool = registry.resolve(name).unwrap();
+            tool.action_schema(tool.tool.schema())
+        };
+        for name in ["read", "edit", "grep", "job", "skill"] {
+            assert_eq!(narrow(name), None, "{name}");
+        }
+        let tools = [narrow("bash").unwrap(), narrow("write").unwrap()];
+        assert_eq!(
+            tools[0].input_schema["properties"],
+            json!({"command": {"type": "string"}})
+        );
+        for (name, args, ok) in [
+            ("bash", json!({"command": "id"}), true),
+            ("bash", json!({"command": "id", "background": true}), false),
+            ("bash", json!({"command": ["id"]}), false),
+            ("write", json!({"path": "a", "content": "b"}), true),
+            ("write", json!({"path": "a"}), false),
+            ("write", json!({"path": "a", "content": null}), false),
+            (
+                "write",
+                json!({"path": "a", "content": "b", "append": true}),
+                false,
+            ),
+            ("edit", json!({}), false),
+        ] {
+            assert_eq!(
+                check_action(&tools, name, &args).is_ok(),
+                ok,
+                "{name} {args}"
+            );
+        }
+        assert!(check_action(&[], "bash", &json!({"command": "id"})).is_err());
     }
 }

@@ -287,25 +287,11 @@ fn normalize_output(content: Value) -> Value {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::tool::{
-        Mode, PermissionPlane, PermissionPolicy, PermissionRuleSpec, format_rule_for_grant,
-    };
+    use crate::permission_gate::{ALLOW_ALL, AllowExcept};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
     use tokio_util::sync::CancellationToken;
 
-    fn ctx_with(action: Action, mode: Mode) -> ToolCtx {
-        let rule = vec![format_rule_for_grant(action, "*")];
-        let spec = match mode {
-            Mode::Allow => PermissionRuleSpec {
-                allow: rule,
-                ..Default::default()
-            },
-            _ => PermissionRuleSpec {
-                deny: rule,
-                ..Default::default()
-            },
-        };
-        let (permission, _rx) = PermissionPlane::new(PermissionPolicy::compile(spec).unwrap());
+    fn ctx_with(permission: AllowExcept) -> ToolCtx {
         ToolCtx::new(std::env::temp_dir(), permission, CancellationToken::new())
     }
 
@@ -362,7 +348,7 @@ mod tests {
                     .unwrap();
             }
         });
-        let ok_ctx = ctx_with(Action::Mcp, Mode::Allow);
+        let ok_ctx = ctx_with(ALLOW_ALL);
         let out = tool.execute(&ok_ctx, json!({})).await.unwrap();
         assert_eq!(out["title"], "");
         assert_eq!(out["output"], "pong");
@@ -413,7 +399,7 @@ mod tests {
         assert!(limited["error"].get("retryable").is_none());
         server.await.unwrap();
 
-        let denied_ctx = ctx_with(Action::Mcp, Mode::Deny);
+        let denied_ctx = ctx_with(AllowExcept(vec!["mcp__echo__ping".into()]));
         assert!(tool.execute(&denied_ctx, json!({})).await.is_err());
     }
 

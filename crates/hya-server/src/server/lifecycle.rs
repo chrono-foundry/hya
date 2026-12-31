@@ -1,7 +1,14 @@
 //! Process reload control and the first shutdown reason seen by streams.
 use super::{error::ApiError, str_enum};
 use crate::app::tool_priority::ToolOrder;
-use std::{collections::BTreeMap, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::watch;
 
 str_enum! {
@@ -39,6 +46,13 @@ pub trait ServerReloadControl: Send + Sync {
     /// The order of each tool in `tool-priority.toml` that is in use.
     fn tool_orders(&self) -> BTreeMap<String, ToolOrder> {
         BTreeMap::new()
+    }
+
+    /// What is wrong in `tool-priority.toml` and in the files of the fully
+    /// trusted project `roots` now.
+    fn tool_order_errors(&self, roots: &[PathBuf]) -> Vec<String> {
+        let _ = roots;
+        Vec::new()
     }
 
     /// Save and apply the order of a tool's providers, or return the tool to

@@ -55,7 +55,7 @@ impl HostControls {
     }
     pub fn bind_permissions(
         &mut self,
-        requests: tokio::sync::mpsc::UnboundedReceiver<crate::tool::AskRequest>,
+        requests: tokio::sync::mpsc::UnboundedReceiver<crate::permission::AskRequest>,
         engine: &Arc<SessionEngine>,
         handlers: &super::tasks::TaskGroup,
     ) {

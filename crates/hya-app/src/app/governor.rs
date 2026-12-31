@@ -2,6 +2,7 @@
 use super::lock_unpoison as lock;
 use crate::core_kernel::CoreError;
 use crate::engine::{SessionEngine, StreamGovernorPolicy};
+use hya_bus_host::load::StreamGovernor;
 use hya_native_v3_wire::{
     ffi::{STATUS_ALREADY_EXISTS, STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT},
     rpc::CallError,
@@ -23,14 +24,14 @@ struct State {
     candidate: Weak<Instance>,
     releasing_owner: bool,
 }
-pub(crate) struct Instance {
+struct Instance {
     id: String,
     policy: OnceLock<StreamGovernorPolicy>,
     retired: AtomicBool,
     published: AtomicBool,
 }
 impl Instance {
-    pub(super) fn for_bundle(id: &str) -> Arc<Self> {
+    fn for_bundle(id: &str) -> Arc<Self> {
         Arc::new(Self {
             id: id.to_owned(),
             policy: OnceLock::new(),
@@ -38,7 +39,7 @@ impl Instance {
             published: AtomicBool::new(false),
         })
     }
-    pub(crate) fn retire(&self) {
+    fn retire(&self) {
         self.retired.store(true, Ordering::Release);
     }
 }
@@ -57,7 +58,7 @@ impl Control {
         s.engine = Arc::downgrade(engine);
         Ok(())
     }
-    pub(crate) fn publish(&self, inst: &Arc<Instance>) -> Result<(), CoreError> {
+    fn publish(&self, inst: &Arc<Instance>) -> Result<(), CoreError> {
         let mut s = lock(&self.state);
         if inst.published.load(Ordering::Acquire) {
             return Ok(());
@@ -107,11 +108,7 @@ impl Control {
         }
         Ok(())
     }
-    pub(super) fn configure(
-        &self,
-        inst: &Arc<Instance>,
-        req: h::ConfigureRequest,
-    ) -> Result<(), CallError> {
+    fn configure(&self, inst: &Arc<Instance>, req: h::ConfigureRequest) -> Result<(), CallError> {
         let inv = || {
             CallError { code: STATUS_INVALID_ARGUMENT, message: "expected fixed positive capacities for depths 0, 1 and 2+, with total_capacity equal to their sum".into(), detail: vec![] }
         };
@@ -171,6 +168,25 @@ impl Control {
             s.candidate = Arc::downgrade(inst);
         }
         Ok(())
+    }
+}
+
+/// The claim of one bundle generation on the stream limits.
+pub(crate) struct Claim(Control, Arc<Instance>);
+impl Control {
+    pub(crate) fn claim(&self, id: &str) -> Claim {
+        Claim(self.clone(), Instance::for_bundle(id))
+    }
+}
+impl StreamGovernor for Claim {
+    fn configure(&self, request: h::ConfigureRequest) -> Result<(), CallError> {
+        self.0.configure(&self.1, request)
+    }
+    fn publish(&self) -> Result<(), CoreError> {
+        self.0.publish(&self.1)
+    }
+    fn retire(&self) {
+        self.1.retire();
     }
 }
 

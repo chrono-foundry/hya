@@ -31,6 +31,9 @@ use super::convert::to_pb_value;
 use super::scope::{catalog_scope, request_scope, scope_directory, scope_session};
 use super::{QMap, V2Error, ep, parse_session};
 
+/// The point of a diagnostic about the order of every tool.
+const TOOLS: &str = "hya.tool";
+
 fn pb_topology(t: MountTopology) -> i32 {
     match t {
         MountTopology::ExclusiveStack => pb::BusMountTopology::ExclusiveStack as i32,
@@ -147,16 +150,22 @@ fn candidate_pb(node: &MountNode, role: Role) -> pb::BusMountCandidate {
     }
 }
 
+const FIRST_INSTALLED: &str = "several bundles provide this name; it stays with the first installed one or the one that replaces that";
+const BUILT_IN: &str = "hya provides this name itself; no bundle can replace it";
+
 fn conflict_reason_text(reason: ConflictReason) -> &'static str {
     match reason {
         ConflictReason::UndeclaredSameTierTie => {
             "providers of the same tier without `replaces`; disable or remove all but one of them"
         }
+        ConflictReason::ReducerSchema => {
+            "the `schema_version` and `schema_sha256` of the two `hya.reducer` mounts must match; the bundle keeps its own state"
+        }
         ConflictReason::ReplacesCycle => "cyclic replaces declarations between candidates",
     }
 }
 
-pub fn diagnostics_to_pb(
+fn diagnostics_to_pb(
     diags: &[MountDiagnostic],
     table: &BusMountTable,
 ) -> (Vec<pb::BusMountConflict>, Vec<pb::BusDiagnostic>) {
@@ -186,7 +195,18 @@ pub fn diagnostics_to_pb(
                     tier: pb_tier(*tier),
                     candidates: candidates.clone(),
                     fallback_owner: fallback_provider.clone().unwrap_or_default(),
-                    reason: conflict_reason_text(*reason).to_owned(),
+                    reason: match fallback_provider {
+                        Some(owner)
+                            if !candidates.contains(owner)
+                                || *reason != ConflictReason::UndeclaredSameTierTie =>
+                        {
+                            conflict_reason_text(*reason)
+                        }
+                        Some(owner) if owner == "builtin" => BUILT_IN,
+                        Some(_) => FIRST_INSTALLED,
+                        None => conflict_reason_text(*reason),
+                    }
+                    .to_owned(),
                 });
             }
             MountDiagnostic::ReplacesCycle {
@@ -296,7 +316,7 @@ pub fn diagnostics_to_pb(
     (conflicts, notes)
 }
 
-pub fn entry_to_pb(
+fn entry_to_pb(
     resolved: &ResolvedMount,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
@@ -314,13 +334,13 @@ pub fn entry_to_pb(
 
 /// Who set the order of each tool: the project of the table, or the user or
 /// hya in `tool-priority.toml`.
-pub struct ToolOrders<'a> {
+struct ToolOrders<'a> {
     project: &'a ToolPriority,
     global: BTreeMap<String, ToolOrder>,
 }
 
 impl<'a> ToolOrders<'a> {
-    pub fn new(table: &'a BusMountTable, global: BTreeMap<String, ToolOrder>) -> Self {
+    fn new(table: &'a BusMountTable, global: BTreeMap<String, ToolOrder>) -> Self {
         Self {
             project: table.scope_priority(),
             global,
@@ -369,11 +389,8 @@ fn mount_to_pb(
         .filter(|d| d.point == point)
         .map(|d| format!("{}: {}", d.code, d.message))
         .collect();
-    let conflict_reason = conflicts
-        .iter()
-        .find(|c| c.point == point)
-        .map(|c| c.reason.clone())
-        .unwrap_or_default();
+    let conflict = conflicts.iter().find(|c| c.point == point);
+    let conflict_reason = conflict.map(|c| c.reason.clone()).unwrap_or_default();
 
     match resolved {
         ResolvedMount::Exclusive(stack) => {
@@ -390,23 +407,22 @@ fn mount_to_pb(
                 };
                 candidates.push(candidate_pb(node, role));
             }
+            let active_owner = stack
+                .active()
+                .map(|n| n.provider_id.clone())
+                .unwrap_or_default();
+            let tied = conflict.map_or(&[][..], |c| &c.candidates);
+            let losers = tied.iter().filter(|id| **id != active_owner);
             pb::BusMountEntry {
                 point: point.to_owned(),
                 domain,
                 kind,
                 topology: pb_topology(MountTopology::ExclusiveStack),
                 status: pb_status(stack.status),
-                active_owner: stack
-                    .active()
-                    .map(|n| n.provider_id.clone())
-                    .unwrap_or_default(),
+                conflicting_providers: losers.cloned().collect(),
+                active_owner,
                 candidates,
                 pipeline_order: Vec::new(),
-                conflicting_providers: stack
-                    .conflicted
-                    .iter()
-                    .map(|n| n.provider_id.clone())
-                    .collect(),
                 conflict_reason,
                 diagnostics: point_diags,
                 ..Default::default()
@@ -476,7 +492,7 @@ fn mount_to_pb(
 }
 
 /// The tools with more than one provider. They have an order, not a conflict.
-pub fn shared_tools(
+fn shared_tools(
     table: &BusMountTable,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
@@ -517,6 +533,26 @@ impl ScopedTable {
         Ok(Self { binding, table })
     }
 
+    fn diagnostics(&self, st: &ServerState) -> (Vec<pb::BusMountConflict>, Vec<pb::BusDiagnostic>) {
+        let (conflicts, mut notes) = diagnostics_to_pb(self.table.diagnostics(), &self.table);
+        let trusted = self.binding.as_ref().and_then(|b| b.trusted_skill_roots());
+        let errors = st
+            .reload_control()
+            .map(|c| c.tool_order_errors(trusted.unwrap_or_default()));
+        notes.extend(
+            errors
+                .unwrap_or_default()
+                .into_iter()
+                .map(|message| pb::BusDiagnostic {
+                    point: TOOLS.into(),
+                    code: "tool_priority_invalid".into(),
+                    message,
+                    providers: Vec::new(),
+                }),
+        );
+        (conflicts, notes)
+    }
+
     fn orders(&self, st: &ServerState) -> ToolOrders<'_> {
         let global = st.reload_control().map(|c| c.tool_orders());
         ToolOrders::new(&self.table, global.unwrap_or_default())
@@ -537,7 +573,7 @@ impl ScopedTable {
 ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse {
     let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
     let table = &scoped.table;
-    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), table);
+    let (conflicts, diagnostics) = scoped.diagnostics(&st);
     let orders = scoped.orders(&st);
     let kind_filter = req.kind.trim().to_ascii_lowercase();
     let mounts: Vec<pb::BusMountEntry> = table
@@ -570,19 +606,22 @@ ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse 
 ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest) -> pb::InspectMountResponse {
     let point = req.point.trim_start_matches('/');
     let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
-    let table = &scoped.table;
-    let resolved = table
-        .get(point)
-        .ok_or_else(|| V2Error::not_found(format!("mount point not found: {point}")))?;
-    let (all_conflicts, all_diags) = diagnostics_to_pb(table.diagnostics(), table);
-    let mount = entry_to_pb(resolved, &all_conflicts, &all_diags, &scoped.orders(&st));
+    let (all_conflicts, all_diags) = scoped.diagnostics(&st);
+    let orders = scoped.orders(&st);
+    let mount = match (scoped.table.get(point), point.strip_prefix("hya.tool/")) {
+        (Some(resolved), _) => entry_to_pb(resolved, &all_conflicts, &all_diags, &orders),
+        (None, Some(tool)) if !orders.of(tool).1.is_empty() => {
+            tool_entry(&scoped.table, tool, &orders)
+        }
+        _ => return Err(V2Error::not_found(format!("mount point not found: {point}"))),
+    };
     let conflicts = all_conflicts
         .into_iter()
         .filter(|c| c.point == point)
         .collect();
     let diagnostics = all_diags
         .into_iter()
-        .filter(|d| d.point == point)
+        .filter(|d| d.point == point || (d.point == TOOLS && point.starts_with(TOOLS)))
         .collect();
     pb::InspectMountResponse {
         mount: Some(mount),
@@ -594,7 +633,7 @@ ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest)
 ep!(list_conflicts(st, query req: pb::ListConflictsRequest) -> pb::ListConflictsResponse {
     let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
     let table = &scoped.table;
-    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), table);
+    let (conflicts, diagnostics) = scoped.diagnostics(&st);
     pb::ListConflictsResponse {
         shared_tools: shared_tools(table, &conflicts, &diagnostics, &scoped.orders(&st)),
         conflicts,
@@ -623,7 +662,7 @@ ep!(set_tool_priority(st, json req: pb::SetToolPriorityRequest) -> pb::SetToolPr
 });
 
 /// The entry of a tool, which has no mount while none of its providers runs.
-pub fn tool_entry(table: &BusMountTable, tool: &str, orders: &ToolOrders<'_>) -> pb::BusMountEntry {
+fn tool_entry(table: &BusMountTable, tool: &str, orders: &ToolOrders<'_>) -> pb::BusMountEntry {
     let point = format!("hya.tool/{tool}");
     if let Some(mount) = table.get(&point) {
         let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), table);
@@ -1079,6 +1118,13 @@ mod tests {
 
     #[test]
     fn converts_exclusive_conflict_and_pipeline_entries_to_proto() {
+        let agent = |id: &str, installed_at| {
+            let stack = MountTopology::ExclusiveStack;
+            let mode = ExecutionMode::Pure;
+            let mut node = MountNode::new("hya.agent/scout", id, stack, mode, ScopeTier::Global);
+            node.installed_at = installed_at;
+            node
+        };
         let nodes = vec![
             MountNode::new(
                 "hya.uri/read",
@@ -1108,6 +1154,8 @@ mod tests {
                 ExecutionMode::Scoped,
                 ScopeTier::Global,
             ),
+            agent("acme/a", 2),
+            agent("acme/b", 1),
             MountNode::new(
                 "hya.events/turn",
                 "acme/observer",
@@ -1118,10 +1166,13 @@ mod tests {
         ];
         let table = BusMountTable::build(nodes, &BTreeMap::new());
         let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].point, "hya.uri/read");
-        assert_eq!(conflicts[0].fallback_owner, "builtin");
-        assert_eq!(conflicts[0].status, pb::BusMountStatus::Fallback as i32);
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(conflicts[1].point, "hya.uri/read");
+        assert_eq!(conflicts[1].fallback_owner, "builtin");
+        assert_eq!(conflicts[1].status, pb::BusMountStatus::Fallback as i32);
+        assert_eq!(conflicts[0].point, "hya.agent/scout");
+        assert_eq!(conflicts[0].fallback_owner, "acme/b");
+        assert_eq!(conflicts[0].candidates, ["acme/b", "acme/a"]);
 
         let orders = ToolOrders::new(&table, BTreeMap::new());
         let read_entry = entry_to_pb(
@@ -1134,6 +1185,12 @@ mod tests {
         assert_eq!(read_entry.kind, "uri");
         assert_eq!(read_entry.active_owner, "builtin");
         assert_eq!(read_entry.conflicting_providers, vec!["acme/a", "acme/b"]);
+
+        let scout = table.get("hya.agent/scout").unwrap();
+        let scout = entry_to_pb(scout, &conflicts, &diags, &orders);
+        assert_eq!(scout.active_owner, "acme/b");
+        assert_eq!(scout.conflicting_providers, ["acme/a"]);
+        assert!(scout.conflict_reason.contains("first installed"));
 
         let hook_entry = entry_to_pb(
             table.get("hya.hook/tool.execute.before").unwrap(),

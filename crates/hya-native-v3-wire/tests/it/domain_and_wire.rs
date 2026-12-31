@@ -113,15 +113,21 @@ fn context_replay_policies_and_marker_criteria() {
     assert!(!ReasoningReplayPolicy::GoogleThought.expands_next_prompt());
     assert!(ReasoningReplayPolicy::ProviderData.expands_next_prompt());
 
-    let todos = vec![TodoItem {
+    let todos = [TodoItem {
         id: "1".into(),
         content: "done".into(),
         status: TodoStatus::Completed,
     }];
-    let body = format!("Summary text\n\n{}", marker_criteria(&todos));
-    assert_eq!(without_marker_criteria(&body), "Summary text");
-    let empty_body = format!("Summary text\n\n{}", marker_criteria(&[]));
-    assert_eq!(without_marker_criteria(&empty_body), "Summary text");
+    for (items, todo_offered) in [(&todos[..], true), (&todos[..], false), (&[], true)] {
+        let criteria = marker_criteria(items, todo_offered).unwrap();
+        let body = format!("Summary text\n\n{criteria}");
+        assert_eq!(without_marker_criteria(&body), "Summary text");
+        assert_eq!(
+            criteria.contains("todo tool") || criteria.contains("Record further"),
+            todo_offered
+        );
+    }
+    assert_eq!(marker_criteria(&[], false), None);
 }
 
 #[test]

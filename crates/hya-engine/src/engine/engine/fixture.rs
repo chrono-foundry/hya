@@ -10,7 +10,7 @@ use crate::engine::{
     bus::EventBus,
     test_support::{runtime, stand_in_registry},
 };
-use crate::tool::{PermissionPlane, PermissionPolicy};
+use crate::permission::{PermissionPlane, PermissionPolicy};
 
 pub(crate) async fn engine() -> SessionEngine {
     engine_with_store().await.0

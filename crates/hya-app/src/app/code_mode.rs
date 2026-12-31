@@ -1,13 +1,11 @@
-//! Native Code Mode composition and on-demand classifier configuration.
+//! What Code Mode takes from the configuration, with its on-demand classifier.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::app::config::{CodeJudgeConfig, EngineSettings, resolve_secret};
-use crate::engine::RuntimeRegistry;
-use crate::tool::Tool;
 use anyhow::Context as _;
-use hya_code_mode::code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig, Persistence, register};
+use hya_bus_host::load::builtin::{CodeModeConfig, JudgeConfig, Persistence};
 use secrecy::SecretString;
 
 /// The directory of saved scripts and traces, with and without the REPL. Results show its path to
@@ -26,34 +24,20 @@ fn config_dir(config_file: &Path) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-#[must_use]
-fn build_tool(config_dir: PathBuf, repl: bool, judge: Option<CodeJudgeConfig>) -> Arc<dyn Tool> {
-    Arc::new(CodeModeTool::new(CodeModeConfig {
-        config_dir,
-        persistence: if repl {
+pub(super) fn config(settings: &EngineSettings) -> anyhow::Result<CodeModeConfig> {
+    Ok(CodeModeConfig {
+        config_dir: config_dir(&settings.resolved_config_file())?,
+        persistence: if settings.code_repl() {
             Persistence::Session
         } else {
             Persistence::Stateless
         },
-        judge: judge.map(|j| {
+        judge: settings.code_judge().cloned().map(|j| {
             Arc::new(move || resolve_judge(&j).map(Some).map_err(|e| format!("{e:#}")))
                 as Arc<dyn Fn() -> Result<Option<JudgeConfig>, String> + Send + Sync>
         }),
         ..CodeModeConfig::default()
-    }))
-}
-
-pub(super) fn configure(
-    registry: RuntimeRegistry,
-    settings: &EngineSettings,
-) -> anyhow::Result<RuntimeRegistry> {
-    let path = settings.resolved_config_file();
-    let judge = settings.code_judge();
-    let tool = build_tool(config_dir(&path)?, settings.code_repl(), judge.cloned());
-    Ok(registry.with_tool_configuration(move |reg| {
-        register(reg, Arc::clone(&tool))?;
-        Ok(())
-    })?)
+    })
 }
 
 fn resolve_judge(j: &CodeJudgeConfig) -> anyhow::Result<JudgeConfig> {

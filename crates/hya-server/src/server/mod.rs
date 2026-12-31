@@ -23,7 +23,7 @@ mod message_cache;
 mod v2;
 
 pub use crate::app::bundle_control::{BundleControlError, BundleListing};
-pub use crate::app::bundle_runtime::commands_from_bundles;
+pub use crate::app::bundle_runtime::commands_from_bundle;
 pub use crate::app::control::{McpControl, PermissionsControl, ProjectTrustView, StoredRuleView};
 pub use admission::Origin;
 pub use authority::HostPolicy;
@@ -33,10 +33,6 @@ pub use lifecycle::{ServerReloadControl, ShutdownReason, StreamShutdown};
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 use runtime::SharedState;
 pub use runtime::{AppState, ServerState, builder::AppStateBuilder};
-pub use v2::bus::{
-    ToolOrders as BusToolOrders, diagnostics_to_pb as bus_diagnostics_to_pb,
-    entry_to_pb as bus_entry_to_pb, shared_tools as bus_shared_tools, tool_entry as bus_tool_entry,
-};
 pub use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };

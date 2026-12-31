@@ -151,6 +151,17 @@ While an in-app `/update apply` or `/update rollback` runs, or when a newer gene
 
 </details>
 
+<details class="guide-detail">
+<summary>First start after an update with a large session history</summary>
+
+A new version can change the database schema. The first server start then upgrades the database once. The time depends on the size of your history: about 5 seconds for 1 GB on an SSD, and minutes for a very large history on a slow disk. If this takes longer than 2 seconds, `hya` prints `upgrading the session store` and waits. Let it finish. If you stop it, the next start begins the upgrade again.
+
+A live upgrade keeps the old server waiting, so it stops when the database upgrade takes longer than 12 seconds. The old server then continues to work. Run `hya server restart` to upgrade without this limit.
+
+Later starts do not depend on the size of the history. The terminal UI first loads the 50 most recently updated sessions, then lists the others in the background.
+
+</details>
+
 ### Custom host/port binding and isolated instances
 
 A database lock prevents two servers from owning the same session history. Choose a different database if you need an independent server.

@@ -5,19 +5,22 @@ use super::permission_state::{
 };
 use super::scoped_grants::LiveParentRoots;
 use crate::core_kernel::CoreError;
-use crate::engine::TurnBinding;
 use crate::engine::hooks::HookChain;
 use crate::engine::permission_mode::{
-    ModeApprover, PublishedPermissionMode, SessionPermissionMode, builtin_permission_modes,
-    derive_plane, effective_model,
+    PublishedPermissionMode, SessionPermissionMode, builtin_permission_modes,
 };
 use crate::engine::store_bridge::commit_permission_change;
-use crate::tool::permission_batch::{
-    ApprovalGroupKey, ApprovalScope, CallApproval, CallConsent, GrantId, GroupedAsk, ScopedGrant,
+use crate::engine::{TurnBinding, builtin_contracts::operation};
+use crate::permission::ScanView;
+use crate::permission::mode::{ModeApprover, derive_plane, effective_model};
+use crate::permission::{GrantScope, PermissionPlane};
+use crate::permission::{
+    batch::ApprovalGroupKey, batch::ApprovalScope, batch::CallApproval, batch::CallConsent,
+    batch::GrantId, batch::GroupedAsk, batch::ScopedGrant,
 };
 use crate::tool::{
-    Action, AskOutcome, Decision, GrantScope, Invocation, Mode, PermissionInterceptor,
-    PermissionModel, PermissionPlane, PermissionToolCall, ProjectScope, Resource,
+    Action, AskOutcome, Decision, Invocation, Mode, PermissionInterceptor, PermissionModel,
+    PermissionToolCall, ProjectScope, Resource,
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::{
@@ -70,6 +73,7 @@ impl CanonicalPathCache {
 pub(super) struct ToolPermission {
     current: PolicyView,
     step: Arc<dyn Fn() -> StepView + Send + Sync>,
+    scan: ScanView,
     approver: Arc<LiveModeApprover>,
     store: Arc<dyn crate::store::ports::ProjectionRead>,
     projects: Arc<dyn crate::store::ports::ProjectCatalog>,
@@ -122,30 +126,14 @@ impl ToolPermission {
         let (g, p, s) = (self.step)();
         (
             g,
-            p.append_interceptor(self.approver.clone())
+            p.with_scan(Arc::clone(&self.scan))
+                .append_interceptor(self.approver.clone())
                 .prepend_interceptor(Arc::new(LivePermissionAsk(
                     Arc::clone(&self.approver.policy),
                     self.approver.agent.clone(),
                 ))),
             s,
         )
-    }
-    pub(super) async fn execute_tool(
-        &self,
-        tool: &dyn crate::tool::Tool,
-        ctx: &crate::tool::ToolCtx,
-        input: serde_json::Value,
-    ) -> Result<serde_json::Value, crate::tool::ToolError> {
-        if tool.name() == "grep" {
-            let cell = self.approver.policy.clone();
-            crate::tool::execution::with_grep_policy(
-                move || (rlock(&cell).scan)(),
-                tool.execute(ctx, input),
-            )
-            .await
-        } else {
-            tool.execute(ctx, input).await
-        }
     }
     pub(super) async fn dispatch<T>(
         &self,
@@ -420,7 +408,7 @@ impl SessionEngine {
         Ok((
             root,
             self.store
-                .read_projection_core(root)
+                .read_session_head_core(root)
                 .await?
                 .session
                 .permission_mode
@@ -451,8 +439,7 @@ impl SessionEngine {
         };
         let plane = binding
             .or(refreshed.as_ref())
-            .and_then(TurnBinding::scoped_permission)
-            .unwrap_or(&self.permission);
+            .map_or(&*self.permission, |b| self.binding_permission(b));
         Ok(plane.invocation_model().as_str().into())
     }
     pub async fn reevaluate_permission_ask(
@@ -481,7 +468,7 @@ impl SessionEngine {
             return Ok(None);
         }
         if model == PermissionModel::AcceptEdits
-            && (action == Action::Edit || action.as_str() == "write")
+            && action.writes_files()
             && let Resource::Path(path) = resource
             && !path.contains("://")
         {
@@ -495,11 +482,11 @@ impl SessionEngine {
             }
         }
         let inv = match (&action, resource) {
-            (Action::Tool, Resource::Tool(n)) => Some(Invocation::tool(n, Mode::Ask)),
-            (Action::Mcp, Resource::Command(n)) => Some(Invocation::mcp(n)),
-            (Action::Bash, Resource::Command(c)) => {
-                Some(Invocation::command(tool.unwrap_or("bash"), c))
+            (Action::Tool, Resource::Tool(n)) => {
+                Some(Invocation::tool(n, Mode::Ask).with_operation(operation(n)))
             }
+            (Action::Mcp, Resource::Command(n)) => Some(Invocation::mcp(n)),
+            (Action::Bash, Resource::Command(c)) => tool.map(|t| Invocation::command(t, c)),
             _ => tool.map(|n| {
                 Invocation::tool(n, Mode::Ask).with_resource(action.clone(), resource.clone())
             }),
@@ -612,9 +599,8 @@ impl SessionEngine {
         agent: Option<&AgentName>,
     ) -> Result<PermissionPlane, CoreError> {
         let (root, recorded) = self.recorded_permission_mode(session).await?;
-        let plane = binding
-            .scoped_permission()
-            .unwrap_or(&self.permission)
+        let plane = self
+            .binding_permission(binding)
             .with_permission_workdir(binding.workdir().to_path_buf());
         let Some(recorded) = recorded else {
             return Ok(plane);
@@ -844,7 +830,7 @@ impl SessionEngine {
         if root != session {
             self.load_session_grants(root).await?;
         }
-        let source = binding.scoped_permission().unwrap_or(&self.permission);
+        let source = self.binding_permission(binding);
         let make_policy = || {
             let src = source
                 .with_permission_workdir(binding.workdir().to_path_buf())
@@ -904,6 +890,7 @@ impl SessionEngine {
         let c1 = Arc::clone(&cell);
         let step: Arc<dyn Fn() -> StepView + Send + Sync> = Arc::new(move || (rlock(&c1).view)());
         let s1 = Arc::clone(&step);
+        let c2 = Arc::clone(&cell);
         let current: PolicyView = Arc::new(move || {
             let (g, p, _) = s1();
             (g, p)
@@ -913,6 +900,7 @@ impl SessionEngine {
             projects: Arc::clone(&self.projects),
             current,
             step,
+            scan: Arc::new(move || (rlock(&c2).scan)()),
             approver: Arc::new(LiveModeApprover {
                 modes: Arc::clone(&self.session_permissions),
                 session,

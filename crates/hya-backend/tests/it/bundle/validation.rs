@@ -149,15 +149,7 @@ fn can_spawn_verbatim_sorting_catalog_id_shadowing_and_duplicates() {
         })
     );
 
-    // Duplicate stable agent id across bundles, wrong kind, and parent source path.
-    let a = prepare_package(agent_source("a", "hya/a", "same", &[])).expect("a");
-    let b = prepare_package(agent_source("b", "hya/b", "same", &[])).expect("b");
-    assert_eq!(
-        BundleCatalog::from_prepared(&[a.bundles(), b.bundles()].concat()).err(),
-        Some(BundleError::DuplicateStableAgentId {
-            stable_id: "same".into()
-        })
-    );
+    // Wrong kind, and parent source path.
     let wrong_kind = String::from_utf8(minimal_manifest(""))
         .unwrap()
         .replace("kind: Bundle", "kind: UnsupportedBundle");

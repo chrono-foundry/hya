@@ -1,20 +1,10 @@
 use crate::provider::{OpenAiChatProtocol, Protocol, oauth::ProviderAuthFlow};
 use std::{collections::BTreeMap, sync::Arc};
-use thiserror::Error;
 
 #[derive(Clone)]
 pub struct ProviderKindEntry {
     pub protocol: Arc<dyn Protocol>,
     pub auth_flow: Option<Arc<dyn ProviderAuthFlow>>,
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-#[error("provider {what} `{name}` from {bundle} is already registered by {existing}")]
-pub struct KindConflict {
-    pub what: &'static str,
-    pub name: String,
-    pub bundle: String,
-    pub existing: String,
 }
 
 #[derive(Clone)]
@@ -38,7 +28,7 @@ impl ProviderKinds {
             flows: BTreeMap::new(),
             unavailable: Vec::new(),
         };
-        s.insert(
+        s.register(
             "core",
             ProviderKindEntry {
                 protocol: Arc::new(OpenAiChatProtocol),
@@ -91,28 +81,8 @@ impl ProviderKinds {
             .map(|(s, r)| (s.as_str(), r.as_str()))
     }
 
-    pub fn register(&mut self, src: &str, entry: ProviderKindEntry) -> Result<(), KindConflict> {
-        let err = |what, name: &str, existing: &str| KindConflict {
-            what,
-            name: name.into(),
-            bundle: src.into(),
-            existing: existing.into(),
-        };
-        for l in labels_of(entry.protocol.as_ref()) {
-            if let Some((e, _)) = self.kinds.get(l) {
-                return Err(err("kind", l, e));
-            }
-        }
-        if let Some(f) = &entry.auth_flow
-            && let Some((e, _)) = self.flows.get(f.oauth_type())
-        {
-            return Err(err("OAuth type", f.oauth_type(), e));
-        }
-        self.insert(src, entry);
-        Ok(())
-    }
-
-    fn insert(&mut self, src: &str, entry: ProviderKindEntry) {
+    /// Give the protocol its names. The bus has settled who has them.
+    pub fn register(&mut self, src: &str, entry: ProviderKindEntry) {
         for l in labels_of(entry.protocol.as_ref()) {
             self.kinds.insert(l.into(), (src.into(), entry.clone()));
         }

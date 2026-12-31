@@ -5,8 +5,10 @@ extern crate self as hya_engine;
 
 pub mod core_kernel;
 pub mod engine;
+pub mod jobs;
+pub mod permission;
 
-pub(crate) use hya_bundle_catalog::bundle;
+pub(crate) use hya_bus_host::bundle;
 pub(crate) use hya_model::provider;
 pub mod storage;
 #[cfg(not(test))]
@@ -16,8 +18,7 @@ pub(crate) mod store {
     pub use hya_session::store::*;
     pub use hya_store::store::{ExitDrainReport, SessionStore, WriteQueueConfig};
 }
-pub(crate) use hya_tool_runtime::tool;
-pub(crate) use hya_version as version;
+pub(crate) use hya_tool_api::tool;
 
 #[cfg(test)]
 #[path = "../../../tests/fixtures/fake_provider.rs"]

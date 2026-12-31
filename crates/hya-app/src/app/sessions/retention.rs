@@ -4,7 +4,7 @@ use super::{Sessions, is_temp_chat};
 use crate::app::runs::RunGuard;
 use crate::core_kernel::CoreError;
 use crate::engine::EphemeralReap;
-use hya_domain::domain::{Event, SessionId};
+use hya_domain::domain::{Projection, SessionId};
 
 /// Only commit a deletion after confirming no new viewer has arrived.
 #[must_use]
@@ -36,7 +36,7 @@ impl ReservedLeaf<'_> {
 }
 
 impl<'a> Sessions<'a> {
-    /// Propose startup checks without replaying large active transcripts.
+    /// Propose startup checks from the first events of each session.
     /// Hosts must recheck each hint after their own grace period.
     pub async fn scan_unwatched(&self, mut schedule: impl FnMut(SessionId)) {
         let queries = self.storage.sessions();
@@ -45,16 +45,12 @@ impl<'a> Sessions<'a> {
         };
         for row in rows {
             let id = row.session;
-            let due = if row.events > 256 {
-                queries.replay_page(id, 0, 16).await.is_ok_and(|page| {
-                    page.iter().any(|e| matches!(&e.event, Event::SessionMetadataSet { metadata, .. } if is_temp_chat(Some(metadata))))
-                })
-            } else {
-                queries
-                    .read_projection_core(id)
-                    .await
-                    .is_ok_and(|p| is_temp_chat(p.session.metadata.as_ref()) || p.session.ephemeral)
-            };
+            // The batch that creates a session sets both marks. The first use
+            // clears the ephemeral one, so fold the page.
+            let due = queries.replay_page(id, 0, 16).await.is_ok_and(|page| {
+                let s = Projection::from_events(&page).session;
+                is_temp_chat(s.metadata.as_ref()) || s.ephemeral
+            });
             if due {
                 schedule(id);
             }

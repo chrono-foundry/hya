@@ -9,6 +9,7 @@ use crate::app::{
     tasks::TaskGroup,
 };
 use crate::engine::{AgentSpec, SessionEngine};
+use crate::permission::AskRequest;
 #[cfg(feature = "relay")]
 use crate::server::relay_host::RelayHost;
 use crate::server::{
@@ -18,7 +19,7 @@ use crate::server::{
     pty::PtyState,
     watchers::{EphemeralGrace, SessionWatchers},
 };
-use crate::tool::{AskRequest, QuestionRequest};
+use crate::tool::QuestionRequest;
 use arc_swap::ArcSwap;
 use hya_app::app::runs::{BusyUpdate, RunRegistry};
 use serde_json::json;

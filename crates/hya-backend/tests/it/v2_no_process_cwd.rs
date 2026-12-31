@@ -16,10 +16,10 @@ use std::time::Duration;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::server::support::http::{ok_get, ok_post};
 use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use serde_json::json;
 

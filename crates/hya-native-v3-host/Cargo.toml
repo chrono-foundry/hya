@@ -18,9 +18,8 @@ hex = "0.4"
 hya-native-v3-transport.workspace = true
 hya-domain.workspace = true
 hya-native-v3-wire.workspace = true
-hya-bundle-catalog = { workspace = true, features = ["tool-descriptors"] }
 hya-session.workspace = true
-hya-tool-runtime.workspace = true
+hya-tool-api.workspace = true
 hya-version.workspace = true
 libc.workspace = true
 prost.workspace = true
@@ -35,8 +34,5 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-hya-store.workspace = true
-hya-model.workspace = true
-hya-engine.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

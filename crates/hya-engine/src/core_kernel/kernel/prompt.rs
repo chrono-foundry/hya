@@ -1,16 +1,7 @@
-use crate::tool::standard::{JOB, REWRITE, TODO};
+use crate::tool::kernel::{REWRITE, TODO};
 use std::path::Path;
 const INTRO: &str = "You are a coding assistant running inside hya, a coding agent harness. Help users inspect files, run commands, and modify code.";
-const TOOLS: [(&str, &str); 8] = [
-    ("read", "read a text file, directory listing, or image"),
-    ("write", "create a new file or replace an entire file"),
-    ("edit", "make targeted in-place edits to an existing file"),
-    ("bash", "run a shell command"),
-    ("grep", "search file contents by literal text or regex"),
-    (
-        JOB,
-        "list, wait for, stop, or type into background jobs started with `bash` `background: true`",
-    ),
+const KERNEL_TOOLS: [(&str, &str); 2] = [
     (
         TODO,
         "track completion criteria as checkable end states with status; survives rewrites",
@@ -29,11 +20,6 @@ const RULES: [&str; 7] = [
     "Before repeating or reversing an external action (submit, file, publish), check its status and workflow; if uncertain, report rather than retry.",
     "Keep responses concise unless a specific format or detail is requested; show file paths clearly.",
 ];
-#[must_use]
-pub fn system_prompt(cwd: &Path) -> String {
-    compose(cwd, |_| true, &[], None)
-}
-
 /// A terminal task can use a narrow tool vocabulary without losing its
 /// workspace or project policy. Never infer this mode from user content.
 pub(crate) fn actions(cwd: &Path) -> String {
@@ -56,50 +42,59 @@ pub(crate) fn actions(cwd: &Path) -> String {
         cwd.display()
     )
 }
+/// `lead` and `extra` describe tools; `lead` and the tools of the kernel come
+/// first.
 #[must_use]
 pub fn compose(
     cwd: &Path,
     offered: impl Fn(&str) -> bool,
+    lead: &[(String, String)],
     extra: &[(&str, &str)],
     file_operations: Option<&str>,
 ) -> String {
+    let lead = lead.iter().map(|(n, l)| (n.as_str(), l.as_str()));
     let mut seen = Vec::new();
-    let tools: String = TOOLS
-        .into_iter()
+    let tools: String = lead
+        .chain(KERNEL_TOOLS)
         .filter(|(n, _)| offered(n))
-        .chain(extra.iter().copied().filter(|(n, _)| {
-            !TOOLS.iter().any(|(k, _)| k == n) && !seen.contains(n) && {
-                seen.push(*n);
-                true
-            }
-        }))
+        .chain(extra.iter().copied())
+        .filter(|(n, _)| {
+            let new = !seen.contains(n);
+            seen.push(*n);
+            new
+        })
         .map(|(n, l)| format!("- {n}: {l}\n"))
         .collect();
-    let ft: Vec<_> = ["read", "grep", "edit", "write"]
-        .into_iter()
-        .filter(|n| offered(n))
-        .collect();
-    let def = offered("bash").then(|| match ft.as_slice() {
-        [] => "Use bash for shell commands and file operations.".into(),
-        [a] => format!(
-            "Use {a} instead of bash where it applies; use bash for commands and uncovered file operations."
-        ),
-        [h @ .., l] => format!(
-            "Use {}{}{l} instead of bash where they apply; use bash for commands and uncovered file operations.",
-            h.join(", "),
-            if h.len() == 1 { " and " } else { ", and " },
-        ),
-    });
+    let tools = if tools.is_empty() {
+        tools
+    } else {
+        format!("<tools>\n{tools}</tools>\n\n")
+    };
     let rules: String = file_operations
-        .or(def.as_deref())
         .into_iter()
         .chain(RULES)
         .map(|r| format!("- {r}\n"))
         .collect();
     format!(
-        "{INTRO}\n\n<tools>\n{tools}</tools>\n\n<rules>\n{rules}</rules>\n\n<cwd>\n{}\n</cwd>",
+        "{INTRO}\n\n{tools}<rules>\n{rules}</rules>\n\n<cwd>\n{}\n</cwd>",
         cwd.display()
     )
+}
+
+/// The rule that sends file operations to `tools` rather than to `shell`.
+#[must_use]
+pub fn shell_rule(shell: &str, tools: &[&str]) -> String {
+    match tools {
+        [] => format!("Use {shell} for shell commands and file operations."),
+        [a] => format!(
+            "Use {a} instead of {shell} where it applies; use {shell} for commands and uncovered file operations."
+        ),
+        [h @ .., l] => format!(
+            "Use {}{}{l} instead of {shell} where they apply; use {shell} for commands and uncovered file operations.",
+            h.join(", "),
+            if h.len() == 1 { " and " } else { ", and " },
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -118,30 +113,34 @@ mod tests {
         assert!(prompt.contains("even if another fails"));
         assert!(prompt.contains("Do not retry a denied check"));
         assert!(!prompt.contains("- grep:"));
-        assert!(!system_prompt(Path::new("/bounded")).contains("Serialize changes"));
     }
 
     #[test]
     fn prompt_composes_tools_file_rules_and_deduplicates_extras() {
-        let bare = system_prompt(Path::new("/work"));
-        assert!(bare.contains("- read:") && bare.contains("- rewrite:") && bare.contains("/work"));
-        assert!(bare.contains("- Use read, grep, edit, and write instead of bash"));
-
-        let subset = compose(
+        let lead = ["read", "grep"].map(|n| (n.to_owned(), format!("{n} files")));
+        let prompt = compose(
             Path::new("/w"),
-            |n| ["read", "grep", "bash"].contains(&n),
+            |n| ["grep", "rewrite", "custom"].contains(&n),
+            &lead,
             &[("grep", "dup"), ("custom", "first"), ("custom", "second")],
-            None,
+            Some("Custom rule."),
         );
-        assert!(subset.contains("- Use read and grep instead of bash"));
-        assert_eq!(subset.matches("- grep:").count(), 1);
-        assert_eq!(subset.matches("- custom:").count(), 1);
+        assert!(prompt.contains("<tools>\n- grep: grep files\n- rewrite: "));
+        assert!(prompt.contains("\n- custom: first\n</tools>"));
+        assert_eq!(prompt.matches("- grep:").count(), 1);
+        assert!(prompt.contains("<rules>\n- Custom rule.\n- Task files"));
+        assert!(!prompt.contains("Serialize changes"));
+        let without_tools = compose(Path::new("/w"), |_| false, &lead, &[], None);
+        assert!(!without_tools.contains("<tools>"));
 
-        let no_bash = compose(Path::new("/w"), |n| n == "read", &[], Some("Custom rule."));
-        assert!(no_bash.contains("<rules>\n- Custom rule.\n- Task files"));
-        assert!(
-            compose(Path::new("/w"), |n| n == "bash", &[], None)
-                .contains("Use bash for shell commands")
+        assert_eq!(
+            shell_rule("bash", &["read", "grep", "edit", "write"]),
+            "Use read, grep, edit, and write instead of bash where they apply; use bash for commands and uncovered file operations."
         );
+        assert!(
+            shell_rule("sh", &["read", "grep"]).starts_with("Use read and grep instead of sh ")
+        );
+        assert!(shell_rule("bash", &["read"]).starts_with("Use read instead of bash where it"));
+        assert!(shell_rule("bash", &[]).starts_with("Use bash for shell commands"));
     }
 }

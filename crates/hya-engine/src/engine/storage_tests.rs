@@ -1,13 +1,13 @@
 use crate::engine::{
     AgentEffortSource, EventBus, SessionEngine, catalog_scope::resolve_project, test_support,
 };
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider::{ProviderRouter, ReasoningEffort};
 use crate::storage::StoragePorts;
 use crate::store::ports::{EffortPreferences, ProjectCatalog};
 use crate::store::{
     AgentEffortPreference, ModelEffortPreference, Project, ProjectSummary, SessionStore, StoreError,
 };
-use crate::tool::{PermissionPlane, PermissionPolicy};
 use hya_domain::domain::ProjectId;
 use std::sync::Arc;
 use std::{path::Path, time::Duration};

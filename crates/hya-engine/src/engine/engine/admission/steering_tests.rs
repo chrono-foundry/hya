@@ -12,15 +12,15 @@ use crate::engine::{
     EventBus,
     test_support::{runtime, stand_in_registry},
 };
+use crate::permission::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
 use crate::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::host_runtime::{HookPoint, HostError, NativeHook};
 use crate::tool::{
-    Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, PermissionPolicy,
-    PermissionRuleSpec, PermissionToolCall, Resource, Tool, ToolCtx, ToolError, ToolPermission,
-    host_runtime::TurnStart,
+    Action, Decision, PermissionInterceptor, PermissionModel, PermissionToolCall, Resource, Tool,
+    ToolCtx, ToolError, ToolPermission, host_runtime::TurnStart,
 };
 use hya_domain::domain::{Event, MessageId, Projection, Role, SessionId};
 use hya_domain::domain::{FinishReason, Message, ModelRef, Part};
@@ -1570,7 +1570,7 @@ async fn a_call_that_cannot_run_returns_its_error_at_once() {
 }
 
 /// A `bash` call slow to stop: after its turn is cancelled it runs 100 ms
-/// more. As `bash`, its body is not raced against the cancellation.
+/// more. It stops itself, so its body is not raced against the cancellation.
 #[derive(Default)]
 struct SlowStop {
     entered: Notify,
@@ -1588,6 +1588,9 @@ impl Tool for SlowStop {
             input_schema: json!({"type":"object"}),
             output_schema: None,
         }
+    }
+    fn stops_itself(&self) -> bool {
+        true
     }
     fn execute<'a>(
         &'a self,
@@ -1636,11 +1639,16 @@ async fn stop_while_held(calls: &str, committing: bool, steered: bool) -> (usize
     slotted.bundle_slots = Some(slots);
     registry.register_resolved(slotted, &[], None).unwrap();
     let (tx, _requests) = mpsc::unbounded_channel();
+    let policy = PermissionPolicy::compile(crate::permission::PermissionRuleSpec {
+        allow: vec!["Bash".into()],
+        ..Default::default()
+    })
+    .unwrap();
     let engine = SessionEngine::new(
         crate::store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
         runtime(registry),
-        PermissionPlane::new(PermissionPolicy::default())
+        PermissionPlane::new(policy)
             .0
             .append_interceptor(hold.clone()),
         EventBus::default(),
@@ -1764,21 +1772,21 @@ async fn stop_right_after_a_steer_commits_every_started_call() {
         for (row, calls, committing, finished, (record, committed)) in [
             (
                 "running",
-                r#"["bash",{"n":1}]"#,
+                r#"["bash",{"command":"true","n":1}]"#,
                 false,
                 1,
                 ("error 1 cancelled", true),
             ),
             (
                 "running, another waiting for a slot",
-                r#"["bash",{"n":1}],["bash",{"n":2}]"#,
+                r#"["bash",{"command":"true","n":1}],["bash",{"command":"true","n":2}]"#,
                 false,
                 1,
                 ("error 1 cancelled", true),
             ),
             (
                 "in its before hook",
-                r#"["bash",{"n":1,"hold":"hook"}]"#,
+                r#"["bash",{"command":"true","n":1,"hold":"hook"}]"#,
                 false,
                 0,
                 ("error 1 cancelled", false),

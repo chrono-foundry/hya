@@ -51,10 +51,7 @@ pub use completions::ToolBatchMetrics;
 #[cfg(unix)]
 pub use conduit::{Conduit, ConduitEnd, ConduitItem, Conduits, raw as conduit_raw};
 #[cfg(unix)]
-pub use exports::{
-    NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducer_lazy,
-    stateful_reducer_lazy_with_digest,
-};
+pub use exports::{NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducers_lazy};
 #[cfg(unix)]
 pub use generation::TEARDOWN_DEADLINE;
 #[cfg(unix)]
@@ -103,8 +100,7 @@ pub fn check_bundle_v3_compatibility(bundle: &Bundle) -> Result<(), V3LoadError>
         failure,
     };
     let lib = |e: &dyn fmt::Display| err(V3Failure::Library(e.to_string()));
-    crate::bundle::require_native_abi(&bundle.identity().id, rt.abi_version)
-        .map_err(|e| lib(&e))?;
+    crate::bundle::check_native_abi(rt.abi_version).map_err(|e| lib(&e))?;
     if !cfg!(unix) {
         return Err(err(V3Failure::Library(
             "ABI v3 dynamic loading requires Unix".into(),
@@ -120,7 +116,7 @@ pub fn check_bundle_v3_compatibility(bundle: &Bundle) -> Result<(), V3LoadError>
             crate::version::TARGET
         ))));
     }
-    if let Some(meta) = crate::bundle::native_v3_metadata(bundle).map_err(|e| lib(&e))? {
+    if let Some(meta) = bundle.native_v3_metadata().map_err(|e| lib(&e))? {
         meta.check_host(ABI_V3_REVISIONS)
             .map_err(|e| err(V3Failure::Interface(e)))?;
     }
@@ -156,20 +152,11 @@ fn v3_library_resource(bundle: &Bundle) -> Result<(&PreparedResource, &str, bool
 }
 
 /// Whether a v3 bundle's native library is available inline, mapped, or in cache.
+/// `cache_dir` is the extraction directory of the registry that owns the bundle.
+/// Without one, the caches of standalone packages are searched.
 #[cfg(unix)]
 #[must_use]
-pub fn has_v3_library_available(bundle: &Bundle) -> bool {
-    has_library(bundle, None)
-}
-
-#[cfg(unix)]
-#[must_use]
-pub fn has_runtime_v3_library_available(source: &crate::bundle::RuntimeBundle) -> bool {
-    has_library(source.bundle(), source.native_cache_dir())
-}
-
-#[cfg(unix)]
-fn has_library(bundle: &Bundle, cache_dir: Option<&std::path::Path>) -> bool {
+pub fn has_v3_library_available(bundle: &Bundle, cache_dir: Option<&std::path::Path>) -> bool {
     let Ok((res, sha, _)) = v3_library_resource(bundle) else {
         return false;
     };
@@ -191,7 +178,7 @@ pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
             None,
         );
         rpc.interfaces.push(BUS_INTERFACE);
-        load_bundle_v3_with_host(bundle, rpc)
+        load_bundle_v3_with_host(bundle, None, rpc)
     }
     #[cfg(not(unix))]
     Err(V3LoadError {
@@ -201,22 +188,9 @@ pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
 }
 
 /// Stage and negotiate a bundle with application-supplied reverse RPCs.
+/// `cache_dir` is the extraction directory of the registry that owns the bundle.
 #[cfg(unix)]
-pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV3, V3LoadError> {
-    load_with_cache(bundle, None, rpc)
-}
-
-/// Load a prepared source using the extraction directory bound by its registry.
-#[cfg(unix)]
-pub fn load_runtime_bundle_v3_with_host(
-    source: &crate::bundle::RuntimeBundle,
-    rpc: HostRpc,
-) -> Result<LoadedV3, V3LoadError> {
-    load_with_cache(source.bundle(), source.native_cache_dir(), rpc)
-}
-
-#[cfg(unix)]
-fn load_with_cache(
+pub fn load_bundle_v3_with_host(
     bundle: &Bundle,
     cache_dir: Option<&std::path::Path>,
     rpc: HostRpc,
@@ -224,8 +198,7 @@ fn load_with_cache(
     check_bundle_v3_compatibility(bundle)?;
     let id = bundle.identity();
     (|| {
-        let meta = crate::bundle::native_v3_metadata(bundle)
-            .map_err(|e| V3Failure::Library(e.to_string()))?;
+        let meta = bundle.native_v3_metadata().map_err(V3Failure::Library)?;
         let (res, sha, providers) = v3_library_resource(bundle)?;
         if let Ok(d) = platform::parse_sha256_hex(sha)
             && let Some(h) = library_cache::cached_handle(d)

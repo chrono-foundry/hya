@@ -7,14 +7,13 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 
 use crate::app::bundle_config::BundleConfigResolver;
-use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
 use crate::app::config::user_settings::SettingsContext;
 use crate::app::config::{PermissionsFile, PermissionsStore, RuntimePermissionMode};
 use crate::app::file_changes::{FileChanges, Stamp, WatchPath};
 use crate::app::installed_bundle_refresh::{
-    BaseCatalogs, InstalledBundleRefresh, PrerequisiteFailures, SourceKey, Unsatisfied,
-    bundle_requirements, compose, partition_catalog_selection, retain_satisfied,
+    BaseCatalogs, InstalledBundleRefresh, LoadedBundle, PrerequisiteFailures, SourceKey,
+    Unsatisfied, bundle_requirements, compose, partition_catalog_selection, retain_satisfied,
 };
 use crate::app::lock_unpoison;
 use crate::app::project_bundles::{
@@ -26,7 +25,9 @@ use crate::app::project_tool_priority::{
     ProjectPriorityEdit, containing_root, merge_project_priorities, project_tool_priority_path,
     read_project_priority, untrusted,
 };
-use crate::app::tool_priority::{CONFIRM_EMPTY_AFTER, ToolOrder, ToolPriorityFile, bundle_offers};
+use crate::app::tool_priority::{
+    CONFIRM_EMPTY_AFTER, ToolOrder, ToolPriorityFile, bundle_offers, validate_tool_priority_file,
+};
 use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
@@ -35,7 +36,8 @@ use crate::engine::mount_table::{ScopeTier, ToolPriority};
 use crate::engine::{
     CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay, SessionEngine,
 };
-use crate::tool::{Action, PermissionPlane, permission_batch::saved_selector_scope};
+use crate::permission::{PermissionPlane, batch::saved_selector_scope};
+use crate::tool::Action;
 use futures::future::BoxFuture;
 use sha2::Digest as _;
 
@@ -129,7 +131,7 @@ struct BundleRecord {
 struct PublishedBundle {
     enabled: bool,
     catalog: PreparedCatalog,
-    sources: BTreeMap<SourceKey, CachedBundleSource>,
+    sources: BTreeMap<SourceKey, LoadedBundle>,
 }
 struct ScopeInputs {
     fingerprint: [u8; 32],
@@ -333,6 +335,21 @@ impl ProjectScopeRefresh {
     /// Why the order in use is not the one in `tool-priority.toml`, if it is not.
     pub fn tool_priority_error(&self) -> Option<String> {
         self.tool_priority.error()
+    }
+    /// What is wrong in the files that order tool providers now: the user's and
+    /// those of the fully trusted project `roots`.
+    pub fn tool_order_errors(&self, roots: &[PathBuf]) -> Vec<String> {
+        if self.is_pure() {
+            return Vec::new();
+        }
+        let user = validate_tool_priority_file(self.tool_priority.path());
+        let projects = roots
+            .iter()
+            .map(|root| read_project_priority(root).map(drop));
+        std::iter::once(user)
+            .chain(projects)
+            .filter_map(|read| Some(format!("{:#}", read.err()?)))
+            .collect()
     }
     /// The entries of `tool-priority.toml` in use.
     pub fn tool_orders(&self) -> BTreeMap<String, ToolOrder> {
@@ -1005,7 +1022,7 @@ impl ProjectScopeRefresh {
                             .published
                             .iter()
                             .flat_map(|p| p.sources.values())
-                            .any(CachedBundleSource::failed)));
+                            .any(|s| s.bundle.failed())));
             if need_prep {
                 rec.attempted = attempted;
                 let res = match digest {
@@ -1109,7 +1126,7 @@ impl ProjectScopeRefresh {
                 let times = dir.parent().and_then(|root| state.installed_at.get(root));
                 let time = times.and_then(|t| t.get(id)).copied().unwrap_or_default();
                 b_srcs.extend(p.sources.values().map(|c| {
-                    let source = c.source.clone().with_scope_tier(ScopeTier::Project);
+                    let source = c.bundle.source.clone().with_scope_tier(ScopeTier::Project);
                     source.with_installed_at(time)
                 }));
             }
@@ -1142,7 +1159,10 @@ impl ProjectScopeRefresh {
             project_bundle_dirs,
             fingerprint: inputs.fingerprint,
             trusted_skill_roots: Some(skill_roots.clone()),
-            permission: state.policy.as_ref().map(|p| p.plane.clone()),
+            permission: state
+                .policy
+                .as_ref()
+                .map(|p| Arc::new(p.plane.clone()) as _),
             tool_priority: merge_project_priorities(
                 roots
                     .iter()
@@ -1669,7 +1689,13 @@ async fn unwatched_global_refresh_rereads_plugin_config() -> anyhow::Result<()> 
         InstalledBundleRefresh::new(crate::app::InstalledSource::default())
             .with_config_file(config.clone()),
     ))
-    .with_config_plugins(Arc::new(RuntimeReconciler::new(runtime.clone())), false)?;
+    .with_config_plugins(
+        Arc::new(RuntimeReconciler::new(
+            runtime.clone(),
+            crate::app::config::resolve_mcp_secrets,
+        )),
+        false,
+    )?;
     refresh.refresh_if_changed(&runtime).await?;
     std::fs::write(&config, "[plugins.invalid")?;
     assert!(refresh.refresh_if_changed(&runtime).await.is_err());
@@ -1699,7 +1725,13 @@ async fn global_refresh_tracks_symlinked_profile_target() -> anyhow::Result<()> 
         InstalledBundleRefresh::new(crate::app::InstalledSource::default())
             .with_config_file(tmp.path().join("config.toml")),
     ))
-    .with_config_plugins(Arc::new(RuntimeReconciler::new(runtime.clone())), false)?;
+    .with_config_plugins(
+        Arc::new(RuntimeReconciler::new(
+            runtime.clone(),
+            crate::app::config::resolve_mcp_secrets,
+        )),
+        false,
+    )?;
     refresh.watch_global();
     let before = refresh.input_generation();
     refresh.refresh_if_changed(&runtime).await?;
@@ -1834,7 +1866,8 @@ async fn project_refresh_before_and_after_creating_config_directory() -> anyhow:
 #[tokio::test]
 async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> anyhow::Result<()> {
     use crate::engine::AgentCatalog;
-    use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+    use crate::permission::{PermissionPlane, PermissionPolicy};
+    use crate::tool::ToolRegistry;
     use hya_domain::domain::ProjectId;
     use std::sync::atomic::Ordering;
 

@@ -6,7 +6,8 @@ use toml_edit::{Array, DocumentMut, Item, TableLike};
 
 use super::permission_policy::*;
 use crate::app::files::{atomic_replace, lock_for};
-use crate::tool::{Action, ParsedRule};
+use crate::permission::ParsedRule;
+use crate::tool::Action;
 use ProjectTrust as PT;
 
 use super::layers::locations::path_for_config;

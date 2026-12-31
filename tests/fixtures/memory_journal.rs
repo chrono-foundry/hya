@@ -46,7 +46,6 @@ impl Journal {
                     session,
                     started_millis: events.first()?.ts_millis,
                     updated_millis: events.last()?.ts_millis,
-                    events: events.len() as u64,
                 })
             })
             .collect();

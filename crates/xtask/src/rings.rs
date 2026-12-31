@@ -44,7 +44,9 @@ impl Host {
         match self {
             Base | Support => false,
             Contracts => dependency == Base,
-            Package | Catalog | Adapters => matches!(dependency, Base | Contracts),
+            Package => matches!(dependency, Base | Contracts | Catalog),
+            Catalog => matches!(dependency, Base | Contracts | Adapters),
+            Adapters => matches!(dependency, Base | Contracts),
             Engine => matches!(dependency, Base | Contracts | Catalog),
             Handoff | Relay => matches!(dependency, Base | Support),
             Transport => matches!(
@@ -52,7 +54,10 @@ impl Host {
                 Base | Contracts | Engine | Support | Relay | Application
             ),
             Services => matches!(dependency, Base | Support | Package),
-            Application => matches!(dependency, Base | Contracts | Package | Engine | Adapters),
+            Application => matches!(
+                dependency,
+                Base | Contracts | Package | Catalog | Engine | Adapters
+            ),
         }
     }
 }
@@ -93,6 +98,7 @@ impl Place {
             (Place::Host(_), Place::Domain) => true,
             (Place::Host(Host::Support), Place::Protocol) => true,
             (Place::Host(Host::Adapters), Place::NativeWire | Place::Ring(1)) => true,
+            (Place::Host(Host::Catalog), Place::NativeWire) => true,
             (Place::Conformance, Place::NativeWire | Place::Ring(1)) => true,
             (Place::Conformance, _) | (_, Place::Conformance) => false,
             (Place::Host(Host::Relay | Host::Transport), Place::Ring(2)) => true,

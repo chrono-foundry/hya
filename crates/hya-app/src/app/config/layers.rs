@@ -12,6 +12,7 @@ use serde::Deserialize;
 use toml::Value as TV;
 
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};
+use crate::engine::builtin_contracts::{BuiltinSwitches, SWITCHABLE};
 use crate::engine::{
     AgentModelConfiguration, CategoryEntry, CategoryRegistry, TokenAccountingMode,
 };
@@ -109,7 +110,11 @@ toml_structs! {
         admission: AdmissionFile,
     }
     struct CatalogScopesFile { directory_max: Option<usize>, project_max: Option<usize>, idle_ttl_secs: Option<u64> }
-    struct ToolsConfig { code: CodeToolConfig }
+    struct ToolsConfig { code: CodeToolConfig, builtin: BuiltinToolsConfig }
+    struct BuiltinToolsConfig {
+        disable: Vec<String>, disable_all: bool,
+        dangerously_disable_read_and_leave_model_without_any_tools: bool,
+    }
     struct CodeToolConfig { mode: Option<CodeMode>, repl: Option<bool>, judge: Option<CodeJudgeConfig> }
     struct ContextFile { token_accounting: Option<TokenAccountingMode>, compact_max_context: Option<u32> }
 }
@@ -137,6 +142,54 @@ fn depth3<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<[NonZeroU32;
         })
 }
 
+const NO_TOOLS: &str = "dangerously_disable_read_and_leave_model_without_any_tools";
+
+impl FileConfig {
+    /// The built-in tools to leave out. The keys can come from different
+    /// layers, so this only applies to the merged configuration.
+    pub(crate) fn builtin_tools(&self) -> anyhow::Result<BuiltinSwitches> {
+        let Some(tools) = &self.tools else {
+            return Ok(BuiltinSwitches::default());
+        };
+        let own = &tools.builtin;
+        for name in &own.disable {
+            ensure!(
+                name != "read",
+                "tools.builtin.disable cannot list \"read\"; to leave the model without any tools, \
+                 set tools.builtin.disable_all and tools.builtin.{NO_TOOLS} to true"
+            );
+            ensure!(
+                !name.ends_with("-mode__run"),
+                "tools.builtin.disable cannot list {name:?}; set tools.code.mode = \"normal\""
+            );
+            ensure!(
+                SWITCHABLE.contains(&name.as_str()),
+                "tools.builtin.disable lists the unknown tool {name:?}; it can list {}",
+                SWITCHABLE.join(", ")
+            );
+        }
+        let no_tools = own.dangerously_disable_read_and_leave_model_without_any_tools;
+        ensure!(
+            own.disable_all || !no_tools,
+            "tools.builtin.{NO_TOOLS} also needs tools.builtin.disable_all = true"
+        );
+        ensure!(
+            !own.disable_all || matches!(tools.code.mode, None | Some(CodeMode::Normal)),
+            "tools.builtin.disable_all turns off the script tool that tools.code.mode asks for"
+        );
+        Ok(if no_tools {
+            BuiltinSwitches::no_tools()
+        } else if own.disable_all {
+            BuiltinSwitches::without(SWITCHABLE.map(str::to_owned))
+        } else {
+            BuiltinSwitches::without(own.disable.iter().cloned())
+        })
+    }
+    fn has_no_optional_tools(&self) -> bool {
+        self.tools.as_ref().is_some_and(|t| t.builtin.disable_all)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeMode {
@@ -148,7 +201,7 @@ impl CodeMode {
     #[cfg(feature = "code-mode")]
     #[must_use]
     pub fn tool(repl: bool) -> &'static str {
-        hya_code_mode::code_mode::tool_name(repl)
+        hya_bus_host::load::builtin::code_tool_name(repl)
     }
 
     /// Startup and reload must agree on whether to expose the code tool.
@@ -425,6 +478,10 @@ pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
             p.display()
         );
     }
+    ensure!(
+        t.get("tools").is_none_or(|t| t.get("builtin").is_none()),
+        "forbidden project key tools.builtin; move it to your user configuration"
+    );
     if let Some(pl) = t.get("plugins") {
         for (id, e) in pl.as_table().context("plugins must be a table")? {
             for k in e
@@ -631,6 +688,7 @@ fn merge_from_base(
         prov.insert(vec!["schema_version".into()], vec![CS::Default]);
     }
     let file = parse_config(&toml::to_string(&table)?)
+        .and_then(|f| f.builtin_tools().map(|_| f))
         .with_context(|| format!("load effective config for {}", cfg.display()))?;
 
     Ok(FileLayers {

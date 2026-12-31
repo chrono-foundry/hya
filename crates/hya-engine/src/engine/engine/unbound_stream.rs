@@ -78,9 +78,9 @@ mod tests {
         bus::EventBus,
         test_support::{runtime, stand_in_registry},
     };
+    use crate::permission::{PermissionPlane, PermissionPolicy};
     use crate::provider::{Capabilities, Provider, ProviderRouter, ReasoningEffort};
     use crate::provider_test_support::{FakeProvider, FakeStep};
-    use crate::tool::{PermissionPlane, PermissionPolicy};
     use hya_domain::domain::{AgentName, Event, FinishReason, ModelRef};
     use std::sync::{Arc, Mutex};
 

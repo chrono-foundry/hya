@@ -9,9 +9,9 @@ use crate::app::{
     model_cache as mc,
     provider_registry::ProviderKinds,
 };
+use crate::permission::PermissionPolicy;
 use crate::plugin::{config::PluginEntry, mcp::McpServerConfig};
 use crate::provider::{ProviderCatalogSnapshot as Snap, ProviderRouter, ReasoningEffort};
-use crate::tool::PermissionPolicy;
 use hya_domain::domain::ModelRef;
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -6,7 +6,7 @@
 //! pinned generation snapshot untouched until interrupted+restarted or explicitly reloaded.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 
 use crate::app::control::McpMap;
 use crate::app::tool_priority::ToolOrder;
+use crate::engine::builtin_contracts::BuiltinSwitches;
 use crate::server::ApiError as V2Error;
 
 use super::launch::{DaemonSpec, upgrade_with_relay};
@@ -33,6 +34,7 @@ const LOG_TARGET: &str = "hya_backend::app::reload";
 struct Applied {
     digest: Option<[u8; 32]>,
     mcp: McpMap,
+    builtin_tools: BuiltinSwitches,
 }
 struct Candidate {
     applied: Applied,
@@ -157,6 +159,7 @@ impl ServerReloader {
             applied: Applied {
                 digest: Some(hash.finalize().into()),
                 mcp: settings.mcp_servers(),
+                builtin_tools: settings.builtin_tools()?,
             },
             values,
             agent,
@@ -235,7 +238,7 @@ impl ServerReloader {
         let mut previous = self.gate.lock().await;
         let before_gen = self.state.server_generation();
         let Candidate {
-            applied,
+            mut applied,
             values,
             agent,
             mut update,
@@ -258,6 +261,16 @@ impl ServerReloader {
         }
         let config_changed = previous.digest != applied.digest;
         let mut errors: Vec<pb::BundleRefreshError> = Vec::new();
+        // The registry takes the switches at startup. The script tool follows
+        // them, so it stays as it is too.
+        if previous.builtin_tools != applied.builtin_tools {
+            applied.builtin_tools = previous.builtin_tools.clone();
+            update.code_tool = None;
+            errors.push(pb::BundleRefreshError {
+                bundle_id: String::new(),
+                message: "tools.builtin changed; restart hya to apply it".into(),
+            });
+        }
         let mut bundles_changed = false;
         if config_changed || !watched {
             self.state.publish_config(update, agent, values).await;
@@ -477,6 +490,10 @@ impl ServerReloadControl for ServerReloader {
 
     fn tool_orders(&self) -> std::collections::BTreeMap<String, ToolOrder> {
         self.catalog_refresh.tool_orders()
+    }
+
+    fn tool_order_errors(&self, roots: &[PathBuf]) -> Vec<String> {
+        self.catalog_refresh.tool_order_errors(roots)
     }
 
     fn set_tool_order<'a>(

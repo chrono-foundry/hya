@@ -74,6 +74,15 @@ impl ProjectionRead for SessionStore {
     ) -> Result<Arc<Projection>, StoreError> {
         SessionStore::read_projection_shared(self, session).await
     }
+    async fn read_session_head(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
+        SessionStore::read_session_head(self, session).await
+    }
+    async fn read_session_head_core(
+        &self,
+        session: SessionId,
+    ) -> Result<Arc<Projection>, StoreError> {
+        SessionStore::read_session_head_core(self, session).await
+    }
     async fn read_projection(&self, session: SessionId) -> Result<Projection, StoreError> {
         SessionStore::read_projection(self, session).await
     }

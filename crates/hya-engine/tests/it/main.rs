@@ -10,12 +10,13 @@ mod fixtures;
 pub mod journal;
 
 use fake::{FakeProvider, FakeStep};
-use hya_bundle_catalog::bundle::BundleCatalog;
+use hya_bus_host::bundle::BundleCatalog;
 use hya_domain::domain::{Event, EventSeq, FinishReason, ModelRef, Projection, SessionId};
 use hya_engine::engine::{AgentCatalog, EventBus, RuntimeRegistry, SessionEngine};
+use hya_engine::permission::{PermissionPlane, PermissionPolicy};
 use hya_model::provider::{ModelRouting, ResolvedRoute};
 use hya_session::store::{GuardedAppend, StoreError, ports::*};
-use hya_tool_runtime::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
+use hya_tool_api::tool::ToolRegistry;
 use journal::Journal;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::TryRecvError;

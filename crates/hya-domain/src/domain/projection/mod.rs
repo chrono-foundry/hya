@@ -268,7 +268,52 @@ pub enum SessionArchiveError {
     NotRoot,
 }
 
+impl RevertProjection {
+    /// Only the text of the first hidden message and the number of the others.
+    fn head(&self) -> Self {
+        let mut hidden: Vec<_> = self
+            .hidden
+            .iter()
+            .map(|m| MessageProjection::new(m.id, m.role))
+            .collect();
+        if let (Some(head), Some(first)) = (hidden.first_mut(), self.hidden.first()) {
+            let text = |p: &&PartProjection| matches!(p, PartProjection::Text { .. });
+            head.parts = first.parts.iter().filter(text).cloned().collect();
+        }
+        Self {
+            message: self.message,
+            hidden,
+            files: self.files.clone(),
+        }
+    }
+}
+
 impl MessageProjection {
+    fn new(id: MessageId, role: Role) -> Self {
+        Self {
+            id,
+            role,
+            agent: None,
+            model: None,
+            time_created: None,
+            time_updated: None,
+            config_generation: None,
+            finish: None,
+            cause: None,
+            tokens: None,
+            usage: None,
+            cost: CostTotal::default(),
+            context_seq: 0,
+            files: Vec::new(),
+            agents: Vec::new(),
+            parts: Vec::new(),
+            step_starts: Vec::new(),
+            last_step_start: None,
+            folded_parts: 0,
+            file_changes: Vec::new(),
+            error: None,
+        }
+    }
     /// Model that produced this message: latest recorded round's model, else requested model.
     #[must_use]
     pub fn served_model(&self) -> Option<&ModelRef> {
@@ -414,6 +459,47 @@ impl Projection {
                 m.time_updated
                     .map_or(env.ts_millis, |t| t.max(env.ts_millis)),
             );
+        }
+    }
+    /// This projection without its messages and file stamps, which make up
+    /// most of its size. A revert keeps what `SessionInfo` shows of it.
+    #[must_use]
+    pub fn head(&self) -> Self {
+        let s = &self.session;
+        Self {
+            session: SessionProjection {
+                id: s.id,
+                parent: s.parent,
+                agent: s.agent.clone(),
+                model: s.model.clone(),
+                workdir: s.workdir.clone(),
+                initial_context: s.initial_context.clone(),
+                instructions: s.instructions.clone(),
+                project: s.project,
+                kind: s.kind,
+                agent_model_overrides: s.agent_model_overrides.clone(),
+                permission_mode: s.permission_mode.clone(),
+                pending_groups: s.pending_groups.clone(),
+                active_grants: s.active_grants.clone(),
+                title: s.title.clone(),
+                metadata: s.metadata.clone(),
+                archived: s.archived.clone(),
+                ephemeral: s.ephemeral,
+                additional_roots: s.additional_roots.clone(),
+                messages: Vec::new(),
+                forked_from: s.forked_from,
+                forked_before: s.forked_before,
+                files: BTreeMap::new(),
+                revert: s.revert.as_ref().map(RevertProjection::head),
+                usage: s.usage.clone(),
+                cost: s.cost,
+                todos: s.todos.clone(),
+                jobs: s.jobs.clone(),
+                todo_last_id: s.todo_last_id,
+                file_revision: s.file_revision,
+            },
+            extensions: self.extensions.clone(),
+            last_seq: self.last_seq,
         }
     }
     /// Encode this projection as a durable snapshot without extension reducer signatures.
@@ -747,27 +833,9 @@ impl Projection {
                 if self.message_mut(*message).is_none() {
                     self.session.revert = None;
                     self.session.messages.push(MessageProjection {
-                        id: *message,
-                        role: *role,
                         agent: agent.clone(),
                         model: model.clone(),
-                        time_created: None,
-                        time_updated: None,
-                        config_generation: None,
-                        finish: None,
-                        cause: None,
-                        tokens: None,
-                        usage: None,
-                        cost: CostTotal::default(),
-                        context_seq: 0,
-                        files: Vec::new(),
-                        agents: Vec::new(),
-                        parts: Vec::new(),
-                        step_starts: Vec::new(),
-                        last_step_start: None,
-                        folded_parts: 0,
-                        file_changes: Vec::new(),
-                        error: None,
+                        ..MessageProjection::new(*message, *role)
                     });
                 }
             }

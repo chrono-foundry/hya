@@ -18,12 +18,12 @@ use hya_backend::engine::hooks::{
     NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
 use hya_backend::engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::provider::{
     CompletionRequest, EventStream, HttpProvider, Provider, ProviderError, RouteCredential,
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::host_runtime::{HostError, SHELL_COMMAND};
-use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, Message, MessageId, Part, PartProjection, Role, SessionId, ToolPartState,
 };
@@ -95,7 +95,7 @@ async fn policy_shell_engine(
     policy: PermissionPolicy,
 ) -> (
     SessionEngine,
-    tokio::sync::mpsc::UnboundedReceiver<hya_backend::tool::AskRequest>,
+    tokio::sync::mpsc::UnboundedReceiver<hya_backend::permission::AskRequest>,
     SessionId,
     AgentSpec,
     support::TestDir,

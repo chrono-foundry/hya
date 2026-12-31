@@ -10,6 +10,7 @@ mod hooks_dispatch;
 pub(super) use crate::provider_test_support::request as wire_request;
 use std::path::PathBuf;
 
+use hya_backend::permission::{PermissionPlane, PermissionPolicy};
 use hya_backend::plugin::config::PluginSpec;
 use hya_backend::plugin::messages::{
     CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams,
@@ -17,7 +18,7 @@ use hya_backend::plugin::messages::{
     ModelFallbackParams, PermissionApproveParams, PermissionOutcomeWire, SessionLifecycleParams,
     WireResource,
 };
-use hya_backend::tool::{Action, InteractionPlane, PermissionPlane, PermissionPolicy, ToolCtx};
+use hya_backend::tool::{Action, InteractionPlane, ToolCtx};
 use hya_native_v3_wire::domain::{ModelRef, SessionId};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;

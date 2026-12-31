@@ -48,7 +48,7 @@ hya-store = { workspace = true }
 hya-code-mode.workspace = true
 hya-plugin-host.workspace = true
 hya-providers.workspace = true
-hya-tool-runtime.workspace = true
+hya-tool-api.workspace = true
 hya-version = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

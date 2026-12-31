@@ -1,7 +1,6 @@
 //! Control interfaces shared by the runtime and its callers. HTTP response
 //! formatting and gRPC status conversion stay in the server adapters.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
@@ -12,12 +11,8 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
-use crate::plugin::mcp::{McpServerConfig, McpStatus};
-use crate::tool::{Action, ProjectTrust, ProjectTrustStatus};
-
-pub fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+use crate::permission::{ProjectTrust, ProjectTrustStatus};
+use crate::tool::Action;
 
 /// Application failure with a stable v2 error code.
 #[derive(Debug)]
@@ -94,6 +89,8 @@ pub trait UpdateControl: Send + Sync {
     ) -> Result<pb::RollbackUpdateResponse, ApiError>;
 }
 
+pub use hya_bus_host::load::runtime_reconcile::{EmptyMcpControl, McpControl, McpMap};
+
 pub struct ProjectTrustView {
     pub canonical_path: PathBuf,
     pub trust: ProjectTrustStatus,
@@ -105,34 +102,6 @@ pub struct StoredRuleView {
     pub project_path: Option<PathBuf>,
     pub permission: RulePermission,
     pub rule: String,
-}
-
-pub type McpMap = BTreeMap<String, McpServerConfig>;
-
-pub trait McpControl: Send + Sync {
-    fn status(&self) -> BoxFuture<'_, BTreeMap<String, McpStatus>>;
-    fn upsert(&self, name: String, config: McpServerConfig) -> BoxFuture<'_, Result<(), String>>;
-    fn set_enabled(&self, name: String, enabled: bool) -> BoxFuture<'_, Result<bool, String>>;
-    fn resources(&self) -> BoxFuture<'_, BTreeMap<String, Value>>;
-    fn tools(&self) -> BoxFuture<'_, BTreeMap<String, Vec<String>>> {
-        Box::pin(async { BTreeMap::new() })
-    }
-}
-
-pub struct EmptyMcpControl;
-impl McpControl for EmptyMcpControl {
-    fn status(&self) -> BoxFuture<'_, BTreeMap<String, McpStatus>> {
-        Box::pin(async { BTreeMap::new() })
-    }
-    fn upsert(&self, _: String, _: McpServerConfig) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Err("MCP reconciliation is unavailable".into()) })
-    }
-    fn set_enabled(&self, _: String, _: bool) -> BoxFuture<'_, Result<bool, String>> {
-        Box::pin(async { Ok(false) })
-    }
-    fn resources(&self) -> BoxFuture<'_, BTreeMap<String, Value>> {
-        Box::pin(async { BTreeMap::new() })
-    }
 }
 
 pub trait PermissionsControl: Send + Sync {

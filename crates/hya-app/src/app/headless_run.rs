@@ -73,7 +73,7 @@ pub async fn run_headless_lead(
 /// Deliver pending notices and wait for the lead's finite jobs until they
 /// finish, the run is cancelled, or the budget's final window begins.
 async fn await_root_jobs(
-    hub: &crate::tool::jobs::JobHub,
+    hub: &crate::jobs::JobHub,
     session: SessionId,
     deadline: Option<&RunDeadline>,
     cancel: &CancellationToken,
@@ -134,7 +134,10 @@ async fn run_lead(
         work.extend(missing_deliverables(gate));
         let proj = engine.read_projection_shared(session).await?;
         let narr = narration(&proj, finish).or_else(|| {
-            if ran_known_tool || notices != 0 {
+            if ran_known_tool
+                || notices != 0
+                || engine.runtime_registry().switches().leaves_no_tools()
+            {
                 return None;
             }
             let offline = proj
@@ -512,8 +515,9 @@ mod tests {
     #[tokio::test]
     async fn lead_emits_only_turn_ended_for_each_completed_turn() -> anyhow::Result<()> {
         use crate::engine::{BARE_AGENT_ID, EventBus, RuntimeRegistry};
+        use crate::permission::{PermissionPlane, PermissionPolicy};
+        use crate::tool::ToolRegistry;
         use crate::tool::host_runtime::{HookPoint, HostError, NativeHeadlessRunInput, NativeHook};
-        use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
         use hya_store::store::SessionStore;
         use std::sync::{Arc, Mutex};
 
@@ -627,7 +631,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn finite_job_wait_uses_final_window_or_waits_for_completion() {
-        use crate::tool::jobs::{JobEnd, JobHub, NewJob};
+        use crate::jobs::JobHub;
+        use crate::tool::jobs::{JobEnd, NewJob};
         use hya_domain::domain::JobEndReason;
 
         let session = SessionId::new();
@@ -637,24 +642,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output_path = dir.path().join("job.log");
         std::fs::write(&output_path, "done\n").unwrap();
-        hub.register(NewJob {
-            session,
-            root: true,
-            service: false,
-            id: id.clone(),
-            call: None,
-            command: "build".into(),
-            cwd: dir.path().display().to_string(),
-            pgid: 0,
-            output_path,
-            stop: CancellationToken::new(),
-            done,
-            released: tokio::sync::oneshot::channel().1,
-            sink: None,
-            input: None,
-            notify: None,
-        })
-        .await;
+        hub.clone()
+            .register(NewJob {
+                session,
+                root: true,
+                service: false,
+                id: id.clone(),
+                call: None,
+                command: "build".into(),
+                cwd: dir.path().display().to_string(),
+                pgid: 0,
+                output_path,
+                stop: CancellationToken::new(),
+                done,
+                released: tokio::sync::oneshot::channel().1,
+                sink: None,
+                input: None,
+                notify: None,
+            })
+            .await;
 
         let cancel = CancellationToken::new();
         let budget = RunDeadline::new(tokio::time::Instant::now(), Duration::from_secs(93));

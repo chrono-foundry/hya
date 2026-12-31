@@ -7,6 +7,8 @@ mod bare_launch;
 mod bare_runtime;
 mod break_glass;
 mod bridge_cli;
+#[cfg(unix)]
+mod builtin_switches;
 mod bundle;
 mod bundle_api;
 mod bundle_cli;
@@ -66,6 +68,8 @@ mod store;
 #[path = "../../../../tests/fixtures/store.rs"]
 mod test_store;
 mod tool;
+#[cfg(unix)]
+mod tool_contracts;
 #[cfg(unix)]
 mod update_abi;
 mod v2_no_process_cwd;

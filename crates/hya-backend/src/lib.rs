@@ -32,12 +32,12 @@ mod sigstore_fixture;
 pub use hya_bundle_package::bundle;
 pub use hya_bundle_trust::bundle_trust;
 pub use hya_code_mode::code_mode;
-pub use hya_engine::{core_kernel, engine};
+pub use hya_engine::{core_kernel, engine, jobs, permission};
 pub use hya_plugin_host::plugin;
 pub use hya_providers::provider;
 pub use hya_relay_net::relay_net;
 pub use hya_store::store;
-pub use hya_tool_runtime::tool;
+pub use hya_tool_api::tool;
 pub use hya_version as version;
 
 pub use hya_native_v3_host::tool_loader;
@@ -554,7 +554,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             admin::cmd_session(resolve_default_db(cli.db.as_deref())?, command).await
         }
         Some(Command::Agent { command }) => admin::cmd_agent(command, &rt_flags()).await,
-        Some(Command::Bus { command }) => bus_cli::cmd_bus(command, &db()?, &rt_flags()).await,
+        Some(Command::Bus { command }) => bus_cli::cmd_bus(command, &db()?).await,
         Some(Command::Bundle { command }) => {
             let sel = app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
             bundle_tooling::cli::dispatch::run_with_selection(

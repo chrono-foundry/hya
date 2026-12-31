@@ -1,16 +1,12 @@
-//! Environment paths, staged writes, file locks and directory cleanup.
+//! Environment paths, staged writes, file and locks.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context as _;
 
-pub fn env_path(k: &str) -> Option<PathBuf> {
-    std::env::var_os(k)
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-}
+pub use hya_bus_host::load::files::env_path;
 
 pub fn lock_for(path: &Path) -> anyhow::Result<File> {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -71,13 +67,4 @@ pub(super) fn stage_replace(
     }
     tmp.as_file().sync_all()?;
     Ok(tmp)
-}
-
-pub(crate) struct DirGuard(pub(crate) Option<PathBuf>);
-impl Drop for DirGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
 }

@@ -1,12 +1,13 @@
 use super::AppHostRuntime;
 use crate::engine::{AgentCatalog, CategoryRegistry, EventBus, RuntimeRegistry, SessionEngine};
+use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::tool::ToolRegistry;
 use crate::tool::host_runtime::{
     HookPoint, HostError, HostProcessKind, HostRuntime, HostRuntimeContext, ModelCallRequest,
     ModelRouteEntry, ModelStreamChunk, NativeHook, ports,
 };
-use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
 use hya_domain::domain::{
     Envelope, Event, EventSeq, FinishReason, MessageId, OwnerRunId, SessionId,
 };
@@ -685,15 +686,13 @@ async fn probe_account_uses_real_provider_protocol_auth_headers_not_generic_bear
         .unwrap();
 
     let mut kinds = crate::app::provider_registry::ProviderKinds::core();
-    kinds
-        .register(
-            "test",
-            ProviderKindEntry {
-                protocol: Arc::new(AnthropicLikeProtocol),
-                auth_flow: None,
-            },
-        )
-        .unwrap();
+    kinds.register(
+        "test",
+        ProviderKindEntry {
+            protocol: Arc::new(AnthropicLikeProtocol),
+            auth_flow: None,
+        },
+    );
 
     let store = SessionStore::connect_memory().await.unwrap();
     let agent = crate::fixtures::agent("build", "fake", dir.path().to_path_buf());

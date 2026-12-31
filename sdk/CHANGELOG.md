@@ -25,12 +25,18 @@
 
 - CatalogReader revision 3 adds `permissions_file`, `models_file` and `additional_config_files` to `RuntimeContext`. The host resolves both paths using the active configuration layers. Require revision 3 to rely on these fields. Rust consumers constructing the message can use `..Default::default()` for unused fields.
 
-- Hook revision 4 adds `command_reads` to `PermissionAskInput`, also nested in `PermissionApproveInput`: the host parsed the command of a foreground `bash` call, established that it only reads, and lists the paths it names. An absent field means unknown and is what older hosts report. Rust consumers constructing the message can use `..Default::default()` for unused fields.
+- Hook revision 4 adds `command_reads` to `PermissionAskInput`, also nested in `PermissionApproveInput`: the host parsed the foreground command of `bash` or of another tool with `"permission": "command"`, established that it only reads, and lists the paths it names. An absent field means unknown and is what older hosts report. Rust consumers constructing the message can use `..Default::default()` for unused fields.
+
+- `hya-domain` holds the native bundle requirements (`NativeV3Metadata`, `NativeV3Interface`, `NativeV3Encoding`) and `Bundle::native_v3_metadata`. Existing callers need no changes.
+
+- `hya_domain::domain::tool_contract` is new: what a tool tells the host about its calls, declared as `contract` in a tool descriptor. `hya_domain::domain::context::marker_criteria` takes `todo_offered` and returns `Option<String>`. Pass `true` and unwrap the result to get the former text.
 
 - Reorganize the protocol, hya-bus, Native ABI and TUI extension guides. No API changes or migration required for this documentation update.
 - Document that a bundle needs no mount for a hook point that it declares for others to implement (`<bundle-id>:<point>`). Hosts 0.68.1 to 0.68.3 wrongly skip such a bundle.
 - `BundleSummary.state` can be `failed`: the server could not load the bundle, and `error` gives the reason. Hosts up to 0.68.4 report `active`. No field changes.
 - Remove the retired `hya/workflow` bundle and `*.hya.md` workflows from the examples. No API changes.
+- `HydrateTuiRequest.sessionLimit` (`session_limit`) limits the sessions in the response to the most recently updated ones. Without it, or with 0, the response has up to 500 as before. Older JSON servers reject the field with `400 invalid_argument`; send the request again without it. Rust consumers constructing the message can use `..Default::default()` for unused fields.
+- `hya_domain::domain::Projection::head` returns a projection without its messages and file stamps. Existing callers need no changes.
 
 Adds explicit session model clearing to the `hya.v2` update contract and the
 canonical event stream. The public `Event` enum gains `ModelCleared`, and the

@@ -54,9 +54,10 @@ impl ports::RuntimeStatus for AppHostRuntime {
 mod tests {
     use super::AppHostRuntime;
     use crate::engine::{AgentCatalog, CategoryRegistry, EventBus, RuntimeRegistry, SessionEngine};
+    use crate::permission::{PermissionPlane, PermissionPolicy};
     use crate::provider_test_support::FakeProvider;
+    use crate::tool::ToolRegistry;
     use crate::tool::host_runtime::{BundleStateEntry, HostError, HostRuntime as _, NoHost, ports};
-    use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
     use hya_domain::domain::{OwnerRunId, SessionId};
     use hya_store::store::SessionStore;
     use serde_json::{Value, json};
