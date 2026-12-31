@@ -821,6 +821,20 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
     let dir = support::tempdir("session-bundle-pin");
     let target = create_session(&app, &dir).await;
     let other = create_session(&app, &dir).await;
+    // A generation without a bundle change leaves the session behind, but its bundles are current.
+    runtime
+        .refresh(|candidate| {
+            candidate.upsert_sources(vec![hya_backend::engine::RuntimeSource::new(
+                hya_backend::engine::RuntimeSourceId::mcp("docs"),
+                [1; 32],
+                Arc::new(()),
+                Vec::new(),
+            )])
+        })
+        .unwrap();
+    let behind = ok_get(&app, &format!("/v2/sessions/{target}")).await;
+    assert_eq!(behind["reloadPending"], true, "{behind}");
+    assert_ne!(behind["bundlesOutdated"], true, "{behind}");
     publish(2);
 
     let template = |commands: Value| {

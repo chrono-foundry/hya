@@ -418,13 +418,11 @@ impl SessionEngine {
         }
         Ok(out)
     }
+    /// Whether the scope of `s` offers other bundles than its tree is pinned to.
+    /// An older runtime generation alone does not count: it also advances for
+    /// provider and configuration changes and when another scope is loaded.
     pub async fn session_bundles_outdated(&self, s: Sid, p: &Projection) -> R<bool> {
         let root = self.bundle_root(s).await?;
-        if let Some((rt_gen, _)) = self.turn_gate.bundle_sessions.generation_state(root)
-            && rt_gen != self.current_generation_id()
-        {
-            return Ok(true);
-        }
         let Some(pin) = self.turn_gate.bundle_sessions.pin(root) else {
             return Ok(false);
         };

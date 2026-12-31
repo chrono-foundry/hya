@@ -588,9 +588,11 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       ...(nextGen ? { runtimeGeneration: nextGen } : {}),
       ...(g.latestGeneration ? { latestGeneration: g.latestGeneration } : {}),
       reloadPending: g.reloadPending === true,
-      bundlesOutdated: g.reloadPending === true,
+      bundlesOutdated: g.reloadPending === true && sel.bundlesOutdated === true,
     }
     store.syncSession(next)
+    // The event does not say what changed; the session does.
+    if (g.reloadPending) sessionRefreshLater.schedule()
     if (g.latestGeneration) store.set("serverGeneration", g.latestGeneration)
     if (nextGen && nextGen !== prevGen) {
       void Promise.allSettled([refreshPinnedCatalog(sel.id), refreshExtensions(sel.id)])

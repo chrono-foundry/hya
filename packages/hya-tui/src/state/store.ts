@@ -935,7 +935,8 @@ export function sessionUpdateBanner(s: Pick<AppState, "running" | "selected" | "
     const label = ver ? `hya ${ver} ready` : "new hya server ready"
     return busy ? `${label} · /reload or interrupt+restart to switch` : `${label} · /reload to switch`
   }
-  if (sel && isSessionPinnedToOlderGeneration(sel)) {
+  // An older generation alone is no news: it also rises for provider changes and other Projects.
+  if (sel?.bundlesOutdated) {
     return busy ? "update available · /reload or interrupt+restart to apply" : "newer bundles installed · /reload to use them"
   }
   return undefined
