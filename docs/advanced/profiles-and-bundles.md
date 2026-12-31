@@ -347,7 +347,7 @@ Use `--no-deps` to install only the requested targets, including Git sources and
 <details class="guide-detail">
 <summary>Diagnose an inactive bundle</summary>
 
-Installing a dependency leaves its existing disabled state intact. Check `hya bundle list`, `hya bundle info`, or `hya doctor`. The status `inactive (missing ...)` or `inactive (disabled ...)` names the dependency at the end of the chain. Invoking an inactive bundle's command also reports unmet prerequisites. The status `failed (...)` means that the running daemon could not load the bundle, and gives its reason. After you fix the cause, run `hya bundle refresh`.
+Installing a dependency leaves its existing disabled state intact. Check `hya bundle list`, `hya bundle info`, or `hya doctor`. The status `inactive (missing ...)` or `inactive (disabled ...)` names the dependency at the end of the chain. Invoking an inactive bundle's command also reports unmet prerequisites. The status `failed (...)` means that the running daemon could not load the bundle, and gives its reason. `hya doctor` then reports a failed bundle check, and `hya exec` prints a warning that names the bundle, because its tools and hooks do not apply. After you fix the cause, run `hya bundle refresh`.
 
 Install the missing package or run `hya bundle enable <BUNDLE_ID>` in the intended profile.
 
@@ -410,6 +410,10 @@ hya bundle install --claude './marketplace#code-review'
 <summary>Imported files and hook matching</summary>
 
 Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and standard lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreCompact`, `SessionStart`, `SessionEnd`) automatically.
+
+The plugin's hooks, skills, commands and MCP servers apply to every agent, including the main agent, also when the plugin brings agents of its own.
+
+A command or skill without a `name` takes the name of its file or directory. Without a `description`, Hya uses the first line of its text. Scripts that are executable in the plugin stay executable. To apply these rules to a plugin that an older version of Hya imported, remove it and import it again.
 
 An empty `matcher` or `*` matches every tool. Names separated by `|` or `,` match exactly. Other values are unanchored JavaScript regular expressions such as `mcp__.*` or `^Notebook`. Hya rejects invalid regular expressions.
 

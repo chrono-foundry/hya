@@ -10,13 +10,18 @@ export const VERSION = "1.0.0", PROTOCOL_VERSION = 1
 export type RuntimeOptions = { readonly input: ReadableStream<Uint8Array>; readonly stdout: TextSink; readonly stderr: TextSink; readonly version: string; readonly pluginId: string; readonly pluginDir?: string; readonly bundleRuntime?: string; readonly env?: Readonly<Record<string, string | undefined>> }
 type Loaded = { readonly skills: readonly TranslatedSkill[]; readonly hookGroups: Readonly<Record<string, readonly CompiledHookGroup[]>>; readonly hookEventNames?: Readonly<Record<string, string>> }
 
-function loadSnapshot(file: string): Loaded {
+function loadSnapshot(file: string, bundleRoot: string): Loaded {
   const d = JSON.parse(fs.readFileSync(file, "utf8")) as unknown
   if (!isRecord(d) || d.format_version !== 1 || !Array.isArray(d.skills) || !isRecord(d.hookGroups)) throw new Error(`${file} is not a Claude bundle runtime snapshot`)
   const hookEventNames = isRecord(d.hookEventNames) ? d.hookEventNames as Readonly<Record<string, string>> : undefined
   const hookGroups = Object.fromEntries(Object.entries(d.hookGroups).map(([name, groups]) => [
     name, (groups as readonly ClaudeHookGroup[]).map((g) => ({ ...g, matches: compileHookMatcher(hookEventNames?.[name] ?? name, g.matcher) })),
   ]))
+  // Archives keep no file modes, so the import lists the scripts that were executable.
+  if (Array.isArray(d.executables)) for (const rel of d.executables) {
+    const target = path.resolve(bundleRoot, String(rel))
+    if (target.startsWith(bundleRoot + path.sep) && fs.lstatSync(target).isFile()) fs.chmodSync(target, 0o700)
+  }
   return { skills: d.skills as readonly TranslatedSkill[], hookGroups, hookEventNames }
 }
 
@@ -34,8 +39,8 @@ export async function runAdapter(options: RuntimeOptions): Promise<void> {
       const err = !isRecord(params) ? "params must be an object" : params.protocol_version !== PROTOCOL_VERSION ? `params.protocol_version must be ${PROTOCOL_VERSION}` : !isRecord(params.host) || !isNonEmptyString(params.host.name) || !isNonEmptyString(params.host.version) ? "params.host must carry name and version strings" : undefined
       if (err) return bad(id, err)
       try {
-        if (options.bundleRuntime) {
-          tr = loadSnapshot(options.bundleRuntime)
+        if (options.bundleRuntime && bundleRoot) {
+          tr = loadSnapshot(options.bundleRuntime, bundleRoot)
         } else {
           const src = options.pluginDir ? readPluginJson(options.pluginDir) : undefined
           if (!src) throw new Error(options.pluginDir ? `${options.pluginDir} is not a Claude Code plugin (missing plugin.json)` : "no --plugin-dir was supplied")

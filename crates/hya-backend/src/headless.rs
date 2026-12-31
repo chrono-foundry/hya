@@ -784,6 +784,22 @@ async fn lead_prompt(
     })
 }
 
+/// Name the bundles whose tools, hooks and skills this run does without.
+fn warn_failed_bundles(failed: &std::collections::BTreeMap<String, String>, advice: &str) {
+    let ids: Vec<_> = failed
+        .iter()
+        .filter(|(id, error)| !crate::app::bundle_view::is_unmet_prerequisite(id, error))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if !ids.is_empty() {
+        eprintln!(
+            "hya: warning: {} bundle(s) failed to load: {}. For the reasons, {advice}.",
+            ids.len(),
+            ids.join(", ")
+        );
+    }
+}
+
 async fn routed_exec(
     url: &str,
     prompt: String,
@@ -794,6 +810,10 @@ async fn routed_exec(
     cont: bool,
 ) -> Result<()> {
     let (sdk, wd) = sdk_client(url)?;
+    let dir = std::path::Path::new(&wd);
+    if let Ok(failed) = crate::bundle_tooling::cli::install::load_failures(url, dir).await {
+        warn_failed_bundles(&failed, "run `hya doctor`");
+    }
     let created = session.is_none() && !cont;
     let id = if let Some(ex) = session {
         ex
@@ -1167,6 +1187,17 @@ async fn cmd_exec(
             return Err(e);
         }
     };
+    {
+        let engine = rt.built.engine();
+        if let (Ok((scope, _)), Ok(binding)) = (
+            engine.catalog_place_for_session(session).await,
+            engine.acquire_session_catalog(session).await,
+        ) {
+            let errors = engine.bundle_errors(&scope).await;
+            let failed = crate::app::bundle_view::failures(errors, &binding);
+            warn_failed_bundles(&failed, "run `hya server start`, then `hya doctor`");
+        }
+    }
     if let Some(mode) = permission_mode {
         let set = async {
             let engine = rt.built.engine();

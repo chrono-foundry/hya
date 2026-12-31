@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use crate::app::bundle_registry::LoadedBundleRegistryRecord;
+use crate::app::bundle_registry::{BundleRegistryError, LoadedBundleRegistryRecord};
 use crate::bundle::prepare::arrays_without_items;
 use crate::bundle::{
     Bundle, BundleSource, PreparedCatalog, SourceFile, all_resources, inspect_public_package,
@@ -384,6 +384,16 @@ fn find_secret(text: &str) -> Option<&'static str> {
 
 async fn set_enabled(id: &str, en: bool, db: &str, fb: &FindBackend) -> anyhow::Result<()> {
     let profile = crate::app::config::state_profile()?;
+    if crate::bundle::is_bundle_identity(id) {
+        let known =
+            bundle_admin::listings(&profile, project_bundles_dir().as_deref(), None).await?;
+        check(
+            known.iter().any(|b| b.id == id),
+            BundleRegistryError::BundleNotFound {
+                bundle_id: id.into(),
+            },
+        )?;
+    }
     bundle_admin::set_enabled(&profile, id, en).await?;
     println!(
         "{} {id} in profile {profile}",
@@ -571,7 +581,11 @@ async fn run_protocol_smoke(
     files: Option<&[SourceFile]>,
 ) -> anyhow::Result<String> {
     let id = &b.identity().id;
-    let Some(proc) = prep.bundle_process(id) else {
+    let managed = match prep.bundle_process(id) {
+        Some(_) => None,
+        None => crate::app::bundle_runtime::managed_js_process(b)?,
+    };
+    let Some(proc) = prep.bundle_process(id).or(managed.as_ref()) else {
         return Ok("skipped (no process runtime)".into());
     };
     let tmp = tempfile::tempdir()?;

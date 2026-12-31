@@ -43,6 +43,26 @@ export function parseFrontmatter(text: string) {
   return { scalars, lists: Object.fromEntries(Object.entries(rawLists).filter(([, v]) => v.length > 0)) as Record<string, readonly string[]>, body: lines.slice(end + 1).join("\n") }
 }
 
+/** Give a skill or command the frontmatter that hya requires: Claude Code takes a missing name from the file and shows a line of the body as the description. */
+export function skillWithIdentity(text: string, id: string, plugin: string): string {
+  const src = text.replace(/^\uFEFF/, "").replace(/^[\r\n]+/, ""), m = /^---[ \t]*\r?\n((?:[^\n]*\n)*?)(---[ \t]*(?:\r?\n|$))/.exec(src)
+  const front = m?.[1] ?? "", body = m ? src.slice(m[0].length) : src
+  // A key owns the lines up to the next key, as in hya's own parser.
+  const block = (key: string) => new RegExp(`^(["']?)${key}\\1[ \\t]*:(?=\\s)[^\\n]*\\n(?:(?!["']?[\\w-]+["']?[ \\t]*:\\s)[^\\n]*\\n)*`, "gm")
+  const drop = (key: string, from: string) => from.replace(block(key), "")
+  // hya reads each key by itself when the whole frontmatter is not valid YAML, and invalid text as it stands.
+  const value = (key: string): unknown => {
+    const own = front.match(block(key))?.[0] ?? ""
+    for (const yaml of [front, own]) try { const v: unknown = Bun.YAML.parse(yaml); return isRecord(v) ? v[key] : undefined } catch { /* try the key alone */ }
+    return own
+  }
+  const keepsDescription = value("description") != null
+  if (value("name") === id && keepsDescription) return text
+  const first = body.split(/\r?\n/).map((l) => l.replace(/^#+\s*/, "").trim()).find((l) => l && l !== "---")
+  const rest = drop("name", keepsDescription ? front : drop("description", front))
+  return `---\nname: ${JSON.stringify(id)}\n${keepsDescription ? "" : `description: ${JSON.stringify([...(first ?? `${id} from the ${plugin} plugin`)].slice(0, 200).join(""))}\n`}${rest}${m?.[2] ?? "---\n"}${body}`
+}
+
 export const agentMetaFrom = (text: string, fallback: string) => { const fm = parseFrontmatter(text); return { name: fm.scalars.name || fallback, description: fm.scalars.description ?? "", tools: fm.lists.tools ?? [], model: fm.scalars.model ?? "inherit" } }
 
 function readValidatedHooks(dir: string): unknown {
@@ -67,7 +87,12 @@ export function translatePlugin(dir: string) {
   const source = readPluginJson(dir); if (!source) throw new TranslateError(`${dir} is not a Claude Code plugin: missing plugin.json`)
   const namespace = sanitizeToken(source.manifest.name); if (!namespace) throw new TranslateError(`plugin name ${JSON.stringify(source.manifest.name)} sanitizes to an empty namespace`)
   const usedIds = new Set(["mcp", "harness", "builtin", "plugin"]), skills: TranslatedSkill[] = []
-  const addSkill = (seed: string, f: string) => { const content = readBounded(f), id = uniqueId(sanitizeToken(seed), usedIds); skills.push({ id, path: `skills/${id}.md`, content, digest: sha256Hex(content) }) }
+  const addSkill = (seed: string, f: string) => {
+    const raw = readBounded(f); if (parseFrontmatter(raw).scalars.disable?.toLowerCase() === "true") return
+    const id = uniqueId(sanitizeToken(seed), usedIds), content = skillWithIdentity(raw, id, source.manifest.name)
+    if (Buffer.byteLength(content) > MAX_SKILL_CONTENT_BYTES) throw new TranslateError(`${f} exceeds the ${MAX_SKILL_CONTENT_BYTES}-byte skill limit`)
+    skills.push({ id, path: `skills/${id}.md`, content, digest: sha256Hex(content) })
+  }
   if (fs.existsSync(path.join(dir, "skills"))) for (const e of sorted(path.join(dir, "skills"))) { const f = path.join(dir, "skills", e, "SKILL.md"); if (fs.statSync(path.join(dir, "skills", e)).isDirectory() && fs.existsSync(f)) addSkill(e, f) }
   for (const f of listMd(path.join(dir, "commands"))) addSkill(path.basename(f, ".md"), f)
   const mcp: { id: string; path: string; content: string }[] = []
@@ -88,15 +113,19 @@ export function translatePlugin(dir: string) {
     return { id, description: meta.description || source.manifest.description, promptPath: `prompts/${id}.md`, prompt: body ? `${body}\n` : `You operate the ${source.manifest.name} plugin.\n`, tools: meta.tools.map((t) => `harness:tool/${sanitizeToken(t)}`), ...(meta.model === "inherit" ? {} : { model: meta.model }) }
   })
   const { groups: hookGroups, eventNames: hookEventNames } = parseClaudeHooks(readValidatedHooks(dir)), hookNames = Object.keys(hookGroups).filter((n) => (hookGroups[n]?.length ?? 0) > 0).sort()
-  const identity = { id: `claude/${namespace}`, version: source.manifest.version, publisher: "claude" }, runtimePath = "runtime/claude-plugin.json", hooksPath = "hooks/hooks.json", supportFiles: { path: string; content: string }[] = []
+  const identity = { id: `claude/${namespace}`, version: source.manifest.version, publisher: "claude" }, runtimePath = "runtime/claude-plugin.json", hooksPath = "hooks/hooks.json", supportFiles: { path: string; content: string }[] = [], executables: string[] = []
   const walk = (d: string) => {
     for (const e of sorted(d)) if (e !== ".git" && e !== "node_modules") {
       const abs = path.join(d, e), st = fs.lstatSync(abs)
       if (st.isSymbolicLink()) throw new TranslateError(`${abs} is a symlink; Claude bundle imports require closed regular-file sources`)
-      if (st.isDirectory()) walk(abs); else if (st.isFile()) supportFiles.push({ path: `claude-plugin/${path.relative(dir, abs).split(path.sep).join("/")}`, content: fs.readFileSync(abs, "utf8") })
+      if (st.isDirectory()) walk(abs); else if (st.isFile()) {
+        const rel = path.relative(dir, abs).split(path.sep).join("/")
+        supportFiles.push({ path: `claude-plugin/${rel}`, content: fs.readFileSync(abs, "utf8") })
+        if (st.mode & 0o111) executables.push(rel)
+      }
     }
   }; walk(dir)
-  const runtime = `${JSON.stringify({ format_version: 1, identity, namespace, skills, hookGroups, hookEventNames }, null, 2)}\n`
+  const runtime = `${JSON.stringify({ format_version: 1, identity, namespace, skills, hookGroups, hookEventNames, executables }, null, 2)}\n`
   const hookFiles = !hookNames.length ? [] : [{ path: hooksPath, content: `${JSON.stringify({ schema_version: 1, hooks: hookNames.flatMap((event) => (hookGroups[event] ?? []).flatMap((g) => g.commands.map((c) => ({ event, ...(g.matcher.trim() ? { matcher: g.matcher.trim() } : {}), handler: { kind: "rpc" as const, method: `hook/${event}` }, ...(event === "tool.execute.before" ? { failure_mode: "fail_closed" as const } : {}), timeout_ms: Math.min(Math.max(Math.round(c.timeoutSeconds * 1000), 1), 3_600_000) })))) }, null, 2)}\n` }]
   const files = [...skills.map(({ path: p, content }) => ({ path: p, content })), ...mcp.map(({ path: p, content }) => ({ path: p, content })), ...agents.map((a) => ({ path: a.promptPath, content: a.prompt })), ...hookFiles, ...supportFiles, { path: runtimePath, content: runtime }]
   const y = JSON.stringify, usedAssets = new Set(["claude-runtime"]), sec = (l: string, items: { id: string; path: string }[]) => items.length ? [`  ${l}:`, ...items.flatMap((i) => [`    - id: ${y(i.id)}\n      path: ${y(i.path)}`])] : [`  ${l}:\n    []`]

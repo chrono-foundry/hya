@@ -128,7 +128,9 @@ export default {
 
 </div>
 
-From the parent directory, verify the source and test the protocol handshake. Run this only for a bundle whose code you trust.
+A tool or hook whose `path` is a JSON or YAML descriptor runs in the `entry` module. A `path` can also name a JavaScript module directly.
+
+From the parent directory, verify the source and test the protocol handshake. The test starts the module, so it fails if the module can't start. Run this only for a bundle whose code you trust.
 
 ```sh
 hya bundle verify --strict --protocol-smoke ./sql-guard

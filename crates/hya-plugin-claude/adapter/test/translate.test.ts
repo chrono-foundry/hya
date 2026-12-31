@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { agentMetaFrom, MarketplaceError, parseFrontmatter, readMarketplace, readPluginJson, resolveMarketplaceEntry, sanitizeToken, TranslateError, translatePlugin, withResolvedMarketplaceEntry } from "../src/translate"
+import { agentMetaFrom, MarketplaceError, parseFrontmatter, readMarketplace, readPluginJson, resolveMarketplaceEntry, sanitizeToken, skillWithIdentity, TranslateError, translatePlugin, withResolvedMarketplaceEntry } from "../src/translate"
 import { cleanupTempDirs, makePluginDir, makeTempDir } from "./helpers"
 
 afterEach(cleanupTempDirs)
@@ -68,6 +68,45 @@ test("translatePlugin handles agentless plugins, multi-agent bundles, nested lay
   expect(collide.skills.map((s) => s.id)).toEqual(["tool", "tool-2"])
 
   expect([sanitizeToken("Code Review"), sanitizeToken("My__Plugin"), sanitizeToken("--v2--"), sanitizeToken("工具")]).toEqual(["code-review", "my-plugin", "v2", ""])
+})
+
+test("translatePlugin gives every skill and command the frontmatter hya requires", async () => {
+  const dir = await makePluginDir({ name: "tides", description: "Tides" })
+  const write = (rel: string, text: string) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), text) }
+  const complete = "---\nname: tide\ndescription: Read the tide\n---\nBody\n"
+  write("skills/tide/SKILL.md", complete)
+  write("skills/Wind Rose/SKILL.md", "---\nname: >\n  Wind\n  Rose\ndescription: |\n  Read the wind\n---\nBody\n")
+  write("skills/off/SKILL.md", "---\nname: off\ndescription: x\ndisable: true\n---\nBody\n")
+  write("commands/ahoy.md", "\uFEFF---\r\ndescription: greet\r\nargument-hint: [name] [port]\r\n---\r\nSay ahoy to $ARGUMENTS.\r\n")
+  write("commands/bare.md", "# Say \"hi\"\n\nBody\n")
+  write("commands/empty.md", "")
+  write("commands/open.md", "---\nname: open\n")
+  // Descriptions that hya reads from the following lines stay as they are, in files with and without a name.
+  const wrapped = "description:\n  # When to use it\n  Read the tide tables\n\n  before any harbour work.\n"
+  const unindented = "description:\nRead the tables\nmodel: x\n"
+  const valid = [`name: harbour\n${wrapped}`, `"name": harbour\n"description": Read\n`, `name: harbour\n${unindented}`].map((front) => `---\n${front}---\n# Heading\n`)
+  expect(valid.map((content) => skillWithIdentity(content, "harbour", "tides"))).toEqual(valid)
+  expect(skillWithIdentity(`---\n${wrapped}---\n# Heading\n`, "harbour", "tides")).toBe(`---\nname: "harbour"\n${wrapped}---\n# Heading\n`)
+  // Values that YAML reads as null or as another type count as missing.
+  for (const empty of ["description:", "description: # todo", "description: ~", "description:\n  # todo"])
+    expect(skillWithIdentity(`---\nname: 7\n${empty}\nmodel: x\n---\nDo it\n`, "7", "tides")).toBe('---\nname: "7"\ndescription: "Do it"\nmodel: x\n---\nDo it\n')
+  const text = Object.fromEntries(translatePlugin(dir).skills.map((s) => [s.id, s.content]))
+  expect(text).toEqual({
+    tide: complete,
+    "wind-rose": '---\nname: "wind-rose"\ndescription: |\n  Read the wind\n---\nBody\n',
+    ahoy: '---\nname: "ahoy"\ndescription: greet\r\nargument-hint: [name] [port]\r\n---\r\nSay ahoy to $ARGUMENTS.\r\n',
+    bare: '---\nname: "bare"\ndescription: "Say \\"hi\\""\n---\n# Say "hi"\n\nBody\n',
+    empty: '---\nname: "empty"\ndescription: "empty from the tides plugin"\n---\n',
+    open: '---\nname: "open"\ndescription: "name: open"\n---\n---\nname: open\n',
+  })
+})
+
+test("translatePlugin records which files were executable", async () => {
+  const dir = await makePluginDir({ name: "modes", hooksJson: { PreToolUse: [{ hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/pre.sh" }] }] } })
+  fs.writeFileSync(path.join(dir, "hooks", "pre.sh"), "#!/bin/sh\n"); fs.chmodSync(path.join(dir, "hooks", "pre.sh"), 0o755)
+  fs.writeFileSync(path.join(dir, "data.txt"), "data"); fs.chmodSync(path.join(dir, "data.txt"), 0o644)
+  const runtime = JSON.parse(translatePlugin(dir).files.find((f) => f.path === "runtime/claude-plugin.json")!.content)
+  expect(runtime.executables).toEqual(["hooks/pre.sh"])
 })
 
 test("translatePlugin accepts hooks wrapper and rejects missing plugin.json or unsupported hook forms", async () => {

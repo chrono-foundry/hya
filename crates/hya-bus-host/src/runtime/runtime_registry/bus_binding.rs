@@ -102,11 +102,13 @@ impl TurnBinding {
         } else {
             agent
         });
-        let agentless = self
+        let shared = self
             .bundle_catalog()
             .bundles()
             .iter()
-            .filter(|b| b.agents().is_empty() && Some(b.identity().id.as_str()) != owner)
+            .filter(|b| {
+                crate::bundle::shares_resources(b) && Some(b.identity().id.as_str()) != owner
+            })
             .flat_map(|b| self.bundle_hook_entries(&b.identity().id).iter().cloned());
         let last = owner
             .into_iter()
@@ -116,7 +118,7 @@ impl TurnBinding {
                 self.native_hooks()
                     .cloned()
                     .chain(self.global_plugin_hooks())
-                    .chain(agentless)
+                    .chain(shared)
                     .chain(selected)
                     .chain(last),
             )

@@ -777,7 +777,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | Command | Description |
 | --- | --- |
 | `hya bundle install <TARGET>... [--no-deps] [--registry <NAME>] [--scope user\|project] [--overwrite] [--sigstore <PATH>] [--require-official] [--from-source] [--auto-toolchain] [--profile-setup] [-y]` | Install one or more `.hyabundle` files, `<publisher/name[@version]>` registry targets, or `'git:<url>[?subdir=<path>]#<ref>'` sources in one batch. Add `--no-deps` to skip dependency resolution. `--sigstore` requires a single user-scope archive. `--profile-setup` creates missing configuration profiles declared by user-scope bundles. Interactive installs offer setup. `-y` alone prints a setup hint. |
-| `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [--profile-setup] [-y]` | Install a named bundle profile (`default`, `minimal`, `providers`, `tui`). After `install` or `mirror`, `--profile` names this registry distribution; give the configuration profile before `bundle` (`hya --profile auto bundle install ...`) or through `HYA_PROFILE`. |
+| `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [--profile-setup] [-y]` | Install a named bundle profile (`default`, `minimal`, `providers`, `tui`). After `install` or `mirror`, `--profile` names this registry distribution; give the configuration profile before `bundle` (`hya --profile auto bundle install ...`) or through `HYA_PROFILE`. If the profile names a bundle release that needs a newer Hya, the newest release for the installed Hya is used, and a notice says so. |
 | `hya bundle install --claude <SOURCE> [--no-deps] [--registry <NAME>] [--scope user\|project] [--overwrite] [-y]` | Convert and install a Claude Code plugin directory or `<marketplace>#<entry>`. |
 
 </div>
@@ -788,7 +788,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | --- | --- |
 | `hya bundle upgrade <BUNDLE_ID \| --all> [--registry <NAME>] [-y]` | Upgrade one or all user-installed bundles to compatible newer releases. `hya bundle update` is an alias with the same arguments. Both check for [retired official bundles](../getting-started/installation.md#retired-official-bundles). |
 | `hya bundle remove [--scope user\|project] [-y] <BUNDLE_ID>` | Remove a bundle. User-scope removal deletes its declared profile file only when the contents match what the manifest generates and no other installed user bundle declares that profile. Preserve the profile state directory. |
-| `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable an installed bundle in the active configuration profile (`--profile <NAME>` picks another) without removing it. |
+| `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable an installed bundle in the active configuration profile (`--profile <NAME>` picks another) without removing it. The ID must name an installed bundle or a bundle of the current project. |
 | `hya bundle refresh` | Reload edited project bundles and bundle TOML configs in the running daemon. |
 
 </div>
@@ -797,8 +797,8 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 
 | Command | Description |
 | --- | --- |
-| `hya bundle pack <SOURCE_DIR> <OUTPUT.hyabundle>` | Pack a bundle directory into a deterministic `.hyabundle` archive. |
-| `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run package verification, schema/secret checks (`--strict`), and JS JSON-RPC lifecycle checks (`--protocol-smoke`). Tool parameter arrays without `items` produce a warning, or an error with `--strict`. |
+| `hya bundle pack <SOURCE_DIR> <OUTPUT.hyabundle>` | Pack a bundle directory into a deterministic `.hyabundle` archive. A native bundle must declare its built `runtime.library`. |
+| `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run package verification, schema/secret checks (`--strict`), and JS JSON-RPC lifecycle checks (`--protocol-smoke`). `--protocol-smoke` starts the bundle's process, so use it only for a bundle whose code you trust. It applies to `mode: managed`, `mode: process` and `mode: claude`; bundles without a process report `skipped`. Tool parameter arrays without `items` produce a warning, or an error with `--strict`. |
 | `hya bundle verify --conformance <CDYLIB>` | Run the [Native ABI v3](../developers/native-abi.md) conformance suite against a compiled shared library in a child process. |
 
 </div>
@@ -873,7 +873,7 @@ hya bus priority grep acme/search --project # only in this Project
 
 | Command | Description |
 | --- | --- |
-| `hya doctor [--json]` | Check `config.toml`, `auth.json` permissions, `--db` / daemon health, enabled bundles, and Bun/TUI assets (exits `1` on failure). Inactive bundles and their reasons appear in the bundle check without failing it. |
+| `hya doctor [--json]` | Check `config.toml`, `auth.json` permissions, `--db` / daemon health, enabled bundles, and Bun/TUI assets (exits `1` on failure). Inactive bundles and their reasons appear in the bundle check without failing it. A bundle that the running daemon could not load fails it. |
 | `hya abi info [--json]` | Report host `hya_version`, `target`, `abi_semver`, `abi_major` (`3`), and Native ABI v3 interface IDs, revisions, and lifecycle status. |
 
 </div>

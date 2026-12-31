@@ -42,6 +42,7 @@ use crate::install_layout::{
     self, COMPLETE_MARKER, LEASE_FILE, RELEASE_MANIFEST_FILE, ReleaseManifest, STAGING_PREFIX,
 };
 use crate::release::{UpdateProgressLine, previous_release, versions_differ};
+use crate::store::{MigrationCompat, SessionStore};
 
 mod co_upgrade;
 #[cfg(test)]
@@ -1164,6 +1165,46 @@ async fn running_servers(db: Option<&str>) -> Result<Vec<Running>> {
         }
     }
     Ok(out)
+}
+
+/// Refuses, before anything changes, to move a running server to a release that
+/// is older than its database schema: an older server can't take over a newer
+/// database from a live one.
+async fn ensure_schema_supported(
+    running: &[Running],
+    release: &Path,
+    version: &str,
+    retry: &str,
+) -> Result<()> {
+    let supported = install_layout::read_release_manifest(release)
+        .ok()
+        .flatten()
+        .map_or(0, |m| m.store_schema.version);
+    if supported <= 0 {
+        return Ok(()); // An unknown schema; the handoff checks it again.
+    }
+    for s in running {
+        let disk = SessionStore::schema_version_read_only(&s.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        if disk > supported {
+            // Such a release can't open the database after a stop either.
+            ensure!(
+                SessionStore::pending_migration_compat(supported)
+                    == MigrationCompat::OnlineAdditive,
+                "the database {} has schema version {disk}, which hya {version} can't read (it supports up to version {supported}). Nothing was changed",
+                s.db
+            );
+            bail!(
+                "the running server's database {} has schema version {disk}, but hya {version} supports only version {supported}, so the server can't switch to it live. Nothing was changed. Stop the server with `hya --db {} server stop`, then run {retry} again with the same options",
+                s.db,
+                crate::frontend::shell_quote(&s.db)
+            );
+        }
+    }
+    Ok(())
 }
 
 fn build_daemon_command(exe: &Path, s: &Running) -> Result<Command> {
@@ -2619,6 +2660,13 @@ async fn run_rollback(
     };
 
     let running = running_servers(db).await?;
+    ensure_schema_supported(
+        &running,
+        &prev_dir,
+        &prev_version,
+        "`hya update --rollback`",
+    )
+    .await?;
     if !running.is_empty() {
         progress.step("freezing", 25, "freezing running daemons");
         freeze_running_daemons(&running, UPDATE_FREEZE_TTL_SECS).await;
@@ -2992,6 +3040,13 @@ async fn run_upgrade(
             || plan_stderr.contains("unrecognized"));
 
     let running = running_servers(db).await?;
+    ensure_schema_supported(
+        &running,
+        &staged.release_dir,
+        &staged.version,
+        "the command",
+    )
+    .await?;
 
     if legacy_preflight {
         return finish_with_legacy_preflight(

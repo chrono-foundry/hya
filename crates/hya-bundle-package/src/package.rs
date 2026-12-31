@@ -232,6 +232,7 @@ pub fn write_public_package_for_target(
 ) -> Result<Vec<u8>, BundleError> {
     let (prep, closure) = package_closure_with_prepared(src)?;
     let b = prep.bundle();
+    require_library(b)?;
     let prep = if let Some(lib) = b.runtime().and_then(|r| r.library.as_deref()) {
         let bytes = lib_bytes(lib, &closure)?;
         io_at(Path::new(lib), validate_native_library_bytes(bytes, target))?;
@@ -246,6 +247,18 @@ pub fn write_public_package_for_target(
         prep
     };
     encode_public_package(&prep, &closure)
+}
+/// A native bundle without a library cannot load on any host.
+fn require_library(b: &Bundle) -> Result<(), BundleError> {
+    match b.runtime() {
+        Some(r) if r.kind == PreparedRuntimeKind::Native && r.library.is_none() => {
+            Err(crate::bundle::invalid_manifest(
+                &b.identity().id,
+                "the native runtime declares no `library`; build it, then set `runtime.library` to the packaged file",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 fn lib_bytes<'a>(lib: &str, files: &'a [SourceFile]) -> Result<&'a [u8], BundleError> {
     files
@@ -262,6 +275,7 @@ pub fn validate_packaged_native(b: &Bundle, files: &[SourceFile]) -> Result<(), 
         return Ok(());
     };
     crate::bundle::require_native_abi(&b.identity().id, rt.abi_version)?;
+    require_library(b)?;
     let Some(lib) = rt.library.as_deref() else {
         return Ok(());
     };
@@ -462,5 +476,25 @@ mod tests {
                 limit: "archive bytes"
             })
         ));
+    }
+
+    #[test]
+    fn a_native_bundle_without_a_library_is_neither_packed_nor_accepted() {
+        let src = BundleSource::new(
+            "native-empty",
+            vec![SourceFile::new(
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native-empty, version: 1.0.0, publisher: acme }\nruntime:\n  kind: native\n  abi_version: 3\n  capabilities: [tools]\n".as_slice(),
+            )],
+        );
+        let packed = write_public_package(&src).unwrap_err().to_string();
+        assert!(packed.contains("declares no `library`"), "{packed}");
+        // An archive that an earlier version packed.
+        let (prep, closure) = package_closure_with_prepared(&src).unwrap();
+        let archive = encode_public_package(&prep, &closure).unwrap();
+        let read = inspect_public_package_bytes(&archive)
+            .unwrap_err()
+            .to_string();
+        assert!(read.contains("declares no `library`"), "{read}");
     }
 }

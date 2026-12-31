@@ -19,9 +19,20 @@ pub use mounts::{
     auto_project_mounts, effective_mounts, validate_explicit_mounts_completeness,
 };
 pub use tool_descriptor::{
-    ToolDeclaration, tool_declaration, tool_descriptor_aliases, tool_descriptor_value,
-    tool_descriptor_values,
+    ToolDeclaration, is_descriptor, tool_declaration, tool_descriptor_aliases,
+    tool_descriptor_value, tool_descriptor_values,
 };
+
+/// Whether every agent may use the resources and hooks of `bundle`, not only its
+/// own agents. A Claude Code plugin applies to the whole session, also when it
+/// brings agents.
+#[must_use]
+pub fn shares_resources(bundle: &Bundle) -> bool {
+    bundle.agents().is_empty()
+        || bundle
+            .runtime()
+            .is_some_and(|r| r.mode == Some(PreparedJsRuntimeMode::Claude))
+}
 
 #[doc(hidden)]
 #[macro_export]

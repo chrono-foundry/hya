@@ -203,6 +203,8 @@ hya update --rollback                       # Flip back to `previous` with rever
 hya update --force                          # Reinstall even if the target version matches the running release
 ```
 
+A running server can't move to a release that is older than its database schema. `hya update --rollback` and a downgrade with `--version` then stop before they change anything. Stop the server with the command in the message, then run the same command again. Your sessions stay readable.
+
 By default, `hya update` also upgrades every installed official bundle to its newest compatible release, even when Hya itself is already up to date. This includes bundles you disabled, which stay disabled. If a new release of a bundle requires another bundle, Hya installs that too. Official bundles you haven't installed are not added. Third-party bundles are upgraded only with `--bundles=all`, or when they are native bundles that the new Hya can't load.
 
 If a bundle can't be upgraded, for example because its download fails, it keeps its installed version while Hya and the other bundles are updated. Hya lists these bundles with the reason. Run `hya update` again to retry. The update stops only if the new Hya can't run with the installed version.

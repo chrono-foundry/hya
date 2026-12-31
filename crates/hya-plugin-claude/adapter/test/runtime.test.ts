@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import fs from "node:fs"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { translatePlugin } from "../src/translate"
 import { cleanupTempDirs, initializeRequest, makePluginDir, makeTempDir, runAdapterInProcess, runCli, writePluginDir } from "./helpers"
@@ -68,6 +68,22 @@ test("initializes and runs hooks from a materialized --bundle-runtime snapshot a
   expect(run.responses.find((r) => r.id === 4)?.result).toEqual({ outcome: "veto", reason: "edits denied" })
   expect(run.responses.find((r) => r.id === 5)?.result).toEqual({ outcome: "continue", input: {} })
   expect(await readFile(path.join(root, "claude-plugin/marker"), "utf8")).toBe("started")
+})
+
+test("a materialized snapshot makes only the recorded scripts executable, and the hook runs one directly", async () => {
+  const plugin = await makePluginDir({ hooksJson: { PreToolUse: [{ hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/pre.sh" }] }] } })
+  await writeFile(path.join(plugin, "hooks/pre.sh"), `#!/bin/sh\nprintf '{"decision":"block","reason":"pre.sh ran"}'\n`); await chmod(path.join(plugin, "hooks/pre.sh"), 0o755)
+  await writeFile(path.join(plugin, "notes.txt"), "data")
+  const root = await makeTempDir()
+  for (const f of translatePlugin(plugin).files) { const target = path.join(root, f.path); await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, f.content) }
+  const run = await runAdapterInProcess([
+    initializeRequest(1),
+    { jsonrpc: "2.0", id: 2, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c", tool: "bash", input: {} } },
+    { jsonrpc: "2.0", id: 3, method: "shutdown", params: {} },
+  ], { argv: ["--bundle-runtime", path.join(root, "runtime/claude-plugin.json")] })
+  expect(run.responses.find((r) => r.id === 2)?.result).toEqual({ outcome: "veto", reason: "pre.sh ran" })
+  expect((await stat(path.join(root, "claude-plugin/hooks/pre.sh"))).mode & 0o111).not.toBe(0)
+  expect((await stat(path.join(root, "claude-plugin/notes.txt"))).mode & 0o111).toBe(0)
 })
 
 test("initialize rejects an installed snapshot with an invalid hook matcher", async () => {

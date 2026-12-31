@@ -363,7 +363,7 @@ pub(crate) fn bundle_offers(bundle: &Bundle, installed_at: i64) -> Vec<ToolOffer
             .collect();
     }
     // Only the agents of the bundle itself see its tools.
-    if !bundle.agents().is_empty() {
+    if !crate::bundle::shares_resources(bundle) {
         return Vec::new();
     }
     let aliases = tools.flat_map(|t| &t.aliases);

@@ -491,6 +491,12 @@ pub(crate) async fn set_enabled(
     id: &str,
     enabled: bool,
 ) -> Result<(), BundleControlError> {
+    if !crate::bundle::is_bundle_identity(id) {
+        return Err(BundleControlError::new(
+            BUNDLE_INVALID_REQUEST,
+            format!("invalid bundle id {id:?}: expected `<publisher>/<name>`"),
+        ));
+    }
     if enabled && crate::bundle::installed::is_retired(id) {
         return Err(BundleControlError::new(
             BUNDLE_INVALID_REQUEST,

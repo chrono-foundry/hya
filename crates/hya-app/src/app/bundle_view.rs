@@ -1,5 +1,6 @@
 //! Bundle data presented to hosts from one pinned catalog binding.
 use crate::core_kernel::CoreError;
+use crate::engine::mount_table::MountDiagnostic;
 use crate::engine::{BundleRefresh, CatalogScope, TurnBinding};
 use hya_api::v2 as pb;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,34 @@ pub fn active(binding: &TurnBinding) -> Vec<pb::BundleSummary> {
             }
         })
         .collect()
+}
+
+/// Why bundles are missing from `binding`: the `errors` of the last refresh,
+/// and the sources that were isolated when the scope was composed.
+pub fn failures(
+    mut errors: BTreeMap<String, String>,
+    binding: &TurnBinding,
+) -> BTreeMap<String, String> {
+    for diagnostic in binding.mount_table().diagnostics() {
+        if let MountDiagnostic::SourceIsolated {
+            provider_id,
+            reason,
+            ..
+        } = diagnostic
+        {
+            errors
+                .entry(provider_id.clone())
+                .or_insert_with(|| reason.clone());
+        }
+    }
+    errors
+}
+
+/// Whether `error` only says that a bundle waits for another one that is
+/// missing or disabled. Such a bundle is inactive, it did not fail.
+#[must_use]
+pub fn is_unmet_prerequisite(id: &str, error: &str) -> bool {
+    error.starts_with(&format!("bundle `{id}` is not loaded: "))
 }
 
 /// Add the bundles that did not load. One whose earlier generation still runs stays `active`.

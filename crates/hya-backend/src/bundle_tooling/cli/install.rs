@@ -12,6 +12,7 @@ use crate::app::bundle_registry::{
     BundleRegistryError, InstalledBundleSummary, NamespaceInstallPolicy, RequiredUnchangedBundle,
     VerifiedInstallCandidate, trust_tier_label,
 };
+use crate::app::bundle_view::is_unmet_prerequisite;
 use crate::app::config::{ProfileConfig, active_config_path, profile_path, state_profile};
 use crate::app::installed_bundle_refresh::{
     PrerequisiteFailures, bundle_requirements, capabilities, partition_prerequisites,
@@ -27,7 +28,7 @@ use crate::bundle_tooling::project_install::{
 use crate::bundle_tooling::registry::{
     ArtifactTarget, BundleSpec, PrerequisiteProvider, ProviderSource, RegistryClient,
     RegistryConfig, RegistryEntry, RegistryError, ResolveOptions, SelectedBundle, find_bundle,
-    find_profile, parse_sha256, pin_roots, resolve_selected, select,
+    find_profile, parse_sha256, pin_roots, profile_roots, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
 use crate::cli_io::print_json;
@@ -526,9 +527,7 @@ async fn prove_activation_here(
         !inventory
             .inactive
             .contains_key(&(scope.as_str().to_owned(), error.bundle_id.clone()))
-            || !error
-                .message
-                .starts_with(&format!("bundle `{}` is not loaded: ", error.bundle_id))
+            || !is_unmet_prerequisite(&error.bundle_id, &error.message)
     });
     let installed: BTreeSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
     report_refresh_errors_for(Some(&installed), &body.errors)
@@ -683,36 +682,39 @@ async fn scoped_rows(
     rows.sort_unstable_by(|l, r| (l.name.as_bytes(), l.scope).cmp(&(r.name.as_bytes(), r.scope)));
     Ok(rows)
 }
+/// The enabled bundles that the running server could not load in `dir`, and why.
+pub(crate) async fn load_failures(
+    url: &str,
+    dir: &Path,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let served = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(format!("{url}/v2/bundles"))
+        .query(&[("directory", dir.to_string_lossy())])
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<hya_api::v2::ListBundlesResponse>()
+        .await?;
+    let failed = served.bundles.into_iter().filter(|b| b.state == "failed");
+    Ok(failed.map(|b| (b.id, b.error)).collect())
+}
 /// Mark the bundles that the running server could not load. The registry cannot tell, and
 /// without an answer the rows keep the state it gives.
 async fn mark_failed(rows: &mut [Row], url: &str) {
     let dir = std::env::current_dir().unwrap_or_default();
-    let ask = async {
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()?
-            .get(format!("{url}/v2/bundles"))
-            .query(&[("directory", dir.to_string_lossy())])
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<hya_api::v2::ListBundlesResponse>()
-            .await
-    };
-    let served = match ask.await {
-        Ok(r) => r.bundles,
+    let mut failed = match load_failures(url, &dir).await {
+        Ok(failed) => failed,
         Err(e) => {
             eprintln!("warning: cannot ask the server which bundles it loaded: {e}");
             return;
         }
     };
-    for b in served.into_iter().filter(|b| b.state == "failed") {
-        if let Some(r) = rows
-            .iter_mut()
-            .find(|r| r.name == b.id && r.state == "active")
-        {
-            (r.state, r.error) = (b.state, b.error);
+    for row in rows.iter_mut().filter(|r| r.state == "active") {
+        if let Some(error) = failed.remove(&row.name) {
+            (row.state, row.error) = ("failed".into(), error);
         }
     }
 }
@@ -1684,9 +1686,7 @@ pub(super) async fn install_targets(
         let origin = clients.remove(pos);
         req_off |= origin.is_official();
         clients.insert(0, origin);
-        for spec in prof.bundles {
-            roots.push(spec.parse()?);
-        }
+        roots.extend(profile_roots(&clients, &prof, &target, t.from_source).await?);
     }
     if let Some(src) = t.claude {
         let staged = stage_claude_source(&src).await?;
