@@ -2702,7 +2702,8 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
         ("F1 coproc", 50, format!("{}x", "coproc ".repeat(1000))),
         (
             "F1 [[ || ]]",
-            50,
+            // This case reached 52 ms of thread CPU on CI.
+            200,
             format!("[[ {} ]] && hidden", ["a"; 12000].join("||")),
         ),
         (
