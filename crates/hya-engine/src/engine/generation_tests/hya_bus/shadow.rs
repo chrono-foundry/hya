@@ -376,7 +376,7 @@ async fn cancelled_bundle_api_lease_never_dispatches_to_the_provider() {
     };
     assert!(matches!(
         engine.invoke_bundle_api_with_lease(call, &work).await,
-        Err(BundleApiError::Core(e)) if matches!(e.downcast_ref(), Some(CoreError::Cancelled))
+        Err(BundleApiError::Core(e)) if matches!(e, CoreError::Cancelled)
     ));
 }
 

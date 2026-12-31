@@ -15,7 +15,7 @@ mod transcript;
 mod workspace;
 
 use crate::{
-    core_kernel::error::CoreError,
+    core_kernel::CoreError,
     provider::{CompletionRequest, ModelRouting, invalid_tool_arguments, router::BatchEventStream},
     storage::WorkspaceStorage,
     tool::{ToolError, rewrite::SessionLog},

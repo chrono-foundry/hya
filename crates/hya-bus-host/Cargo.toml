@@ -24,6 +24,7 @@ runtime = [
     "dep:futures",
     "dep:hashlink",
     "dep:hya-model",
+    "dep:hya-session",
     "dep:hya-tool-runtime",
     "dep:tokio",
     "dep:tokio-util",
@@ -38,6 +39,7 @@ hashlink = { version = "0.10", optional = true }
 hex = "0.4"
 hya-domain.workspace = true
 hya-model = { workspace = true, optional = true }
+hya-session = { workspace = true, optional = true }
 hya-tool-runtime = { workspace = true, optional = true }
 hya-version.workspace = true
 ring.workspace = true

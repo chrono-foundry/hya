@@ -7,7 +7,7 @@ use super::{
     transcript::{CRITERIA_CHECKPOINT, trunc_window},
 };
 use crate::{
-    core_kernel::error::CoreError,
+    core_kernel::CoreError,
     tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
 };
 use hya_domain::domain::{

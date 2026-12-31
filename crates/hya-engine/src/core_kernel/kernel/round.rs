@@ -1,6 +1,6 @@
 use super::emit::Emit;
 use crate::{
-    core_kernel::error::CoreError,
+    core_kernel::CoreError,
     provider::{EventStream, ProviderError, router::BatchEventStream},
     tool::deadline::{RunDeadline, Stage},
 };

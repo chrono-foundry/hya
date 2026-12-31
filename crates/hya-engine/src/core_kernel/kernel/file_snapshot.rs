@@ -6,7 +6,7 @@ use crate::tool::{
     project_scope::resolve_path,
 };
 use crate::{
-    core_kernel::error::CoreError,
+    core_kernel::CoreError,
     storage::SnapshotStorage,
     store::{FileBlob, ports::BlobInventory},
 };

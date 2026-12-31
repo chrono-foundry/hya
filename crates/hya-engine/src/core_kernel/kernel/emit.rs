@@ -1,5 +1,5 @@
 //! Durable and live publication contract used by round and workspace processing.
-use crate::core_kernel::error::CoreError;
+use crate::core_kernel::CoreError;
 use futures::future::BoxFuture;
 use hya_domain::domain::{Event as E, SessionId};
 use tokio_util::sync::CancellationToken;

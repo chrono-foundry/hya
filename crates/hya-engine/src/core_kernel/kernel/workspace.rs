@@ -1,5 +1,5 @@
 use super::{emit::Emit, file_stamp};
-use crate::{core_kernel::error::CoreError, storage::WorkspaceStorage};
+use crate::{core_kernel::CoreError, storage::WorkspaceStorage};
 use hya_domain::domain::{Projection, SessionId, event::FileStamp};
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

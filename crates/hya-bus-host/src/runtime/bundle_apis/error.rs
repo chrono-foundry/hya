@@ -30,5 +30,5 @@ pub enum BundleApiError {
         detail: String,
     },
     #[error(transparent)]
-    Core(Box<dyn std::error::Error + Send + Sync>),
+    Core(#[from] crate::CoreError),
 }

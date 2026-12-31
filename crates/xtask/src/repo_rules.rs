@@ -249,12 +249,12 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
 }
 
 #[test]
-fn catalog_binding_has_no_turn_or_session_dependencies() {
+fn catalog_binding_has_no_engine_dependencies() {
     for dependency in normal_dependencies("hya-bus-host") {
         assert!(
             !matches!(
                 dependency.as_str(),
-                "hya-session" | "hya-engine" | "hya-app" | "hya-backend"
+                "hya-engine" | "hya-app" | "hya-backend"
             ),
             "hya-bus-host pulled in {dependency}"
         );

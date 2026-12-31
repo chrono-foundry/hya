@@ -2,22 +2,19 @@ use serde_norway::Value as Y;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub(crate) use crate::tool::{
+pub use crate::tool::{
     MAX_SKILL_DESCRIPTION_CHARS, ParsedSkill, SkillCatalogEntry, SkillCatalogOrigin,
     SkillDiagnostic, SkillDiagnosticKind as DK, SkillDiscovery, SkillParseError as PE,
     skill_name_problem,
 };
 
 pub fn discover(w: Option<&Path>, rs: &[PathBuf]) -> SkillDiscovery {
-    let ps = w.map(|d| hya_bus_host::catalog_scope::inert_catalog_dirs(Some(d), rs));
+    let ps = w.map(|d| crate::catalog_scope::inert_catalog_dirs(Some(d), rs));
     let ps = ps.as_deref().unwrap_or(&[]);
     discover_skill_dirs(&skill_dirs(ps), ps)
 }
 pub fn skill_dirs_for(w: &Path, rs: &[PathBuf]) -> Vec<PathBuf> {
-    skill_dirs(&hya_bus_host::catalog_scope::inert_catalog_dirs(
-        Some(w),
-        rs,
-    ))
+    skill_dirs(&crate::catalog_scope::inert_catalog_dirs(Some(w), rs))
 }
 pub fn discover_skills_from_dirs_with_diagnostics(dirs: &[PathBuf]) -> SkillDiscovery {
     discover_skill_dirs(dirs, &[])
@@ -139,7 +136,7 @@ fn split_tools(raw: &str) -> Vec<String> {
     }
     out
 }
-pub(crate) fn parse_skill_checked(content: &str) -> Result<ParsedSkill, PE> {
+pub fn parse_skill_checked(content: &str) -> Result<ParsedSkill, PE> {
     let (front, body) = split_front(content)?;
     let map = if front.trim().is_empty() {
         HashMap::new()

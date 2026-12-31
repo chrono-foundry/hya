@@ -9,6 +9,8 @@ mod runtime;
 #[cfg(feature = "runtime")]
 use hya_model::provider;
 #[cfg(feature = "runtime")]
+use hya_session::store;
+#[cfg(feature = "runtime")]
 use hya_tool_runtime::tool;
 use hya_version as version;
 #[cfg(feature = "runtime")]

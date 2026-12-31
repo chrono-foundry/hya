@@ -24,12 +24,10 @@ hya-bus-host = { workspace = true, features = ["runtime"] }
 hya-session.workspace = true
 hya-model.workspace = true
 hya-tool-runtime.workspace = true
-hya-version = { workspace = true }
 libc = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_norway = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }

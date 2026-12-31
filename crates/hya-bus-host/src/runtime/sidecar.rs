@@ -1,5 +1,5 @@
-use crate::core_kernel::CoreError;
-use crate::engine::hooks::HookEntry;
+use crate::CoreError;
+use crate::hooks::HookEntry;
 use crate::tool::ResolvedTool;
 use futures::future::BoxFuture;
 use hya_domain::domain::MemberId;
@@ -23,10 +23,10 @@ impl SidecarStart {
             lifecycle,
         }
     }
-    pub(crate) fn transient() -> Self {
+    pub fn transient() -> Self {
         Self::new(SidecarLifecycle::Transient)
     }
-    pub(crate) fn persistent() -> Self {
+    pub fn persistent() -> Self {
         Self::new(SidecarLifecycle::Persistent)
     }
 }
@@ -58,7 +58,7 @@ pub trait BoundSidecarFactory: Send + Sync {
 pub trait SidecarEnvironment: Send + Sync {
     fn factory_for(
         &self,
-        binding: &crate::engine::TurnBinding,
+        binding: &crate::TurnBinding,
         stable_id: &str,
     ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError>;
 }
