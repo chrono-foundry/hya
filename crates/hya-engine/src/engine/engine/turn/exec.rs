@@ -774,6 +774,7 @@ impl StepEnv {
         let tool_call = Arc::new(PermissionToolCall {
             call_id,
             tool: resolved.tool.name().into(),
+            runs_command: resolved.permission == crate::tool::ToolPermission::Command,
             input: input.clone(),
         });
         let (perm, wd) = (self.perm(), ctx.wd());
@@ -1280,6 +1281,7 @@ impl OwnedGate {
                     Arc::new(PermissionToolCall {
                         call_id: slot.call.call,
                         tool: resolved.tool.name().into(),
+                        runs_command: resolved.permission == crate::tool::ToolPermission::Command,
                         input: prep.input.clone(),
                     }),
                 );

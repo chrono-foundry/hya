@@ -24,7 +24,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::tool::{
-    contract::{TargetAction, TargetSource, ToolContract},
+    TargetAction, TargetSource, ToolContract,
     effects::{
         EffectClass, EffectQuery, EffectSelector, EffectsFn, Exclusivity, ToolCallEffects,
         WriteTracking,

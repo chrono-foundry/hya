@@ -2047,6 +2047,7 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
         let call = PermissionToolCall {
             call_id: ToolCallId::new(),
             tool: "edit".into(),
+            runs_command: false,
             input: json!({"path": "notes.md", "content": content}),
         };
         let (decision, _) = hook
@@ -2094,7 +2095,7 @@ async fn v3_permission_ask_says_what_a_foreground_command_reads() {
             json!([[".", false, true]]),
         ),
         (
-            "bash",
+            "acme__shell",
             json!({"command": "cd a && ls b*", "background": false}),
             "cd a && ls b*",
             json!([["a", false, false], ["a/b*", true, false]]),
@@ -2114,6 +2115,7 @@ async fn v3_permission_ask_says_what_a_foreground_command_reads() {
         let call = PermissionToolCall {
             call_id: ToolCallId::new(),
             tool: (*tool).into(),
+            runs_command: *tool != "job",
             input: input.clone(),
         };
         let command = Resource::Command((*command).into());

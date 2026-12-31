@@ -14,6 +14,7 @@ use hya_domain::domain::bus_mount::{
     CapabilitySpecDecl, ExecutionMode, MountExportDecl, MountPoint, MountTopology,
     PreparedBundleMounts,
 };
+use hya_domain::domain::tool_contract::ToolContract;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 
@@ -164,6 +165,7 @@ manifest_dto! {
         #[serde(default)] schema_version: Option<u32>, name: String, description: String,
         #[allow(dead_code)] #[serde(default)] permission: Option<SourceToolPermission>,
         #[allow(dead_code)] #[serde(default)] effects: Option<hya_domain::domain::effects::EffectSelector>,
+        #[serde(default)] contract: Option<ToolContract>,
         #[serde(default)] aliases: Vec<SourceToolAlias>,
         #[allow(dead_code)] #[serde(default)] prompt_hint: Option<String>,
         #[allow(dead_code)] #[serde(default)] protected: bool,
@@ -1283,6 +1285,9 @@ fn validate_tool_descriptor(
             let m = js.split('#').next().unwrap_or("");
             m.is_empty() || normalize_source_path(bid, m).is_err()
         });
+    if let Some(Err(e)) = d.contract.as_ref().map(ToolContract::validate) {
+        bail_manifest!(bid, "tool descriptor `{path}`: `contract`: {e}");
+    }
     ensure_manifest!(
         d.schema_version.is_none_or(|v| matches!(v, 1 | 2)),
         bid,

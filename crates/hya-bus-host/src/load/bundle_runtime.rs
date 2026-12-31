@@ -859,17 +859,17 @@ pub async fn prepare_source(
                     })?;
                 let canonical = format!("{}__{local}", bundle.namespace());
                 let named: Arc<dyn Tool> = Arc::new(NamedTool::new(canonical.clone(), tool));
-                let effects =
-                    crate::bundle::tool_effect_selector(meta).map_err(CoreError::Invalid)?;
+                let declared = crate::bundle::tool_declaration(meta).map_err(CoreError::Invalid)?;
                 exports.push(
                     RuntimeSourceExport::tool(
                         local,
                         canonical.clone(),
                         meta.aliases.clone(),
                         named,
-                        ToolPermission::Tool,
+                        declared.permission(),
                     )
-                    .with_effect_selector(effects),
+                    .with_effect_selector(declared.effects)
+                    .with_contract(Arc::new(declared.contract.unwrap_or_default())),
                 );
                 for c in &mut claims {
                     if bundle.agents().is_empty() && c.canonical_tool == meta.stable_id {
@@ -1238,7 +1238,7 @@ pub mod sidecar {
         ActivationLifecycle, ActivationMetadata, HookId, HookName, HookRegistration, PluginKindWire,
     };
     use crate::plugin::{PluginContributionSet, PluginHost, PreparedPlugin};
-    use crate::tool::{ResolvedTool, ToolPermission};
+    use crate::tool::ResolvedTool;
     use crate::{
         BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
         TurnBinding,
@@ -1673,18 +1673,20 @@ pub mod sidecar {
         let bound: Vec<_> = selected
             .into_iter()
             .map(|r| {
-                let effects = crate::bundle::tool_effect_selector(r)
-                    .map_err(CoreError::Invalid)?
-                    .or_else(|| {
-                        decls
-                            .iter()
-                            .find(|d| d.name == r.local_id)
-                            .and_then(|d| d.effects.clone())
-                    });
+                let declared = crate::bundle::tool_declaration(r).map_err(CoreError::Invalid)?;
+                let permission = declared.permission();
+                let effects = declared.effects.or_else(|| {
+                    decls
+                        .iter()
+                        .find(|d| d.name == r.local_id)
+                        .and_then(|d| d.effects.clone())
+                });
                 let tool = plugin.tool(&r.local_id, &r.stable_id).ok_or_else(|| {
                     CoreError::Invalid(format!("missing bundle sidecar tool `{}`", r.local_id))
                 })?;
-                Ok(ResolvedTool::new(tool, ToolPermission::Tool).with_effect_selector(effects))
+                Ok(ResolvedTool::new(tool, permission)
+                    .with_effect_selector(effects)
+                    .with_contract(Arc::new(declared.contract.unwrap_or_default())))
             })
             .collect::<Result<_, CoreError>>()?;
         Ok(Arc::from(bound))

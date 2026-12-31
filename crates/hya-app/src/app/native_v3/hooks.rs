@@ -801,7 +801,7 @@ fn perm_input(action: &Action, res: &Resource) -> b::PermissionAskInput {
 /// reads. A background job may type the command into an interactive shell.
 fn call_reads(perm: &b::PermissionAskInput, call: &PermissionToolCall) -> Option<b::CommandReads> {
     let command = perm.resource.as_ref().and_then(|r| r.identifier.as_deref());
-    let runs_it = call.tool == "bash"
+    let runs_it = call.runs_command
         && perm
             .action
             .as_ref()

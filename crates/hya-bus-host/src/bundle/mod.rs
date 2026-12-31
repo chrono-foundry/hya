@@ -19,7 +19,8 @@ pub use mounts::{
     auto_project_mounts, effective_mounts, validate_explicit_mounts_completeness,
 };
 pub use tool_descriptor::{
-    tool_descriptor_aliases, tool_descriptor_value, tool_descriptor_values, tool_effect_selector,
+    ToolDeclaration, tool_declaration, tool_descriptor_aliases, tool_descriptor_value,
+    tool_descriptor_values,
 };
 
 #[doc(hidden)]

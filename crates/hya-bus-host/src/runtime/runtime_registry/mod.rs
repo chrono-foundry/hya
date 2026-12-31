@@ -15,9 +15,9 @@ use crate::bundle::{
 use crate::provider::ReasoningEffort;
 use crate::tool::{
     DuplicateName, NamedTool, PermissionGate, PostWriteNormalizer, PostWritePlane, ResolvedTool,
-    SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery, SkillPlane, TargetAction, Tool, ToolCtx,
-    ToolError, ToolNamespace, ToolPermission, ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy,
-    ToolViewFlags, ToolViewInject, UriAccess,
+    SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery, SkillPlane, TargetAction, Tool,
+    ToolContract, ToolCtx, ToolError, ToolNamespace, ToolPermission, ToolRegistry,
+    ToolRegistrySnapshot, ToolResultPolicy, ToolViewFlags, ToolViewInject, UriAccess,
     effects::EffectSelector,
     handle::{
         DynamicUriHandler, SchemeBinding, SchemeDispatch, SchemeHandler, SchemeReadTool,
@@ -154,6 +154,7 @@ pub struct RuntimeSourceExport {
     tool: Arc<dyn Tool>,
     permission: ToolPermission,
     effects: Option<EffectSelector>,
+    contract: Arc<ToolContract>,
     code_only: bool,
     namespace: Option<Arc<ToolNamespace>>,
 }
@@ -674,7 +675,8 @@ impl RuntimeSourceExport {
     setters!(
         with_code_only(code_only: bool),
         with_namespace(namespace: Option<Arc<ToolNamespace>>),
-        with_effect_selector(effects: Option<EffectSelector>)
+        with_effect_selector(effects: Option<EffectSelector>),
+        with_contract(contract: Arc<ToolContract>)
     );
     pub fn tool(
         declared_id: impl Into<String>,
@@ -690,6 +692,7 @@ impl RuntimeSourceExport {
             tool,
             permission,
             effects: None,
+            contract: Arc::default(),
             code_only: false,
             namespace: None,
         }
@@ -697,6 +700,7 @@ impl RuntimeSourceExport {
     fn resolved_tool(&self) -> ResolvedTool {
         ResolvedTool::new(self.tool.clone(), self.permission)
             .with_effect_selector(self.effects.clone())
+            .with_contract(self.contract.clone())
             .with_code_only(self.code_only)
             .with_namespace(self.namespace.clone())
     }
@@ -707,6 +711,7 @@ impl RuntimeSourceExport {
             &self.aliases,
             self.permission,
             &self.effects,
+            &self.contract,
             self.code_only,
             &self.namespace,
         );
@@ -716,6 +721,7 @@ impl RuntimeSourceExport {
             &o.aliases,
             o.permission,
             &o.effects,
+            &o.contract,
             o.code_only,
             &o.namespace,
         );

@@ -4,6 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use hya_domain::domain::tool_contract::{PatchHeader, patch_header};
 use serde_json::Value;
 
 /// The same size bound applies when choosing a preview and reading the file body.
@@ -73,39 +74,6 @@ pub fn open_regular_file(
         return Err(not_regular());
     }
     Ok(file)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PatchHeader {
-    Add,
-    Delete,
-    Update,
-    Move,
-}
-
-fn patch_header(l: &str) -> Option<(PatchHeader, &str)> {
-    [
-        ("*** Add File:", PatchHeader::Add),
-        ("*** Delete File:", PatchHeader::Delete),
-        ("*** Update File:", PatchHeader::Update),
-        ("*** Move to:", PatchHeader::Move),
-    ]
-    .into_iter()
-    .find_map(|(pre, k)| Some((k, l.strip_prefix(pre)?.trim())))
-}
-
-pub fn patch_input_paths(input: &Value) -> impl Iterator<Item = &str> {
-    ["patchText", "patch"]
-        .into_iter()
-        .find_map(|k| input.get(k).and_then(Value::as_str))
-        .into_iter()
-        .flat_map(|p| {
-            p.lines().filter_map(|l| {
-                patch_header(l.trim())
-                    .map(|(_, p)| p)
-                    .filter(|s| !s.is_empty())
-            })
-        })
 }
 
 pub(crate) fn patch_targets(input: &Value) -> Option<Vec<(PatchHeader, &str)>> {

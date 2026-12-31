@@ -27,15 +27,19 @@ fn daemon_paths(db: &Path) -> Result<DatabasePaths, Box<dyn std::error::Error>> 
     database_paths(db)?.ok_or_else(|| "expected a file-backed database".into())
 }
 
-fn run(scratch: &Scratch, db: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
+pub(crate) fn run(
+    scratch: &Scratch,
+    db: &Path,
+    args: &[&str],
+) -> Result<Output, Box<dyn std::error::Error>> {
     run_bounded(&mut serve(scratch, db, args), Duration::from_secs(60))
 }
 
-fn json_out(out: &Output) -> Result<Value, Box<dyn std::error::Error>> {
+pub(crate) fn json_out(out: &Output) -> Result<Value, Box<dyn std::error::Error>> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-fn pid_of(v: &Value) -> Result<i32, Box<dyn std::error::Error>> {
+pub(crate) fn pid_of(v: &Value) -> Result<i32, Box<dyn std::error::Error>> {
     Ok(i32::try_from(v["pid"].as_i64().ok_or("missing pid")?)?)
 }
 
@@ -51,7 +55,7 @@ fn authority(url: &str) -> Result<&str, Box<dyn std::error::Error>> {
         .trim_end_matches('/'))
 }
 
-fn http_json(
+pub(crate) fn http_json(
     url: &str,
     method: &str,
     path: &str,
@@ -2015,7 +2019,7 @@ for line in sys.stdin:
     Ok(pkg)
 }
 
-fn bundle(scratch: &Scratch, args: &[&str]) -> TestResult {
+pub(crate) fn bundle(scratch: &Scratch, args: &[&str]) -> TestResult {
     let mut command = scratch.hya_with_runtime();
     let out = run_bounded(command.arg("bundle").args(args), Duration::from_secs(60))?;
     assert_success("bundle command", &out);

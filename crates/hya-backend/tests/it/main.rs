@@ -67,6 +67,8 @@ mod store;
 mod test_store;
 mod tool;
 #[cfg(unix)]
+mod tool_contracts;
+#[cfg(unix)]
 mod update_abi;
 mod v2_no_process_cwd;
 

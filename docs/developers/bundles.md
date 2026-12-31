@@ -310,6 +310,36 @@ Hya sends `parameters` to the model provider exactly as written, so give every `
 
 </details>
 
+<details class="guide-detail">
+<summary>Permission rules, undo and URIs for your own tool names</summary>
+
+Hya knows what `read`, `write`, `edit`, `bash`, `grep`, `glob`, `apply_patch`, `job`, `lsp`, `skill`, `webfetch` and `websearch` do, whichever bundle serves them. A tool with another name is a plain tool unless its descriptor says more:
+
+- `"permission": "command"`: the tool runs its `command` argument in a shell. `Bash(...)` rules apply to that argument.
+- `"contract"`: what a call works on.
+
+```json
+{
+  "name": "patch_file",
+  "description": "Change one file.",
+  "contract": {
+    "target": { "source": { "fields": ["file"] }, "action": "edit" }
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `target.source` | `{ "fields": [...] }` lists the arguments that may name the resource, the preferred one first. `"patch"` takes the files from a patch in `patchText` or `patch`. |
+| `target.action` | `read`, `grep`, `glob`, `edit`, `write`, `skill`, `web_fetch` or `web_search`. It selects the permission rules, such as `Edit(...)`. Without it no path rule applies, and the call counts as a read. |
+| `uri` | `read` or `write`: the target also takes URIs such as `artifact://`. |
+| `reports_matches` | `true` if `metadata.display.groups` of the result lists the files it read. |
+| `models` | Lower-case patterns such as `gpt*`. Only matching models get the tool. |
+
+With `edit` or `write`, Hya records the file before and after the call, so undo restores it. A contract for one of the names above is ignored. Hya versions without this field refuse the descriptor, so publish such a bundle with an `hya_version_req` that excludes them.
+
+</details>
+
 </div>
 
 <div id="bundle-hook" data-tab="Hook">

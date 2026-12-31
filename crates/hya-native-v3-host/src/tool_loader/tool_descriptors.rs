@@ -1,14 +1,16 @@
 //! Shared tool descriptor parsing and native tool registration.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bundle::Bundle;
 use crate::tool::effects::{
     EffectClass, EffectQuery, EffectSelector, Exclusivity, ToolCallEffects, apply_patch_effects,
+    grep_effects,
 };
 use crate::tool::{
-    AliasVisibility, ResolvedTool, Tool, ToolPermission, ToolRegistry, ToolViewFlags,
+    AliasVisibility, ResolvedTool, Tool, ToolContract, ToolPermission, ToolRegistry, ToolViewFlags,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -42,6 +44,8 @@ struct ToolDescriptor {
     #[serde(default)]
     effects: Option<EffectSelector>,
     #[serde(default)]
+    contract: Option<ToolContract>,
+    #[serde(default)]
     aliases: Vec<DescriptorAlias>,
     #[serde(default)]
     prompt_hint: Option<String>,
@@ -58,6 +62,7 @@ pub(crate) struct DeclaredTool {
     name: String,
     permission: ToolPermission,
     effects: Option<EffectSelector>,
+    contract: Arc<ToolContract>,
     aliases: Vec<(String, AliasVisibility)>,
     prompt: Option<String>,
     protected: bool,
@@ -113,6 +118,7 @@ pub(crate) fn declared_tools(
                 name: d.name,
                 permission,
                 effects: d.effects,
+                contract: Arc::new(d.contract.unwrap_or_default()),
                 aliases,
                 prompt: d.prompt_hint,
                 protected: d.protected,
@@ -139,6 +145,32 @@ fn origin(identity: &str) -> &'static str {
     let leaked: &'static str = Box::leak(identity.to_string().into_boxed_str());
     set.insert(leaked);
     leaked
+}
+
+/// What the descriptor of an official tool cannot say about its calls.
+#[cfg(unix)]
+enum Undeclared {
+    Patch,
+    Wait,
+    Reader(fn(&Value, &Path) -> ToolCallEffects),
+}
+
+/// Keyed by bundle too: a tool of another one gets nothing from its bare name.
+#[cfg(unix)]
+const UNDECLARED: [(&str, &str, Undeclared); 4] = [
+    ("hya/coding-extras", "apply_patch", Undeclared::Patch),
+    ("hya/multi-agent", "wait", Undeclared::Wait),
+    ("hya/hashline", "read", Undeclared::Reader(read_effects)),
+    ("hya/hashline", "grep", Undeclared::Reader(grep_effects)),
+];
+
+#[cfg(unix)]
+fn read_effects(input: &Value, workdir: &Path) -> ToolCallEffects {
+    let given = |k| input.get(k).and_then(Value::as_str);
+    let path = given("path")
+        .filter(|p| !p.is_empty())
+        .or_else(|| given("filePath"));
+    ToolCallEffects::read_only().with_path(workdir, path, true, false)
 }
 
 #[cfg(unix)]
@@ -197,52 +229,42 @@ pub(crate) fn register_native_tools(
             .iter()
             .position(|t| t.name() == tool.name)
             .ok_or_else(|| format!("{identity} exports no `{}`", tool.name))?;
-        let resolved = ResolvedTool::new(tools.swap_remove(pos), tool.permission);
-        let hashline = identity == "hya/hashline"
-            && matches!(tool.name.as_str(), "read" | "grep")
-            && tool.overrides.as_deref() == Some("hya/bare")
-            && !queries.contains_key(&tool.name);
-        let mut resolved = if identity == "hya/coding-extras" && tool.name == "apply_patch" {
-            resolved.with_effects(Arc::new(apply_patch_effects))
-        } else if identity == "hya/multi-agent" && tool.name == "wait" {
-            resolved.with_effects(Arc::new(|_, _| {
-                ToolCallEffects::new(EffectClass::SessionControl, Exclusivity::Exclusive)
-            }))
-        } else if hashline {
-            let (is_read, selector) = (tool.name == "read", tool.effects);
-            resolved
-                .with_effects(Arc::new(move |input, workdir| {
-                    let mut eff = if is_read {
-                        let p = input
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .filter(|p| !p.is_empty())
-                            .or_else(|| input.get("filePath").and_then(Value::as_str));
-                        ToolCallEffects::read_only().with_path(workdir, p, true, false)
-                    } else {
-                        crate::tool::effects::grep_effects(input, workdir)
-                    };
-                    if eff.exclusivity != Exclusivity::Exclusive
-                        && let Some(sel) = &selector
-                    {
-                        let d = ToolCallEffects::from_selector(sel, input, workdir);
-                        eff.read_set.extend(d.read_set);
-                        eff.write_set = d.write_set;
-                        eff.effect_class = d.effect_class;
-                        eff.exclusivity = d.exclusivity;
-                        eff.barrier = d.barrier;
-                    }
-                    eff
+        let resolved =
+            ResolvedTool::new(tools.swap_remove(pos), tool.permission).with_contract(tool.contract);
+        let row = UNDECLARED
+            .iter()
+            .find(|(id, name, _)| (*id, *name) == (identity, tool.name.as_str()));
+        let mut resolved = match row.map(|(_, _, what)| what) {
+            Some(Undeclared::Patch) => resolved.with_effects(Arc::new(apply_patch_effects)),
+            Some(Undeclared::Wait) => resolved
+                .with_effects(Arc::new(|_, _| {
+                    ToolCallEffects::new(EffectClass::SessionControl, Exclusivity::Exclusive)
                 }))
-                .with_hashline_reader()
-        } else {
-            resolved.with_effect_selector(tool.effects)
+                .with_nested_execution(),
+            Some(Undeclared::Reader(effects))
+                if tool.overrides.as_deref() == Some("hya/bare")
+                    && !queries.contains_key(&tool.name) =>
+            {
+                let selector = tool.effects;
+                resolved
+                    .with_effects(Arc::new(move |input, workdir| {
+                        let mut eff = effects(input, workdir);
+                        if eff.exclusivity != Exclusivity::Exclusive
+                            && let Some(sel) = &selector
+                        {
+                            let d = ToolCallEffects::from_selector(sel, input, workdir);
+                            eff.read_set.extend(d.read_set);
+                            eff.write_set = d.write_set;
+                            eff.effect_class = d.effect_class;
+                            eff.exclusivity = d.exclusivity;
+                            eff.barrier = d.barrier;
+                        }
+                        eff
+                    }))
+                    .with_hashline_reader()
+            }
+            _ => resolved.with_effect_selector(tool.effects),
         };
-        // The v3 descriptor of this built-in predates the host's admission
-        // metadata. Never infer it from a bare tool name.
-        if (identity, tool.name.as_str()) == ("hya/multi-agent", "wait") {
-            resolved = resolved.with_nested_execution();
-        }
         resolved.effect_query = queries.remove(&tool.name);
         resolved.bundle_slots = bundle_slots.clone();
         registry.register_resolved_builtin(
@@ -271,7 +293,7 @@ mod tests {
 
     use super::*;
     use crate::tool::effects::ResourceKey;
-    use crate::tool::{ToolCtx, ToolError};
+    use crate::tool::{TargetAction, ToolCtx, ToolError};
     use futures::future::BoxFuture;
     use hya_domain::domain::ToolSchema;
     use serde_json::json;
@@ -299,6 +321,7 @@ mod tests {
             name: d.name,
             permission: ToolPermission::ReadOnly,
             effects: d.effects,
+            contract: Arc::new(d.contract.unwrap_or_default()),
             aliases: vec![],
             prompt: d.prompt_hint,
             protected: d.protected,
@@ -393,7 +416,7 @@ mod tests {
             &reg,
             "acme/files",
             vec![
-                declared(r#"{"name":"peek","prompt_hint":"peek at a file","protected":true,"view":{"inject":"always"}}"#, Some("hya/bare")),
+                declared(r#"{"name":"peek","prompt_hint":"peek at a file","protected":true,"contract":{"target":{"source":{"fields":["file"]},"action":"read"}},"view":{"inject":"always"}}"#, Some("hya/bare")),
                 declared(r#"{"name":"ls","file_operations_rule":"Use ls, not the shell"}"#, None),
             ],
             vec![Arc::new(Named("peek")), Arc::new(Named("ls"))],
@@ -403,7 +426,9 @@ mod tests {
         for n in ["read", "inspect", "grep"] {
             assert!(snap.resolve(n).unwrap().is_hashline_reader());
         }
-        assert!(!snap.resolve("peek").unwrap().is_hashline_reader());
+        let peek = snap.resolve("peek").unwrap();
+        assert!(!peek.is_hashline_reader());
+        assert_eq!(peek.contract.action(), Some(TargetAction::Read));
         let read_eff = snap
             .resolve("inspect")
             .unwrap()

@@ -17,6 +17,8 @@ pub use types::*;
 pub struct PermissionToolCall {
     pub call_id: ToolCallId,
     pub tool: String,
+    /// Whether the tool runs its `command` argument in a shell.
+    pub runs_command: bool,
     pub input: serde_json::Value,
 }
 

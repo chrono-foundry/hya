@@ -791,6 +791,7 @@ impl TurnNestedTools {
         let call = PermissionToolCall {
             call_id: self.base.operation.source_tool_call_id(),
             tool: self.caller.clone(),
+            runs_command: false,
             input: serde_json::to_value(&req).map_err(|e| ToolError::Other(e.to_string()))?,
         };
         self.perm(self.activation_hooks.as_ref())

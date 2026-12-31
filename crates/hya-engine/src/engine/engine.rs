@@ -115,6 +115,7 @@ async fn authorize_tool_call(
     let call = Arc::new(crate::tool::PermissionToolCall {
         call_id: call,
         tool: r.tool.name().into(),
+        runs_command: r.permission == crate::tool::ToolPermission::Command,
         input: input.clone(),
     });
     loop {
