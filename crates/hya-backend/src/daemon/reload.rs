@@ -86,10 +86,17 @@ impl ServerReloader {
     /// a change to watched config, models, permissions, or bundle files.
     pub(super) fn spawn_watcher(self: &Arc<Self>) {
         let notify = self.catalog_refresh.subscribe_notify();
-        self.catalog_refresh.watch_global();
         let reloader = Arc::clone(self);
         self.state.spawn_background_until_drained(async move {
             let mut changed = notify.notified();
+            // Installing the system's file watches takes about 10 ms on macOS, so the server
+            // does not wait for it. Until they are in place nothing is cached by them, and
+            // the check afterwards finds what changed since the configuration was read.
+            let scopes = Arc::clone(&reloader.catalog_refresh);
+            let _ = tokio::task::spawn_blocking(move || scopes.watch_global()).await;
+            if let Err(err) = reloader.reconcile_from_fs().await {
+                tracing::debug!(target: LOG_TARGET, error = %err.message(), "startup file-watch check skipped");
+            }
             loop {
                 changed.await;
                 // Coalesce burst writes briefly (e.g. editor rename/save sequences).
