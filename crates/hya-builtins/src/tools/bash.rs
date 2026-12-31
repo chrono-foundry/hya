@@ -17,7 +17,7 @@ use std::os::unix::{fs::OpenOptionsExt as _, process::ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
-    LazyLock,
+    Arc, LazyLock,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -345,7 +345,7 @@ async fn start_background(
     let input = pty.map(|p| p.pump(&log)).transpose()?;
     let pattern = notify.as_ref().map(|r| r.as_str().to_owned());
     let cwd_s = display_path(cwd);
-    let info = hub
+    let info = Arc::clone(hub)
         .register(jobs::NewJob {
             session,
             root: ctx.parent_session.is_none(),

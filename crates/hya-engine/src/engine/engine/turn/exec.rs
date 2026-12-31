@@ -1858,7 +1858,7 @@ impl OwnedGate {
                         session: Some(ctx.session),
                         operation: ToolOperation::from_tool_call(call.call)
                             .with_actor_claim(ctx.actor_claim),
-                        permission: auth.plane.clone(),
+                        permission: Arc::new(auth.plane.clone()),
                         interaction: ctx.engine.interaction.for_session(ctx.session),
                         skills: ctx.resources.skill_plane(),
                         artifacts: ctx.engine.artifacts,
@@ -1933,7 +1933,7 @@ impl OwnedGate {
                                 .await
                             {
                                 Ok(next) => {
-                                    tctx.permission = next.plane.clone();
+                                    tctx.permission = Arc::new(next.plane.clone());
                                     (auth, stale) = (next, false);
                                     continue;
                                 }
@@ -2066,7 +2066,6 @@ impl OwnedGate {
                                     });
                                     let body = staged.scope(execute_body(
                                         ctx.tc.as_ref(),
-                                        perm,
                                         resolved,
                                         &tctx,
                                         run_in,

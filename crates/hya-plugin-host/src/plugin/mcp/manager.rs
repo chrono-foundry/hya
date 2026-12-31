@@ -407,8 +407,8 @@ for line in sys.stdin:
         ]
     }
 
-    fn ctx_allowing_mcp(resource: &str) -> crate::tool::ToolCtx {
-        let (permission, _rx) = crate::tool::PermissionPlane::new(
+    fn plane_allowing_mcp(resource: &str) -> crate::tool::PermissionPlane {
+        crate::tool::PermissionPlane::new(
             crate::tool::PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
                 allow: vec![crate::tool::format_rule_for_grant(
                     crate::tool::Action::Mcp,
@@ -417,10 +417,14 @@ for line in sys.stdin:
                 ..Default::default()
             })
             .unwrap(),
-        );
+        )
+        .0
+    }
+
+    fn ctx_allowing_mcp(resource: &str) -> crate::tool::ToolCtx {
         crate::tool::ToolCtx::new(
             std::path::PathBuf::from("."),
-            permission,
+            plane_allowing_mcp(resource),
             CancellationToken::new(),
         )
     }
@@ -715,7 +719,7 @@ for line in sys.stdin:
                 .invocation(&json!({}))
                 .unwrap();
             for model in [PermissionModel::Default, PermissionModel::DontAsk] {
-                let plane = ctx.permission.with_invocation_model(model);
+                let plane = plane_allowing_mcp(&original).with_invocation_model(model);
                 assert_eq!(
                     plane.evaluate_invocation(&inv).mode,
                     Mode::Allow,

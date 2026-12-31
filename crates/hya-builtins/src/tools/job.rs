@@ -104,7 +104,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             json!({"title": "job", "output": "No background jobs: this call has no session.", "metadata": {"jobs": []}}),
         );
     };
-    let hub = &ctx.job_hub;
+    let hub = &*ctx.job_hub;
     let ids = ids.filter(|v| !v.is_empty());
     let executions = hub.executions();
     let detached = executions

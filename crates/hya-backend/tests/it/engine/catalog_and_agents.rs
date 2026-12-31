@@ -2192,10 +2192,10 @@ async fn agent_model_configuration_session_override_and_model_selection() {
         .clone()
         .with_agent_model_configuration(AgentModelConfiguration::default())
         .with_session_agent_models(BTreeMap::new());
-    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let perm = [7; 32];
     assert_eq!(
-        baseline.semantic_fingerprint_v1(&perm),
-        empty.semantic_fingerprint_v1(&perm)
+        baseline.semantic_fingerprint_v1(perm),
+        empty.semantic_fingerprint_v1(perm)
     );
 
     // Pre-session configuration + root-scoped override replay/isolation/immutability/precedence.

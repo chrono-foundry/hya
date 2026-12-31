@@ -296,7 +296,7 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     let call = ToolCallId::new();
     let invocation = Invocation::tool("write", Mode::Ask)
         .with_resource(Action::Edit, Resource::Path(path(&more.join("file"))));
-    let decide = |snapshot: &dyn crate::tool::permission_batch::BatchSnapshot| {
+    let decide = |snapshot: &crate::tool::permission::CompiledPermissionSnapshot| {
         snapshot
             .decide_step(
                 &[BatchInvocation {
@@ -314,7 +314,7 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
             .1
     };
     let (_, plane, snap) = root_perm.step_view();
-    let (asks, _, _) = decide(&*snap).park(&plane).await.unwrap();
+    let (asks, _, _) = decide(&snap).park(&plane).await.unwrap();
     let [ask] = asks.as_slice() else {
         panic!("expected one edit approval")
     };
@@ -337,7 +337,7 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     ledger.commit_issue(root, entry);
     let inherited = async |perm: &super::permissions::ToolPermission| {
         let (_, _, snapshot) = perm.step_view();
-        let mut approval = decide(&*snapshot);
+        let mut approval = decide(&snapshot);
         perm.apply_grants(
             call,
             &mut approval,
@@ -517,7 +517,7 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
             .with_resource(Action::Edit, Resource::Path(path(&file)))
     };
     let (in_cwd, in_more) = (edit(cwd.join("file")), edit(more.join("file")));
-    let decide = |snapshot: &dyn crate::tool::permission_batch::BatchSnapshot,
+    let decide = |snapshot: &crate::tool::permission::CompiledPermissionSnapshot,
                   invocation: &Invocation| {
         snapshot
             .decide_step(
@@ -537,13 +537,13 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
     };
     let key = async |invocation: &Invocation| {
         let (_, plane, snapshot) = policy(root).await.step_view();
-        let (asks, _, _) = decide(&*snapshot, invocation).park(&plane).await.unwrap();
+        let (asks, _, _) = decide(&snapshot, invocation).park(&plane).await.unwrap();
         asks[0].key.clone()
     };
     let inherited = async |invocation: &Invocation| {
         let perm = policy(child).await;
         let (_, _, snapshot) = perm.step_view();
-        let mut approval = decide(&*snapshot, invocation);
+        let mut approval = decide(&snapshot, invocation);
         perm.apply_grants(
             call,
             &mut approval,

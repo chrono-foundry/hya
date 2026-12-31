@@ -122,7 +122,7 @@ impl SessionEngine {
         self.runtime.lease_session_sources(session, sources)
     }
     /// Engine clones, including scoped visitors, share the owner of the turn gate.
-    pub fn job_hub(&self) -> &Arc<crate::tool::jobs::JobHub> {
+    pub fn job_hub(&self) -> &Arc<crate::tool::job_hub::JobHub> {
         &self.turn_gate.jobs
     }
     pub fn job_sink(&self) -> Option<Arc<dyn crate::tool::jobs::JobSink>> {
@@ -151,6 +151,18 @@ impl SessionEngine {
     }
     pub fn permission_plane(&self) -> &PermissionPlane {
         &self.permission
+    }
+    /// The rules in force for `binding`: those of its scope, or the process's.
+    pub fn binding_permission<'a>(&'a self, binding: &'a TurnBinding) -> &'a PermissionPlane {
+        binding
+            .scoped_permission()
+            .map_or(&self.permission, |gate| {
+                (gate as &dyn std::any::Any)
+                    .downcast_ref()
+                    .unwrap_or_else(|| {
+                        unreachable!("scopes are published with this engine's planes")
+                    })
+            })
     }
     pub fn provider_snapshot(&self) -> Arc<ProviderSnapshot> {
         Arc::clone(&self.generation.load().providers)

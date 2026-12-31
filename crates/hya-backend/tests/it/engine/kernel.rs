@@ -178,7 +178,7 @@ impl Fixture {
     async fn engine(&self) -> &SessionEngine {
         self.engine
             .get_or_init(|| async {
-                let permission = tool_ctx(&self.dir, &CancellationToken::new()).permission;
+                let permission = PermissionPlane::new(crate::common::bypass()).0;
                 super::support::kernel_engine(
                     self.store.clone(),
                     Arc::new(self.router.clone()),
@@ -3026,6 +3026,8 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
 
     let child = SessionId::new();
     let mut cctx = ctx.clone();
+    let hub = Arc::new(hya_backend::tool::job_hub::JobHub::default());
+    cctx.job_hub = hub.clone();
     cctx.session = Some(child);
     cctx.parent_session = Some(session);
     let out = tool_ok!(
@@ -3034,10 +3036,10 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
         json!({"command": "sleep 30", "background": true})
     );
     assert!(tool_result_text(&out).contains("stopped when its turn ends"));
-    assert_eq!(ctx.job_hub.running(child), 1);
-    ctx.job_hub.turn_released(child);
+    assert_eq!(hub.running(child), 1);
+    hub.turn_released(child);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while ctx.job_hub.running(child) > 0 {
+        while hub.running(child) > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -3056,6 +3058,8 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
     let session = SessionId::new();
     ctx.session = Some(session);
     ctx.parent_session = Some(SessionId::new());
+    let hub = Arc::new(hya_backend::tool::job_hub::JobHub::default());
+    ctx.job_hub = hub.clone();
     ctx.jobs = Some(Arc::new(StoreJobSink {
         store: store.clone(),
         busy: true,
@@ -3096,8 +3100,8 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
     let id = out["job_id"].as_str().unwrap();
     let pgid = out["metadata"]["pgid"].as_i64().unwrap() as libc::pid_t;
     wait_for_bash_test_file(&dir.path().join("pgid")).await;
-    ctx.job_hub.turn_ended(session).await;
-    assert!(ctx.job_hub.is_running(session, id));
+    hub.turn_ended(session).await;
+    assert!(hub.is_running(session, id));
     assert_eq!(unsafe { libc::killpg(pgid, 0) }, 0);
 
     let waiting = tokio::time::timeout(
@@ -3705,7 +3709,7 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
             for cancel in [false, true] {
                 let token = CancellationToken::new();
                 let mut ctx = tool_ctx(dir.path(), &token);
-                ctx.permission = PermissionPlane::new(crate::common::bypass()).0;
+                ctx.permission = Arc::new(PermissionPlane::new(crate::common::bypass()).0);
                 let call = bash.execute(&ctx, json!({"command": "./worker; exit 7"}));
                 let observe = async {
                     let (pid, tid) = loop {

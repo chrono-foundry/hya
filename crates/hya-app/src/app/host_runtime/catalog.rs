@@ -191,8 +191,7 @@ impl ports::Authorization for AppHostRuntime {
             let fb = if read_only { crate::tool::Mode::Allow } else { crate::tool::Mode::Ask };
             let inv = tool.map(|n| crate::tool::Invocation::tool(n, fb));
             let binding = match &resource { crate::tool::Resource::Path(p) => Some(engine.bind_root_runtime(Path::new(p)).await.map_err(denied)?), _ => None };
-            let plane = binding.as_ref().and_then(|b| b.scoped_permission()).unwrap_or_else(|| engine.permission_plane());
-            let plane = match &binding { Some(b) => plane.with_permission_workdir(b.workdir().to_path_buf()), None => plane.clone() };
+            let plane = match &binding { Some(b) => engine.binding_permission(b).with_permission_workdir(b.workdir().to_path_buf()), None => engine.permission_plane().clone() };
             plane.check_non_interactive(action, &resource, inv.as_ref()).await.map_err(denied)
         }
     }

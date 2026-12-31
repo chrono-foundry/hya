@@ -1,7 +1,8 @@
 //! Session policy snapshots used by tool calls and grouped approvals.
 use super::locks::{lock as mlock, rlock, wlock};
 use crate::engine::{TurnBinding, hooks::HookChain};
-use crate::tool::permission_batch::{BatchSnapshot, GroupedAsk};
+use crate::tool::permission::{CompiledPermissionSnapshot, ScanView};
+use crate::tool::permission_batch::GroupedAsk;
 use crate::tool::{GrantScope, PermissionPlane, ProjectScope};
 use hya_domain::domain::SessionId;
 use std::collections::{HashMap, hash_map::Entry};
@@ -18,8 +19,7 @@ pub(crate) struct SessionWorkspace {
     pub(crate) additional_roots: Vec<PathBuf>,
 }
 
-pub(super) type StepView = (u64, PermissionPlane, Arc<dyn BatchSnapshot>);
-type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
+pub(super) type StepView = (u64, PermissionPlane, Arc<CompiledPermissionSnapshot>);
 pub(super) type SessionPolicyCell = Arc<RwLock<SessionPolicy>>;
 
 #[derive(Default)]

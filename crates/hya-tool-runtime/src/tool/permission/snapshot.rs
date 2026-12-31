@@ -33,7 +33,10 @@ pub(super) struct SavedGrants {
     pub(super) session: PermissionRules,
     pub(super) selectors: [PermissionRules; 4],
 }
-pub(crate) struct CompiledPermissionSnapshot {
+/// Reads the rules a session's searches must follow now.
+pub type ScanView = Arc<dyn Fn() -> Arc<CompiledPermissionSnapshot> + Send + Sync>;
+/// The rules of a session, compiled for its mode, roots and grants.
+pub struct CompiledPermissionSnapshot {
     pub(crate) generation: u64,
     pub(crate) mode: PermissionModel,
     pub(super) bypass_ignores_deny: bool,

@@ -624,7 +624,7 @@ impl Tool for ScopedTool {
             let path = PathBuf::from(input["path"].as_str().unwrap());
             let target = self.0;
             ProjectScope::for_ctx(ctx)
-                .authorize(&ctx.permission, &path, |scope| match target {
+                .authorize(&*ctx.permission, &path, |scope| match target {
                     Target::File | Target::Search => scope.outside_dir_pattern(&path),
                     Target::Directory => scope.outside_directory_pattern(&path),
                 })
@@ -658,7 +658,7 @@ async fn run_in_roots(
         }
     });
     let mut ctx = ctx_with(PermissionPolicy::default(), layout.one.clone());
-    ctx.permission = permission;
+    ctx.permission = Arc::new(permission);
     ctx.roots = vec![layout.one.clone(), layout.two.clone()];
     let input = json!({ "path": path.to_string_lossy() });
     let result = tokio::time::timeout(

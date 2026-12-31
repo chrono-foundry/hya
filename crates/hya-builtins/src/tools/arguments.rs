@@ -47,7 +47,7 @@ pub(super) async fn assert_external_directory(
         }
     };
     ProjectScope::for_ctx(ctx)
-        .authorize(&ctx.permission, target, f)
+        .authorize(&*ctx.permission, target, f)
         .await?;
     Ok(())
 }

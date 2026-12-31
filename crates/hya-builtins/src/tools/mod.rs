@@ -23,7 +23,6 @@ mod read;
 #[cfg(unix)]
 pub mod tool_owner;
 
-pub use crate::tool::execution::with_grep_policy;
 use crate::tool::is_reserved_kernel_tool as is_reserved;
 use crate::tool::standard::{BASH, JOB, SKILL, StandardTool};
 pub use bash::with_bash_max_capture;
@@ -1074,7 +1073,9 @@ mod tests {
             );
             c.session = Some(SessionId::new());
             c.parent_session = child.then(SessionId::new);
-            c
+            let hub = Arc::new(crate::tool::job_hub::JobHub::default());
+            c.job_hub = hub.clone();
+            (c, hub)
         };
         let start = async |c: &ToolCtx, input: Value| {
             let out = Registered(StandardTool::Bash)
@@ -1102,7 +1103,7 @@ mod tests {
         let service = json!({"command": "sleep 30 & echo up", "background": true, "service": true});
 
         let stop = async {
-            let c = ctx(false);
+            let (c, _) = ctx(false);
             let (id, pgid) = start(&c, service.clone()).await;
             finished(&c, &id).await;
             assert!(alive(pgid));
@@ -1116,7 +1117,7 @@ mod tests {
             assert!(!alive(pgid));
         };
         let timeout = async {
-            let c = ctx(false);
+            let (c, _) = ctx(false);
             let command = "(sleep 1; echo READY; sleep 30) & echo up";
             let (id, pgid) = start(
                 &c,
@@ -1138,18 +1139,18 @@ mod tests {
             assert!(!alive(pgid));
         };
         let turn_end = async {
-            let c = ctx(true);
+            let (c, hub) = ctx(true);
             let input = json!({"command": "sleep 30 & echo up", "background": true});
             let (id, pgid) = start(&c, input).await;
             finished(&c, &id).await;
-            c.job_hub.turn_ended(c.session.unwrap()).await;
+            hub.turn_ended(c.session.unwrap()).await;
             assert!(!alive(pgid));
         };
         let shutdown = async {
-            let c = ctx(false);
+            let (c, hub) = ctx(false);
             let (id, pgid) = start(&c, service.clone()).await;
             finished(&c, &id).await;
-            c.job_hub.shutdown().await;
+            hub.shutdown().await;
             assert!(!alive(pgid));
         };
         tokio::join!(stop, timeout, turn_end, shutdown);

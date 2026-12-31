@@ -580,7 +580,7 @@ impl TurnNestedTools {
             authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
         let leaf = Arc::new(std::sync::Mutex::new(None));
         let mut ctx = ToolCtx {
-            permission: authorized,
+            permission: Arc::new(authorized),
             nested: NestedToolPlane::delegating(Arc::new(LayerTools {
                 turn: self.me.clone(),
                 layer: Layer {
@@ -661,7 +661,6 @@ impl TurnNestedTools {
                     let result = staged_guard
                         .scope(execute_body(
                             &self.tc,
-                            &perm,
                             &resolved,
                             &ctx,
                             run_in,
@@ -680,8 +679,9 @@ impl TurnNestedTools {
             }
             lock(&self.calls.queue).release(call);
             self.calls.changed.notify_waiters();
-            (ctx.permission, gen_id) =
+            let (authorized, next_gen) =
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
+            (ctx.permission, gen_id) = (Arc::new(authorized), next_gen);
             ef = nested_call.admit(&self.base.cancel).await?;
         };
         if unavailable {

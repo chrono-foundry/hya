@@ -14,7 +14,7 @@ use crate::bundle::{
 };
 use crate::provider::ReasoningEffort;
 use crate::tool::{
-    DuplicateName, NamedTool, PermissionPlane, PostWriteNormalizer, PostWritePlane, ResolvedTool,
+    DuplicateName, NamedTool, PermissionGate, PostWriteNormalizer, PostWritePlane, ResolvedTool,
     SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery, SkillPlane, Tool, ToolCtx, ToolError,
     ToolNamespace, ToolPermission, ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy,
     ToolViewFlags, ToolViewInject,
@@ -251,7 +251,7 @@ pub struct ScopeOverlay {
     pub project_bundle_dirs: BTreeMap<String, PathBuf>,
     pub fingerprint: [u8; 32],
     pub trusted_skill_roots: Option<Vec<PathBuf>>,
-    pub permission: Option<crate::tool::PermissionPlane>,
+    pub permission: Option<Arc<dyn PermissionGate>>,
     /// The scope's own order of tool providers. It comes before the user's.
     pub tool_priority: ToolPriority,
     /// When true, invalid bundle/plugin sources are isolated individually with
@@ -559,7 +559,7 @@ struct ScopedBundles {
 struct Place {
     binding_revision: u64,
     workdir: PathBuf,
-    permission: Option<PermissionPlane>,
+    permission: Option<Arc<dyn PermissionGate>>,
     trusted_skill_roots: Option<Vec<PathBuf>>,
     scope: CatalogScope,
     bundles: Option<Arc<ScopedBundles>>,
@@ -2957,8 +2957,8 @@ impl TurnBinding {
     pub fn scope_pin(&self) -> Option<ScopePin> {
         self.place.scope_pin.clone()
     }
-    pub fn scoped_permission(&self) -> Option<&PermissionPlane> {
-        self.place.permission.as_ref()
+    pub fn scoped_permission(&self) -> Option<&dyn PermissionGate> {
+        self.place.permission.as_deref()
     }
     pub fn agent_model_preference(&self, id: &str) -> Option<&ModelRef> {
         self.agent_model_preferences.get(id)
@@ -4376,9 +4376,9 @@ impl TurnBinding {
         }
         Ok((by_kind, sel))
     }
-    pub fn semantic_fingerprint_v1(&self, permission: &PermissionPlane) -> Option<[u8; 32]> {
+    /// `permission` identifies the permission rules in force.
+    pub fn semantic_fingerprint_v1(&self, permission: [u8; 32]) -> Option<[u8; 32]> {
         let cat = self.snapshot.catalog.semantic_identity_v1()?;
-        let perm = permission.semantic_identity_v1()?;
         let mut e = Enc::new(b"hya.core.runtime-semantic-fingerprint/v2");
         enc!(e; 1 => bytes(&cat), 2 => count(0));
         e.tag(3);
@@ -4409,7 +4409,7 @@ impl TurnBinding {
                 enc!(e; 1 => str(&ex.declared_id), 2 => str(&ex.canonical_name), 3 => perm(ex.permission), 4 => strs(ex.aliases.clone()), 5 => bytes(&exp));
             }
         }
-        enc!(e; 7 => bytes(&perm));
+        enc!(e; 7 => bytes(&permission));
         let cfg = &self.agent_model_configuration;
         if !cfg.builtin.is_empty() || cfg.bundles.values().any(|m| !m.is_empty()) {
             e.tag(8);
@@ -5662,17 +5662,17 @@ mod tests {
     #[test]
     fn clearing_session_models_restores_the_unmodified_fingerprint() {
         let bound = registry().bind_turn(Path::new("/work")).unwrap();
-        let permission = PermissionPlane::new(crate::tool::PermissionPolicy::default()).0;
-        let before = bound.semantic_fingerprint_v1(&permission).unwrap();
+        let permission = [7; 32];
+        let before = bound.semantic_fingerprint_v1(permission).unwrap();
         let overlaid = bound.clone().with_session_agent_models(BTreeMap::from([(
             crate::BARE_AGENT_ID.into(),
             ModelRef::new("test/model"),
         )]));
-        assert_ne!(Some(before), overlaid.semantic_fingerprint_v1(&permission));
+        assert_ne!(Some(before), overlaid.semantic_fingerprint_v1(permission));
         assert!(bound.session_agent_model(crate::BARE_AGENT_ID).is_none());
         let cleared = overlaid.with_session_agent_models(BTreeMap::new());
         assert!(cleared.session_agent_model(crate::BARE_AGENT_ID).is_none());
-        assert_eq!(Some(before), cleared.semantic_fingerprint_v1(&permission));
+        assert_eq!(Some(before), cleared.semantic_fingerprint_v1(permission));
     }
 
     #[test]
@@ -6276,18 +6276,18 @@ mod tests {
     #[test]
     fn compile_view_and_semantic_fingerprint_are_deterministic() {
         let reg = registry();
-        let perm = PermissionPlane::new(crate::tool::PermissionPolicy::default()).0;
+        let perm = [7; 32];
         let b1 = reg.bind_turn(Path::new(".")).unwrap();
         let p = b1.agent_resource_policy(crate::BARE_AGENT_ID).unwrap();
         let view = b1.compile_agent_resources(&p).unwrap();
         assert!(view.resolve_tool("read").is_some() && view.resolve_tool("edit").is_some());
-        let fp1 = b1.semantic_fingerprint_v1(&perm);
+        let fp1 = b1.semantic_fingerprint_v1(perm);
         assert!(fp1.is_some());
         assert_eq!(
             fp1,
             reg.bind_turn(Path::new("."))
                 .unwrap()
-                .semantic_fingerprint_v1(&perm)
+                .semantic_fingerprint_v1(perm)
         );
         reg.publish_agent_model_configuration(AgentModelConfiguration {
             builtin: BTreeMap::from([(crate::BARE_AGENT_ID.into(), ModelRef::new("p/m"))]),
@@ -6297,7 +6297,7 @@ mod tests {
             fp1,
             reg.bind_turn(Path::new("."))
                 .unwrap()
-                .semantic_fingerprint_v1(&perm)
+                .semantic_fingerprint_v1(perm)
         );
     }
 
@@ -6310,7 +6310,7 @@ mod tests {
         assert!(tool.schema().description.contains("- `doc://`: docs"));
         let ctx = ToolCtx::new(
             std::env::temp_dir(),
-            PermissionPlane::new(crate::tool::PermissionPolicy::default()).0,
+            crate::tool::PermissionPlane::new(crate::tool::PermissionPolicy::default()).0,
             tokio_util::sync::CancellationToken::new(),
         );
         assert_eq!(

@@ -190,7 +190,7 @@ impl SessionEngine {
         self.evict_catalog_scopes();
     }
     pub fn runtime_semantic_fingerprint_v1(&self, b: &TurnBinding) -> Option<[u8; 32]> {
-        b.semantic_fingerprint_v1(b.scoped_permission().unwrap_or(&self.permission))
+        b.semantic_fingerprint_v1(self.binding_permission(b).semantic_identity_v1()?)
     }
     pub(super) fn cancel_admitted_scope_work(&self, s: Sid) -> bool {
         self.scope_invalidations.cancel(s)

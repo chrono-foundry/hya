@@ -28,7 +28,7 @@ use crate::tool::{
         EffectQuery, EffectSelector, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking,
     },
     interaction::InteractionPlane,
-    permission::{Action, Invocation, Mode, PermissionPlane, Resource},
+    permission::{Action, Invocation, Mode, PermissionGate, Resource},
     skill::SkillPlane,
     uri::{ArtifactPlane, DynamicUriHandler, HandleRouter, SchemeRegistryError, UriSchemaPlane},
 };
@@ -45,7 +45,7 @@ pub struct ToolCtx {
     pub cancel: CancellationToken,
     pub session: Option<SessionId>,
     pub operation: ToolOperation,
-    pub permission: PermissionPlane,
+    pub permission: Arc<dyn PermissionGate>,
     pub interaction: InteractionPlane,
     pub skills: SkillPlane,
     pub artifacts: ArtifactPlane,
@@ -56,7 +56,7 @@ pub struct ToolCtx {
     pub post_write: Option<crate::tool::PostWritePlane>,
     pub guidance: Option<Arc<str>>,
     /// Cloned contexts share live jobs. Independent contexts start isolated.
-    pub job_hub: Arc<crate::tool::jobs::JobHub>,
+    pub job_hub: Arc<dyn crate::tool::jobs::JobRegistry>,
     pub jobs: Option<Arc<dyn crate::tool::jobs::JobSink>>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,7 +154,11 @@ pub enum ToolViewInject {
 pub use crate::tool::permission::ToolPermission;
 
 impl ToolCtx {
-    pub fn new(workdir: PathBuf, permission: PermissionPlane, cancel: CancellationToken) -> Self {
+    pub fn new(
+        workdir: PathBuf,
+        permission: impl PermissionGate,
+        cancel: CancellationToken,
+    ) -> Self {
         let roots = vec![workdir.clone()];
         Self {
             workdir,
@@ -162,7 +166,7 @@ impl ToolCtx {
             cancel,
             session: None,
             operation: ToolOperation::from_tool_call(ToolCallId::new()),
-            permission,
+            permission: Arc::new(permission),
             interaction: InteractionPlane::new().0,
             skills: SkillPlane::default(),
             artifacts: ArtifactPlane,
@@ -172,7 +176,7 @@ impl ToolCtx {
             agents: None,
             post_write: None,
             guidance: None,
-            job_hub: Arc::default(),
+            job_hub: Arc::new(crate::tool::job_hub::JobHub::default()),
             jobs: None,
         }
     }

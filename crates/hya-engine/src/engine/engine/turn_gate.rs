@@ -133,7 +133,7 @@ impl Drop for TurnOutcomeWatch {
 }
 
 pub(crate) struct TurnGate {
-    pub(super) jobs: Arc<crate::tool::jobs::JobHub>,
+    pub(super) jobs: Arc<crate::tool::job_hub::JobHub>,
     pub(super) bundle_sessions: Arc<super::bundle_sessions::BundleSessions>,
     pub(super) state: Mutex<GateState>,
     store: Arc<dyn ProjectionRetention>,

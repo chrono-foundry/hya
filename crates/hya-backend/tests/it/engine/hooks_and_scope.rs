@@ -1037,7 +1037,10 @@ impl Tool for ContextProbe {
             self.0.lock().unwrap().push(ContextSample {
                 workdir: ctx.workdir.clone(),
                 roots: ctx.roots.clone(),
-                grant_scope: ctx.permission.grant_scope(),
+                grant_scope: (&*ctx.permission as &dyn std::any::Any)
+                    .downcast_ref::<PermissionPlane>()
+                    .unwrap()
+                    .grant_scope(),
             });
             Ok(json!({ "ok": true }))
         })

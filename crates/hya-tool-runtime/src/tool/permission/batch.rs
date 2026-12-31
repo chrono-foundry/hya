@@ -25,15 +25,15 @@ use crate::tool::{
         policy::{PathResolver, Pattern, Target, is_file_action, resolve_once},
         rejected_by_approver,
         snapshot::{
-            Canonicalize, CompiledPermissionSnapshot, ResolvedSubject, SavedGrants, web_origin,
+            Canonicalize, CompiledPermissionSnapshot, ResolvedSubject, SavedGrants, ScanView,
+            web_origin,
         },
     },
     project_scope::{ProjectScope, Unresolved, resolve_path},
 };
 pub use hya_domain::domain::effects::EffectClass;
 
-type BatchView = Arc<dyn Fn() -> (Arc<dyn BatchSnapshot>, PermissionPlane) + Send + Sync>;
-type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
+type BatchView = Arc<dyn Fn() -> (Arc<CompiledPermissionSnapshot>, PermissionPlane) + Send + Sync>;
 type EffectiveMode =
     dyn Fn(PermissionModel) -> (u64, PermissionModel, Option<(String, String)>) + Send + Sync;
 type CachedPolicy = (Arc<PolicyBackend>, u64, Arc<CompiledPermissionSnapshot>);
@@ -200,25 +200,6 @@ pub fn saved_selector_scope(project: &str, norm: bool) -> GrantScope {
     ))
 }
 
-pub trait BatchSnapshot: Send + Sync {
-    fn generation(&self) -> u64;
-    fn mode(&self) -> PermissionModel;
-    fn decide_step(
-        &self,
-        calls: &[BatchInvocation<'_>],
-        workdir: &Path,
-    ) -> Vec<(ToolCallId, CallApproval)>;
-    fn grep_path_mode(
-        &self,
-        path: &Path,
-        canonical: Option<&Path>,
-        workdir: &Path,
-        canonical_workdir: Option<&Path>,
-    ) -> Mode;
-    fn external_directory_mode(&self, directory: &Path) -> Mode;
-    fn denies_grep_subtree(&self, directory: &Path, workdir: &Path) -> bool;
-}
-
 impl CompiledPermissionSnapshot {
     fn record_check(
         &self,
@@ -354,14 +335,14 @@ impl CompiledPermissionSnapshot {
     }
 }
 
-impl BatchSnapshot for CompiledPermissionSnapshot {
-    fn generation(&self) -> u64 {
+impl CompiledPermissionSnapshot {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
-    fn mode(&self) -> PermissionModel {
+    pub fn mode(&self) -> PermissionModel {
         self.mode
     }
-    fn grep_path_mode(
+    pub fn grep_path_mode(
         &self,
         path: &Path,
         can: Option<&Path>,
@@ -380,13 +361,13 @@ impl BatchSnapshot for CompiledPermissionSnapshot {
             },
         ))
     }
-    fn external_directory_mode(&self, dir: &Path) -> Mode {
+    pub fn external_directory_mode(&self, dir: &Path) -> Mode {
         self.decide(&ResolvedSubject::canonical_directory(
             Resource::Path(dir_pattern(dir)),
             dir,
         ))
     }
-    fn denies_grep_subtree(&self, dir: &Path, wd: &Path) -> bool {
+    pub fn denies_grep_subtree(&self, dir: &Path, wd: &Path) -> bool {
         if self.mode == PermissionModel::Bypass && self.bypass_ignores_deny {
             return false;
         }
@@ -417,7 +398,7 @@ impl BatchSnapshot for CompiledPermissionSnapshot {
                 t == pre || t.strip_prefix(pre).is_some_and(|s| s.starts_with('/'))
             })
     }
-    fn decide_step(
+    pub fn decide_step(
         &self,
         calls: &[BatchInvocation<'_>],
         wd: &Path,
@@ -793,19 +774,6 @@ fn read_grants(plane: &PermissionPlane, prev: Option<&Arc<SavedGrants>>) -> Arc<
 }
 
 impl PermissionPlane {
-    #[doc(hidden)]
-    pub fn grep_resource_check(&self) -> impl Fn(&Resource) -> Mode + Send + Sync + 'static {
-        let plane = self.clone();
-        move |res| {
-            plane.resource_mode_with_policy(
-                &plane.current_policy(),
-                &Action::Grep,
-                res,
-                false,
-                false,
-            )
-        }
-    }
     pub fn compile_batch_with_scan(
         &self,
         roots: &[PathBuf],

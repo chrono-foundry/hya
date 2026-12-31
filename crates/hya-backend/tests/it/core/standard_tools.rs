@@ -362,41 +362,40 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
     // A denied ignore file cannot influence which allowed files are searched.
     std::fs::write(root.join(".ignore"), "visible.txt\n").unwrap();
 
-    let (mut ctx, mut asks) = ctx_with(root, vec![], PermissionPolicy::default());
-    ctx.permission = ctx
-        .permission
-        .with_policy(
-            PermissionPolicy::compile(PermissionRuleSpec {
-                deny: vec![
-                    "Read(.env)".into(),
-                    "Read(*.pem)".into(),
-                    "Read(private/**)".into(),
-                    "Read(secret.txt)".into(),
-                    "Read(.ignore)".into(),
-                ],
-                ask: vec!["Read(ask.txt)".into()],
-                ..PermissionRuleSpec::default()
-            })
-            .unwrap(),
-        )
-        .with_permission_workdir(root.to_path_buf());
-    let compiled = ctx
-        .permission
-        .for_session(ctx.session.unwrap())
-        .compile_batch_for_session(
-            &[root.to_path_buf()],
-            &[],
-            |model| (0, model, None),
-            hya_backend::tool::project_scope::resolve_path,
-        );
+    let session = SessionId::new();
+    let (permission, mut asks) = PermissionPlane::new(
+        PermissionPolicy::compile(PermissionRuleSpec {
+            deny: vec![
+                "Read(.env)".into(),
+                "Read(*.pem)".into(),
+                "Read(private/**)".into(),
+                "Read(secret.txt)".into(),
+                "Read(.ignore)".into(),
+            ],
+            ask: vec!["Read(ask.txt)".into()],
+            ..PermissionRuleSpec::default()
+        })
+        .unwrap(),
+    );
+    let permission = permission.with_permission_workdir(root.to_path_buf());
+    let compiled = permission.for_session(session).compile_batch_for_session(
+        &[root.to_path_buf()],
+        &[],
+        |model| (0, model, None),
+        hya_backend::tool::project_scope::resolve_path,
+    );
     let snapshot = compiled().0;
     assert!(snapshot.denies_grep_subtree(&root.join("private"), root));
     assert!(!snapshot.denies_grep_subtree(root, root));
     let grep = builtin("grep");
-    let run_grep = |input| {
-        let compiled = compiled.clone();
-        hya_builtins::tools::with_grep_policy(move || compiled().0, grep.execute(&ctx, input))
-    };
+    let mut ctx = ToolCtx::new(
+        root.to_path_buf(),
+        permission.with_scan(Arc::new(move || compiled().0)),
+        CancellationToken::new(),
+    );
+    ctx.session = Some(session);
+    ctx.roots = vec![];
+    let run_grep = |input| grep.execute(&ctx, input);
     let empty = run_grep(json!({"pattern": "secret-only"})).await.unwrap();
     assert_eq!(empty["total"], 0);
     assert_eq!(empty["metadata"]["files"], 0);

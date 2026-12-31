@@ -5,9 +5,9 @@ use super::arguments::{
 };
 use crate::tool::output_cap::serialized_string_len;
 use crate::tool::path::{display_path, resolve_file};
-use crate::tool::permission_batch::BatchSnapshot;
 use crate::tool::{
-    Action, Mode, PermissionPlane, PermissionPolicy, ProjectScope, Resource, ToolCtx, ToolError,
+    Action, ApprovedOutside, PermissionPolicy, ProjectScope, Resource, ScanFilter, ToolCtx,
+    ToolError,
 };
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -26,7 +26,6 @@ const BIN_EXT: &str = "zip tar gz exe dll so class jar war 7z doc docx xls xlsx 
 const DISP_NOTE: &str =
     " Some matching context was omitted because it exceeded the display budget.";
 
-use crate::tool::execution::{PolicySource, grep_policy};
 struct IgnRule {
     start: usize,
     matcher: Glob,
@@ -104,16 +103,14 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .path
         .as_deref()
         .map_or_else(|| wd.clone(), |p| resolve_file(&wd, p));
-    let plane = ctx.permission.with_permission_workdir(wd.clone());
+    let permission = ctx.permission.with_workdir(wd.clone());
     let target = PermissionPolicy::resolve_subject_path(&root).unwrap_or_else(|| root.clone());
     let mut scope = ProjectScope::for_ctx(ctx).roots().to_vec();
-    let ext = (!scope.iter().any(|b| target.starts_with(b))).then(|| {
-        (
-            target.parent().unwrap_or(Path::new("/")).to_path_buf(),
-            scope.clone(),
-        )
+    let ext = (!scope.iter().any(|b| target.starts_with(b))).then(|| ApprovedOutside {
+        directory: target.parent().unwrap_or(Path::new("/")).to_path_buf(),
+        roots: scope.clone(),
     });
-    if let Some((dir, _)) = &ext {
+    if let Some(ApprovedOutside { directory: dir, .. }) = &ext {
         ctx.permission
             .assert(
                 Action::ExternalDirectory,
@@ -128,7 +125,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .map_err(std::io::Error::other)??;
     check_cancel(ctx)?;
     let (sroot, explicit) = if meta.is_dir() {
-        plane
+        permission
             .assert(Action::Grep, Resource::Glob(a.pattern.clone()))
             .await?;
         if ext.is_some() {
@@ -136,14 +133,14 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         }
         (root.clone(), None)
     } else if meta.is_file() {
-        plane
+        permission
             .assert(
                 Action::Grep,
                 Resource::Path(root.to_string_lossy().into_owned()),
             )
             .await?;
-        if let Some((d, _)) = &ext {
-            scope.push(d.clone());
+        if let Some(outside) = &ext {
+            scope.push(outside.directory.clone());
         }
         (
             root.parent()
@@ -161,9 +158,9 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     } else {
         sroot.clone()
     };
-    let mut perm = ScanPerm::new(grep_policy(), &plane, &wd, ext).await;
+    let mut filter = permission.scan_filter(&wd, ext);
     let req = Req {
-        perm: perm.clone(),
+        filter: Arc::clone(&filter),
         scope,
         sroot,
         explicit,
@@ -187,9 +184,9 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .await
         .map_err(|e| ToolError::Other(format!("grep worker failed: {e}")))??;
     check_cancel(ctx)?;
-    perm.refresh();
-    res.hits.retain(|h| perm.allows(&h.0, &h.1, h.2));
-    res.warnings.retain(|w| perm.allows(&w.0, &w.1, w.2));
+    filter = filter.refreshed();
+    res.hits.retain(|h| filter.allows(&h.0, &h.1, h.2));
+    res.warnings.retain(|w| filter.allows(&w.0, &w.1, w.2));
     let total: usize = res.hits.iter().map(|h| h.3.len()).sum();
     let truncated = res.hits.iter().any(|h| h.6);
     let (mut warns, mut wb) = (vec![], 0);
@@ -315,86 +312,8 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     cap(json!({"title": a.pattern, "output": out, "metadata": meta, "matches": rm, "total": total}))
 }
 
-#[derive(Clone)]
-enum ScanPerm {
-    Compiled(
-        PolicySource,
-        Arc<dyn BatchSnapshot>,
-        u64,
-        PathBuf,
-        Option<PathBuf>,
-        Option<(PathBuf, Vec<PathBuf>)>,
-    ),
-    Direct(Arc<dyn Fn(&Resource) -> Mode + Send + Sync>),
-}
-impl ScanPerm {
-    async fn new(
-        src: Option<PolicySource>,
-        plane: &PermissionPlane,
-        wd: &Path,
-        ext: Option<(PathBuf, Vec<PathBuf>)>,
-    ) -> Self {
-        if let Some(src) = src {
-            let s = src();
-            return Self::Compiled(
-                src,
-                s.clone(),
-                s.generation(),
-                wd.into(),
-                PermissionPolicy::resolve_subject_path(wd),
-                ext,
-            );
-        }
-        Self::Direct(Arc::new(plane.grep_resource_check()))
-    }
-    fn refresh(&mut self) {
-        if let Self::Compiled(src, snap, ..) = self {
-            *snap = src();
-        }
-    }
-    fn allows(&self, path: &Path, canon: &Path, explicit: bool) -> bool {
-        let (mode, once) = match self {
-            Self::Compiled(_, s, gen0, wd, cwd, ext) => {
-                if let Some((adir, roots)) = ext
-                    && !roots.iter().any(|r| canon.starts_with(r))
-                {
-                    let dir = canon.parent().unwrap_or(Path::new("/"));
-                    if s.external_directory_mode(adir) == Mode::Deny
-                        || (dir != adir && s.external_directory_mode(dir) == Mode::Deny)
-                    {
-                        return false;
-                    }
-                }
-                (
-                    s.grep_path_mode(path, Some(canon), wd, cwd.as_deref()),
-                    explicit && s.generation() == *gen0,
-                )
-            }
-            Self::Direct(f) => {
-                let m = f(&Resource::Path(path.to_string_lossy().into_owned()));
-                let cm = if path == canon {
-                    m
-                } else {
-                    f(&Resource::Path(canon.to_string_lossy().into_owned()))
-                };
-                if m == Mode::Deny || cm == Mode::Deny {
-                    return false;
-                }
-                (m, explicit)
-            }
-        };
-        mode == Mode::Allow || (once && mode == Mode::Ask)
-    }
-    fn denies_subtree(&self, dir: &Path) -> bool {
-        match self {
-            Self::Compiled(_, s, _, wd, ..) => s.denies_grep_subtree(dir, wd),
-            Self::Direct(_) => false,
-        }
-    }
-}
-
 struct Req {
-    perm: ScanPerm,
+    filter: Arc<dyn ScanFilter>,
     scope: Vec<PathBuf>,
     sroot: PathBuf,
     explicit: Option<(PathBuf, PathBuf)>,
@@ -580,7 +499,7 @@ fn load_ign(
         else {
             continue;
         };
-        if !req.perm.allows(&p, &canon, false) {
+        if !req.filter.allows(&p, &canon, false) {
             continue;
         }
         let Some(f) = open_regular(&canon) else {
@@ -689,9 +608,9 @@ fn run_search(mut req: Req) -> Result<Res, ToolError> {
     if req.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
-    req.perm.refresh();
+    req.filter = req.filter.refreshed();
     let mut res = Res::default();
-    if req.explicit.is_none() && req.perm.denies_subtree(&req.sroot) {
+    if req.explicit.is_none() && req.filter.denies_subtree(&req.sroot) {
         return Ok(res);
     }
     let glob = req.glob.as_deref().and_then(|g| {
@@ -784,7 +703,7 @@ fn walk_dir(
             }
             let (p, c) = (dir.join(&name), canon.join(name));
             if ft.is_dir()
-                && !req.perm.denies_subtree(&p)
+                && !req.filter.denies_subtree(&p)
                 && !is_ignored(rules, &p, true, &req.ign_base)
             {
                 walk_dir(&p, req, rules, allows_glob, res)?;
@@ -837,7 +756,7 @@ fn scan_file(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| BIN_EXT.split(' ').any(|k| e.eq_ignore_ascii_case(k)))
-        || !req.perm.allows(path, canon, explicit)
+        || !req.filter.allows(path, canon, explicit)
     {
         return Ok(());
     }

@@ -21,7 +21,7 @@ impl ToolScope {
         let ws = ProjectScope::for_ctx(&self.ctx);
         self.interruptible(
             call,
-            ws.authorize(&self.ctx.permission, p, |w| w.outside_dir_pattern(p)),
+            ws.authorize(&*self.ctx.permission, p, |w| w.outside_dir_pattern(p)),
         )
         .await?
         .map_err(perm_err)?;

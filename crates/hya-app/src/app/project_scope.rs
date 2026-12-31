@@ -1117,7 +1117,10 @@ impl ProjectScopeRefresh {
             project_bundle_dirs,
             fingerprint: inputs.fingerprint,
             trusted_skill_roots: Some(skill_roots.clone()),
-            permission: state.policy.as_ref().map(|p| p.plane.clone()),
+            permission: state
+                .policy
+                .as_ref()
+                .map(|p| Arc::new(p.plane.clone()) as _),
             tool_priority: merge_project_priorities(
                 roots
                     .iter()

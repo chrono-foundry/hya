@@ -317,7 +317,6 @@ async fn capture_reported_writes(cap: &mut FileCapture, ctx: &ToolCtx, effects: 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_body(
     tc: &TurnContext,
-    perm: &ToolPermission,
     resolved: &ResolvedTool,
     ctx: &ToolCtx,
     input: Value,
@@ -326,7 +325,7 @@ pub(super) async fn execute_body(
     exec: &ExecutionContext,
     slot: Option<OwnedSemaphorePermit>,
 ) -> Result<Value, ToolError> {
-    let body = perm.execute_tool(resolved.tool.as_ref(), ctx, input);
+    let body = resolved.tool.execute(ctx, input);
     if resolved.tool.name() == "bash" {
         return with_shell_job_context(jobs.clone(), body).await;
     }

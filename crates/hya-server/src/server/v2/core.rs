@@ -841,9 +841,9 @@ pub(super) async fn acp_session_defaults(
     let (_, model) = st
         .session_defaults()
         .resolve_agent_model(&binding, None, model)?;
-    let permission_mode = binding
-        .scoped_permission()
-        .unwrap_or_else(|| st.engine.permission_plane())
+    let permission_mode = st
+        .engine
+        .binding_permission(&binding)
         .invocation_model()
         .as_str()
         .to_owned();

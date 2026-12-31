@@ -15,16 +15,20 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 #[doc(hidden)]
 pub mod batch;
+mod gate;
 mod policy;
+mod scan;
 mod shell_ast;
 mod shell_read;
 mod snapshot;
 mod types;
+pub use gate::{ApprovedOutside, PermissionGate, ScanFilter};
 pub use policy::{
     ParsedRule, PermissionPolicy, PermissionRuleError, PermissionRuleSpec, ProjectTrust,
     ProjectTrustStatus, format_rule_for_grant,
 };
 pub use shell_read::{CommandRead, command_reads};
+pub use snapshot::{CompiledPermissionSnapshot, ScanView};
 pub use types::*;
 
 pub struct AskRequest {
@@ -64,6 +68,8 @@ pub struct PermissionPlane {
     pub(crate) tool_call: Option<Arc<PermissionToolCall>>,
     own_call: bool,
     pub(crate) interceptor: Option<Arc<dyn PermissionInterceptor>>,
+    /// The session's compiled rules, for filtering the files of a search.
+    scan: Option<ScanView>,
 }
 
 /// An intercept decision, or a deferral with an optional expiry.
@@ -336,6 +342,7 @@ impl PermissionPlane {
             tool_call: None,
             own_call: false,
             interceptor: None,
+            scan: None,
         };
         (plane, rx)
     }
@@ -345,6 +352,7 @@ impl PermissionPlane {
         pub fn for_session(s: SessionId) { session = Some(s); }
         pub fn with_grant_scope(s: GrantScope) { grant_scope = Some(s); }
         pub fn approving_own_call() { own_call = true; }
+        pub fn with_scan(view: ScanView) { scan = Some(view); }
         pub fn for_tool_call(m: MessageId, c: Arc<PermissionToolCall>) { message_id = Some(m); tool_call = Some(c); }
     }
     getters! {
@@ -612,18 +620,10 @@ impl PermissionPlane {
             a
         }
     }
-    fn resource_mode(&self, a: &Action, r: &Resource) -> Mode {
-        self.resource_mode_with_policy(&self.current_policy(), a, r, true, false)
-    }
-    pub async fn is_resource_allowed(&self, a: Action, r: &Resource) -> bool {
-        self.resource_mode(&self.resource_action(a), r) == Mode::Allow
-    }
     pub async fn assert(&self, a: Action, r: Resource) -> Result<(), PermissionError> {
         let a = self.resource_action(a);
         self.assert_with(a, r, false).await
     }
-    /// Checks text typed into a job's terminal like a Bash command, except
-    /// that prefix allow rules do not approve it (`Invocation::terminal_input`).
     pub async fn assert_terminal_input(&self, text: String) -> Result<(), PermissionError> {
         self.assert_with(Action::Bash, Resource::Command(text), true)
             .await
@@ -753,7 +753,7 @@ fn append_bytes(b: &mut Vec<u8>, v: &[u8]) -> Option<()> {
 impl crate::tool::ProjectScope {
     pub async fn authorize(
         &self,
-        perm: &PermissionPlane,
+        perm: &dyn PermissionGate,
         p: &Path,
         pat: impl FnOnce(&Self) -> String,
     ) -> Result<(), PermissionError> {

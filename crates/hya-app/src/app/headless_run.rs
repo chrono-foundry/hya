@@ -73,7 +73,7 @@ pub async fn run_headless_lead(
 /// Deliver pending notices and wait for the lead's finite jobs until they
 /// finish, the run is cancelled, or the budget's final window begins.
 async fn await_root_jobs(
-    hub: &crate::tool::jobs::JobHub,
+    hub: &crate::tool::job_hub::JobHub,
     session: SessionId,
     deadline: Option<&RunDeadline>,
     cancel: &CancellationToken,
@@ -627,7 +627,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn finite_job_wait_uses_final_window_or_waits_for_completion() {
-        use crate::tool::jobs::{JobEnd, JobHub, NewJob};
+        use crate::tool::{
+            job_hub::JobHub,
+            jobs::{JobEnd, NewJob},
+        };
         use hya_domain::domain::JobEndReason;
 
         let session = SessionId::new();
@@ -637,24 +640,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output_path = dir.path().join("job.log");
         std::fs::write(&output_path, "done\n").unwrap();
-        hub.register(NewJob {
-            session,
-            root: true,
-            service: false,
-            id: id.clone(),
-            call: None,
-            command: "build".into(),
-            cwd: dir.path().display().to_string(),
-            pgid: 0,
-            output_path,
-            stop: CancellationToken::new(),
-            done,
-            released: tokio::sync::oneshot::channel().1,
-            sink: None,
-            input: None,
-            notify: None,
-        })
-        .await;
+        hub.clone()
+            .register(NewJob {
+                session,
+                root: true,
+                service: false,
+                id: id.clone(),
+                call: None,
+                command: "build".into(),
+                cwd: dir.path().display().to_string(),
+                pgid: 0,
+                output_path,
+                stop: CancellationToken::new(),
+                done,
+                released: tokio::sync::oneshot::channel().1,
+                sink: None,
+                input: None,
+                notify: None,
+            })
+            .await;
 
         let cancel = CancellationToken::new();
         let budget = RunDeadline::new(tokio::time::Instant::now(), Duration::from_secs(93));
