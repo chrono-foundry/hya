@@ -606,7 +606,7 @@ impl BundleCatalogEntry {
 /// The id of the agent that `r` names, without its bundle.
 pub fn agent_ref_name(r: &str) -> &str {
     r.strip_prefix("bundle:")
-        .and_then(|r| r.split_once("/agent/"))
+        .and_then(|r| r.rsplit_once("/agent/"))
         .map_or(r, |(_, id)| id)
 }
 
@@ -2373,6 +2373,12 @@ fn validate_prepared_content_digests(b: &Bundle, streamed: Option<&StreamedDiges
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_agent_reference_may_belong_to_a_bundle_named_agent() {
+        assert_eq!(agent_ref_name("bundle:acme/agent/agent/scout"), "scout");
+        assert_eq!(agent_ref_name("scout"), "scout");
+    }
+
     #[test]
     fn retired_hashline_cannot_override_core_file_tools() {
         let overrides = installed::BundleProfileOverrides {

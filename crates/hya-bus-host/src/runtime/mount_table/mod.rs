@@ -468,6 +468,15 @@ mod tests {
                     .into()
             )
         );
+        // One that is left out of a cycle still loses the name to its owner.
+        let left_out = vec![
+            node("a", Global, 2, &["z"]),
+            node("b", Global, 3, &[]),
+            node("z", Global, 1, &["a"]),
+        ];
+        let (order, lost) = build(left_out);
+        assert_eq!(order, "z a b");
+        assert!(lost.contains("z b"), "{lost}");
     }
 
     #[test]

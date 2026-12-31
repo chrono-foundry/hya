@@ -1457,10 +1457,10 @@ impl RuntimeCandidate {
             .chain(refused)
             .collect();
         let mount_table = if scope_priority.is_empty() {
-            build_mount_table(nodes, &sources, &tool_priority)
+            build_mount_table(nodes, &sources, &catalog, &tool_priority)
         } else {
             let order = layered_priority(&scope_priority, &tool_priority);
-            build_mount_table(nodes, &sources, &order).with_scope_priority(scope_priority)
+            build_mount_table(nodes, &sources, &catalog, &order).with_scope_priority(scope_priority)
         }
         .with_extra_diagnostics(extra_diags);
         let mount_table = Arc::new(mount_table);
@@ -4323,7 +4323,7 @@ impl TurnBinding {
         // its hidden aliases stay hidden.
         let hidden = |name: &str, tool: &str| {
             let builtin = self.snapshot.host_tools().resolve(name);
-            builtin.is_some_and(|r| r.tool.name() == tool)
+            name == tool || builtin.is_some_and(|r| r.tool.name() == tool)
         };
         let mut winners: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for (name, tool) in masks.iter().filter(|(n, t)| !hidden(n, t)) {
@@ -4578,6 +4578,7 @@ impl TurnBinding {
     /// `permission` identifies the permission rules in force.
     pub fn semantic_fingerprint_v1(&self, permission: [u8; 32]) -> Option<[u8; 32]> {
         let cat = self.snapshot.catalog.semantic_identity_v1()?;
+        let no_tools = host(&self.snapshot.sources).switches.leaves_no_tools();
         let mut e = Enc::new(b"hya.core.runtime-semantic-fingerprint/v2");
         enc!(e; 1 => bytes(&cat), 2 => count(0));
         e.tag(3);
@@ -4597,12 +4598,8 @@ impl TurnBinding {
             enc!(e; 6 => count(src.exports.len()));
             for ex in &src.exports {
                 let exp = dispatch_id(src, ex);
-                if self
-                    .snapshot
-                    .tools
-                    .dispatch_identity_v1(&ex.canonical_name)?
-                    != exp
-                {
+                let tools = &self.snapshot.tools;
+                if !no_tools && tools.dispatch_identity_v1(&ex.canonical_name)? != exp {
                     return None;
                 }
                 enc!(e; 1 => str(&ex.declared_id), 2 => str(&ex.canonical_name), 3 => perm(ex.permission), 4 => strs(ex.aliases.clone()), 5 => bytes(&exp));
@@ -4729,11 +4726,10 @@ impl Cand {
     /// Every name the agent sees this under.
     fn names(&self) -> impl Iterator<Item = &String> {
         let names = std::iter::once(&self.short).chain(&self.more);
-        let own = self
-            .qual
-            .rsplit_once("/skill/")
-            .map_or(&*self.qual, |(_, n)| n);
-        names.filter(move |n| !self.masked || ref_slot(own) != n.as_str())
+        // `harness:skill/<name>` or `bundle:<bundle>/skill/<name>`.
+        let skill = self.qual.rsplit_once("skill/").map(|(_, name)| name);
+        let own = harness_name(&self.qual).or(skill).unwrap_or(&self.qual);
+        names.filter(move |n| !self.masked || own != n.as_str())
     }
     /// The tool `res` of this candidate under the name it has at `slot`.
     fn named(&self, res: &ResolvedTool, slot: &str) -> ResolvedTool {
@@ -5201,7 +5197,7 @@ fn reducer_nodes<'a>(
 ) -> (Vec<MountNode>, Vec<MountDiagnostic>) {
     let contracts = own_contracts(sources.clone());
     let (mut nodes, mut refused) = (Vec::new(), Vec::new());
-    for src in sources {
+    for src in sources.filter(|src| src.scope_tier != ScopeTier::Project) {
         for reducer in src.owner.reducers() {
             let namespace = reducer.target_namespace();
             let own = contracts.get(namespace);
@@ -5268,7 +5264,9 @@ fn named_nodes(
         for command in &src.commands {
             add("hya.command", &command.name, &command.aliases);
         }
-        for driver in src.owner.drivers() {
+        // A project gives neither drivers nor state.
+        let global = src.scope_tier != ScopeTier::Project;
+        for driver in src.owner.drivers().iter().filter(|_| global) {
             add("hya.driver", driver.name(), &[]);
         }
         let skills = src.skills.iter();
@@ -5307,15 +5305,22 @@ const REGISTERED: [&str; 7] = [
 fn build_mount_table(
     mut nodes: Vec<MountNode>,
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
+    catalog: &AgentCatalog,
     priority: &ToolPriority,
 ) -> BusMountTable {
     for src in sources.values() {
         let provider = src.provider_label();
+        // A declaration gives no agent that the bundle does not have.
+        let serves = |point: &str| {
+            let agent = point.strip_prefix("hya.agent/");
+            agent.is_none_or(|id| catalog.bundles().agent_of(&provider, id).is_some())
+        };
         let mut declared_points: BTreeSet<String> = BTreeSet::new();
         for decl in src
             .mount_nodes
             .iter()
             .filter(|m| !REGISTERED.iter().any(|kind| m.point.starts_with(kind)))
+            .filter(|m| serves(&m.point))
         {
             declared_points.insert(decl.point.clone());
             let mut node = decl.clone();
@@ -6028,6 +6033,17 @@ mod tests {
         let cleared = overlaid.with_session_agent_models(BTreeMap::new());
         assert!(cleared.session_agent_model(crate::BARE_AGENT_ID).is_none());
         assert_eq!(Some(before), cleared.semantic_fingerprint_v1(permission));
+
+        // Without any tool, a source still has its exports.
+        let bare = RuntimeRegistry::with_switches(
+            hya_builtins::tools::standard_registry(),
+            registry().active_snapshot().catalog.clone(),
+            BuiltinSwitches::no_tools(),
+        );
+        bare.refresh(|c| c.upsert_sources(vec![plugin("alpha", "alpha__x", &[])]))
+            .unwrap();
+        let bare = bare.bind_turn(Path::new(".")).unwrap();
+        assert!(bare.semantic_fingerprint_v1(permission).is_some());
     }
 
     #[test]
@@ -6570,6 +6586,18 @@ mod tests {
         assert_eq!(runs("acme/fourth").await.as_deref(), Some("acme/fourth"));
         assert_eq!(runs("acme/first").await.as_deref(), Some("acme/first"));
         assert_eq!(named().as_deref(), Some("acme/first"));
+
+        // A project bundle gives no driver.
+        let owner = Arc::new(Owner(vec![Arc::new(Named("acme/local", "run"))]));
+        let local = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/local"),
+            [0; 32],
+            owner,
+            vec![],
+        )
+        .with_scope_tier(ScopeTier::Project);
+        reg.refresh(|c| c.upsert_sources(vec![local])).unwrap();
+        assert_eq!(named().as_deref(), Some("acme/first"));
     }
 
     #[test]
@@ -7086,7 +7114,12 @@ mod tests {
             unvalidated_explicit.id.clone(),
             unvalidated_explicit.clone(),
         )]);
-        let direct_table = build_mount_table(Vec::new(), &direct_sources, &ToolPriority::new());
+        let direct_table = build_mount_table(
+            Vec::new(),
+            &direct_sources,
+            &registry().active_snapshot().catalog,
+            &ToolPriority::new(),
+        );
         assert!(direct_table.exclusive("hya.api/evil").is_some());
         assert!(direct_table.exclusive("hya.api/foo").is_none());
         assert!(direct_table.pipeline("hya.rewriter/alpha").is_none());

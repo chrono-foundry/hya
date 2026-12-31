@@ -151,9 +151,10 @@ pub(super) fn order_names(
         stack.push(rest.remove(next));
     }
     let tier = stack[0].tier;
-    let rivals: Vec<_> = stack
+    let lost = |node: &&MountNode| node.tier == tier && !replaced.contains(&node.provider_id);
+    let rivals: Vec<_> = stack[..1]
         .iter()
-        .filter(|node| node.tier == tier && !replaced.contains(&node.provider_id))
+        .chain(stack[1..].iter().filter(lost))
         .map(|node| node.provider_id.clone())
         .collect();
     if rivals.len() > 1 {

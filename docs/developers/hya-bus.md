@@ -146,7 +146,7 @@ The first installed bundle that provides a model protocol, such as `anthropic`, 
 
 ### Drivers and bundle state with several providers
 
-These follow the order of [agents, skills and commands](#agents-skills-and-commands-with-several-providers): the first installed bundle comes first, and one that declares a replacement takes the place of the bundle it names.
+These follow the order of [agents, skills and commands](#agents-skills-and-commands-with-several-providers): the first installed bundle comes first, and one that declares a replacement takes the place of the bundle it names. A project bundle provides neither drivers nor state.
 
 - **Workspace driver:** The bundle that has `hya.driver/hya.workspace.v1` serves the workspace.
 - **Command drivers:** A command such as `hya goal` runs the driver of its own bundle, also when another bundle has a driver with the same name. Only a bundle that names that bundle in `overrides`, or in `replaces` of its `hya.driver/<name>` mount, runs instead.

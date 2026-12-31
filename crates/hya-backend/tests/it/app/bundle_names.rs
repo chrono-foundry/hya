@@ -48,10 +48,10 @@ fn copy_into_project(root: &Path, name: &str, rest: &str) {
     }
 }
 
-fn write_skill(root: &Path) {
-    let dir = root.join(".hya/skills/review");
+fn write_skill(root: &Path, name: &str) {
+    let dir = root.join(".hya/skills").join(name);
     std::fs::create_dir_all(&dir).unwrap();
-    let skill = "---\nname: review\ndescription: review on disk\n---\nDISK\n";
+    let skill = format!("---\nname: {name}\ndescription: {name} on disk\n---\nDISK\n");
     std::fs::write(dir.join("SKILL.md"), skill).unwrap();
 }
 
@@ -163,7 +163,7 @@ async fn an_agent_name_means_the_first_installed_bundle_until_one_replaces_it() 
     // Only the project uses its own agent, with what that agent may do.
     let local = "tool_plane: full\nagents: [{ id: scout, role: main, description: local, resource_view: { deny: [harness:tool/grep] } }]\n";
     copy_into_project(&root, "local", local);
-    write_skill(&root);
+    write_skill(&root, "review");
     let in_project = h.bind(&scope).await;
     let stack = in_project.mount_table().exclusive(point).unwrap();
     assert_eq!(stack.active().unwrap().tier, ScopeTier::Project);
@@ -198,6 +198,13 @@ async fn an_agent_name_means_the_first_installed_bundle_until_one_replaces_it() 
     assert_eq!(spawned(&global, "lead"), ("scout".into(), "alpha".into()));
     install(&registry, "zeta", "2.0.0", &scout("zeta 2")).await;
     assert_eq!(described(&h.bind(&global_scope).await, "scout"), "alpha");
+
+    // A mount without the agent takes no name.
+    let hollow = "mounts:\n  exports: [{ point: hya.agent/scout, topology: exclusive, mode: pure, replaces: [acme/alpha] }]\n";
+    install(&registry, "hollow", "1.0.0", hollow).await;
+    let global = h.bind(&global_scope).await;
+    assert_eq!(contest(&global, point), ["acme/alpha", "acme/zeta"]);
+    assert_eq!(described(&global, "scout"), "alpha");
 }
 
 #[tokio::test]
@@ -297,7 +304,7 @@ async fn a_skill_name_means_the_first_installed_bundle_until_one_replaces_it() {
     assert!(skills.contains(&plugged), "{skills:?}");
 
     // A skill on disk comes before every bundle.
-    write_skill(&root);
+    write_skill(&root, "review");
     let skills = seen(&h.bind(&global_scope).await, BARE_AGENT_ID);
     assert!(
         skills.contains(&"review = review on disk".to_owned()),
@@ -307,6 +314,25 @@ async fn a_skill_name_means_the_first_installed_bundle_until_one_replaces_it() {
         skills.contains(&"bundle:acme/alpha/skill/review = review of alpha".to_owned()),
         "{skills:?}"
     );
+
+    // An agent's own skill comes before both, also under an alias.
+    registry.uninstall("acme/owner").await.unwrap();
+    let aliased = format!(
+        "resources:\n  skills: [{{ id: review, path: review.md, aliases: [r] }}]\n{}",
+        scout("aliased")
+    );
+    install(&registry, "aliased", "1.0.0", &aliased).await;
+    write_skill(&root, "r");
+    h.runtime
+        .set_full_plane_grants(["acme/aliased".to_owned()].into());
+    let global = h.bind(&global_scope).await;
+    let skills = seen(&global, "scout");
+    assert!(
+        skills.contains(&"review = review of aliased".to_owned()),
+        "{skills:?}"
+    );
+    assert!(!skills.contains(&"r = r on disk".to_owned()), "{skills:?}");
+    assert!(seen(&global, BARE_AGENT_ID).contains(&"r = r on disk".to_owned()));
 }
 
 #[tokio::test]
