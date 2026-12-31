@@ -545,6 +545,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('test ! -d "$prefix/bundles"', smoke)
         self.assertIn("runner: macos-26\n", smoke)
         self.assertNotIn("CI_MAC_RUNNER", smoke)
+        self.assertIn("grep -F source_isolated", smoke)
         release = repo_text(".github/workflows/release.yml")
         self.assertNotRegex(release, r"(?m)^  install-smoke:$")
         self.assertNotIn("uses: ./.github/workflows/install-smoke.yml", release)

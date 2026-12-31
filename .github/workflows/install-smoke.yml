@@ -68,6 +68,15 @@ jobs:
           # profile to the user bundle registry.
           test ! -d "$prefix/bundles"
           "$prefix/bin/hya" bundle list --scope user | grep -E '^hya/[^ ]+ .* user$'
+          # `bundle list` without a server only reads the registry. The server
+          # loads the libraries and isolates the ones this system cannot open.
+          "$prefix/bin/hya" server start
+          "$prefix/bin/hya" bus conflicts | tee "$scratch/bus.txt"
+          "$prefix/bin/hya" server stop
+          if grep -F source_isolated "$scratch/bus.txt"; then
+            echo "an official bundle failed to load" >&2
+            exit 1
+          fi
           if ls -d "$prefix"/.hya-install.* 2>/dev/null; then
             echo "installer left a staging directory behind" >&2
             exit 1
