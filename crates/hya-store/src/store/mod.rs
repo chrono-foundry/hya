@@ -47,6 +47,7 @@ mod read_in_code_tests;
 mod recovery;
 mod reducer_pins;
 mod runtime_owner;
+mod session_head;
 mod session_index;
 mod session_placement;
 #[cfg(test)]
@@ -75,7 +76,7 @@ mod stateful_reducer_tests;
 pub use hya_sqlite_migrations::{EmbeddedMigrations, embedded_migrator};
 use io::run_on_detached_thread;
 use preference_cache::PreferenceCache;
-use session_index::SessionSummaryIndex;
+use session_index::{ListFilter, SessionSummaryIndex};
 use sqlx::{Connection as _, Row, SqliteConnection};
 
 pub use handle::SessionStore;
@@ -557,8 +558,8 @@ impl SessionStore {
                     Err(err) => return Err(err),
                 }
             }
-            if let Some(exists) = self.session_index.contains(session) {
-                return Ok(exists);
+            if self.session_index.contains(session) {
+                return Ok(true);
             }
         }
         let result = self
@@ -1163,6 +1164,7 @@ impl SessionStore {
                                         persisted_seq,
                                         unpersisted,
                                         bytes: None,
+                                        degraded: false,
                                     },
                                     reducers_epoch,
                                 )),
@@ -1289,7 +1291,7 @@ impl SessionStore {
         Ok(Some(&self.session_index))
     }
 
-    /// Sessions present in the event log, newest-updated first.
+    /// The created sessions, newest-updated first.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
         self.list_sessions_in(None).await
     }
@@ -1301,32 +1303,13 @@ impl SessionStore {
         &self,
         project: Option<ProjectId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        if let Some(index) = self.session_listing_index().await?
-            && let Some(sessions) = index.list_sessions(project)
-        {
-            return Ok(sessions);
-        }
-        let operation = if project.is_some() {
-            "list_sessions_in"
-        } else {
-            "list_sessions"
-        };
-        let rows = self.run_read_bounded(operation, async |conn| {
-            let query = match project {
-                None => sqlx::query(
-                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
-                     FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
-                ),
-                Some(id) => sqlx::query(
-                    "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
-                     FROM event_log e JOIN session s ON s.id = e.session_id \
-                     WHERE s.project_id = ? \
-                     GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
-                ).bind(id.to_string()),
-            };
-            query.fetch_all(conn).await.map_err(sqlite)
-        }).await?;
-        session_infos(rows)
+        self.list_filtered(ListFilter {
+            project,
+            since_millis: i64::MIN,
+            limit: usize::MAX,
+            exclude: None,
+        })
+        .await
     }
 
     /// Sessions of one Project whose latest event is at or after
@@ -1339,31 +1322,27 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
+        self.list_filtered(ListFilter {
+            project: Some(project),
+            since_millis,
+            limit: limit.clamp(1, 200),
+            exclude,
+        })
+        .await
+    }
+
+    async fn list_filtered(&self, filter: ListFilter) -> Result<Vec<SessionInfo>, StoreError> {
         if let Some(index) = self.session_listing_index().await?
-            && let Some(sessions) =
-                index.list_sessions_in_since(project, since_millis, limit, exclude)
+            && let Some(sessions) = index.list(&filter)
         {
             return Ok(sessions);
         }
-        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
-        let rows = self
-            .run_read_bounded("list_sessions_in_since", async |conn| {
-                sqlx::query(
-                "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
-                 FROM event_log e JOIN session s ON s.id = e.session_id \
-                 WHERE s.project_id = ? AND e.session_id IS NOT ? \
-                 GROUP BY e.session_id HAVING MAX(e.ts) >= ? \
-                 ORDER BY updated DESC, e.session_id DESC LIMIT ?",
-            )
-            .bind(project.to_string())
-            .bind(exclude.map(|s| s.storage_key()))
-            .bind(since_millis)
-            .bind(limit)
-            .fetch_all(conn)
-            .await.map_err(sqlite)
+        let entries = self
+            .run_read_bounded("list_sessions", async |conn| {
+                session_index::read_rows(conn, self.project_changes_indexed, None).await
             })
             .await?;
-        session_infos(rows)
+        Ok(filter.select(&entries))
     }
 
     /// Recent Project sessions, ordered by last event timestamp and then session
@@ -1473,8 +1452,7 @@ impl SessionStore {
         .await
     }
 
-    /// One session's [`SessionInfo`] (log bounds and event count), without
-    /// grouping the whole log; `None` when the session has no events.
+    /// One session's [`SessionInfo`], or `None` when it was not created.
     pub async fn session_info(
         &self,
         session: SessionId,
@@ -1484,31 +1462,29 @@ impl SessionStore {
                 queue.check_disk_readable()?;
             }
             if let Some(info) = self.session_index.session_info(session) {
-                return Ok(info);
+                return Ok(Some(info));
             }
         }
-        let row = self
+        let entries = self
             .run_read_bounded("session_info", async |conn| {
-                sqlx::query(
-                    "SELECT MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
-             FROM event_log WHERE session_id = ?",
-                )
-                .bind(session.storage_key())
-                .fetch_one(conn)
-                .await
-                .map_err(sqlite)
+                session_index::read_rows(conn, self.project_changes_indexed, Some(session)).await
             })
             .await?;
-        let n: i64 = row.try_get("n").map_err(sqlite)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        Ok(Some(SessionInfo {
-            session,
-            started_millis: row.try_get("started").map_err(sqlite)?,
-            updated_millis: row.try_get("updated").map_err(sqlite)?,
-            events: n.max(0) as u64,
-        }))
+        Ok(entries.get(&session).map(|entry| entry.info(session)))
+    }
+
+    /// Number of events in the log of one session, counted in its index.
+    pub async fn session_event_count(&self, session: SessionId) -> Result<u64, StoreError> {
+        let count: i64 = self
+            .run_read_bounded("session_event_count", async |conn| {
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_log WHERE session_id = ?")
+                    .bind(session.storage_key())
+                    .fetch_one(conn)
+                    .await
+                    .map_err(sqlite)
+            })
+            .await?;
+        Ok(count.max(0) as u64)
     }
 }
 
@@ -1719,26 +1695,6 @@ pub(crate) async fn replay_projection(
     .await?
     .finish_isolated_async(session)
     .await
-}
-
-/// Decode `list_sessions`-shaped rows (`session_id`, `started`, `updated`,
-/// `n`), rejecting malformed session keys.
-fn session_infos(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<SessionInfo>, StoreError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let key: Vec<u8> = r.try_get("session_id").map_err(sqlite)?;
-        let started: i64 = r.try_get("started").map_err(sqlite)?;
-        let updated: i64 = r.try_get("updated").map_err(sqlite)?;
-        let n: i64 = r.try_get("n").map_err(sqlite)?;
-        let session = decode_session_key(&key)?;
-        out.push(SessionInfo {
-            session,
-            started_millis: started,
-            updated_millis: updated,
-            events: n.max(0) as u64,
-        });
-    }
-    Ok(out)
 }
 
 /// Serialize unit tests in this binary that open file-backed `SessionStore`s

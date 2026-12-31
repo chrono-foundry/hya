@@ -457,12 +457,18 @@ pub(super) async fn hydrate_tui(
         saved_rules,
     )
     .await;
-    let active: Vec<SessionInfo> = placed
+    let session_limit = match req.session_limit {
+        0 => 500,
+        limit => limit.min(500) as usize,
+    };
+    let mut active: Vec<SessionInfo> = placed
         .iter()
+        .rev()
         .filter(|(_, p)| !p.as_ref().is_some_and(|p| p.archived))
-        .take(500)
+        .take(session_limit)
         .map(|(r, _)| r.clone())
         .collect();
+    active.reverse();
     let active_rows = reader.load(active).await?;
     let mut sessions = info_ctx
         .render(&active_rows.iter().collect::<Vec<_>>())

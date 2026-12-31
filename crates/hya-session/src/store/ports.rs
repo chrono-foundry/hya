@@ -48,6 +48,17 @@ pub trait ProjectionRead: Send + Sync {
         &self,
         session: SessionId,
     ) -> Result<Arc<Projection>, StoreError>;
+    /// A shared read for lists. A store may leave out the messages and file stamps.
+    async fn read_session_head(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
+        self.read_projection_shared(session).await
+    }
+    /// [`Self::read_session_head`] that may skip extensions, like a core read.
+    async fn read_session_head_core(
+        &self,
+        session: SessionId,
+    ) -> Result<Arc<Projection>, StoreError> {
+        self.read_projection_core(session).await
+    }
     async fn read_projection(&self, session: SessionId) -> Result<Projection, StoreError> {
         Ok((*self.read_projection_shared(session).await?).clone())
     }

@@ -99,8 +99,8 @@ async fn aborted_handoff_observes_successor_recovery_before_resuming_writes() {
         let disk = SessionStore::connect_read_only(path).await.unwrap();
         assert_eq!(disk.read_projection(live).await.unwrap().last_seq, seq.0);
         assert_eq!(
-            store.session_info(orphan).await.unwrap().unwrap().events,
-            disk.session_info(orphan).await.unwrap().unwrap().events
+            store.session_event_count(orphan).await.unwrap(),
+            disk.session_event_count(orphan).await.unwrap()
         );
     }
 }
@@ -302,4 +302,31 @@ async fn single_writer_handoff_delegates_writes_and_excludes_pinned_recovery() {
     // Both stores observe all sessions via WAL.
     let old_sessions = old_store.list_sessions().await.unwrap();
     assert_eq!(old_sessions.len(), 3);
+}
+
+#[tokio::test]
+async fn a_successor_that_fails_to_start_gives_the_lock_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("abandon.db");
+    let path = path.to_str().unwrap();
+    let (store, owner) = (
+        SessionStore::connect_runtime(path).await.unwrap(),
+        OwnerRunId::new(),
+    );
+    store.claim_runtime_owner(owner).unwrap();
+    for claimed in [false, true] {
+        let guard = store.quiesce_for_handoff(owner).await.unwrap();
+        // The process is still running, so its store is still open.
+        let next = SessionStore::connect_runtime_handoff(path).await.unwrap();
+        if claimed {
+            next.claim_runtime_owner(OwnerRunId::new()).unwrap();
+        }
+        next.abandon_runtime_owner();
+        guard.abort().unwrap();
+        let session = SessionId::new();
+        store
+            .append_event(session, &session_created(session))
+            .await
+            .unwrap();
+    }
 }

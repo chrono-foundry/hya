@@ -557,7 +557,10 @@ impl Checker<'_> {
         let Some(name) = name else {
             return;
         };
-        let Some((_, schema)) = self.tools.iter().find(|(id, _)| id == name) else {
+        // `bridge.js` accepts the same prefix.
+        let bare = name.strip_prefix("functions.").unwrap_or(name);
+        let known = |name: &str| self.tools.iter().find(|(id, _)| id == name);
+        let Some((_, schema)) = known(name).or_else(|| known(bare)) else {
             self.diag(sp, format!("tools.{method}: unknown tool `{name}`"));
             return;
         };

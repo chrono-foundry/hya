@@ -246,3 +246,126 @@ async fn connect_runtime_handoff_defers_migration_until_run_pending_migrations()
     );
     drop(handoff_store);
 }
+
+/// A migration that reads the whole log takes longer than any open timeout on
+/// a large enough store, and a rollback would repeat on every later start.
+/// A database that waits for migration 9, which indexes these `rows` events.
+async fn schema_8_store(path: &std::path::Path, rows: u32) {
+    use sqlx::Connection as _;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+    let mut conn = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    embedded_migrator(&STORE_MIGRATIONS[..8])
+        .await
+        .unwrap()
+        .run(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+         INSERT INTO event_log (session_id, ts, payload) \
+         SELECT x'01', i, '{\"type\":\"extension\",\"bundle\":\"b' || i || '\",\"kind\":\"k\"}' FROM n",
+    )
+    .bind(rows)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn open_timeout_does_not_stop_a_pending_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("large.db");
+    let db_str = db.to_str().unwrap();
+    schema_8_store(&db, 300_000).await;
+
+    let limit = std::time::Duration::from_millis(100);
+    let started = std::time::Instant::now();
+    let store = SessionStore::connect_runtime_bounded(db_str, limit, limit, limit).await;
+    assert!(
+        started.elapsed() > limit,
+        "the migration must outlast the limit for this test to mean anything"
+    );
+    drop(store.map_err(|(error, _)| error).unwrap());
+    assert_eq!(
+        SessionStore::schema_version_read_only(db_str)
+            .await
+            .unwrap(),
+        Some(SessionStore::compiled_schema_version())
+    );
+}
+
+async fn connect_capped(db: &std::path::Path, handoff: bool) -> SessionStore {
+    let limit = std::time::Duration::from_secs(2);
+    SessionStore::connect_file_inner(
+        crate::store::database_paths(db.to_str().unwrap())
+            .unwrap()
+            .unwrap(),
+        None,
+        false,
+        handoff,
+        limit,
+        limit,
+        Default::default(),
+        crate::store::wal::TEST_CEILING,
+        Default::default(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_migration_may_write_more_than_the_wal_ceiling() {
+    use crate::store::wal::{TEST_CEILING, wal_bytes};
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("large.db");
+    schema_8_store(&db, 40_000).await;
+    // A reader of another process pins the WAL, and must not hold up the open.
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db);
+    let mut reader = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::raw_sql("BEGIN; SELECT 1 FROM event_log LIMIT 1")
+        .execute(&mut reader)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let store = connect_capped(&db, false).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(wal_bytes(&db).unwrap() > TEST_CEILING);
+    reader.close().await.unwrap();
+    let session = hya_domain::domain::SessionId::new();
+    let created = crate::events::project_session(session, None, "build", "fake", "/tmp");
+    store.append_event(session, &created).await.unwrap();
+    assert!(
+        wal_bytes(&db).unwrap() < TEST_CEILING,
+        "the ceiling holds again"
+    );
+}
+
+#[tokio::test]
+async fn a_handoff_refuses_a_migration_over_the_wal_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("large.db");
+    let version = || async {
+        SessionStore::schema_version_read_only(db.to_str().unwrap())
+            .await
+            .unwrap()
+    };
+    schema_8_store(&db, 40_000).await;
+    let store = connect_capped(&db, true).await;
+    store.run_pending_migrations().await.unwrap_err();
+    assert_eq!(version().await, Some(8), "rolled back");
+    drop(store);
+    drop(connect_capped(&db, false).await);
+    assert_eq!(
+        version().await,
+        Some(SessionStore::compiled_schema_version())
+    );
+}

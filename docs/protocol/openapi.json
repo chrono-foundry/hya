@@ -6040,6 +6040,10 @@
           },
           "unarchiveInitial": {
             "type": "boolean"
+          },
+          "sessionLimit": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },

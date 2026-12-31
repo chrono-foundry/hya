@@ -111,6 +111,18 @@ impl RuntimeOwnerState {
         }
     }
 
+    /// Drop the claim, and the lock of an open that was never claimed.
+    pub(super) fn abandon(&self) {
+        *self
+            .claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .pending_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     pub(super) fn release_lock_for_handoff(&self, owner: OwnerRunId) -> Result<bool, StoreError> {
         let mut claim = self
             .claim
