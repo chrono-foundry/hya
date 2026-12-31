@@ -11,7 +11,28 @@ import subprocess
 from advisories import render
 
 from catalog import generate, host_floor, prune, REPO, RETIRED, TARGETS
+from package import check_glibc
 import versions
+
+
+class GlibcFloorTest(unittest.TestCase):
+    # Two `readelf -VW` lines of the arm64 and x86_64 hya/loop 0.2.9 libraries.
+    NEEDS = '''
+  0x0010:   Name: GLIBC_2.39  Flags: {}  Version: 9
+  0x0020:   Name: GLIBC_2.17  Flags: none  Version: 2
+'''
+
+    def test_a_hard_need_above_the_floor_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, r'needs glibc 2\.39'):
+            check_glibc(Path('libloop.so'), self.NEEDS.format('none'))
+
+    def test_a_weak_need_and_an_old_library_pass(self):
+        check_glibc(Path('libloop.so'), self.NEEDS.format('WEAK'))
+        check_glibc(Path('libloop.so'), self.NEEDS.format('none').replace('2.39', '2.34'))
+
+    def test_unreadable_output_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, 'no glibc version'):
+            check_glibc(Path('libloop.so'), '')
 
 
 class CatalogTest(unittest.TestCase):

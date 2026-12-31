@@ -16,7 +16,7 @@ Choose your platform, then keep the same terminal open for the installation step
 
 <div id="install-on-linux" data-tab="Linux">
 
-On **Linux**, use an x86_64 or ARM64 machine with a glibc distribution such as Ubuntu, Debian, Fedora, or Arch. Prebuilt releases don't support musl Linux.
+On **Linux**, use an x86_64 or ARM64 machine with a distribution with glibc 2.35 or later, such as Ubuntu 22.04, Debian 12, Fedora, or Arch. Prebuilt releases don't support musl Linux.
 
 Check for the tools used to download and extract the release. You can use `python3` or `bsdtar` in place of `unzip`.
 
@@ -128,7 +128,7 @@ Check for `curl`, `tar`, `xz` and one of `unzip`, `python3` or `bsdtar`. You als
 <details>
 <summary>Unsupported platform or architecture</summary>
 
-Check `uname -s` and `uname -m` in the target shell. Prebuilt releases support glibc Linux on x86_64 or ARM64 and Apple silicon Macs. On Windows, [use WSL 2](#install-on-windows-wsl-2). For other targets, check [source build requirements](../advanced/offline-and-source.md).
+Check `uname -s` and `uname -m` in the target shell. Prebuilt releases support Linux with glibc 2.35 or later on x86_64 or ARM64 and Apple silicon Macs. On Windows, [use WSL 2](#install-on-windows-wsl-2). For other targets, check [source build requirements](../advanced/offline-and-source.md).
 
 </details>
 
