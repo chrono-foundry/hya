@@ -1202,6 +1202,69 @@ assets:
     Ok(())
 }
 
+/// `--pure` leaves out what the user installed on their own, except a bundle that
+/// `--bundles` names.
+#[cfg(unix)]
+#[test]
+fn a_pure_run_loads_a_third_party_bundle_only_when_it_is_named() -> TestResult {
+    let scratch = Scratch::new("hya-pure-bundles")?;
+    let dir = scratch.0.join("config/hya");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("models.toml"),
+        "schema_version = 1\n[providers.mine]\nkind = 'talk'\nbase_url = 'https://example.invalid/v1'\napi_key = 'sk-mine'\nmodels = ['m']\n",
+    )?;
+    install_recording_provider(
+        &scratch,
+        "zeta",
+        "",
+        r#"[{"kind": "talk", "description": "Talk"}]"#,
+    )?;
+    let exec = |flags: &[&str]| -> Result<(bool, String), Box<dyn std::error::Error>> {
+        let _ = fs::remove_file(scratch.0.join("asked"));
+        let mut cmd = scratch.hya_with_runtime();
+        cmd.args(["--pure", "--model", "mine/m"]).args(flags);
+        let out = run_bounded(
+            cmd.args(["exec", "--ephemeral", "hello"]),
+            Duration::from_secs(60),
+        )?;
+        let asked = scratch.0.join("asked").is_file();
+        assert_eq!(out.status.success(), asked, "{flags:?}: {out:?}");
+        Ok((asked, String::from_utf8(out.stderr)?))
+    };
+    assert!(exec(&["--bundles", "acme/zeta"])?.0);
+    for flags in [&[][..], &["--bundles", "full"], &["--bare"]] {
+        let (asked, err) = exec(flags)?;
+        assert!(!asked, "{flags:?} loaded the bundle");
+        assert!(err.contains("talk"), "{flags:?}: {err}");
+    }
+
+    let states = |flags: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let mut cmd = scratch.hya_with_runtime();
+        let out = run_bounded(
+            cmd.args(flags).args(["bundle", "list", "--json"]),
+            Duration::from_secs(60),
+        )?;
+        assert_success("bundle list", &out);
+        let rows: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        Ok(rows[0]["state"].as_str().unwrap_or_default().to_owned())
+    };
+    assert_eq!(states(&[])?, "active");
+    assert_eq!(states(&["--pure"])?, "disabled");
+    assert_eq!(states(&["--pure", "--bundles", "acme/zeta"])?, "active");
+    // The list names an official provider as the runtime loads it.
+    let registry = scratch.0.join("data/hya/bundles/registry.sqlite3");
+    let official = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE installed_bundle SET trust_tier = 'official'\"); c.commit()";
+    let edit = Command::new("python3")
+        .args(["-c", official])
+        .arg(&registry)
+        .output()?;
+    assert_success("edit the registry", &edit);
+    assert_eq!(states(&["--pure"])?, "active");
+    assert_eq!(states(&["--pure", "--bare"])?, "disabled");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn an_account_stays_with_the_first_installed_provider_of_its_protocol() -> TestResult {

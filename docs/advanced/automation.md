@@ -417,7 +417,7 @@ hya exec --bare --ephemeral "Fix the failing assertion in tests/math.test.ts"
 
 <div id="runtime-pure" data-tab="--pure">
 
-Skip `AGENTS.md`, disk skills, MCP servers, user and project bundles, plugins, and REPL Mode. Keep the built-in or selected runtime and your explicit prompt and model settings.
+Skip `AGENTS.md`, disk skills, MCP servers, plugins, REPL Mode and all bundles except the installed official model providers. Keep your explicit prompt and model settings. Another bundle, with its commands and MCP servers, loads only when `--bundles` names it, as in `--bundles full,hya/goal`.
 
 ```sh
 hya exec --pure --ephemeral "Summarize the public API in src/search.rs"

@@ -793,7 +793,7 @@ impl ProjectScopeRefresh {
             (0, Some(e)) if !roots.is_empty() => return Err(e),
             (_, e) => e,
         };
-        let bundles_enabled = !self.installed.builtin_selection().is_bare();
+        let bundles_enabled = self.installed.builtin_selection().admits_project_bundles();
         let input_gen = self.watched_scope_generation(&key, roots);
         // A direct edit can precede its watcher event. Check the trusted settings
         // files without walking bundle or skill directories on every bind.
@@ -1393,7 +1393,7 @@ fn compose_scope_catalog<'a>(
     blocked.add_disabled(off, req);
     let (installed, _) = retain_satisfied(installed, &mut blocked);
     let (project, off): (Vec<_>, Vec<_>) = project
-        .filter(|_| !selection.is_bare())
+        .filter(|_| selection.admits_project_bundles())
         .partition(|(_, enabled)| *enabled);
     blocked.add_disabled(off.into_iter().map(|(c, _)| c), req);
     let (mut ids, mut nss) = (BTreeSet::new(), BTreeSet::new());

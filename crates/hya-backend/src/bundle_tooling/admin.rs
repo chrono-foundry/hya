@@ -532,7 +532,10 @@ pub(crate) async fn inventory(
     };
     let (overrides, installed, unreadable) = match existing_registry().await? {
         Some(r) => {
-            let (cats, unread) = r.listing_catalogs().await.map_err(store_error)?;
+            let (mut cats, unread) = r.listing_catalogs().await.map_err(store_error)?;
+            r.mark_official_providers(sel, &mut cats)
+                .await
+                .map_err(store_error)?;
             (
                 r.profile_overrides(profile).await.map_err(store_error)?,
                 cats,
@@ -554,7 +557,8 @@ pub(crate) async fn inventory(
             Ok(b) => {
                 let id = b.bundle_id();
                 let ns = b.bundle().namespace();
-                let en = !sel.is_bare() && overrides.allows_bundle(profile, b.bundle());
+                let en =
+                    sel.admits_project_bundles() && overrides.allows_bundle(profile, b.bundle());
                 let state = if !en {
                     off.push((rows.len(), b.bundle()));
                     "disabled"
@@ -604,7 +608,7 @@ pub(crate) async fn inventory(
     }
     for prep in &installed {
         let (b, id) = (prep.bundle(), &prep.bundle().identity().id);
-        let en = sel.is_enabled(id) && overrides.allows_bundle(profile, b);
+        let en = sel.admits(id, prep.is_official_provider()) && overrides.allows_bundle(profile, b);
         let state = if !en {
             off.push((rows.len(), b));
             "disabled"

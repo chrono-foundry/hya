@@ -23,6 +23,7 @@ pub struct CliResolution {
 struct ProfileLookup {
     registry: BundleRegistry,
     selection_override: Option<crate::bundle::BuiltinBundleSelection>,
+    pure: bool,
     current: String,
     entries: Vec<BundleCliCacheEntry>,
 }
@@ -67,8 +68,9 @@ impl CliResolution {
                     &configured
                 }
             };
+            let selection = selection.clone().for_launch(lookup.pure);
             let overrides = lookup.registry.profile_overrides(profile).await?;
-            let (active, _) = resolve_cli_entries(&lookup.entries, selection, profile, &overrides);
+            let (active, _) = resolve_cli_entries(&lookup.entries, &selection, profile, &overrides);
             hints.extend(
                 active
                     .into_iter()
@@ -106,22 +108,23 @@ pub async fn cli_resolution_for(
             &configured
         }
     };
-    if pure || selection_override.as_ref().is_some_and(|s| s.is_bare()) || !path.is_file() {
+    if selection_override.as_ref().is_some_and(|s| s.is_bare()) || !path.is_file() {
         return Ok(CliResolution::default());
     }
     let reg = BundleRegistry::connect(&path.to_string_lossy())
         .await
         .context("open bundle registry")?;
     let profile = crate::app::config::state_profile()?;
+    let selection = selection.clone().for_launch(pure);
     let (overrides, all) = (
         reg.profile_overrides(&profile)
             .await
             .context("read bundle profile overrides")?,
-        reg.cli_entries()
+        reg.cli_entries(&selection)
             .await
             .context("read bundle CLI contributions")?,
     );
-    let (active, inactive) = resolve_cli_entries(&all, selection, &profile, &overrides);
+    let (active, inactive) = resolve_cli_entries(&all, &selection, &profile, &overrides);
     Ok(CliResolution {
         active: active
             .into_iter()
@@ -139,6 +142,7 @@ pub async fn cli_resolution_for(
         profile_lookup: Some(ProfileLookup {
             registry: reg,
             selection_override,
+            pure,
             current: profile,
             entries: all,
         }),
@@ -155,7 +159,7 @@ fn resolve_cli_entries<'a>(
     Vec<(&'a BundleCliCacheEntry, UnmetPrerequisites)>,
 ) {
     let (enabled, off): (Vec<_>, Vec<_>) = entries.iter().partition(|e| {
-        selection.is_enabled(&e.bundle_id)
+        selection.admits(&e.bundle_id, e.official_provider)
             && overrides.allows(profile, &e.bundle_id, e.dedicated_profile.as_deref())
     });
     fn requirements(

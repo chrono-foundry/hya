@@ -28,7 +28,7 @@ use crate::app::provider_registry::ProviderKinds;
 use crate::app::runtime_reconcile::{DesiredSource, RuntimeMcpControl, RuntimeReconciler};
 use crate::app::runtime_source::SourceId;
 use crate::app::{InstalledBundleRefresh, ProjectScopeRefresh, ProviderManager, startup_trace};
-use crate::bundle::{BuiltinBundleSelection, BundleError};
+use crate::bundle::BundleError;
 use crate::core_kernel::CoreError;
 use crate::engine::{
     AgentSpec, EventBus, RuntimeRegistry, SessionEngine, StoreSessionReads, TokenAccounting,
@@ -256,11 +256,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         .map_or(permission, |p| p.global().clone());
     let installed_refresh = Arc::new(
         InstalledBundleRefresh::new(settings.installed_source.clone())
-            .with_builtin_selection(if options.pure {
-                BuiltinBundleSelection::bare()
-            } else {
-                builtins
-            })
+            .with_builtin_selection(builtins.for_launch(options.pure))
             .with_config_file(settings.resolved_config_file())
             .with_io_tasks(lifecycle.io_tasks.clone())
             .with_host_reads(Arc::new(StoreSessionReads::new(store.clone())))

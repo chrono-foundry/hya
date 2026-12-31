@@ -76,7 +76,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | --- | --- | --- |
 | `--bare` | `false` | Run with zero bundles (`hya-bare` agent and core tools only; conflicts with `--bundles`). Keeps `AGENTS.md`, disk skills, MCP, and plugins. |
 | `--bundles <SPEC>` | `$HYA_BUILTIN_BUNDLES` or `config.toml` | Enable a specific subset of installed bundles for this run (conflicts with `--bare`). |
-| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and plugins, disk skills, and REPL Mode). Combinable with `--bare` or `--bundles`. |
+| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, plugins, disk skills, and REPL Mode) and all bundles except the installed official model providers. Another bundle loads only when `--bundles`, or `enable` under `[bundles.builtin]`, names it: `--bundles full,hya/goal`. Combinable with `--bare` or `--bundles`. |
 
 </div>
 
@@ -120,7 +120,7 @@ hya --bundles full,-network,-multi-agent server run --bind 127.0.0.1:8080
   - **Bundle ID or short name** — e.g. `multi-agent` (`hya/multi-agent`), `provider-openai` (`hya/provider-openai`).
   - **Group presets** — `static` / `presets` (`core-agents`, `core-skills`, `core-commands`), `tui` (`basic-tui-components` + `static`), `providers` (`provider-anthropic`, `provider-google`, `provider-openai`, `provider-grok`).
   - **Negation (`-<name>` or `-<preset>`)** — exclude a bundle or group (e.g. `full,-network,-multi-agent`).
-- **Bundle CLI commands:** Enabled bundles can contribute CLI subcommands (labeled `[from: <publisher/name>]` in `--help`), such as `hya goal` and `hya loop`. Bundle commands cannot shadow core commands or reserved flags; `--bare` disables built-in bundle commands and `--pure` disables user/project bundle commands.
+- **Bundle CLI commands:** Enabled bundles can contribute CLI subcommands (labeled `[from: <publisher/name>]` in `--help`), such as `hya goal` and `hya loop`. Bundle commands cannot shadow core commands or reserved flags; `--bare` disables all of them, and `--pure` those of bundles that `--bundles` does not name.
 
 </details>
 
