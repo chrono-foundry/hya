@@ -309,3 +309,87 @@ async fn unavailable_discovery_keeps_the_legacy_path() -> Result<(), CallError> 
     assert_eq!(stub.p_calls.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn service_uses_mount_hooks_without_exact_discovery() -> Result<(), CallError> {
+    let host = TestHost::new(LOOP_BUNDLE_ID);
+    let ctx = host.context();
+    let stub = ScriptedLoop::constant(false);
+    let session = SessionId::new();
+    let token = CancellationToken::new();
+    let mut verify = HookLoopVerifier::new(&ctx, session, stub.clone());
+    let mut plan = HookLoopPlanner::new(&ctx, session, stub.clone());
+    let mut stop = RuntimeShouldStopHook::new(&ctx, session);
+    verify.session_bound = false;
+    plan.session_bound = false;
+    stop.session_bound = false;
+
+    // Leave a denial queued for the next session-bound consult.
+    host.script(directory::DISCOVER, Err(STATUS_PERMISSION_DENIED.into()))?;
+    script_hook(&host, json!({"stop":true,"reason":"service"}))?;
+    assert_eq!(
+        stop.should_stop("target", "record").await.as_deref(),
+        Some("service")
+    );
+    script_hook(
+        &host,
+        json!({"score":90,"satisfied":true,"evidence_quality":"verified","critical_gaps":[]}),
+    )?;
+    let last = verify.grade("target", "record", &token).await?;
+    assert_eq!(last.score, 90);
+    script_hook(&host, json!({"directive":"service"}))?;
+    let step = plan.plan_next("target", &[], &last, "", &token).await?;
+    assert_eq!(step.directive, "service");
+
+    verify.session_bound = true;
+    assert_eq!(
+        verify
+            .grade("target", "record", &token)
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_PERMISSION_DENIED
+    );
+    assert_eq!(stub.v_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(stub.p_calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_run_uses_mounted_hooks_without_exact_discovery() -> Result<(), CallError> {
+    use hya_bundle_iteration_driver::session_runs::SessionRunner;
+
+    let host = TestHost::new(LOOP_BUNDLE_ID);
+    for satisfied in [false, true] {
+        script_worker(&host, SessionId::new())?;
+        script_hook(&host, json!({"stop": false}))?;
+        script_hook(
+            &host,
+            json!({
+                "score": if satisfied { 96 } else { 40 },
+                "satisfied": satisfied, "evidence_quality": "verified", "critical_gaps": []
+            }),
+        )?;
+        if !satisfied {
+            script_hook(&host, json!({"directive": "try again"}))?;
+        }
+    }
+    // The host rejects exact discovery for both the stop and verifier consults.
+    for _ in 0..2 {
+        host.script(directory::DISCOVER, Err(STATUS_PERMISSION_DENIED.into()))?;
+    }
+    let runner = LoopRunner::new(Arc::new(LoopService::new()));
+    let outcome = runner
+        .run(
+            &host.context(),
+            SessionId::new(),
+            json!({"target": "verify", "budget": 3}),
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(
+        outcome,
+        "achieved after 2 iteration(s): satisfied: score 96"
+    );
+    Ok(())
+}

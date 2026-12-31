@@ -8,7 +8,7 @@ mod model_file;
 mod profiles;
 mod toml_input;
 pub(in crate::app) use toml_input::parse_toml_err;
-pub(crate) use toml_input::{format_toml_error, resolve_secret};
+pub(crate) use toml_input::{format_toml_error, resolve_embedded_secrets, resolve_secret};
 mod permission_edits;
 mod permission_policy;
 pub mod permissions_file;
@@ -33,17 +33,18 @@ pub use model_file::*;
 pub use permissions_file::*;
 pub use profiles::*;
 pub use provider::startup::{ResolvedConfig, resolve};
+pub(crate) use provider::{
+    CapturedModels, apply_pending_catalogs, discover_raw, expired_catalogs, fetch_pending_catalogs,
+    merged_provider_accounts, parse_at, prepare_rebuild_providers_at, rebuild_providers_at,
+    require_endpoint, resolve_probe_target, splice_provider_rebuild,
+    unavailable_bundles as unavailable_provider_bundles, update_pending, validated_proxy,
+};
 pub use provider::{
     DiscoverMode, DiscoveryResult, ProviderRebuild, SavedProviderKey,
     is_local as is_local_provider, preset as provider_preset, probe_provider, rebuild_providers,
     refresh_pending_catalogs, store_discovery, unknown_kind,
 };
 pub use provider::{ParsedConfig, PendingCatalogDiscovery, parse, validate_models_file};
-pub(crate) use provider::{
-    discover_raw, merged_provider_accounts, parse_at, rebuild_providers_at, require_endpoint,
-    resolve_probe_target, unavailable_bundles as unavailable_provider_bundles, update_pending,
-    validated_proxy,
-};
 pub use schema::validate_tui_file;
 pub use toml_input::read_opt;
 use toml_input::read_table;

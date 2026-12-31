@@ -254,6 +254,9 @@ pub enum HostProcessKind {
 pub struct HostRuntimeContext {
     pub profile: String,
     pub config_file: PathBuf,
+    pub permissions_file: PathBuf,
+    pub models_file: PathBuf,
+    pub additional_config_files: Vec<PathBuf>,
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub profile_state_dir: PathBuf,
@@ -481,7 +484,7 @@ pub trait HostRuntime: Send + Sync {
         fn append_extension_event(_s: SessionId, _b: &'a str, _k: &'a str, _p: Value, _c: Option<ActorClaim>) -> Envelope => unavailable("session store unavailable");
         fn read_projection(_s: SessionId) -> Arc<Projection> => unavailable("session store unavailable");
         fn session_metadata(_s: SessionId) -> Option<SessionSummaryMeta> => Ok(None);
-        fn find_sessions_with_extension(_b: &'a str, _k: &'a str) -> Vec<SessionId> => Ok(Vec::new());
+        fn find_sessions_with_extension(_b: &'a str, _k: &'a str, _off: usize, _lim: Option<usize>) -> Vec<SessionId> => Ok(Vec::new());
         fn append_batch(_b: AppendBatch) -> AppendedBatch => unavailable("batch append is unavailable");
         fn project_changes(_p: ProjectId, _since: i64, _lim: usize, _ex: Option<SessionId>) -> ProjectChanges => unavailable("project changes are unavailable");
         fn allowed_workspace_roots() -> Vec<PathBuf> => Ok(Vec::new());
@@ -789,6 +792,9 @@ pub trait NativeHook: Send + Sync {
     fn permission_identity(&self) -> Option<[u8; 32]> {
         None
     }
+    /// Clear any per-session host-side cache entries when a session ends,
+    /// independent of whether the hook explicitly subscribes to `session.end`.
+    fn evict_session(&self, _session: SessionId) {}
     fn on_event(&self, _: &Envelope) {}
     async_defaults! { HostError;
         fn tool_execute_before(i: NativeToolBeforeInput) -> NativeToolBeforeOutcome => Ok(NativeToolBeforeOutcome::Continue { input: i.input });

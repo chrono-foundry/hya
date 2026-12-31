@@ -18,6 +18,7 @@ struct FakeModels {
     base: String,
     fetches: Arc<AtomicUsize>,
     models: Arc<Mutex<Vec<&'static str>>>,
+    failures: Arc<Mutex<Vec<StatusCode>>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for FakeModels {
@@ -31,13 +32,23 @@ impl FakeModels {
         let base = format!("http://{}/v1", listener.local_addr()?);
         let fetches = Arc::new(AtomicUsize::new(0));
         let models = Arc::new(Mutex::new(vec!["alpha", "beta"]));
+        let failures = Arc::new(Mutex::new(Vec::new()));
+        let pending = Arc::clone(&failures);
         let (f, m) = (Arc::clone(&fetches), Arc::clone(&models));
         let app = axum::Router::new().route(
             "/v1/models",
             axum::routing::get(move |h: HeaderMap| {
                 let (f, m) = (Arc::clone(&f), Arc::clone(&m));
+                let pending = Arc::clone(&pending);
                 async move {
                     f.fetch_add(1, Ordering::SeqCst);
+                    if let Some(status) = pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut responses| responses.pop())
+                    {
+                        return (status, axum::Json(json!({"error": {"message": "fixture"}})));
+                    }
                     let hdr = |k| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
                     if hdr("authorization") == format!("Bearer {key}") || hdr("x-api-key") == key {
                         let data: Vec<_> = m
@@ -68,6 +79,7 @@ impl FakeModels {
             base,
             fetches,
             models,
+            failures,
             task,
         })
     }
@@ -512,6 +524,40 @@ async fn refresh_updates_the_running_backend() -> TestResult {
                 && srv.fetches.load(Ordering::SeqCst) == 4
         );
         assert!(fetch().await?.text().await?.contains("fake/delta"));
+
+        // A successful CLI login also synchronizes the running daemon. Only a
+        // temporarily unavailable catalog warrants a second request.
+        for (failures, expected, updated) in [
+            (vec![StatusCode::SERVICE_UNAVAILABLE], 2, true),
+            (vec![StatusCode::SERVICE_UNAVAILABLE; 2], 2, false),
+            (vec![StatusCode::REQUEST_TIMEOUT], 2, true),
+            (vec![StatusCode::TOO_MANY_REQUESTS], 2, true),
+            (vec![StatusCode::UNAUTHORIZED], 1, false),
+            (vec![StatusCode::BAD_REQUEST; 2], 1, false),
+        ] {
+            *srv.failures.lock().map_err(|_| "fixture lock poisoned")? = failures;
+            let before = srv.fetches.load(Ordering::SeqCst);
+            let out = with_input(
+                &mut hya(&s),
+                &["auth", "login", "fake", "--api-key-stdin", "--db", db_s],
+                "sk-test\n",
+            )?;
+            assert_success("sync after login", &out);
+            assert_eq!(
+                srv.fetches.load(Ordering::SeqCst) - before,
+                expected,
+                "{}",
+                combined_text(&out)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).contains("Updated the running backend"),
+                updated
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr).contains("could not list the models"),
+                !updated
+            );
+        }
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;

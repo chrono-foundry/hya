@@ -1,5 +1,6 @@
 //! Provider selection, discovery and updates shared by model, auth and provider commands.
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, IsTerminal as _};
 
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
@@ -57,6 +58,8 @@ pub(super) async fn load_catalog(
             config::resolve(config::parse()?.context("models.toml is missing")?, &kinds).await?;
         (res.router, res.catalog, kinds, Vec::new())
     };
+    // A usable list is shown as it is. The server renews it in the background.
+    pending.retain(|e| !e.expired);
     if let Some(ref r) = refreshed {
         pending.retain(|e| !r.contains(&e.provider_id));
     }
@@ -78,10 +81,11 @@ pub(super) async fn load_catalog(
             }
         }
         catalog = reb.catalog;
-    } else if !pending.is_empty() {
-        catalog = config::refresh_pending_catalogs(pending, catalog.as_ref(), &router)
-            .await?
-            .1;
+    } else if !pending.is_empty()
+        && let Some((_, fetched)) =
+            config::refresh_pending_catalogs(pending, catalog.as_ref(), &router).await?
+    {
+        catalog = fetched;
     }
     Ok(catalog)
 }
@@ -107,7 +111,36 @@ fn check_provider_id(id: &str) -> Result<(), String> {
     }
 }
 
-pub(super) fn normalize_base_url(mut url: String) -> Result<String, String> {
+pub(super) fn ask_base_url(prompt: &str, cancelled: &str) -> Result<String> {
+    use rustyline::error::ReadlineError;
+
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    #[cfg(unix)]
+    let _guard = interactive
+        .then(crate::cli_io::TerminalGuard::restore_on_signal)
+        .transpose()?;
+    let mut editor = interactive
+        .then(rustyline::DefaultEditor::new)
+        .transpose()?;
+    loop {
+        let url = match &mut editor {
+            Some(editor) => match editor.readline(prompt) {
+                Ok(line) => line.trim().to_owned(),
+                Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
+                    anyhow::bail!("{cancelled}")
+                }
+                Err(error) => return Err(error.into()),
+            },
+            None => ask(prompt, false)?.with_context(|| cancelled.to_owned())?,
+        };
+        match normalize_base_url(url) {
+            Ok(url) => return Ok(url),
+            Err(e) => eprintln!("{e}"),
+        }
+    }
+}
+
+fn normalize_base_url(mut url: String) -> Result<String, String> {
     config::validate_base_url(&url)?;
     url.truncate(url.trim_end_matches('/').len());
     Ok(url)
@@ -187,10 +220,9 @@ pub(crate) async fn cmd_provider(
             let base_url = match args.base_url {
                 Some(u) => normalize_base_url(u).map_err(anyhow::Error::msg)?,
                 None if given.is_some_and(|k| kinds.endpoint_optional(k)) => String::new(),
-                None => ask_until(
+                None => ask_base_url(
                     "Base URL (e.g. https://api.openai.com/v1): ",
-                    "--base-url",
-                    normalize_base_url,
+                    "no answer on stdin; pass --base-url",
                 )?,
             };
             let protocol = match given {
@@ -434,12 +466,35 @@ pub(super) async fn sync_running_backend(db: &str, id: &str, rebuild: bool) {
     } else {
         (reqwest::Method::DELETE, format!("/v2/auth/{id}"), None)
     };
-    match crate::relay::call(url, m, &path, body).await {
-        Ok(_) => println!("Updated the running backend at {url}"),
+    let mut result = crate::relay::call(url, m.clone(), &path, body.clone()).await;
+    // The backend serves no models after a failed request, and nothing else
+    // asks again soon. One retry covers a brief network failure.
+    if rebuild
+        && result.as_ref().is_ok_and(|v| {
+            v["discovery"]["result"] == "unavailable" && discovery_error(v).is_some()
+        })
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        result = crate::relay::call(url, m, &path, body).await;
+    }
+    match result {
+        Ok(v) => match discovery_error(&v) {
+            None => println!("Updated the running backend at {url}"),
+            Some(e) => eprintln!(
+                "warning: the running backend at {url} could not list the models of `{id}` ({e}); `hya model list --refresh` tries again"
+            ),
+        },
         Err(e) => eprintln!(
             "warning: could not update the running backend at {url} ({e}); `hya server restart` applies the change"
         ),
     }
+}
+
+/// Why a provider update from the backend came without a model list.
+fn discovery_error(update: &Value) -> Option<&str> {
+    update["discovery"]["errorMessage"]
+        .as_str()
+        .filter(|e| !e.is_empty())
 }
 
 async fn refresh_through_backend(db: &str, only: Option<&str>) -> Result<Option<BTreeSet<String>>> {
@@ -468,10 +523,7 @@ async fn refresh_through_backend(db: &str, only: Option<&str>) -> Result<Option<
             "the backend at {url} answered {st} refreshing `{}`: {body}",
             p.id
         );
-        if let Some(err) = body["discovery"]["errorMessage"]
-            .as_str()
-            .filter(|e| !e.is_empty())
-        {
+        if let Some(err) = discovery_error(&body) {
             eprintln!(
                 "hya: {}: model list {}: {err}",
                 p.id,

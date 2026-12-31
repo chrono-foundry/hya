@@ -320,10 +320,24 @@ pub(crate) fn parse_expires_at(
         .map_err(|e| format!("invalid expires_at '{expires_at}': {e}"))
 }
 
+fn login_account_id(o: &OAuthCredential) -> Option<String> {
+    // ChatGPT login binds a registration to the ID-token subject. Refresh
+    // can supply a workspace routing ID instead; keep those roles separate.
+    if o.oauth_type == "chatgpt-plan"
+        && o.client_id.is_some()
+        && let Some(claims) = o.id_token.as_deref().and_then(decode_jwt_payload)
+        && let Some(subject) = claims
+            .get("sub")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        return Some(subject.to_owned());
+    }
+    o.account_id.clone()
+}
+
 pub(crate) fn account_identity(o: &OAuthCredential) -> Option<String> {
-    o.account_id
-        .clone()
-        .or_else(|| id_token_email(o.id_token.as_deref()?))
+    login_account_id(o).or_else(|| id_token_email(o.id_token.as_deref()?))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -381,6 +395,30 @@ impl Accts {
             .iter()
             .rfind(|(_, v)| v.to_cred().is_ok_and(|c| pred(&c)))
             .map(|(&i, _)| i)
+    }
+
+    /// The account that signing in with `cred` renews.
+    ///
+    /// Several accounts can share an email address, for example after `--new`.
+    /// Then the active one is renewed.
+    ///
+    /// * `unlabeled` - skip accounts that have a label.
+    fn find_renewed(&self, cred: &AC, unlabeled: bool) -> Option<u32> {
+        let matches = |v: &StoredAccount, same: fn(&AC, &AC) -> bool| {
+            !(unlabeled && v.label().is_some()) && v.to_cred().is_ok_and(|old| same(&old, cred))
+        };
+        let last = |same| {
+            let mut accounts = self.map.iter();
+            accounts.rfind(|(_, v)| matches(v, same)).map(|(&i, _)| i)
+        };
+        let active = self.map.get(&self.active);
+        last(same_account)
+            .or_else(|| {
+                active
+                    .is_some_and(|v| matches(v, same_email))
+                    .then_some(self.active)
+            })
+            .or_else(|| last(same_email))
     }
 
     fn find_by_label(&self, label: &str) -> Option<u32> {
@@ -491,6 +529,27 @@ fn val_out(mut a: SignedOutAccount) -> Result<AC, String> {
     a.email = a.email.and_then(nonempty);
     a.account_id = a.account_id.and_then(nonempty);
     Ok(AC::SignedOut(a))
+}
+
+/// Whether two sign-ins with different client IDs belong to one person.
+///
+/// ChatGPT issues a client ID for each new sign-in and derives the user ID from
+/// it. Only the email address stays the same.
+fn same_email(old: &AC, new: &AC) -> bool {
+    let AC::OAuth(new) = new else { return false };
+    let email = |o: &OAuthCredential| id_token_email(o.id_token.as_deref()?);
+    let (oauth_type, client_id, old_email) = match old {
+        AC::OAuth(o) => (&o.oauth_type, o.client_id.as_ref(), email(o)),
+        AC::SignedOut(a) => (&a.oauth_type, Some(&a.client_id), a.email.clone()),
+        AC::Api { .. } => return false,
+    };
+    new.oauth_type == "chatgpt-plan"
+        && *oauth_type == new.oauth_type
+        && client_id.is_some()
+        && new.client_id.is_some()
+        && old_email
+            .zip(email(new))
+            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(&b))
 }
 
 fn same_account(old: &AC, new: &AC) -> bool {
@@ -954,33 +1013,14 @@ impl JsonFileCredentialStore {
                         if let Some(existing) = s.find_by_label(lbl) {
                             existing
                         } else if matches!(cred, AC::OAuth(_)) {
-                            s.map
-                                .iter()
-                                .rfind(|(_, v)| {
-                                    v.label().is_none()
-                                        && v.to_cred().is_ok_and(|o| same_account(&o, cred))
-                                })
-                                .map(|(&i, _)| i)
+                            s.find_renewed(cred, true)
                                 .map_or_else(|| s.next_id(p), Ok)?
                         } else {
                             s.next_id(p)?
                         }
                     } else {
-                        let matched = match cred {
-                            AC::Api { .. } => s
-                                .map
-                                .iter()
-                                .rfind(|(_, v)| {
-                                    v.label().is_none()
-                                        && v.to_cred().is_ok_and(|o| same_account(&o, cred))
-                                })
-                                .map(|(&i, _)| i),
-                            _ => s.find_id(|o| same_account(o, cred)),
-                        };
-                        match matched {
-                            Some(id) => id,
-                            None => s.next_id(p)?,
-                        }
+                        s.find_renewed(cred, matches!(cred, AC::Api { .. }))
+                            .map_or_else(|| s.next_id(p), Ok)?
                     }
                 }
             }
@@ -1696,7 +1736,7 @@ impl AccountLogout<'_> {
                 Some(SignedOutAccount {
                     oauth_type: o.oauth_type.clone(),
                     client_id: o.client_id.clone()?,
-                    account_id: o.account_id.clone(),
+                    account_id: login_account_id(o),
                     email: o.id_token.as_deref().and_then(id_token_email),
                     label: existing_label,
                 })
@@ -1843,6 +1883,69 @@ mod tests {
                 .kind(),
             EK::InvalidData
         );
+    }
+
+    #[test]
+    fn signing_in_again_with_a_new_client_id_renews_the_account() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        let sign_in = |client: &str, email: &str| {
+            let claims = serde_json::json!({ "email": email }).to_string();
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+            AC::OAuth(OAuthCredential {
+                oauth_type: "chatgpt-plan".into(),
+                client_id: Some(client.into()),
+                access_token: ["access", client].join("-"),
+                refresh_token: ["refresh", client].join("-"),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                account_id: Some(["user", client].join("-")),
+                id_token: Some(["e30", &claims, "sig"].join(".")),
+            })
+        };
+        let save = |cred: &AC, mode| {
+            let options = SaveAccountOptions {
+                mode,
+                ..Default::default()
+            };
+            store.save_account("oai", cred, options).unwrap()
+        };
+        let ids = || -> Vec<u32> {
+            let accounts = store.accounts("oai").unwrap();
+            accounts.iter().map(|a| a.id).collect()
+        };
+        use SaveAccountMode::{InsertNew, ReplaceOrInsert};
+
+        assert_eq!(save(&sign_in("a", "me@example.com"), ReplaceOrInsert), 1);
+        let renewed = sign_in("b", "Me@example.com");
+        assert_eq!(save(&renewed, ReplaceOrInsert), 1);
+        assert_eq!(ids(), [1]);
+        assert_eq!(store.load("oai").unwrap().unwrap(), renewed);
+
+        // A signed-out account is renewed as well.
+        let logout = store.begin_logout("oai", 1).unwrap().unwrap();
+        logout.finish(false).unwrap();
+        assert_eq!(save(&sign_in("c", "me@example.com"), ReplaceOrInsert), 1);
+
+        // Another person, or an explicit `--new`, still adds an account.
+        assert_eq!(save(&sign_in("d", "you@example.com"), ReplaceOrInsert), 2);
+        assert_eq!(save(&sign_in("e", "me@example.com"), InsertNew), 3);
+
+        // With two matches the active account is renewed, but a known client
+        // ID names its account.
+        store.activate_by_ref("oai", "1").unwrap();
+        assert_eq!(save(&sign_in("f", "me@example.com"), ReplaceOrInsert), 1);
+        assert_eq!(save(&sign_in("e", "me@example.com"), ReplaceOrInsert), 3);
+        assert_eq!(ids(), [1, 2, 3]);
+
+        // Other flows need not assign the same identity to equal email addresses.
+        for (client, expected) in [("first", 1), ("second", 2)] {
+            let AC::OAuth(mut cred) = sign_in(client, "shared@example.com") else {
+                unreachable!()
+            };
+            cred.oauth_type = "custom".into();
+            assert_eq!(store.save("custom", &AC::OAuth(cred)).unwrap(), expected);
+        }
     }
 
     #[test]

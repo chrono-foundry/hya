@@ -663,7 +663,7 @@ pub(crate) async fn cmd_permissions(cmd: PermissionsCommand, db: &str) -> Result
                 &roots,
                 None,
             )?;
-            let mut vals = jobj! { "default_mode": spec.default_mode.as_str(), "bypass_ignores_deny": spec.bypass_ignores_deny, "allow": spec.allow, "ask": spec.ask, "deny": spec.deny, "additional_directories": spec.additional_directories, "trust": eff_trust };
+            let mut vals = jobj! { "default_mode": spec.default_bundle_mode.as_deref().unwrap_or(spec.default_mode.as_str()), "bypass_ignores_deny": spec.bypass_ignores_deny, "allow": spec.allow, "ask": spec.ask, "deny": spec.deny, "additional_directories": spec.additional_directories, "trust": eff_trust };
             if let Some(s) = session {
                 let grants = match exp {
                     Some(g) => g,
@@ -1514,7 +1514,10 @@ pub(crate) async fn cmd_auth(
                     } else if let Some(ot) = &s.oauth_type {
                         print!("  expires={}", s.expires_at.as_deref().unwrap_or("?"));
                         if s.expired {
-                            print!("  EXPIRED (re-login: hya auth login {id} --oauth {ot})");
+                            print!(
+                                "  EXPIRED (re-login: hya auth login {id} --oauth {ot} --account {})",
+                                s.account
+                            );
                         }
                     }
                     println!();

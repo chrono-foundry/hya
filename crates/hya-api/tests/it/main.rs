@@ -326,6 +326,39 @@ fn text_of(m: &SessionMirror) -> Vec<(String, String)> {
 }
 
 #[test]
+fn mirror_marks_only_the_compacted_system_message() {
+    let mut mirror = SessionMirror::default();
+    for (seq, id, role) in [
+        (1, "ordinary", pb::Role::System),
+        (2, "answer", pb::Role::Assistant),
+        (3, "summary", pb::Role::System),
+    ] {
+        mirror.apply(&frame(
+            seq,
+            P::MessageStarted(pb::MessageStarted {
+                message: id.into(),
+                role: role as i32,
+                ..Default::default()
+            }),
+        ));
+    }
+    mirror.apply(&frame(
+        4,
+        P::CompactionApplied(pb::CompactionApplied {
+            message: "summary".into(),
+            until_seq: 4,
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(mirror.message("summary").unwrap().is_compaction, Some(true));
+    assert_eq!(
+        mirror.message("ordinary").unwrap().is_compaction,
+        Some(false)
+    );
+    assert_eq!(mirror.message("answer").unwrap().is_compaction, None);
+}
+
+#[test]
 fn mirror_folds_lifecycle_parts_tool_calls_resync_and_revert() {
     let mut m = SessionMirror::default();
     m.apply(&frame_at(
@@ -548,6 +581,149 @@ fn mirror_folds_lifecycle_parts_tool_calls_resync_and_revert() {
     assert_eq!(seeded.extension_events().len(), 1);
     assert!(
         matches!(&seeded.messages()[0].parts[0].kind, Some(PK::ToolCall(t)) if t.input_json.is_empty())
+    );
+}
+
+#[test]
+fn mirror_skips_replayed_durable_deltas_on_seeded_text_parts() {
+    let mut m = SessionMirror::from_messages(
+        vec![pb::MessageInfo {
+            id: "m".into(),
+            role: pb::Role::User as i32,
+            parts: vec![
+                pb::PartInfo {
+                    id: "seeded_text".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "hello".into(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_chunks".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "hello".into(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_live_only".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "hello".into(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_completed".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "hello".into(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_reasoning".into(),
+                    kind: Some(PK::Reasoning(pb::ReasoningPart {
+                        text: "think".into(),
+                        ..Default::default()
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_empty".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: String::new(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "replaced".into(),
+                    kind: Some(PK::Text(pb::TextPart { text: "old".into() })),
+                },
+                pb::PartInfo {
+                    id: "deleted".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "gone".into(),
+                    })),
+                },
+            ],
+            ..Default::default()
+        }],
+        1,
+    );
+
+    // Replayed durable prefix matching seeded text is skipped, while subsequent
+    // real durable deltas still append; ephemeral deltas remain ignored.
+    m.apply(&frame(2, appended("seeded_text", "hello")));
+    m.apply(&frame(0, appended("seeded_text", "ephemeral")));
+    m.apply(&frame(3, appended("seeded_text", " world")));
+
+    // Multi-chunk replayed durable prefix is consumed before appending new deltas.
+    m.apply(&frame(4, appended("seeded_chunks", "hel")));
+    m.apply(&frame(5, appended("seeded_chunks", "lo")));
+    m.apply(&frame(6, appended("seeded_chunks", " world")));
+
+    // A non-matching durable delta without replay appends immediately and clears seeded state.
+    m.apply(&frame(7, appended("seeded_live_only", " world")));
+
+    // PartCompleted clears seeded state even if a later delta matches the old prefix.
+    m.apply(&frame(
+        8,
+        P::PartCompleted(pb::PartCompleted {
+            message: "m".into(),
+            part: "seeded_completed".into(),
+        }),
+    ));
+    m.apply(&frame(9, appended("seeded_completed", "hello")));
+
+    m.apply(&frame(10, appended("seeded_reasoning", "think")));
+    m.apply(&frame(11, appended("seeded_reasoning", " more")));
+
+    // Durable deltas on seeded empty parts and newly started parts still apply.
+    m.apply(&frame(12, appended("seeded_empty", "arrived")));
+    m.apply(&frame(13, started("fresh")));
+    m.apply(&frame(14, appended("fresh", "new text")));
+
+    // PartReplaced and PartDeleted clear the seeded marker.
+    m.apply(&frame(
+        15,
+        P::PartReplaced(pb::PartReplaced {
+            message: "m".into(),
+            part: "replaced".into(),
+            text: "reset".into(),
+        }),
+    ));
+    m.apply(&frame(16, appended("replaced", "+more")));
+
+    m.apply(&frame(
+        17,
+        P::PartDeleted(pb::PartDeleted {
+            message: "m".into(),
+            part: "deleted".into(),
+        }),
+    ));
+    m.apply(&frame(18, started("deleted")));
+    m.apply(&frame(19, appended("deleted", "reborn")));
+
+    let parts: Vec<(String, String)> = m
+        .message("m")
+        .unwrap()
+        .parts
+        .iter()
+        .map(|p| {
+            let text = match &p.kind {
+                Some(PK::Text(t)) => t.text.clone(),
+                Some(PK::Reasoning(r)) => r.text.clone(),
+                _ => String::new(),
+            };
+            (p.id.clone(), text)
+        })
+        .collect();
+    assert_eq!(
+        parts,
+        vec![
+            ("seeded_text".into(), "hello world".into()),
+            ("seeded_chunks".into(), "hello world".into()),
+            ("seeded_live_only".into(), "hello world".into()),
+            ("seeded_completed".into(), "hellohello".into()),
+            ("seeded_reasoning".into(), "think more".into()),
+            ("seeded_empty".into(), "arrived".into()),
+            ("replaced".into(), "reset+more".into()),
+            ("fresh".into(), "new text".into()),
+            ("deleted".into(), "reborn".into()),
+        ]
     );
 }
 
@@ -925,4 +1101,161 @@ fn binding_objects_preserve_nested_json_and_default_non_objects() {
     for scalar in [json!(null), json!([1]), json!("")] {
         assert_eq!(from_struct(&to_struct(scalar)), json!({}));
     }
+}
+
+#[tokio::test]
+async fn stream_session_descendants_query_and_paginated_interactions() {
+    use axum::extract::Query;
+    use hya_api::cursor::paginate;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let fail_second_page = Arc::new(AtomicBool::new(false));
+    let page_requests = Arc::new(AtomicUsize::new(0));
+    let all_items: Arc<Vec<pb::Interaction>> = Arc::new(
+        (0..65)
+            .map(|i| pb::Interaction {
+                id: format!("int-{i:03}"),
+                session: format!("sess-{}", i % 3),
+                ..Default::default()
+            })
+            .collect(),
+    );
+
+    let fail_flag = fail_second_page.clone();
+    let req_count = page_requests.clone();
+    let items_ref = all_items.clone();
+    let app = Router::new()
+        .route(
+            "/v2/sessions/{id}/events/stream",
+            axum::routing::get(move |uri: Uri| {
+                tx.send(uri.query().unwrap_or_default().to_owned()).unwrap();
+                async { "" }
+            }),
+        )
+        .route(
+            "/v2/interactions",
+            axum::routing::get(move |Query(q): Query<HashMap<String, String>>| {
+                let fail_flag = fail_flag.clone();
+                let req_count = req_count.clone();
+                let items_ref = items_ref.clone();
+                async move {
+                    let n = req_count.fetch_add(1, Ordering::SeqCst);
+                    if n > 0 && fail_flag.load(Ordering::SeqCst) {
+                        return Err((StatusCode::SERVICE_UNAVAILABLE, "page failed"));
+                    }
+                    let cursor = q.get("page.cursor").cloned().unwrap_or_default();
+                    let limit = q
+                        .get("page.limit")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let (interactions, page) = paginate(
+                        (*items_ref).clone(),
+                        &Some(pb::PageRequest { cursor, limit }),
+                    )
+                    .unwrap();
+                    Ok(axum::Json(pb::ListInteractionsResponse {
+                        interactions,
+                        page: Some(page),
+                    }))
+                }
+            }),
+        );
+
+    let (base, server) = serve_router(app).await;
+    let sdk = Sdk::new(&base, "");
+
+    let _ = sdk.stream_session("s1", 7).await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "sinceSeq=7");
+
+    let _ = sdk
+        .stream_session_with_descendants("s1", 7, false)
+        .await
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "sinceSeq=7");
+
+    let _ = sdk
+        .stream_session_with_descendants("s1", 7, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        "sinceSeq=7&includeDescendants=true"
+    );
+
+    let fetched = sdk.list_all_interactions().await.unwrap();
+    assert_eq!(fetched.len(), 65);
+    assert_eq!(fetched.first().unwrap().id, "int-000");
+    assert_eq!(fetched.last().unwrap().id, "int-064");
+    assert_eq!(page_requests.load(Ordering::SeqCst), 2);
+
+    page_requests.store(0, Ordering::SeqCst);
+    fail_second_page.store(true, Ordering::SeqCst);
+    let err = sdk.list_all_interactions().await.unwrap_err();
+    assert!(matches!(err, SdkError::Api { code, .. } if code == "503"));
+    assert_eq!(page_requests.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn incomplete_interaction_pages_are_not_complete_snapshots() {
+    for cursor in ["", "repeated"] {
+        let app = Router::new().route(
+            "/v2/interactions",
+            axum::routing::get(move || async move {
+                axum::Json(pb::ListInteractionsResponse {
+                    interactions: vec![pb::Interaction::default()],
+                    page: Some(pb::PageInfo {
+                        has_more: true,
+                        next_cursor: cursor.into(),
+                    }),
+                })
+            }),
+        );
+        let (base, server) = serve_router(app).await;
+        let result = Sdk::new(&base, "").list_all_interactions().await;
+        assert!(result.is_err(), "incomplete page accepted: {cursor:?}");
+        server.abort();
+    }
+}
+
+#[test]
+fn message_info_is_compaction_json_round_trip() {
+    let default_msg = pb::MessageInfo {
+        id: "m1".into(),
+        role: pb::Role::System as i32,
+        ..Default::default()
+    };
+    let default_json = serde_json::to_value(&default_msg).unwrap();
+    assert!(
+        default_json.get("isCompaction").is_none(),
+        "absent is_compaction should be omitted in proto3 JSON: {default_json}"
+    );
+    let decoded_default: pb::MessageInfo = serde_json::from_value(default_json).unwrap();
+    assert_eq!(decoded_default.is_compaction, None);
+    let plain = pb::MessageInfo {
+        is_compaction: Some(false),
+        ..default_msg
+    };
+    let json = serde_json::to_value(plain).unwrap();
+    assert_eq!(json["isCompaction"], serde_json::json!(false));
+    assert_eq!(
+        serde_json::from_value::<pb::MessageInfo>(json)
+            .unwrap()
+            .is_compaction,
+        Some(false)
+    );
+
+    let compacted_msg = pb::MessageInfo {
+        id: "m2".into(),
+        role: pb::Role::System as i32,
+        is_compaction: Some(true),
+        ..Default::default()
+    };
+    let compacted_json = serde_json::to_value(&compacted_msg).unwrap();
+    assert_eq!(compacted_json["isCompaction"], serde_json::json!(true));
+    let decoded_compacted: pb::MessageInfo = serde_json::from_value(compacted_json).unwrap();
+    assert_eq!(decoded_compacted.is_compaction, Some(true));
 }

@@ -185,6 +185,9 @@ message SessionInfo {
   string pinned_server_instance = 34;
   // True when a newer Tier 2 server binary generation is live.
   bool server_update_available = 35;
+  // Stored model reference of the current agent, independent of the session
+  // model. Empty when the agent has no override; absent on older servers.
+  optional string agent_model_override = 36;
 }
 
 // A sum of the known record-time costs of provider calls.
@@ -349,7 +352,7 @@ message UpdateSessionRequest {
   string session = 1;
   // New title when set.
   optional string title = 2;
-  // New model reference string when set.
+  // New model reference string when set. An explicitly empty value clears the session override.
   optional string model = 3;
   // New agent name when set.
   optional string agent = 4;
@@ -375,6 +378,10 @@ message UpdateSessionRequest {
   // Replace client instructions starting with the next turn.
   // Unset leaves them unchanged.
   SessionInstructionsPatch instructions = 9;
+  // When updating model, restore a separate model reference for the current
+  // agent instead of copying the session model. Empty clears its override.
+  // Ignored if model is absent.
+  optional string agent_model_override = 11;
 }
 
 message SessionInstructionsPatch {

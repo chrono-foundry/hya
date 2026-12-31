@@ -1,3 +1,108 @@
+# 5.0.0 (major)
+
+- `MessageInfo.isCompaction` (`is_compaction`) marks system messages produced by
+  context compaction (`ContextCompacted`) directly on message projections so
+  clients do not need to replay raw session events to identify compaction
+  markers. HTTP responses omit the field by default for strict older clients.
+  Send `X-Hya-Message-Compaction: 1` on `ListMessages`, `GetMessage` or
+  `HydrateTui` to opt in. The Rust SDK message lists and the TUI do this
+  automatically. The Rust `SessionMirror` also updates the marker when it
+  applies a streamed `CompactionApplied`. gRPC needs no opt-in. When available,
+  the field is explicitly false for other system messages and absent for
+  non-system messages. Older daemons ignore the header and omit the field;
+  ACP falls back to event replay
+  when it needs missing flags. Rust consumers constructing `pb::MessageInfo`
+  can use `..Default::default()`.
+
+- `SessionInfo.agentModelOverride` reports the current agent’s stored model
+  independently of the session model. When setting `model` in `UpdateSession`,
+  pass `agentModelOverride` to restore it separately, or an empty string to
+  clear it. Omitting the field keeps the existing model update behavior.
+
+- The Rust client adds `Sdk::stream_session_with_descendants` for optional
+  descendant events and `Sdk::list_interactions_page` / `Sdk::list_all_interactions`
+  for paginated pending requests. Existing callers need no changes.
+
+- CatalogReader revision 3 adds `permissions_file`, `models_file` and `additional_config_files` to `RuntimeContext`. The host resolves both paths using the active configuration layers. Require revision 3 to rely on these fields. Rust consumers constructing the message can use `..Default::default()` for unused fields.
+
+- Hook revision 4 adds `command_reads` to `PermissionAskInput`, also nested in `PermissionApproveInput`: the host parsed the command of a foreground `bash` call, established that it only reads, and lists the paths it names. An absent field means unknown and is what older hosts report. Rust consumers constructing the message can use `..Default::default()` for unused fields.
+
+- Reorganize the protocol, hya-bus, Native ABI and TUI extension guides. No API changes or migration required for this documentation update.
+- Document that a bundle needs no mount for a hook point that it declares for others to implement (`<bundle-id>:<point>`). Hosts 0.68.1 to 0.68.3 wrongly skip such a bundle.
+- `BundleSummary.state` can be `failed`: the server could not load the bundle, and `error` gives the reason. Hosts up to 0.68.4 report `active`. No field changes.
+- Remove the retired `hya/workflow` bundle and `*.hya.md` workflows from the examples. No API changes.
+
+Adds explicit session model clearing to the `hya.v2` update contract and the
+canonical event stream. The public `Event` enum gains `ModelCleared`, and the
+Rust SDK's `SessionMirror` now consumes seeded replay prefixes correctly. This
+release is major for Rust SDK consumers with exhaustive event matches.
+
+Impact: bundles and clients that match `hya_bundle_sdk::Event` or `hya_bus::Event`
+must handle `ModelCleared`. Clients using `SessionMirror::from_messages` followed
+by `apply_event` no longer duplicate replayed text or reasoning, and failed ACP
+session setup restores an originally unset model.
+
+Migration: add a `ModelCleared` arm to exhaustive `Event` matches. No changes
+are required for wildcard matches or clients that do not consume session model
+events. Existing `SessionMirror` clients require no API changes.
+
+- `hya_api::sdk::Sdk::list_messages_tail(id, tail, before)` queries the
+  existing `GET /v2/sessions/{id}/messages` endpoint with `tail` and optional
+  `before` cursor parameters.
+
+# 4.0.2 (patch)
+
+Updates host `hya-bus` runtime behavior and documentation. No Rust declaration,
+protocol message, hook payload, manifest field, or stored event format changes.
+
+Impact: host-side `hya-bus` behavior and documentation updates only; no Rust
+SDK, Native ABI v3, or TUI SDK declarations change.
+
+Migration: none. Bundles built with SDK 4.0.0 or 4.0.1 need no rebuild.
+
+- Native-to-native `hya-bus` streams now keep discarding replies written by a
+  native provider after reading input EOF (`STATUS_CLOSED`) during half-close
+  and the 2-second drain window, until the provider closes its send conduit or
+  the stream lifetime ends.
+- Protected tools (`todo`, `rewrite`, `read`, and `protected: true` tools) can
+  no longer be aliased; bundles with explicit `mounts` must list every declared
+  capability without implicit fallback; invalid runtime sources are isolated as
+  a whole with `source_isolated` diagnostics instead of failing startup or
+  reload.
+- `OrderedPipeline` dispatch now executes intercept hooks (`hya.hook/<point>`),
+  named context rewriters (`hya.rewriter/<id>`), and named post-write
+  normalizers (`hya.post_write/<id>`) in resolved `ScopeTier` and topological
+  `before`/`after` order, skips cyclic pipeline members while running acyclic
+  peers, and orders distinct named points lexicographically without synthetic
+  default IDs.
+- JS `mode: process` bundles now support full bidirectional `ProcessBus` v2 over
+  stdio JSON-RPC (per-call scoped `host_capability` tokens with
+  `AsyncLocalStorage`, inbound `bus/invoke` and `bus/stream_open`, symmetric
+  `bus/invoke_next`, provider error fidelity `1..16`, and dual byte + frame
+  stream flow control).
+
+# 4.0.1 (patch)
+
+Corrects how the host treats bundles that answer approvals. No Rust declaration,
+protocol message, hook payload, manifest field or stored event format changes.
+
+- A selected bundle mode (`permission_modes:`) now also replaces a `dont_ask`
+  default, as it already replaced `bypass`. Before, the host rejected every
+  action that needed approval without calling `permission.approve`. Actions the
+  approver defers go to the user, and an unattended run declines them.
+- The session journal records an approval by `permission.approve` or
+  `permission.ask` with the source `mode`, or `rule` when a permission rule
+  matched. Before, it named the `user`, who had not answered. Approvals by a
+  person keep the source `user`.
+
+Impact: sessions in a bundle mode under `default_mode = "dont_ask"` can now run
+actions that the approver allows. Code that reads `source` in the journal sees
+the existing value `mode` or `rule` for approvals by a bundle. Events written
+earlier do not change.
+
+Migration: none. Bundles built with SDK 4.0.0 need no rebuild. To keep rejecting
+everything that needs approval, select the `dont_ask` mode for the session.
+
 # 4.0.0 (major)
 
 Adds the order of tool providers of a Project to the `hya.v2` protocol and the

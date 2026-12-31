@@ -23,6 +23,7 @@ use crate::tool::{
         PermissionModel, PermissionPlane, PermissionRules, PolicyBackend, PolicyView, ProjectTrust,
         Resource, denied, denied_with_reason, grant_directory,
         policy::{PathResolver, Pattern, Target, is_file_action, resolve_once},
+        rejected_by_approver,
         snapshot::{
             Canonicalize, CompiledPermissionSnapshot, ResolvedSubject, SavedGrants, web_origin,
         },
@@ -45,9 +46,16 @@ fn next_generation() -> u64 {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct GrantId(pub u64);
 #[derive(Clone)]
-pub struct CallApproval(SmallVec<[Check; 2]>);
+pub struct CallApproval {
+    checks: SmallVec<[Check; 2]>,
+    paths: HashMap<OsString, Result<PathBuf, Unresolved>>,
+}
 #[derive(Default)]
-pub struct CallConsent(SmallVec<[Check; 2]>);
+pub struct CallConsent {
+    checks: SmallVec<[Check; 2]>,
+    /// A person answered one of the checks. Hooks and mode approvers do not count.
+    answered_by_user: bool,
+}
 pub struct ParkedApproval(Vec<(Vec<Check>, oneshot::Receiver<Decision>, Arc<AtomicBool>)>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -414,11 +422,13 @@ impl BatchSnapshot for CompiledPermissionSnapshot {
         calls: &[BatchInvocation<'_>],
         wd: &Path,
     ) -> Vec<(ToolCallId, CallApproval)> {
-        let mut paths = HashMap::with_capacity(calls.len());
-        let mut resolve = |p: &Path| resolve_once(&mut paths, p, &resolve_path);
         calls
             .iter()
             .map(|call| {
+                // Bind the approval to the exact resolutions used by policy, including
+                // the workdir and both spellings of paths containing "..".
+                let mut paths = HashMap::new();
+                let mut resolve = |p: &Path| resolve_once(&mut paths, p, &resolve_path);
                 let (mut checks, mut ran_patch) = (SmallVec::new(), false);
                 if call.tool == "apply_patch"
                     && let Some(input) = call.input
@@ -440,7 +450,7 @@ impl BatchSnapshot for CompiledPermissionSnapshot {
                 if !ran_patch {
                     self.decide_invocation(call, call.invocation, wd, &mut resolve, &mut checks);
                 }
-                (call.call, CallApproval(checks))
+                (call.call, CallApproval { checks, paths })
             })
             .collect()
     }
@@ -451,7 +461,7 @@ impl CallApproval {
         &mut self,
         grant_for: impl Fn(&ApprovalGroupKey, Option<&Path>) -> Option<GrantId>,
     ) {
-        for c in &mut self.0 {
+        for c in &mut self.checks {
             if let Some(k) = &c.key
                 && let Some(id) = grant_for(k, c.resolved_path.as_deref())
             {
@@ -461,12 +471,12 @@ impl CallApproval {
         }
     }
     pub fn rule_ids(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.0
+        self.checks
             .iter()
             .flat_map(|c| c.rules.iter().map(|(t, s)| (t.as_str(), s.as_ref())))
     }
     pub fn grants(&self) -> impl Iterator<Item = GrantId> + '_ {
-        self.0.iter().filter_map(|c| c.grant)
+        self.checks.iter().filter_map(|c| c.grant)
     }
     pub async fn park(
         &self,
@@ -481,7 +491,7 @@ impl CallApproval {
         plane: &PermissionPlane,
         mut consent: CallConsent,
     ) -> Result<(Vec<GroupedAsk>, ParkedApproval, CallConsent), PermissionError> {
-        if let Some(c) = self.0.iter().find(|c| c.mode == Mode::Deny) {
+        if let Some(c) = self.checks.iter().find(|c| c.mode == Mode::Deny) {
             return Err(denied_with_reason(
                 c.action.clone(),
                 c.resource.clone(),
@@ -490,7 +500,7 @@ impl CallApproval {
         }
         let (mut asks, mut waiting): (Vec<GroupedAsk>, Vec<(Vec<Check>, _, _)>) =
             (Vec::new(), Vec::new());
-        for c in &self.0 {
+        for c in &self.checks {
             if c.mode != Mode::Ask || consent.covers(c) {
                 continue;
             }
@@ -498,6 +508,13 @@ impl CallApproval {
             let (decision, expires_after) =
                 plane.intercept_check(c.action.clone(), &c.resource).await;
             if let Some(d) = decision {
+                if let Decision::Reject { feedback } = d {
+                    return Err(rejected_by_approver(
+                        c.action.clone(),
+                        c.resource.clone(),
+                        feedback,
+                    ));
+                }
                 accept(
                     c,
                     if d == Decision::AllowAlways {
@@ -535,24 +552,10 @@ impl CallApproval {
         }
         Ok((asks, ParkedApproval(waiting), consent))
     }
-    pub fn watched_paths(&self, workdir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-        let wd = workdir.to_path_buf();
-        self.0.iter().flat_map(move |c| {
-            let lex = match &c.resource {
-                Resource::Path(p)
-                    if c.action != Action::ExternalDirectory && !p.contains("://") =>
-                {
-                    Some(crate::tool::path::resolve_file(&wd, p))
-                }
-                _ => None,
-            };
-            lex.clone().into_iter().chain(
-                c.resolved_path
-                    .as_ref()
-                    .filter(|p| Some(p.as_path()) != lex.as_deref())
-                    .cloned(),
-            )
-        })
+    pub fn paths_current(&self) -> bool {
+        self.paths
+            .iter()
+            .all(|(p, expected)| resolve_path(Path::new(p)) == *expected)
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_next(
@@ -565,7 +568,7 @@ impl CallApproval {
         consent: &mut CallConsent,
         parked: bool,
     ) -> Result<Option<PermissionPlane>, PermissionError> {
-        for c in &self.0 {
+        for c in &self.checks {
             if c.mode == Mode::Ask && consent.covers(c) {
                 continue;
             }
@@ -589,11 +592,13 @@ impl CallApproval {
                 )
                 .await?;
             if c.mode == Mode::Ask {
-                consent.0.push(c.clone());
+                // Only a call the user issued gets here without a parked prompt.
+                consent.answered_by_user = true;
+                consent.checks.push(c.clone());
                 return Ok(None);
             }
         }
-        let approved = std::mem::take(&mut self.0)
+        let approved = std::mem::take(&mut self.checks)
             .into_iter()
             .map(|c| (c.action, c.resource))
             .collect();
@@ -604,9 +609,13 @@ impl CallApproval {
 }
 
 impl CallConsent {
-    getters! { pub fn is_empty -> bool: |s| s.0.is_empty(); }
+    /// Whether the consent rests on a person: an answered prompt, or a standing
+    /// approval that `granted` finds for one of the checks.
+    pub fn is_from_user(&self, granted: impl Fn(&Action, &Resource) -> bool) -> bool {
+        self.answered_by_user || self.checks.iter().any(|c| granted(&c.action, &c.resource))
+    }
     fn covers(&self, c: &Check) -> bool {
-        self.0.iter().any(|p| {
+        self.checks.iter().any(|p| {
             p.action == c.action && p.resource == c.resource && p.resolved_path == c.resolved_path
         })
     }
@@ -648,6 +657,7 @@ impl ParkedApproval {
                     for c in checks {
                         accept(&c, d.clone(), &mut consent)?;
                     }
+                    consent.answered_by_user = true;
                 } else {
                     i += 1;
                 }
@@ -665,7 +675,7 @@ impl ParkedApproval {
 
 fn accept(c: &Check, d: Decision, consent: &mut CallConsent) -> Result<(), PermissionError> {
     match d {
-        Decision::AllowOnce => consent.0.push(c.clone()),
+        Decision::AllowOnce => consent.checks.push(c.clone()),
         Decision::AllowAlways => {}
         Decision::Reject { feedback } => {
             return Err(denied(c.action.clone(), c.resource.clone(), feedback));

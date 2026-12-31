@@ -1973,12 +1973,12 @@ One bundle as installed or shipped.
 | `publisher` (3) | `string` |  |
 | `scope` (4) | `string` | `user` (installed registry), `project` (`<directory>/.hya/bundles`), or `first_party` (shipped with hya). |
 | `kind` (5) | `string` | Manifest kind: `AgentBundle`, `AgentSetBundle`, `WorkflowBundle`, or `Plugin`. |
-| `state` (6) | `string` | `active`, `shadowed` (a bundle in a higher scope claims the id or namespace), `disabled`, `inactive` (unmet prerequisites), or `unreadable`. |
+| `state` (6) | `string` | `active`, `shadowed` (a bundle in a higher scope claims the id or namespace), `disabled`, `inactive` (unmet prerequisites), `failed` (this server could not load it), or `unreadable`. |
 | `enabled` (7) | `bool` | False after `SetBundleEnabled(false)` in this backend's profile. |
 | `removable` (8) | `bool` | `UninstallBundle` can remove it (not first-party). |
 | `description` (9) | `string` | Manifest description, if any. |
 | `prepared_digest` (10) | `string` | Prepared bundle digest; empty when unreadable. |
-| `error` (11) | `string` | Why the bundle is unreadable or inactive. Empty otherwise. |
+| `error` (11) | `string` | Why the bundle is unreadable, inactive or failed. Empty otherwise. |
 | `components` (12) | `BundleComponents` |  |
 
 ### `BundleComponents`
@@ -3333,7 +3333,9 @@ One part of a message body.
 
 ### `MessageInfo`
 
-Projection snapshot of one message.
+Projection snapshot of one message. HTTP clients must send
+`X-Hya-Message-Compaction: 1` on `ListMessages`, `GetMessage` or `HydrateTui`
+to receive `isCompaction`. gRPC needs no opt-in.
 
 | Field | Type | Description |
 |---|---|---|
@@ -3350,6 +3352,7 @@ Projection snapshot of one message.
 | `error` (11) | `MessageError` | Why the turn that drove this assistant message failed; set only when the engine recorded an error for it (`finish` is then `FINISH_REASON_ERROR`). |
 | `usage` (12) | `TokenUsage` | Billed usage of the assistant message: the sum of its provider rounds (`TokensRecorded`), or the finish total for messages recorded before per-round usage. Unset when no usage was reported. |
 | `round_usage` (13) | `TokenUsage` | Usage of the message's latest provider round (the request `model` served last). Its `input + cache_read + cache_write` is the prompt that round sent: the session's context occupancy against the model's `ModelSummary.context_limit`. Unset without per-round usage. |
+| `is_compaction` (14) | `optional bool` | True when this system message is a context compaction summary marker recorded by `ContextCompacted`. Explicitly false for other system messages; absent on non-system messages, on older servers and by default over HTTP. |
 
 ### `MessageError`
 
@@ -4328,6 +4331,7 @@ Projection summary of one session.
 | `reload_pending` (33) | `bool` | True when the session is pinned to an older generation (bundle, config, or server) and will upgrade on `/reload` or after interrupt + restart. |
 | `pinned_server_instance` (34) | `string` | Server instance id currently executing/owning this session; empty when idle/unpinned. |
 | `server_update_available` (35) | `bool` | True when a newer Tier 2 server binary generation is live. |
+| `agent_model_override` (36) | `optional string` | Stored model reference of the current agent, independent of the session model. Empty when the agent has no override; absent on older servers. |
 
 ### `SessionCost`
 
@@ -4444,13 +4448,14 @@ clears the existing roots. The same validation as for creation applies.
 |---|---|---|
 | `session` (1) | `string` | Session identifier. |
 | `title` (2) | `optional string` | New title when set. |
-| `model` (3) | `optional string` | New model reference string when set. |
+| `model` (3) | `optional string` | New model reference string when set. An explicitly empty value clears the session override. |
 | `agent` (4) | `optional string` | New agent name when set. |
 | `background` (5) | `optional bool` | New background flag when set. |
 | `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`, `danger`, `bypassPermissions` (`bypass`); responses report the canonical ID. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the tree's pending permission asks under the new mode; explicit `deny` rules still apply unless `bypass_ignores_deny` is set. |
 | `archived` (7) | `optional bool` | Archive (`true`) or unarchive (`false`) a root session when set. Idempotent: archiving an archived session keeps its first `archived_at`. Archiving a subagent child session is `invalid_argument`; unarchiving one is a no-op. Archiving does not cancel a running turn. A new prompt, command, or shell turn unarchives the session implicitly. |
 | `additional_roots` (10) | `AdditionalRoots` | Replace the session's additional workspace roots when present; leave them unchanged when unset. |
 | `instructions` (9) | `SessionInstructionsPatch` | Replace client instructions starting with the next turn. Unset leaves them unchanged. |
+| `agent_model_override` (11) | `optional string` | When updating model, restore a separate model reference for the current agent instead of copying the session model. Empty clears its override. Ignored if model is absent. |
 
 ### `SessionInstructionsPatch`
 

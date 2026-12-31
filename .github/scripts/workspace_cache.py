@@ -135,6 +135,22 @@ def prepare(target, cache):
         (cache.parent / INDEX).write_text(json.dumps(index, sort_keys=True), encoding="utf-8")
 
 
+def clear_outputs(target, _cache):
+    # Cargo recreates these public paths from fingerprinted outputs, but leaves
+    # old ones in place for skipped targets (e.g. disabled required-features).
+    debug = target / "debug"
+    for name in (
+        "hya", "xtask", "hya-abi-v3-conformance",
+        "libhya_cli_driver_example.so", "libhya_mini_agents_example.so",
+    ):
+        (debug / name).unlink(missing_ok=True)
+    for example in (
+        "conformance_v3", "native_v3", "test_v3_host_peer", "test_v3_provider_peer",
+        "test_bus_client", "test_bus_a", "test_bus_b", "test_bus_layer", "test_bus_stream",
+    ):
+        (debug / "examples" / f"lib{example}.so").unlink(missing_ok=True)
+
+
 def snapshot(target, cache):
     # Clean a hard-linked copy only; later tests need the original binaries.
     shutil.copytree(target, cache, symlinks=True, copy_function=os.link)
@@ -164,5 +180,5 @@ def check_budget(cache, limit=768 * 1024**2):
 
 
 if __name__ == "__main__":
-    operation = {"prepare": prepare, "snapshot": snapshot}[sys.argv[1]]
+    operation = {"prepare": prepare, "clear-outputs": clear_outputs, "snapshot": snapshot}[sys.argv[1]]
     operation(Path(os.environ["CARGO_TARGET_DIR"]), Path(os.environ["RUNNER_TEMP"]) / "hya-workspace")

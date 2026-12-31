@@ -350,6 +350,37 @@ fn legacy_shadow_preserves_hook_order_and_api_identity_on_republication() {
 }
 
 #[tokio::test]
+async fn cancelled_bundle_api_lease_never_dispatches_to_the_provider() {
+    use crate::core_kernel::CoreError;
+    use crate::engine::{BundleApiCall, BundleApiError};
+
+    let (engine, runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
+    runtime
+        .refresh(|candidate| {
+            candidate.replace_catalog(catalog(&[USER, A]));
+            candidate.upsert_sources(vec![legacy_source(A, &Arc::new(Legacy))])
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let session = engine.create(create_spec(None, dir.path())).await.unwrap();
+    let work = engine.admit_session_scope_work(session).await.unwrap();
+    assert!(work.binding().bundle_apis(A).is_some());
+    assert!(engine.cancel_service_work(session).await);
+    let call = BundleApiCall {
+        bundle: A.into(),
+        method: ApiMethod::Get,
+        session: Some(session),
+        path: "/lookup".into(),
+        query: Default::default(),
+        body: serde_json::Value::Null,
+    };
+    assert!(matches!(
+        engine.invoke_bundle_api_with_lease(call, &work).await,
+        Err(BundleApiError::Core(e)) if matches!(e.downcast_ref(), Some(CoreError::Cancelled))
+    ));
+}
+
+#[tokio::test]
 async fn inflight_work_and_late_child_keep_their_generation_while_providers_change() {
     let (engine, runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
     let [old, new, other] = std::array::from_fn(|_| Arc::new(Probe::default()));
@@ -449,8 +480,8 @@ async fn bus_work_skips_skill_discovery_without_changing_regular_work() {
     publish(&runtime, &probe, &probe);
     let dir = tempfile::tempdir().unwrap();
     let id = engine.create(create_spec(None, dir.path())).await.unwrap();
-    let normal = engine.admit_session_scope_work(id).await.unwrap();
-    assert_eq!(normal.binding().skills()[0].name, "marker");
+    let normal = engine.bind_session_runtime(id, dir.path()).await.unwrap();
+    assert_eq!(normal.skills()[0].name, "marker");
     drop(normal);
     let generation = runtime.publication_generation();
     SCANS.store(0, Ordering::SeqCst);
@@ -464,9 +495,18 @@ async fn bus_work_skips_skill_discovery_without_changing_regular_work() {
         assert!(!engine.has_active_service_work(id));
     }
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-    let normal = engine.admit_session_scope_work(id).await.unwrap();
+    let work = engine.admit_session_scope_work(id).await.unwrap();
+    assert_eq!(SCANS.load(Ordering::SeqCst), 0);
+    assert!(work.binding().skills().is_empty());
+    assert_eq!(choose(work.binding(), &[contract(1)]).unwrap(), A);
+    drop(work);
+    let catalog_bind = engine.acquire_session_catalog(id).await.unwrap();
+    assert_eq!(SCANS.load(Ordering::SeqCst), 0);
+    assert!(catalog_bind.skills().is_empty());
+    drop(catalog_bind);
+    let normal = engine.bind_session_runtime(id, dir.path()).await.unwrap();
     assert_eq!(SCANS.load(Ordering::SeqCst), 1);
-    assert_eq!(normal.binding().skills()[0].name, "marker");
-    assert_eq!(choose(normal.binding(), &[contract(1)]).unwrap(), A);
+    assert_eq!(normal.skills()[0].name, "marker");
+    assert_eq!(choose(&normal, &[contract(1)]).unwrap(), A);
     assert_eq!(runtime.publication_generation(), generation);
 }

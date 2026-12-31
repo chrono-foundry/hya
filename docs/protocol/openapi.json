@@ -5538,7 +5538,7 @@
       },
       "MessageInfo": {
         "type": "object",
-        "description": "Projection snapshot of one message.",
+        "description": "Projection snapshot of one message. HTTP clients must send `X-Hya-Message-Compaction: 1` on `ListMessages`, `GetMessage` or `HydrateTui` to receive `isCompaction`. gRPC needs no opt-in.",
         "properties": {
           "id": {
             "type": "string"
@@ -5583,6 +5583,9 @@
           },
           "roundUsage": {
             "$ref": "#/components/schemas/TokenUsage"
+          },
+          "isCompaction": {
+            "type": "boolean"
           }
         }
       },
@@ -7394,6 +7397,9 @@
           },
           "serverUpdateAvailable": {
             "type": "boolean"
+          },
+          "agentModelOverride": {
+            "type": "string"
           }
         }
       },
@@ -7584,6 +7590,9 @@
           },
           "instructions": {
             "$ref": "#/components/schemas/SessionInstructionsPatch"
+          },
+          "agentModelOverride": {
+            "type": "string"
           }
         }
       },

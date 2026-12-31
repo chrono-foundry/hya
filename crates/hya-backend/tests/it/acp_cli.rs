@@ -25,6 +25,14 @@ impl Acp {
         scratch: &Scratch,
         db: &std::path::Path,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_capabilities(scratch, db, json!({}))
+    }
+
+    pub(super) fn start_with_capabilities(
+        scratch: &Scratch,
+        db: &std::path::Path,
+        capabilities: Value,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut child = scratch
             .hya_with_runtime()
             .args(["acp", "--db"])
@@ -50,7 +58,7 @@ impl Acp {
         };
         acp.init = acp.call(
             "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "it", "version": "0"}}),
+            json!({"protocolVersion": 1, "clientCapabilities": capabilities, "clientInfo": {"name": "it", "version": "0"}}),
         )?;
         Ok(acp)
     }
@@ -708,6 +716,159 @@ mod steering_tests {
                 .to_owned();
             self.conv.new_session(&cwd, mcp, Duration::from_secs(60))
         }
+    }
+
+    fn prompt_after_kill(
+        env: &mut Env,
+        session: &str,
+        capabilities: Value,
+    ) -> ConvResult<(Conversation, u64)> {
+        // SIGKILL the editor process only. The foreground daemon still owns the turn.
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let db = env._scratch.0.join("acp.sqlite");
+        let mut second = Conversation {
+            acp: Acp::start_with_capabilities(&env._scratch, &db, capabilities)?,
+            frames: Vec::new(),
+            responses: HashMap::new(),
+            sent: Vec::new(),
+        };
+        let load = second.request(
+            "session/load",
+            json!({"sessionId": session, "cwd": env.work, "mcpServers": []}),
+        )?;
+        let loaded = second.wait_response(load, Duration::from_secs(30))?;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        let prompt = second.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("BUSY-VISIBILITY-SECOND")}),
+        )?;
+        Ok((second, prompt))
+    }
+
+    #[test]
+    fn acp_busy_visibility_after_kill_tracks_the_replayed_tool_before_admission()
+    -> crate::common::TestResult {
+        let finish = Gate::new();
+        let held = finish.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Busy visibility test", None);
+            } else if request.has_user_text("BUSY-VISIBILITY-SECOND") {
+                responder.text("NEW-REPLY", None);
+            } else if request.tool_results("call_busy").is_empty() {
+                responder.tool_call(
+                    "call_busy",
+                    "bash",
+                    &json!({"command": gate_command("busy", "OLD-TOOL-DONE"), "background": false}),
+                    None,
+                );
+            } else {
+                let _ = held.wait(Duration::from_secs(30));
+                responder.text("OLD-REPLY", None);
+            }
+        })?;
+        let mut env = Env::start("hya-acp-busy-visibility", model, None)?;
+        let session = env.session(json!([]))?;
+        env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("FIRST")}),
+        )?;
+        wait_file(&env.work.join("busy.starts"), Duration::from_secs(30))?;
+        let (mut second, prompt) =
+            prompt_after_kill(&mut env, &session, json!({"session": {"notices": {}}}))?;
+        let replay = std::mem::take(&mut second.frames);
+        let call = replay
+            .iter()
+            .map(|f| &f["params"]["update"])
+            .find(|u| u["sessionUpdate"] == "tool_call" && u["status"] == "in_progress")
+            .ok_or("load did not replay the running tool")?;
+        let notice = |f: &Value| f["params"]["update"]["sessionUpdate"] == "notice";
+        let wait = second.wait_frame("waiting notice", Duration::from_secs(5), notice)?;
+        assert_eq!(
+            wait["params"]["update"]["title"],
+            "Waiting for the previous turn to finish"
+        );
+        std::fs::write(env.work.join("busy.release"), "open")?;
+        let completed = |f: &Value| {
+            let u = &f["params"]["update"];
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"] == call["toolCallId"]
+                && u["status"] == "completed"
+        };
+        // The first model reply is gated until the second editor sees completion.
+        second.wait_frame("previous tool completed", Duration::from_secs(5), completed)?;
+        assert!(!second.responses.contains_key(&prompt));
+        finish.open();
+        let response = second.wait_response(prompt, Duration::from_secs(30))?;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        assert_eq!(response_count(&second.frames, prompt), 1);
+        assert_eq!(second.frames.iter().filter(|f| notice(f)).count(), 1);
+        assert_eq!(second.frames.iter().filter(|f| completed(f)).count(), 1);
+        assert_eq!(agent_text(&second.frames, &session), "NEW-REPLY");
+        assert!(!json!(second.frames).to_string().contains("OLD-"));
+        Ok(())
+    }
+
+    #[test]
+    fn acp_busy_visibility_without_notices_keeps_previous_permissions_private()
+    -> crate::common::TestResult {
+        let release = Gate::new();
+        let held = release.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Busy permission test", None);
+            } else if request.tool_results("call_private").is_empty() {
+                let _ = held.wait(Duration::from_secs(30));
+                responder.tool_call(
+                    "call_private",
+                    "bash",
+                    &json!({"command": "echo PRIVATE-COMMAND"}),
+                    None,
+                );
+            } else {
+                responder.text("UNEXPECTED-REPLY", None);
+            }
+        })?;
+        let mut env = Env::start("hya-acp-busy-permission", model, None)?;
+        let session = env.session(json!([]))?;
+        let mode = env.conv.acp.call(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "default"}),
+        )?;
+        assert!(mode.get("result").is_some(), "{mode}");
+        env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("FIRST")}),
+        )?;
+        env._model
+            .log
+            .wait_scenario("first model request", Duration::from_secs(30), |r| {
+                r.has_user_text("FIRST")
+            })?;
+        let (mut second, prompt) = prompt_after_kill(&mut env, &session, json!({}))?;
+        second.frames.clear();
+        let waiting = |f: &Value| f["params"]["update"]["sessionUpdate"] == "agent_thought_chunk";
+        let wait = second.wait_frame("waiting status", Duration::from_secs(5), waiting)?;
+        assert!(
+            wait.to_string()
+                .contains("Waiting for the previous turn to finish")
+        );
+        release.open();
+        let response = second.wait_response(prompt, Duration::from_secs(15))?;
+        assert_eq!(response["error"]["code"], -32010, "{response}");
+        assert_eq!(second.frames.iter().filter(|f| waiting(f)).count(), 1);
+        assert!(agent_text(&second.frames, &session).is_empty());
+        assert!(!json!(second.frames).to_string().contains("PRIVATE-COMMAND"));
+        assert!(
+            second
+                .frames
+                .iter()
+                .all(|f| f["params"]["update"]["sessionUpdate"] != "notice"
+                    && f["method"] != "session/request_permission"
+                    && f["method"] != "elicitation/create")
+        );
+        Ok(())
     }
 
     fn text_blocks(text: &str) -> Vec<Value> {
@@ -2375,7 +2536,7 @@ return { local, localAgain: local, a, b };
             {
                 responder.tool_call(
                     "call_cm",
-                    "code-mode__run",
+                    "repl-mode__run",
                     &json!({"script": script}),
                     Some((15, 5)),
                 );
@@ -3245,25 +3406,7 @@ return { local, localAgain: local, a, b };
             "{}",
             early.response
         );
-        let prompt = other.request(
-            "session/prompt",
-            json!({"sessionId": session, "prompt": text_blocks("WAITING")}),
-        )?;
-        other.drain_for(Duration::from_millis(500))?;
-        assert!(!other.responses.contains_key(&prompt));
-        let start = other.frames.len();
-        other.notify("session/cancel", json!({"sessionId": session}))?;
-        let response = other.wait_response(prompt, Duration::from_secs(5))?;
-        assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
-        let text = agent_text(&other.frames[start..], session);
-        assert!(
-            text.contains("not submitted")
-                && text.contains("still running")
-                && text.contains(&format!("/hya-stop-turn {turn}")),
-            "{text}"
-        );
-        assert_eq!(response_count(&other.frames, prompt), 1);
-        Ok(other)
+        cancel_waiting_prompt(other, session, turn, false)
     }
 
     #[test]
@@ -3350,6 +3493,163 @@ return { local, localAgain: local, a, b };
         let finished = env.conv.wait_response(next, timeout)?;
         assert_eq!(finished["result"]["stopReason"], "end_turn", "{finished}");
         assert!(env.work.join("next.done").exists());
+        Ok(())
+    }
+
+    fn cancel_wait_with(
+        env: &Env,
+        session: &str,
+        turn: &str,
+        open_method: &str,
+        via_cancel_request: bool,
+    ) -> ConvResult<Conversation> {
+        let mut other = Conversation::start(&env._scratch, &env._scratch.0.join("acp.sqlite"))?;
+        let opened = other.request(
+            open_method,
+            json!({"sessionId": session, "cwd": env.work, "mcpServers": []}),
+        )?;
+        let response = other.wait_response(opened, Duration::from_secs(20))?;
+        assert!(response.get("result").is_some(), "{response}");
+        cancel_waiting_prompt(other, session, turn, via_cancel_request)
+    }
+
+    fn cancel_waiting_prompt(
+        mut other: Conversation,
+        session: &str,
+        turn: &str,
+        via_cancel_request: bool,
+    ) -> ConvResult<Conversation> {
+        let prompt = other.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("WAITING")}),
+        )?;
+        // Cancelling before the daemon rejects admission does not cancel a wait.
+        other.wait_frame(
+            "waiting for the previous turn",
+            Duration::from_secs(5),
+            |frame| {
+                let update = &frame["params"]["update"];
+                frame["params"]["sessionId"] == session
+                    && update["sessionUpdate"] == "agent_thought_chunk"
+                    && update["content"]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Waiting for the previous turn to finish"))
+            },
+        )?;
+        assert!(!other.responses.contains_key(&prompt));
+        let start = other.frames.len();
+        if via_cancel_request {
+            other.notify("$/cancel_request", json!({"requestId": prompt}))?;
+        } else {
+            other.notify("session/cancel", json!({"sessionId": session}))?;
+        }
+        let response = other.wait_response(prompt, Duration::from_secs(5))?;
+        assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+        let text = agent_text(&other.frames[start..], session);
+        assert!(
+            text.contains("not submitted")
+                && text.contains("still running")
+                && text.contains(&format!("/hya-stop-turn {turn}")),
+            "{text}"
+        );
+        assert_eq!(response_count(&other.frames, prompt), 1);
+        Ok(other)
+    }
+
+    #[test]
+    fn acp_recovery_cancel_request_offers_and_stops_running_turn() -> crate::common::TestResult {
+        let (mut env, session, _, turn) = recovery_session(false)?;
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let mut other = cancel_wait_with(&env, &session, &turn, "session/load", true)?;
+        let command = format!("/hya-stop-turn {turn}");
+        let stopped = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(stopped.response["result"]["stopReason"], "end_turn");
+        assert!(
+            stopped.text.contains("Cancellation requested"),
+            "{}",
+            stopped.text
+        );
+        let retry = other.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("RETRY")}),
+        )?;
+        let response = other.wait_response(retry, Duration::from_secs(10))?;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        assert!(agent_text(&other.frames, &session).contains("Continued"));
+        Ok(())
+    }
+
+    #[test]
+    fn acp_recovery_resumed_busy_session_stops_running_turn() -> crate::common::TestResult {
+        let (mut env, session, _, turn) = recovery_session(false)?;
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let mut other = cancel_wait_with(&env, &session, &turn, "session/resume", false)?;
+        let command = format!("/hya-stop-turn {turn}");
+        let stopped = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(stopped.response["result"]["stopReason"], "end_turn");
+        assert!(
+            stopped.text.contains("Cancellation requested"),
+            "{}",
+            stopped.text
+        );
+        let retry = other.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("RETRY")}),
+        )?;
+        let response = other.wait_response(retry, Duration::from_secs(10))?;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        assert!(agent_text(&other.frames, &session).contains("Continued"));
+        Ok(())
+    }
+
+    #[test]
+    fn acp_recovery_stop_preserves_target_across_transient_failure_until_daemon_replies()
+    -> crate::common::TestResult {
+        let (mut env, session, _, turn) = recovery_session(false)?;
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let mut other = cancel_wait_with(&env, &session, &turn, "session/resume", true)?;
+        let command = format!("/hya-stop-turn {turn}");
+
+        // Kill the daemon so s.rebind(false, false) fails transiently.
+        let _ = env._server.child.kill();
+        let _ = env._server.child.wait();
+        let failed = other.acp.prompt(&session, &command, None)?;
+        assert!(
+            failed.response.get("error").is_some(),
+            "expected error while daemon is down: {}",
+            failed.response
+        );
+        assert_ne!(
+            failed.response["error"]["code"], -32602,
+            "transient failure must not reject with invalid params: {}",
+            failed.response
+        );
+
+        // Restart the daemon on the same DB; retrying /hya-stop-turn must still have
+        // s.stop_target intact, succeed against the rebound daemon, and then clear it.
+        let mut cmd = env._scratch.hya_with_runtime();
+        cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+            .arg(env._scratch.0.join("acp.sqlite"));
+        env._server = ForegroundServer::start(
+            cmd,
+            "hya server listening on ",
+            Some(&env._scratch.0.join("acp.sqlite.server.json")),
+        )?;
+        let retried = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(
+            retried.response["result"]["stopReason"], "end_turn",
+            "{}",
+            retried.response
+        );
+        let duplicate = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(
+            duplicate.response["error"]["code"], -32602,
+            "duplicate stop after successful daemon reply must fail with -32602: {}",
+            duplicate.response
+        );
         Ok(())
     }
 
@@ -3446,6 +3746,355 @@ return { local, localAgain: local, a, b };
             .filter(|event| event["messageStarted"]["role"] == "ROLE_USER")
             .count();
         assert_eq!(users, 1, "a retried key must not deliver its input again");
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_started_new_turn_delivers_permission_prompt() -> crate::common::TestResult {
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer perm", None);
+            } else if request.tool_results("call_perm").is_empty() {
+                responder.tool_call(
+                    "call_perm",
+                    "bash",
+                    &json!({"command": "echo STEER-PERM-RAN > perm.ran"}),
+                    None,
+                );
+            } else {
+                responder.text("STEER-PERM-DONE", None);
+            }
+        })?;
+        let rig = Rig::new("hya-acp-steer-perm", model, "default")?;
+        let _server = rig.serve()?;
+        let (mut conv, session) = rig.open()?;
+        let id = conv.request(
+            "_session/steering",
+            steer_text_params(&session, "run the gated command", None, None, None),
+        )?;
+        let response = conv.wait_response(id, Duration::from_secs(20))?;
+        assert_eq!(steer_outcome(&response), "startedNewTurn", "{response}");
+        // `Conversation::process` auto-approves `session/request_permission` frames;
+        // waiting for the final assistant text proves the permission prompt arrived,
+        // resolved, and the turn completed with full output instead of deadlocking.
+        let _ = conv.wait_frame(
+            "final reply after permission",
+            Duration::from_secs(20),
+            |frame| is_agent_text(frame, &session, "STEER-PERM-DONE"),
+        )?;
+        assert!(
+            conv.frames
+                .iter()
+                .any(|frame| frame["method"] == "session/request_permission"),
+            "steering-started turn must deliver session/request_permission to the editor"
+        );
+        wait_file(&rig.work.join("perm.ran"), Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    fn get_session_json(url: &str, session: &str) -> ConvResult<Value> {
+        let (status, value) = http_json(url, "GET", &format!("/v2/sessions/{session}"), None)?;
+        if status != 200 {
+            return Err(box_err(format!("GET session failed ({status}): {value}")));
+        }
+        Ok(value)
+    }
+
+    fn mcp_tool_model() -> ConvResult<ModelServer> {
+        ModelServer::start(|request, responder| {
+            if request.is_title() {
+                responder.text("MCP lease test", None);
+            } else {
+                let messages = request.messages();
+                let prompt_tag = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "user")
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("mcp");
+                let call_id = format!("call_mcp_{prompt_tag}");
+                if request.tool_results(&call_id).is_empty() {
+                    responder.tool_call(&call_id, "mcp__gate__gated", &json!({}), None);
+                } else {
+                    responder.text("MCP-TOOL-OK", None);
+                }
+            }
+        })
+    }
+
+    fn assert_live_mcp_prompt(
+        env: &mut Env,
+        log: &crate::acp_cli::steer_fixture::ModelLog,
+        session: &str,
+        tag: &str,
+    ) -> ConvResult<()> {
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks(tag)}),
+        )?;
+        let resp = env.conv.wait_response(prompt_id, Duration::from_secs(30))?;
+        assert_eq!(resp["result"]["stopReason"], "end_turn", "{tag}: {resp}");
+        let req = log.wait_scenario(
+            &format!("model request for {tag}"),
+            Duration::from_secs(10),
+            |r| r.has_user_text(tag),
+        )?;
+        assert!(
+            req.raw.contains("mcp__gate__gated"),
+            "{tag}: live MCP tool missing from model request"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn acp_failed_load_and_resume_keep_live_mcp_tools() -> crate::common::TestResult {
+        let model = mcp_tool_model()?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-failed-load-mcp", model, None)?;
+        std::fs::write(env.work.join("mcp.release"), "open")?;
+        let mcp = McpFixture::start(&env.work)?;
+        let peer = json!({
+            "type": "http",
+            "name": "gate",
+            "url": mcp.url(),
+            "headers": []
+        });
+        let session = env.session(json!([peer.clone()]))?;
+        let cwd = env.work.to_str().ok_or("utf-8 workdir")?.to_owned();
+        let missing_root = env._scratch.0.join("does-not-exist");
+
+        for (i, (method, servers)) in [
+            ("session/load", json!([peer.clone()])),
+            ("session/resume", json!([peer.clone()])),
+            ("session/load", json!([])),
+            ("session/resume", json!([])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = env.conv.request(
+                method,
+                json!({
+                    "sessionId": session,
+                    "cwd": cwd,
+                    "additionalDirectories": [missing_root],
+                    "mcpServers": servers,
+                }),
+            )?;
+            let resp = env.conv.wait_response(id, Duration::from_secs(30))?;
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "{method} #{i} should fail on invalid additionalDirectories: {resp}"
+            );
+            assert_live_mcp_prompt(&mut env, &log, &session, &format!("CHECK-MCP-{i}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acp_failed_mcp_prevalidation_leaves_session_state_and_tools_intact()
+    -> crate::common::TestResult {
+        let model = mcp_tool_model()?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-mcp-preval", model, None)?;
+        std::fs::write(env.work.join("mcp.release"), "open")?;
+        let extra1 = env._scratch.0.join("extra1");
+        let extra2 = env._scratch.0.join("extra2");
+        std::fs::create_dir_all(&extra1)?;
+        std::fs::create_dir_all(&extra2)?;
+        let extra1_canon = std::fs::canonicalize(&extra1)?;
+        let extra2_canon = std::fs::canonicalize(&extra2)?;
+        let cfg_dir = env._scratch.0.join("config/hya");
+        std::fs::write(
+            cfg_dir.join("permissions.toml"),
+            format!(
+                "schema_version = 1\ndefault_mode = 'bypass'\n\
+                 [projects.{:?}]\ntrust = 'all'\n\
+                 [projects.{:?}]\ntrust = 'all'\n\
+                 [projects.{:?}]\ntrust = 'all'\n",
+                env.work, extra1_canon, extra2_canon
+            ),
+        )?;
+        let mcp = McpFixture::start(&env.work)?;
+        let peer = json!({
+            "type": "http",
+            "name": "gate",
+            "url": mcp.url(),
+            "headers": []
+        });
+        let cwd = env.work.to_str().ok_or("utf-8 workdir")?.to_owned();
+        let new_id = env.conv.request(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "additionalDirectories": [extra1_canon],
+                "mcpServers": [peer],
+                "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "ORIGINAL-INSTRUCTIONS"}]},
+            }),
+        )?;
+        let new_resp = env.conv.wait_response(new_id, Duration::from_secs(60))?;
+        let session = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("no sessionId")?
+            .to_owned();
+        let before = get_session_json(&env.url, &session)?;
+
+        for (i, method) in ["session/load", "session/resume"].into_iter().enumerate() {
+            let before_events = session_events(&env.url, &session)?.len();
+            let id = env.conv.request(
+                method,
+                json!({
+                    "sessionId": session,
+                    "cwd": cwd,
+                    "additionalDirectories": [extra2_canon],
+                    "configOptions": [{"configId": "mode", "value": "plan"}],
+                    "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "MUTATED-INSTRUCTIONS"}]},
+                    "mcpServers": [{"name": "relative", "command": "true", "args": [], "env": []}],
+                }),
+            )?;
+            let resp = env.conv.wait_response(id, Duration::from_secs(30))?;
+            assert_eq!(resp["error"]["code"], -32602, "{method}: {resp}");
+
+            let after = get_session_json(&env.url, &session)?;
+            assert_eq!(
+                after["additionalRoots"], before["additionalRoots"],
+                "{method}"
+            );
+            assert_eq!(
+                after["permissionMode"], before["permissionMode"],
+                "{method}"
+            );
+            assert_eq!(after["model"], before["model"], "{method}");
+            assert_eq!(after["instructions"], before["instructions"], "{method}");
+            let after_events = session_events(&env.url, &session)?.len();
+            assert_eq!(
+                after_events, before_events,
+                "{method}: pre-validation failure must not emit session update events"
+            );
+            assert_live_mcp_prompt(&mut env, &log, &session, &format!("PREVAL-{i}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acp_failed_mcp_startup_rolls_back_session_updates_and_keeps_live_tools()
+    -> crate::common::TestResult {
+        let model = mcp_tool_model()?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-mcp-rollback", model, None)?;
+        std::fs::write(env.work.join("mcp.release"), "open")?;
+        let extra1 = env._scratch.0.join("extra1");
+        let extra2 = env._scratch.0.join("extra2");
+        std::fs::create_dir_all(&extra1)?;
+        std::fs::create_dir_all(&extra2)?;
+        let extra1_canon = std::fs::canonicalize(&extra1)?;
+        let extra2_canon = std::fs::canonicalize(&extra2)?;
+        let cfg_dir = env._scratch.0.join("config/hya");
+        std::fs::write(
+            cfg_dir.join("permissions.toml"),
+            format!(
+                "schema_version = 1\ndefault_mode = 'bypass'\n\
+                 [projects.{:?}]\ntrust = 'all'\n\
+                 [projects.{:?}]\ntrust = 'all'\n\
+                 [projects.{:?}]\ntrust = 'all'\n",
+                env.work, extra1_canon, extra2_canon
+            ),
+        )?;
+        let mcp = McpFixture::start(&env.work)?;
+        let peer = json!({
+            "type": "http",
+            "name": "gate",
+            "url": mcp.url(),
+            "headers": []
+        });
+        let dead = json!({
+            "type": "http",
+            "name": "dead",
+            "url": "http://127.0.0.1:1/mcp",
+            "headers": []
+        });
+        let cwd = env.work.to_str().ok_or("utf-8 workdir")?.to_owned();
+
+        // Case 1: session starts with non-empty instructions, roots, and bypass mode.
+        let new_id = env.conv.request(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "additionalDirectories": [extra1_canon],
+                "mcpServers": [peer.clone()],
+                "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "ORIGINAL-INSTRUCTIONS"}]},
+            }),
+        )?;
+        let new_resp = env.conv.wait_response(new_id, Duration::from_secs(60))?;
+        let session = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("no sessionId")?
+            .to_owned();
+        let before = get_session_json(&env.url, &session)?;
+
+        for (i, method) in ["session/load", "session/resume"].into_iter().enumerate() {
+            let id = env.conv.request(
+                method,
+                json!({
+                    "sessionId": session,
+                    "cwd": cwd,
+                    "additionalDirectories": [extra2_canon],
+                    "configOptions": [{"configId": "mode", "value": "plan"}],
+                    "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "MUTATED-INSTRUCTIONS"}]},
+                    "mcpServers": [dead.clone()],
+                }),
+            )?;
+            let resp = env.conv.wait_response(id, Duration::from_secs(30))?;
+            assert_eq!(resp["error"]["code"], -32012, "{method}: {resp}");
+
+            let after = get_session_json(&env.url, &session)?;
+            assert_eq!(
+                after["additionalRoots"], before["additionalRoots"],
+                "{method}"
+            );
+            assert_eq!(
+                after["permissionMode"], before["permissionMode"],
+                "{method}"
+            );
+            assert_eq!(after["instructions"], before["instructions"], "{method}");
+            assert_live_mcp_prompt(&mut env, &log, &session, &format!("ROLLBACK-{i}"))?;
+        }
+
+        // Case 2: session starts without instructions; failed MCP startup clears them back to unset.
+        let session_no_instr = env.session(json!([peer]))?;
+        let before_no_instr = get_session_json(&env.url, &session_no_instr)?;
+        assert!(
+            before_no_instr["instructions"].is_null(),
+            "{before_no_instr}"
+        );
+        let id = env.conv.request(
+            "session/resume",
+            json!({
+                "sessionId": session_no_instr,
+                "cwd": cwd,
+                "additionalDirectories": [extra2_canon],
+                "configOptions": [{"configId": "mode", "value": "plan"}],
+                "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "SHOULD-CLEAR"}]},
+                "mcpServers": [dead],
+            }),
+        )?;
+        let resp = env.conv.wait_response(id, Duration::from_secs(30))?;
+        assert_eq!(resp["error"]["code"], -32012, "{resp}");
+        let after_no_instr = get_session_json(&env.url, &session_no_instr)?;
+        assert_eq!(
+            after_no_instr["additionalRoots"],
+            before_no_instr["additionalRoots"]
+        );
+        assert_eq!(
+            after_no_instr["permissionMode"],
+            before_no_instr["permissionMode"]
+        );
+        assert!(
+            after_no_instr["instructions"].is_null(),
+            "instructions should be cleared on rollback: {after_no_instr}"
+        );
+        assert_eq!(after_no_instr["model"], before_no_instr["model"]);
+        assert_live_mcp_prompt(&mut env, &log, &session_no_instr, "ROLLBACK-CLEAR")?;
         Ok(())
     }
 }

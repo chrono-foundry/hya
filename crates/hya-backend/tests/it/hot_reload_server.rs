@@ -2022,6 +2022,84 @@ fn bundle(scratch: &Scratch, args: &[&str]) -> TestResult {
     Ok(())
 }
 
+/// Startup registers the REPL or the stateless script tool. A reload that selects the other one
+/// must not lift `only`, which hides all other tools behind the registered name.
+#[test]
+fn reload_keeps_the_registered_script_tool_until_a_restart() -> TestResult {
+    let scratch = Scratch::new("hya-hr-repl")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+    let offered = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let seen = Arc::clone(&offered);
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let addr = lis.local_addr()?;
+    serve_mock_llm(lis, move |body| {
+        let request: Value = serde_json::from_str(&body).unwrap_or_default();
+        let tools = request["tools"].as_array().into_iter().flatten();
+        let names = tools
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((request["messages"].to_string(), names));
+        concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ack\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+    });
+    let config = configure_mock(&scratch, &format!("http://{addr}/v1"))?.join("config.toml");
+    let write = |repl: bool| {
+        std::fs::write(
+            &config,
+            format!("{MOCK_CONFIG}\n[tools.code]\nmode = \"only\"\nrepl = {repl}\n"),
+        )
+    };
+    let mut start = || -> Result<String, Box<dyn std::error::Error>> {
+        let started = run(&scratch, &db, &["start", "--json"])?;
+        assert_success("server start", &started);
+        let info = json_out(&started)?;
+        daemons.0.push(pid_of(&info)?);
+        Ok(info["url"].as_str().ok_or("no url")?.to_owned())
+    };
+    // The script tools and `bash` in the request of a new session.
+    let tools = |url: &str, prompt: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let workdir = json!({ "workdir": scratch.0.to_string_lossy() });
+        let (_, session) = http_json(url, "POST", "/v2/sessions", Some(&workdir))?;
+        let id = session["session"]["id"].as_str().ok_or("no session")?;
+        let body = json!({ "prompt": { "text": prompt } });
+        let path = format!("/v2/sessions/{id}/turns");
+        let (status, turn) = http_json(url, "POST", &path, Some(&body))?;
+        assert_eq!(status, 200, "{turn}");
+        let mut found = None;
+        wait_until("the model gets tools", Duration::from_secs(20), || {
+            let offered = offered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            found = offered
+                .iter()
+                .find(|(m, tools)| m.contains(prompt) && !tools.is_empty())
+                .cloned();
+            found.is_some()
+        })?;
+        let mut tools = found.ok_or("no request")?.1;
+        tools.retain(|t| t.ends_with("-mode__run") || t == "bash");
+        Ok(tools)
+    };
+
+    write(false)?;
+    let url = start()?;
+    assert_eq!(tools(&url, "first-turn")?, ["code-mode__run"]);
+    write(true)?;
+    let (status, reply) = http_json(&url, "POST", "/v2/server:reload", Some(&json!({})))?;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(tools(&url, "reloaded-turn")?, ["code-mode__run"]);
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    let url = start()?;
+    assert_eq!(tools(&url, "restarted-turn")?, ["repl-mode__run"]);
+    Ok(())
+}
+
 #[test]
 fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     let scratch = Scratch::new("hya-hr-priority")?;
@@ -2205,10 +2283,8 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     expect(r#""acme/a", "builtin""#, "auto")
 }
 
-type GrepResults = Arc<Mutex<Vec<String>>>;
-
-/// A model that calls `grep` once in each turn and adds what it got to `seen`.
-fn serve_grep_caller(seen: GrepResults) -> std::io::Result<String> {
+/// A model that calls `grep` once in each turn.
+fn serve_grep_caller() -> std::io::Result<String> {
     let lis = TcpListener::bind("127.0.0.1:0")?;
     let addr = lis.local_addr()?;
     serve_mock_llm(lis, move |body| {
@@ -2217,12 +2293,7 @@ fn serve_grep_caller(seen: GrepResults) -> std::io::Result<String> {
         let has_grep = request["tools"]
             .as_array()
             .is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "grep"));
-        if let Some(result) = last.filter(|m| m["role"] == "tool") {
-            let mut seen = seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            seen.push(result["content"].to_string());
-        } else if has_grep {
+        if has_grep && !last.is_some_and(|m| m["role"] == "tool") {
             return concat!(
                 "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"needle\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
                 "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
@@ -2241,7 +2312,6 @@ fn serve_grep_caller(seen: GrepResults) -> std::io::Result<String> {
 /// Sessions of a daemon whose model comes from [`serve_grep_caller`].
 struct GrepTurns {
     url: String,
-    results: GrepResults,
 }
 
 impl GrepTurns {
@@ -2256,27 +2326,47 @@ impl GrepTurns {
         Ok(id.to_owned())
     }
 
-    /// Run one turn in each session at the same time, and wait for the results.
+    /// Start all turns before waiting, then return grep outputs in session order.
     fn results(&self, sessions: &[&str]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let taken = || {
-            self.results
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
-        taken().clear();
         let body = json!({ "prompt": { "text": "search" } });
+        let mut turns = Vec::new();
         for session in sessions {
             let path = format!("/v2/sessions/{session}/turns");
-            // The end of the previous turn may still be in progress.
-            wait_until("a turn starts", Duration::from_secs(10), || {
-                http_json(&self.url, "POST", &path, Some(&body))
-                    .is_ok_and(|(status, _)| status == 200)
-            })?;
+            let (status, created) = http_json(&self.url, "POST", &path, Some(&body))?;
+            assert_eq!(status, 200, "{created}");
+            let turn = created["turn"]["id"].as_str().ok_or("no turn")?;
+            turns.push((session, turn.to_owned()));
         }
-        wait_until("grep answers", Duration::from_secs(20), || {
-            taken().len() >= sessions.len()
-        })?;
-        Ok(taken().clone())
+
+        let mut results = Vec::new();
+        for (session, turn) in turns {
+            // The mock sees the tool output before the daemon commits its final reply.
+            let path = format!("/v2/sessions/{session}/turns/{turn}/wait?timeoutMs=10000");
+            let (status, done) = http_json(&self.url, "POST", &path, None)?;
+            assert_eq!(status, 200, "{done}");
+            assert_eq!(done["state"], "TURN_STATE_FINISHED", "{done}");
+
+            let path = format!("/v2/sessions/{session}/messages?tail=2");
+            let (status, reply) = http_json(&self.url, "GET", &path, None)?;
+            assert_eq!(status, 200, "{reply}");
+            let messages = &reply["messages"];
+            assert_eq!(messages[0]["id"], turn, "{reply}");
+            let parts = messages[1]["parts"]
+                .as_array()
+                .ok_or("no assistant parts")?;
+            let grep = parts
+                .iter()
+                .map(|p| &p["toolCall"])
+                .find(|call| call["tool"] == "grep")
+                .ok_or("no grep call")?;
+            results.push(
+                grep["outputJson"]
+                    .as_str()
+                    .ok_or("no grep output")?
+                    .to_owned(),
+            );
+        }
+        Ok(results)
     }
 
     /// `provider` answers a call of `grep` in the session.
@@ -2295,8 +2385,7 @@ fn bus_priority_decides_which_provider_runs() -> TestResult {
     let scratch = Scratch::new("hya-hr-bus-priority")?;
     let mut daemons = Daemons(Vec::new());
     let db = scratch.db();
-    let results = Arc::new(Mutex::new(Vec::new()));
-    let mock = serve_grep_caller(Arc::clone(&results))?;
+    let mock = serve_grep_caller()?;
     let file = configure_mock(&scratch, &mock)?.join("tool-priority.toml");
     let read = || std::fs::read_to_string(&file).unwrap_or_default();
     let priority = |args: &[&str]| -> Result<Output, Box<dyn std::error::Error>> {
@@ -2360,10 +2449,7 @@ fn bus_priority_decides_which_provider_runs() -> TestResult {
     let info = json_out(&started)?;
     daemons.0.push(pid_of(&info)?);
     let url = info["url"].as_str().ok_or("no url")?.to_owned();
-    let turns = GrepTurns {
-        url: url.clone(),
-        results,
-    };
+    let turns = GrepTurns { url: url.clone() };
     let new_session = || turns.session(&scratch.0);
     let runs = |session: &str, provider: &str| turns.runs(session, provider);
     let open = new_session()?;
@@ -2435,8 +2521,7 @@ fn trusted_projects_have_their_own_order_of_tool_providers() -> TestResult {
     let scratch = Scratch::new("hya-hr-project-priority")?;
     let mut daemons = Daemons(Vec::new());
     let db = scratch.db();
-    let results = GrepResults::default();
-    let mock = serve_grep_caller(Arc::clone(&results))?;
+    let mock = serve_grep_caller()?;
     let global = configure_mock(&scratch, &mock)?.join("tool-priority.toml");
     install_grep(&scratch, "a")?;
     install_grep(&scratch, "b")?;
@@ -2504,7 +2589,7 @@ fn trusted_projects_have_their_own_order_of_tool_providers() -> TestResult {
     trust(&one, "all")?;
     trust(&two, "all")?;
     trust(&three, "limited")?;
-    let turns = GrepTurns { url, results };
+    let turns = GrepTurns { url };
     let url = &turns.url;
 
     // Two projects with opposite orders, in sessions that are already open.
@@ -2525,14 +2610,8 @@ fn trusted_projects_have_their_own_order_of_tool_providers() -> TestResult {
         "{text}"
     );
     let both = turns.results(&[&in_one, &in_two])?;
-    for provider in ["acme/a", "acme/b"] {
-        let ran = format!("ran {provider}");
-        assert_eq!(
-            both.iter().filter(|r| r.contains(&ran)).count(),
-            1,
-            "{both:?}"
-        );
-    }
+    assert!(both[0].contains("ran acme/a"), "{both:?}");
+    assert!(both[1].contains("ran acme/b"), "{both:?}");
     turns.runs(&in_one, "acme/a")?;
     turns.runs(&in_two, "acme/b")?;
     turns.runs(&elsewhere, "acme/b")?;
@@ -2640,7 +2719,7 @@ fn trusted_projects_have_their_own_order_of_tool_providers() -> TestResult {
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
     let (pid, url) = start()?;
     daemons.0.push(pid);
-    let turns = GrepTurns { url, ..turns };
+    let turns = GrepTurns { url };
     turns.runs(&turns.session(&two)?, "acme/b")?;
     turns.runs(&turns.session(&one)?, "acme/a")?;
 
@@ -2698,10 +2777,34 @@ fn bus_priority_without_a_daemon_shows_what_a_daemon_uses() -> TestResult {
     let scratch = Scratch::new("hya-hr-bus-offline")?;
     let mut daemons = Daemons(Vec::new());
     configure_mock(&scratch, "http://127.0.0.1:9/v1")?;
-    for (name, aliases) in [("a", "grep"), ("sh", "shell"), ("rd", "read")] {
+    for (name, aliases) in [("a", "grep"), ("sh", "shell")] {
         let pkg = pack_find(&scratch, name, aliases)?;
         bundle(&scratch, &["install", "-y", &pkg.to_string_lossy()])?;
     }
+    // Aliasing the protected `read` tool is rejected statically at pack time.
+    let bad_src = scratch.0.join("src/rd");
+    std::fs::create_dir_all(&bad_src)?;
+    std::fs::write(
+        bad_src.join("bundle.yaml"),
+        "kind: Bundle\nschema_version: 2\nidentity: { id: acme/rd, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/run.py'] }\nassets: [{ id: run, path: run.py }]\nresources:\n  tools: [{ id: find, path: tool.json, aliases: [read] }]\n",
+    )?;
+    std::fs::write(bad_src.join("tool.json"), "{}")?;
+    std::fs::write(bad_src.join("run.py"), "raise SystemExit\n")?;
+    let pack_bad = run(
+        &scratch,
+        &scratch.db(),
+        &[
+            "bundle",
+            "pack",
+            &bad_src.to_string_lossy(),
+            "-o",
+            &scratch.0.join("rd.hyabundle").to_string_lossy(),
+        ],
+    )?;
+    assert!(
+        !pack_bad.status.success(),
+        "expected packing `aliases: [read]` to fail"
+    );
     let show = || -> Result<Vec<_>, Box<dyn std::error::Error>> {
         let tools = ["grep", "read", "shell", "bash", "find"];
         let mut shown = Vec::new();
@@ -2713,15 +2816,11 @@ fn bus_priority_without_a_daemon_shows_what_a_daemon_uses() -> TestResult {
         shown.push(("conflicts", ok, out));
         Ok(shown)
     };
-    let protected = show()?;
+    let before = show()?;
     assert_eq!(
-        protected[1].2,
+        before[1].2,
         "read  set_by=auto  active=builtin\n  1. builtin (active)\n"
     );
-    // A daemon does not start with a bundle that claims a protected tool.
-    bundle(&scratch, &["disable", "acme/rd"])?;
-    let before = show()?;
-    assert_eq!(before, protected);
     let set = ["bus", "priority", "shell", "builtin"];
     let (ok, out, err) = bus_priority(&scratch, &scratch.0, &set)?;
     assert!(ok, "{err}");

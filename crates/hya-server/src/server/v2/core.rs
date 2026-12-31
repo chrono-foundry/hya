@@ -235,12 +235,14 @@ async fn build_bootstrap(
 }
 ep!(bootstrap(st, query req: pb::GetBootstrapRequest) -> pb::Bootstrap {
     let place = catalog_scope(&st, &req.directory).await?.with_trust(st.command_catalog()).await?;
+    let (raw_skills, raw_diags) = crate::app::commands::skill_listing(st.command_catalog(), &place);
+    let (skills, _) = catalog::map_skills(raw_skills.clone(), raw_diags);
     let (agents, cmds, rules) = tokio::try_join!(
         catalog::agent_rows(&st, &place),
-        catalog::command_listing(&st, &place, None),
+        catalog::command_listing_with_skills(&st, &place, raw_skills),
         catalog::saved_rule_rows(&st)
     )?;
-    build_bootstrap(&st, &place, agents, cmds.0, catalog::skill_listing(&st, &place).0, Vec::new(), rules).await
+    build_bootstrap(&st, &place, agents, cmds.0, skills, Vec::new(), rules).await
 });
 
 fn pick_newest<'a, T>(
@@ -362,8 +364,9 @@ async fn pick_project_default<'a>(
 
 pub(super) async fn hydrate_tui(
     State(st): State<SharedState>,
+    headers: HeaderMap,
     Json(req): Json<pb::HydrateTuiRequest>,
-) -> V2Res<pb::HydrateTuiResponse> {
+) -> Result<Response, V2Error> {
     let known = catalog::validate_known_digests(&req.known_extensions)?;
     let requested = request_scope(&req.directory)?;
     let canonical_dir = if !req.remote
@@ -386,14 +389,14 @@ pub(super) async fn hydrate_tui(
             Some(p) => Some(project_info(&st, p, None).await?),
             None => None,
         };
-        return Ok(Json(pb::HydrateTuiResponse {
+        return Ok(extra::message_response(Json(pb::HydrateTuiResponse {
             location: Some(location_info(&st, canonical_dir.as_deref().map(Path::new))),
             trusted: false,
             active_project,
             trust,
             catalog_generation: st.server_generation(),
             ..Default::default()
-        }));
+        })));
     }
     let (active_model, project_created) = if !req.remote
         && req.ensure_project
@@ -413,17 +416,19 @@ pub(super) async fn hydrate_tui(
         .await?
         .with_trust(st.command_catalog())
         .await?;
+    let (raw_skills, raw_skill_diags) =
+        crate::app::commands::skill_listing(st.command_catalog(), &place);
     let ((skills, skill_diagnostics), loc) = (
-        catalog::skill_listing(&st, &place),
+        catalog::map_skills(raw_skills.clone(), raw_skill_diags),
         location_info(&st, place.workdir()),
     );
     let reader = st.reader();
     let (agents, cmds, interactions, saved_rules, placed, tui_ext, bundles, info_ctx) = tokio::join!(
         catalog::agent_rows(&st, &place),
-        catalog::command_listing(&st, &place, None),
+        catalog::command_listing_with_skills(&st, &place, raw_skills),
         extra::all_interactions(&st),
         catalog::saved_rule_rows(&st),
-        reader.placed(),
+        reader.placed_with_tree(),
         catalog::tui_extension_rows(&st, &place, &known),
         catalog::bundle_summaries(&st, place.workdir()),
         reader.batch(),
@@ -432,10 +437,11 @@ pub(super) async fn hydrate_tui(
         agents,
         (commands, command_diagnostics),
         saved_rules,
-        placed,
+        (placed, session_tree),
         tui_extensions,
         mut info_ctx,
     ) = (agents?, cmds?, saved_rules?, placed?, tui_ext?, info_ctx?);
+    info_ctx.with_tree(session_tree);
     if let (Some(p), Some(w)) = (active_model.as_ref(), canonical_dir.as_deref())
         && let Ok(b) = place.bind(st.command_catalog()).await
     {
@@ -566,8 +572,12 @@ pub(super) async fn hydrate_tui(
                 Some(p) => p,
                 None => st.proj(sid).await?,
             };
-            let (msgs, more, cur) =
-                extra::tail_messages(sid, &p.session.messages, req.tail_messages);
+            let (msgs, more, cur) = extra::tail_messages(
+                sid,
+                &p.session.messages,
+                req.tail_messages,
+                extra::include_compaction(&headers),
+            );
             (
                 msgs,
                 more,
@@ -590,7 +600,7 @@ pub(super) async fn hydrate_tui(
         },
         None => None,
     };
-    Ok(Json(pb::HydrateTuiResponse {
+    Ok(extra::message_response(Json(pb::HydrateTuiResponse {
         location: Some(loc),
         trusted: true,
         active_project,
@@ -615,7 +625,7 @@ pub(super) async fn hydrate_tui(
         bundles: bundles.unwrap_or_default(),
         catalog_generation: st.server_generation(),
         remote_visitor: false,
-    }))
+    })))
 }
 
 pub(super) async fn ingest_log(
@@ -876,6 +886,15 @@ pub(crate) async fn get_session_info(
     Ok(st.reader().get(s).await?)
 }
 
+#[cfg(feature = "relay")]
+pub(super) async fn get_session_info_own_cost(
+    st: &ServerState,
+    id: &str,
+) -> Result<pb::SessionInfo, V2Error> {
+    let s = parse_session(id)?;
+    Ok(st.reader().without_descendant_costs().get(s).await?)
+}
+
 pub(super) async fn get_session(
     State(st): State<SharedState>,
     AxumPath(id): AxumPath<String>,
@@ -899,6 +918,19 @@ pub(super) async fn list_sessions_filtered(
     allowed: Option<&HashSet<String>>,
 ) -> Result<pb::ListSessionsResponse, V2Error> {
     Ok(st.reader().list(req, allowed).await?)
+}
+
+#[cfg(feature = "relay")]
+pub(super) async fn list_sessions_filtered_own_cost(
+    st: &ServerState,
+    req: pb::ListSessionsRequest,
+    allowed: Option<&HashSet<String>>,
+) -> Result<pb::ListSessionsResponse, V2Error> {
+    Ok(st
+        .reader()
+        .without_descendant_costs()
+        .list(req, allowed)
+        .await?)
 }
 
 pub(super) async fn list_sessions(

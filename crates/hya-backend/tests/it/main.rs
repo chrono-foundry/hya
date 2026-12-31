@@ -36,8 +36,14 @@ mod hot_reload_reclaim;
 mod hot_reload_server;
 mod http_retry_body;
 mod installed_cli;
+#[allow(clippy::unwrap_used, dead_code)]
+#[path = "../../../../tests/fixtures/memory_journal.rs"]
+pub mod journal;
 mod loop_cli;
 mod lsp_runtime;
+#[allow(dead_code)]
+#[path = "../../../../tests/fixtures/memory_application.rs"]
+mod memory_application;
 mod migrate_cli;
 mod permissions_cli;
 mod plugin;
@@ -63,7 +69,6 @@ mod tool;
 #[cfg(unix)]
 mod update_abi;
 mod v2_no_process_cwd;
-mod workflow_cli;
 
 #[test]
 fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {

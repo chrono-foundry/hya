@@ -2,10 +2,16 @@
 # Disposable Cargo fixture; no network and no GitHub cache writes.
 set -euo pipefail
 script="$(git rev-parse --show-toplevel)/.github/scripts/workspace_cache.py"
-lab=$(mktemp -d)
+export TMPDIR="${TMPDIR:-${RUNNER_TEMP:-/tmp}}"
+lab=$(mktemp -d "${TMPDIR%/}/hya-workspace-cache.XXXXXXXX")
 trap 'rm -rf -- "$lab"' EXIT
 mkdir -p "$lab/src" "$lab/tmp"
+# Leaving the checkout loses rust-toolchain.toml. Keep setup-rust's selection.
+repo_cargo=$(rustup which cargo)
+active=$(rustup show active-toolchain)
+export RUSTUP_TOOLCHAIN="${active%% *}"
 cd "$lab/src"
+test "$(rustup which cargo)" = "$repo_cargo"
 export RUNNER_TEMP="$lab/tmp" GITHUB_OUTPUT="$lab/output" CARGO_TARGET_DIR="$PWD/target"
 export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never GITHUB_REF=refs/heads/main
 export WORKSPACE_CACHE_COMPAT
@@ -21,6 +27,8 @@ for crate in backend engine api relay-net tools; do
   printf '[package]\nname="hya-%s"\nversion="0.1.0"\nedition="2021"\n' "$crate" > "$crate/Cargo.toml"
   echo 'pub fn value() -> u8 { 1 }' > "$crate/src/lib.rs"
 done
+mkdir -p engine/src/bin
+echo 'fn main() {}' > engine/src/bin/xtask.rs
 mkdir -p proto/hya/v2/sub proto/hya/relay/v1
 echo 2 > proto/hya/v2/sub/a.proto
 echo 3 > proto/hya/relay/v1/a.proto
@@ -64,6 +72,7 @@ cargo generate-lockfile --offline
 git add .
 git commit -qm 'test: seed main'
 build() {
+  python3 "$script" clear-outputs
   cargo build --offline --locked --workspace --bins --lib 2>&1 | tee "$lab/build.log"
   cargo test --offline --locked --no-run -p hya-backend --lib 2>&1 | tee -a "$lab/build.log"
   cargo test --offline --locked --no-run --workspace 2>&1 | tee -a "$lab/build.log"
@@ -78,6 +87,7 @@ cache="$RUNNER_TEMP/hya-workspace"
 save() {
   python3 "$script" snapshot
   test "$(target/debug/hya)" = "$1"
+  test -x target/debug/xtask
   # Exercise the compressed cap without making CI generate a large archive.
   python3 -B - "$script" "$cache" <<'PYTHON'
 from pathlib import Path
@@ -174,4 +184,22 @@ build
 assert_compiled api
 assert_compiled relay-net
 test "$(target/debug/hya)" = 8
-echo 'PASS: cold main and PR, incompatible cache, second main publish, tools-only PR with lockfile change, and proto modify/add/delete'
+# --bins skips a target whose required feature is off, even on a successful build.
+cat >> engine/Cargo.toml <<'EOF'
+[features]
+cli=[]
+[[bin]]
+name="xtask"
+required-features=["cli"]
+EOF
+git commit -qam 'test: gate xtask behind a disabled feature'
+restore
+prepare true
+test -x target/debug/xtask
+build
+CARGO_TARGET_DIR="$lab/cold" build
+test ! -e "$lab/cold/debug/xtask"
+test ! -e target/debug/xtask
+cargo build --offline --locked --workspace --bins --features hya-engine/cli
+test -x target/debug/xtask
+echo 'PASS: cold main and PR, incompatible cache, second main publish, tools-only PR with lockfile change, proto modify/add/delete, and feature-gated xtask'

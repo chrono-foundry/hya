@@ -23,7 +23,7 @@ use crate::engine::mount_table::{
 };
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, BundleApiOutcome, CatalogScope,
-    MAX_BUNDLE_API_BODY_BYTES, TurnBinding,
+    MAX_BUNDLE_API_BODY_BYTES, SessionScopeWorkLease, TurnBinding,
 };
 use crate::server::{ServerState, SharedState};
 
@@ -275,6 +275,18 @@ pub fn diagnostics_to_pb(
                         resolved_provider.as_deref().unwrap_or("none")
                     ),
                     providers: vec![skipped_provider.clone()],
+                });
+            }
+            MountDiagnostic::SourceIsolated {
+                provider_id,
+                point,
+                reason,
+            } => {
+                notes.push(pb::BusDiagnostic {
+                    point: point.clone(),
+                    code: "source_isolated".into(),
+                    message: format!("source `{provider_id}` isolated: {reason}"),
+                    providers: vec![provider_id.clone()],
                 });
             }
         }
@@ -676,18 +688,24 @@ pub(super) async fn resolve_bundle_api_target(
     bundle: &str,
     session: Option<SessionId>,
     query: &mut BTreeMap<String, String>,
-) -> Result<String, V2Error> {
+) -> Result<(String, Option<SessionScopeWorkLease>), V2Error> {
     let explicit = query.remove("provider").filter(|p| !p.trim().is_empty());
+    let mut lease = None;
+    let shared;
     let table = match session {
-        Some(sid) => match st.engine.session_bus_mount_table(sid).await {
-            Ok(t) => t,
+        Some(sid) => match st.engine.admit_session_scope_work(sid).await {
+            Ok(work) => lease.insert(work).binding().mount_table(),
             // The call reports why the session cannot serve it.
-            Err(_) if explicit.is_none() => return Ok(bundle.to_owned()),
+            Err(_) if explicit.is_none() => return Ok((bundle.to_owned(), None)),
             Err(e) => return Err(e.into()),
         },
-        None => st.engine.refreshed_bus_mount_table().await,
+        None => {
+            shared = st.engine.refreshed_bus_mount_table().await;
+            &*shared
+        }
     };
-    legacy_target(&table, bundle, explicit)
+    let target = legacy_target(table, bundle, explicit)?;
+    Ok((target, lease))
 }
 
 /// The bundle that serves a request for exactly `bundle`. Another one does so
@@ -723,34 +741,47 @@ fn legacy_target(
         })
 }
 
-/// The provider of a logical API, and the directory's catalog it comes from.
-/// Without a catalog, the engine finds it in the session's or the global one.
+enum ResolvedApiBinding {
+    Session(SessionScopeWorkLease),
+    Directory(TurnBinding),
+    Global,
+}
+
+/// The provider of a logical API, and the admitted session lease or directory catalog
+/// it comes from. Without one, the engine finds it in the global catalog.
 async fn resolve_logical_api_target(
     st: &ServerState,
     service: &str,
     session: Option<SessionId>,
     directory: Option<&str>,
     explicit_provider: Option<String>,
-) -> Result<(String, Option<TurnBinding>), V2Error> {
+) -> Result<(String, ResolvedApiBinding), V2Error> {
     let mount_point = if service.starts_with("hya.api/") {
         service.to_owned()
     } else {
         format!("hya.api/{service}")
     };
-    let mut binding = None;
+    let mut resolved = ResolvedApiBinding::Global;
     let shared;
     let table = if let Some(sid) = session {
-        shared = st.engine.session_bus_mount_table(sid).await?;
-        &*shared
+        resolved = ResolvedApiBinding::Session(st.engine.admit_session_scope_work(sid).await?);
+        match &resolved {
+            ResolvedApiBinding::Session(work) => work.binding().mount_table(),
+            _ => unreachable!(),
+        }
     } else {
         let place = match directory.filter(|d| !d.is_empty()) {
             Some(dir) => Some(catalog_scope(st, dir).await?),
             None => None,
         };
         match place.filter(|p| !matches!(p.scope(), CatalogScope::Global)) {
-            Some(place) => binding
-                .insert(place.bind(st.command_catalog()).await?)
-                .mount_table(),
+            Some(place) => {
+                resolved = ResolvedApiBinding::Directory(place.bind(st.command_catalog()).await?);
+                match &resolved {
+                    ResolvedApiBinding::Directory(b) => b.mount_table(),
+                    _ => unreachable!(),
+                }
+            }
             None => {
                 shared = st.engine.refreshed_bus_mount_table().await;
                 &*shared
@@ -758,7 +789,7 @@ async fn resolve_logical_api_target(
         }
     };
     let provider = logical_target(table, &mount_point, explicit_provider)?;
-    Ok((provider, binding))
+    Ok((provider, resolved))
 }
 
 fn logical_target(
@@ -784,20 +815,26 @@ fn logical_target(
 /// Call the provider in the catalog that selected it.
 async fn invoke_logical_api(
     st: &ServerState,
-    binding: Option<TurnBinding>,
+    binding: ResolvedApiBinding,
     call: BundleApiCall,
 ) -> Result<BundleApiOutcome, BundleApiError> {
-    let Some(binding) = binding else {
-        return st.engine.invoke_bundle_api(call).await;
-    };
-    let apis = binding
-        .bundle_apis(&call.bundle)
-        .ok_or_else(|| BundleApiError::NotFound {
-            bundle: call.bundle.clone(),
-            scope: call.scope(),
-            path: call.path.clone(),
-        })?;
-    apis.invoke(call).await
+    match binding {
+        ResolvedApiBinding::Session(lease) => {
+            st.engine.invoke_bundle_api_with_lease(call, &lease).await
+        }
+        ResolvedApiBinding::Directory(binding) => {
+            let apis =
+                binding
+                    .bundle_apis(&call.bundle)
+                    .ok_or_else(|| BundleApiError::NotFound {
+                        bundle: call.bundle.clone(),
+                        scope: call.scope(),
+                        path: call.path.clone(),
+                    })?;
+            apis.invoke(call).await
+        }
+        ResolvedApiBinding::Global => st.engine.invoke_bundle_api(call).await,
+    }
 }
 
 fn decode_json_body(bytes: &[u8]) -> Result<Value, BundleApiError> {
@@ -874,6 +911,15 @@ async fn serve_logical_http(
             )));
         }
     };
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
+        return api_err_resp(BundleApiError::BadRequest(format!(
+            "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
+        )));
+    };
+    let body = match decode_json_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return api_err_resp(e),
+    };
     let explicit_provider = query.remove("provider");
     let directory = query.get("directory").cloned();
     let (bundle, binding) = match resolve_logical_api_target(
@@ -887,15 +933,6 @@ async fn serve_logical_http(
     {
         Ok(target) => target,
         Err(e) => return e.into_response(),
-    };
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
-        return api_err_resp(BundleApiError::BadRequest(format!(
-            "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
-        )));
-    };
-    let body = match decode_json_body(&bytes) {
-        Ok(b) => b,
-        Err(e) => return api_err_resp(e),
     };
     let tail = uri
         .path()
@@ -1235,5 +1272,22 @@ mod tests {
         );
         // Without any available provider, the highest one is still tried.
         assert_eq!(shown([false; 3]).0, "acme/peek");
+    }
+
+    #[test]
+    fn source_isolated_diagnostic_maps_to_pb_bus_diagnostic() {
+        let table = BusMountTable::build(vec![api_node("hya/files")], &BTreeMap::new())
+            .with_extra_diagnostics(vec![MountDiagnostic::SourceIsolated {
+                provider_id: "acme/bad".into(),
+                point: "hya.tool/read".into(),
+                reason: "source bundle:acme/bad: protected tool `read` cannot be masked".into(),
+            }]);
+        let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
+        assert!(conflicts.is_empty());
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, "source_isolated");
+        assert_eq!(diags[0].point, "hya.tool/read");
+        assert_eq!(diags[0].providers, vec!["acme/bad"]);
+        assert!(diags[0].message.contains("protected tool `read`"));
     }
 }

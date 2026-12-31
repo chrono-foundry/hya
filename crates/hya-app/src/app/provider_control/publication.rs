@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{ModelsRev, ProviderManager, PublishedProviders};
+use super::{ProviderLockState, ProviderManager, PublishedProviders};
 use crate::app::{
     config::DiscoverMode, provider_registry::ProviderKinds, provider_sources::BundleKinds,
 };
@@ -11,7 +11,7 @@ use crate::core_kernel::CoreError;
 
 pub(crate) struct PreparedProviderPublication<'a> {
     manager: &'a ProviderManager,
-    _guard: tokio::sync::MutexGuard<'a, Option<ModelsRev>>,
+    _guard: tokio::sync::MutexGuard<'a, ProviderLockState>,
     kinds: Arc<ProviderKinds>,
     providers: PublishedProviders,
 }
@@ -28,7 +28,7 @@ impl ProviderManager {
         &self,
         bundles: BTreeMap<String, Arc<BundleKinds>>,
     ) -> Result<Option<PreparedProviderPublication<'_>>, CoreError> {
-        let guard = self.state.lock.lock().await;
+        let mut guard = self.state.lock.lock().await;
         let Some(kinds) = self
             .state
             .kinds
@@ -42,6 +42,7 @@ impl ProviderManager {
             .build(None, DiscoverMode::Never, &kinds)
             .await
             .map_err(|e| CoreError::Invalid(format!("rebuild provider routes: {e:#}")))?;
+        guard.bump_global();
         Ok(Some(PreparedProviderPublication {
             manager: self,
             _guard: guard,
