@@ -20,6 +20,7 @@ pub mod plugin_adapter;
 /// Resolve plugin specs from config and per-root `.hya/plugins` manifests.
 pub mod plugins;
 pub mod process_bus;
+pub mod project_mcp;
 pub mod project_plugins;
 pub mod runtime_reconcile;
 pub mod runtime_source;

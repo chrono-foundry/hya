@@ -101,7 +101,7 @@ pub use bundle_cli::{invoke_read_only_bundle_api_for, invoke_stateless_bundle_ap
 pub use config::builtin_selection_for;
 pub use defaults::builtin_agent_catalog;
 pub use headless::prepare_driver;
-pub use headless_run::run_headless_lead;
+pub use headless_run::{LeadPrompt, run_headless_lead};
 pub use hya_bus_host::load::builtin::bare_tool_registry;
 pub use installed_bundle_refresh::InstalledBundleRefresh;
 pub use installed_source::{InstalledSource, RegistryRead};
@@ -122,7 +122,9 @@ use hya_bus_host::load::native_rpc;
 #[cfg(not(all(unix, feature = "native-v3")))]
 use hya_bus_host::load::native_v3;
 pub use hya_bus_host::load::{bundle_runtime, plugin_adapter, plugins};
-use hya_bus_host::load::{bus_bridge, project_plugins, runtime_reconcile, runtime_source};
+use hya_bus_host::load::{
+    bus_bridge, project_mcp, project_plugins, runtime_reconcile, runtime_source,
+};
 pub use plugin_adapter::host_info;
 
 #[cfg(test)]

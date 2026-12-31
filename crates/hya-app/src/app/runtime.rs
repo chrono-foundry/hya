@@ -28,7 +28,7 @@ use crate::app::provider_registry::ProviderKinds;
 use crate::app::runtime_reconcile::{DesiredSource, RuntimeMcpControl, RuntimeReconciler};
 use crate::app::runtime_source::SourceId;
 use crate::app::{InstalledBundleRefresh, ProjectScopeRefresh, ProviderManager, startup_trace};
-use crate::bundle::{BuiltinBundleSelection, BundleError};
+use crate::bundle::BundleError;
 use crate::core_kernel::CoreError;
 use crate::engine::{
     AgentSpec, EventBus, RuntimeRegistry, SessionEngine, StoreSessionReads, TokenAccounting,
@@ -55,6 +55,9 @@ use hya_engine::storage::{EngineStorage, HostStorage};
 use hya_session::store::application::{AgentModelPreferences, RuntimeLifecycle};
 use hya_session::store::ports::EffortPreferences;
 
+/// How long a turn on a server waits for an MCP server of its Project. Clients
+/// give up on a request after 30 seconds.
+const PROJECT_MCP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const CATALOG_SCOPE_SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub async fn resolve_headless_agent_name(
@@ -65,6 +68,7 @@ pub async fn resolve_headless_agent_name(
 ) -> Result<AgentName, CoreError> {
     let binding = engine.bind_root_runtime(workdir).await?;
     let candidate = explicit
+        .or_else(|| binding.scope_default_agent())
         .or(default_agent)
         .unwrap_or_else(|| binding.agent_catalog().default_agent_id());
     binding
@@ -256,11 +260,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         .map_or(permission, |p| p.global().clone());
     let installed_refresh = Arc::new(
         InstalledBundleRefresh::new(settings.installed_source.clone())
-            .with_builtin_selection(if options.pure {
-                BuiltinBundleSelection::bare()
-            } else {
-                builtins
-            })
+            .with_builtin_selection(builtins.for_launch(options.pure))
             .with_config_file(settings.resolved_config_file())
             .with_io_tasks(lifecycle.io_tasks.clone())
             .with_host_reads(Arc::new(StoreSessionReads::new(store.clone())))
@@ -274,6 +274,8 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     let catalog_refresh = Arc::new(
         ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
             .with_project_plugins(project_plugins)
+            .with_launch_model(settings.launch_model)
+            .with_mcp_wait(options.defer_mcp.then_some(PROJECT_MCP_WAIT))
             .with_permissions(permissions)
             .with_tool_priority_updates(whole)
             .with_config_plugins(reconciler.clone(), options.pure)?,

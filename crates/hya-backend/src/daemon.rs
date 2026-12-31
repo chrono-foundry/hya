@@ -650,7 +650,7 @@ pub(crate) async fn cmd_serve(
         let has_file = store.paths().is_some();
         let yolo = flags.yolo;
         let cfg = pre_cfg?;
-        let sel = cfg.settings.builtin_bundles().clone();
+        let sel = cfg.settings.builtin_bundles().clone().for_launch(cfg.pure);
         let settings = crate::app::config::user_settings::SettingsContext::capture(
             cfg.settings.permissions_store(),
             &flags,

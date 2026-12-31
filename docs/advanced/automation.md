@@ -12,7 +12,7 @@ Run Hya from a shell script or CI job. Choose a mode based on how you want to de
 
 ## 1. One-shot scripting & CI (`hya exec` and `hya -p`)
 
-Use `hya exec` to send one prompt and print the reply to standard output. Hya can inspect files and run tools allowed by the active policy. Start in the directory you want it to work in.
+Use `hya exec` to send one prompt and print the reply to standard output, ready for a pipe or `$(hya -p "...")`. It prints the assistant's text only. Notices and errors go to standard error. Hya can inspect files and run tools allowed by the active policy. Start in the directory you want it to work in.
 
 <div class="docs-tabs" data-label="Prompt input">
 
@@ -53,7 +53,7 @@ hya exec - < prompt.md
 <details class="guide-detail">
 <summary>Why a single prompt can produce a second reply</summary>
 
-If the agent would stop before any known tool has run and no earlier continuation notice was sent, Hya sends one notice asking it to start work if needed. This can add one model call and a second answer for a question that needs no tools. The check applies to each invocation, including resumed sessions. The built-in `hya/offline` stub skips this notice.
+If the agent would stop before any known tool has run and no earlier continuation notice was sent, Hya sends one notice asking it to start work if needed. This can add one model call and a second answer for a question that needs no tools. Standard output then holds both answers. The check applies to each invocation, including resumed sessions. The built-in `hya/offline` stub skips this notice.
 
 </details>
 
@@ -65,11 +65,11 @@ Choose a saved session for follow-up work or an in-memory session for independen
 
 <div id="saved-session" data-tab="Saved session">
 
-Hya saves sessions in `~/.local/state/hya/sessions.db` by default. Use `--db` to keep a separate history for a script. This example continues the latest session for the working directory in that database.
+Hya saves sessions in `~/.local/state/hya/sessions.db` by default. Use `--db` to keep a separate history for a script. This example continues the latest session for the working directory in that database. A resumed session keeps its own permission policy, which by default asks before edits and commands; nobody can answer in a script, so the second run needs `--yolo` or a [`--permission-mode`](#headless-checkout-trust-and-permissions) that allows them.
 
 ```sh
 hya --db ./ci-review.db exec "List failing tests in packages/hya-tui"
-hya --db ./ci-review.db exec -c "Fix the first failure and re-run the test"
+hya --db ./ci-review.db --yolo exec -c "Fix the first failure and re-run the test"
 ```
 
 Use `hya exec -s <SESSION_ID> "<prompt>"` to continue a specific session instead of the latest one.
@@ -144,7 +144,7 @@ Run `hya server restart` to upgrade it.
 
 ### Streaming JSONL events (`--json`)
 
-Add `--json` to stream one committed event per line on standard output. Save the stream as `events.jsonl` to inspect failures later. The filters below use `jq`.
+Add `--json` to stream one committed event per line on standard output. With `-c` or `-s`, the stream starts at this run's first event; use `hya session events <SESSION_ID>` for the whole session. Save the stream as `events.jsonl` to inspect failures later. The filters below use `jq`.
 
 <div class="docs-tabs" data-label="JSONL event output">
 
@@ -237,7 +237,8 @@ Fresh local runs of `hya exec`, `hya -p`, `hya goal`, and `hya loop` start in **
 
 - An explicit `default_mode` from your global policy, active preset or Project applies even when its value is `"default"`. An `allow` or `ask` rule without a mode keeps the usual approval policy. Unattended runs decline actions that need a prompt.
 - The automatic fallback always respects `deny` rules. An explicit `--yolo` still selects `bypass` and honors the configured `bypass_ignores_deny` setting.
-- The fallback applies inside the new local process only. Resuming a session or routing a turn through a running server keeps the existing policy. A new server session can use an explicit `--yolo`.
+- The fallback applies inside the new local process only. Resuming a session or routing a turn through a running server keeps the existing policy. Pass `--yolo` or `--permission-mode <ID>` to change it. A running server accepts `--yolo` only for a new session.
+- When a run declines an action that needs approval, it prints `hya: declined ...` to standard error once for each kind of action and names the flag that allows it. The exit status stays 0 when the model finishes its reply.
 
 </details>
 
@@ -418,7 +419,7 @@ hya exec --bare --ephemeral "Fix the failing assertion in tests/math.test.ts"
 
 <div id="runtime-pure" data-tab="--pure">
 
-Skip `AGENTS.md`, disk skills, MCP servers, user and project bundles, plugins, and REPL Mode. Keep the built-in or selected runtime and your explicit prompt and model settings.
+Skip `AGENTS.md`, disk skills, MCP servers, plugins, REPL Mode and all bundles except the installed official model providers. Keep your explicit prompt and model settings. Another bundle, with its commands and MCP servers, loads only when `--bundles` names it, as in `--bundles full,hya/goal`.
 
 ```sh
 hya exec --pure --ephemeral "Summarize the public API in src/search.rs"

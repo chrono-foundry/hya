@@ -44,7 +44,7 @@ hya trust set limited .
 <details>
 <summary>Which files does checkout trust affect?</summary>
 
-With **Trust All**, Hya can load `.hya/config.toml`, optional `.hya/config.local.toml` overrides, `.hya/tool-priority.toml`, and the `bundles/`, `plugins/`, `commands/`, and `skills/` directories under `.hya/`.
+With **Trust All**, Hya can load `.hya/config.toml`, optional `.hya/config.local.toml` overrides, `.hya/tool-priority.toml`, and the `bundles/`, `plugins/`, `commands/`, and `skills/` directories under `.hya/`. The [MCP servers, default model and default agent](../reference/configuration.md#project-hyaconfigtoml--hyaconfiglocaltoml) in `.hya/config.toml` apply to this Project only. In **Limited** mode, Hya reads none of them and starts no server of the repository.
 
 Personal skills remain available in **Limited** mode from `~/.config/hya/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.agents/skills`.
 

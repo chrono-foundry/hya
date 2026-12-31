@@ -110,10 +110,11 @@ impl PersistentAgentModelControl {
             .ok_or_else(|| AgentModelControlError::UnknownAgent {
                 agent_id: id.into(),
             })?;
+        let router = self.engine.provider_router();
         Ok(effective(
             &self.categories,
-            self.engine.provider_router().as_ref(),
-            base,
+            router.as_ref(),
+            base_model(binding, router.as_ref(), base),
             binding.agent_model_preference(def.stable_id),
             &def,
         ))
@@ -350,7 +351,7 @@ impl PersistentAgentModelControl {
         let preference_available = preference
             .as_ref()
             .is_some_and(|x| avail(ms, &x.provider_id, &x.model_id));
-        let eff = effective(&self.categories, r, base, pref, &a);
+        let eff = effective(&self.categories, r, base_model(b, r, base), pref, &a);
         let src = if session_override.is_some() {
             pb::AgentModelSource::Session
         } else if configured {
@@ -407,6 +408,18 @@ fn check_avail(ms: &[ProviderModel], id: &AgentModelIdentity) -> Res {
             model_id: id.model_id.clone(),
         })
     }
+}
+
+/// The default model of the binding's Project, or `base` when the Project sets
+/// none that a provider serves.
+pub(super) fn base_model<'a>(
+    b: &'a TurnBinding,
+    r: &dyn ModelRouting,
+    base: &'a ModelRef,
+) -> &'a ModelRef {
+    b.scope_defaults()
+        .and_then(|d| d.models.iter().find(|m| r.resolve(m).is_some()))
+        .unwrap_or(base)
 }
 
 fn effective(

@@ -82,6 +82,12 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     ) -> BoxFuture<'a, Result<bool, CoreError>> {
         Box::pin(async { Ok(false) })
     }
+    /// Start what only turns of the scope use, such as the MCP servers of a
+    /// Project. Binding a scope never starts it, because reads bind scopes too.
+    /// Waits for a bounded time. Returns whether to bind the scope again.
+    fn start_turn_sources<'a>(&'a self, _s: &'a CatalogScope) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
     fn diagnostics<'a>(&'a self, _s: &'a CatalogScope) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async { Vec::new() })
     }

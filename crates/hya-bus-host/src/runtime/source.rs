@@ -47,5 +47,9 @@ pub trait RuntimeSourceOwner: Send + Sync {
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+    /// Whether the process behind this source ended, so its exports only fail.
+    fn has_stopped(&self) -> bool {
+        false
+    }
 }
 impl RuntimeSourceOwner for () {}

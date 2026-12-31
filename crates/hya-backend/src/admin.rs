@@ -94,9 +94,6 @@ pub(crate) async fn cmd_agent(cmd: AgentCommand, rt: &crate::app::RuntimeFlags) 
     )
     .await?;
     let mut list = cat.selectable();
-    if rt.pure {
-        list.retain(|a| matches!(a.origin, crate::engine::AgentOrigin::Builtin));
-    }
     list.sort_unstable_by(|a, b| a.stable_id.cmp(b.stable_id));
     let orig = |o: &crate::engine::AgentOrigin| {
         if matches!(o, crate::engine::AgentOrigin::Builtin) {

@@ -17,8 +17,8 @@ pub use crate::bundle::installed::{
     BundleProfileOverrides, UnreadableBundleRegistryRecord, VerifiedRegistrySnapshot,
 };
 use crate::bundle::{
-    Bundle, BundleCatalog, CliCommand, PreparedCatalog, PreparedRuntimeKind, TrustTier,
-    inspect_public_package_prepared_only,
+    BuiltinBundleSelection, Bundle, BundleCatalog, CliCommand, PreparedCatalog,
+    PreparedRuntimeKind, TrustTier, inspect_public_package_prepared_only,
 };
 use crate::bundle_trust::{BundleVerifier, OfficialPolicy};
 use sha2::{Digest, Sha256};
@@ -213,7 +213,7 @@ reg_structs! {
         pub(crate) candidate: BundleInstallCandidate,
         stripped_bundle: Bundle,
     }
-    #[derive(Clone)] pub struct BundleCliCacheEntry { pub bundle_id: String, pub dedicated_profile: Option<String>, pub overrides: Option<String>, pub requires: Vec<String>, pub cli: Vec<CliCommand> }
+    #[derive(Clone)] pub struct BundleCliCacheEntry { pub bundle_id: String, pub official_provider: bool, pub dedicated_profile: Option<String>, pub overrides: Option<String>, pub requires: Vec<String>, pub cli: Vec<CliCommand> }
     #[derive(Clone, Eq, PartialEq)] pub struct InstalledBundleSummary {
         pub bundle_id: String, pub version: String, pub publisher: String,
         pub source_digest: [u8; 32], pub prepared_digest: String,
@@ -1893,6 +1893,30 @@ impl BundleRegistry {
         Ok((catalogs, unreadable))
     }
 
+    /// Give listed providers the trust tier recorded at installation, which a
+    /// `--pure` selection asks for. Other selections do not depend on it, and
+    /// reading it is slow: the column lies behind the prepared bytes.
+    pub async fn mark_official_providers(
+        &self,
+        selection: &BuiltinBundleSelection,
+        listed: &mut [PreparedCatalog],
+    ) -> Result<(), BundleRegistryError> {
+        for catalog in listed.iter_mut().filter(|c| c.provides_models()) {
+            if !selection.pure {
+                break;
+            }
+            let tier: Option<String> =
+                sqlx::query_scalar("SELECT trust_tier FROM installed_bundle WHERE bundle_id = ?")
+                    .bind(&catalog.bundle().identity().id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            if tier.as_deref() == Some(trust_tier_label(TrustTier::Official)) {
+                catalog.trust_tier = TrustTier::Official;
+            }
+        }
+        Ok(())
+    }
+
     async fn backfill_listings(
         &self,
         fills: &[(BundleRegistryRecord, Vec<u8>)],
@@ -1916,8 +1940,13 @@ impl BundleRegistry {
     /// cache. They only build the command tree: a mounted command runs through
     /// the verified runtime. Verification never changes these fields, so
     /// hashing and verifying every archive here would buy nothing.
-    pub async fn cli_entries(&self) -> Result<Vec<BundleCliCacheEntry>, BundleRegistryError> {
+    pub async fn cli_entries(
+        &self,
+        selection: &BuiltinBundleSelection,
+    ) -> Result<Vec<BundleCliCacheEntry>, BundleRegistryError> {
         let mut catalogs = self.listing_catalogs().await?.0;
+        self.mark_official_providers(selection, &mut catalogs)
+            .await?;
         catalogs.sort_unstable_by(|a, b| a.bundle().identity().id.cmp(&b.bundle().identity().id));
         Ok(catalogs
             .into_iter()
@@ -1925,6 +1954,7 @@ impl BundleRegistry {
                 let bundle = prepared.bundle();
                 BundleCliCacheEntry {
                     bundle_id: bundle.identity().id.clone(),
+                    official_provider: prepared.is_official_provider(),
                     dedicated_profile: bundle.profile().map(|p| p.name.clone()),
                     overrides: bundle.overrides().map(ToOwned::to_owned),
                     requires: bundle.requires().to_vec(),

@@ -238,7 +238,7 @@ pub async fn resolve_runtime_at(
     let perm_settings = parsed
         .as_ref()
         .map(config::ParsedConfig::permission_settings);
-    let follow_default = model_override.is_none() && std::env::var("HYA_MODEL").is_err();
+    let launch_model = model_override.is_some() || std::env::var_os("HYA_MODEL").is_some();
     let mut runtime = match parsed {
         None => offline_runtime_at(model_override, kinds, source.clone(), config_file.clone()),
         Some(p) => match configured_runtime(model_override.clone(), p, Arc::clone(&kinds)).await {
@@ -266,7 +266,8 @@ pub async fn resolve_runtime_at(
         runtime.apply_selection(selection);
     }
     runtime.settings.bind_config(config_file, profile);
-    runtime.settings.follow_default_model = follow_default;
+    runtime.settings.follow_default_model = !launch_model;
+    runtime.settings.launch_model = launch_model;
     runtime.settings.startup_providers = Some(Arc::new(startup));
     let mut runtime = runtime.with_flags(flags);
     runtime.settings.installed_source = source;

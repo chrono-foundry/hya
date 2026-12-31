@@ -341,7 +341,8 @@ pub(crate) fn partition_catalog_selection<'a>(
 ) -> (Vec<&'a PreparedCatalog>, Vec<&'a PreparedCatalog>) {
     catalogs.into_iter().partition(|c| {
         let id = &c.bundle().identity().id;
-        selection.is_enabled(id) && overrides.allows_bundle(profile, c.bundle())
+        selection.admits(id, c.is_official_provider())
+            && overrides.allows_bundle(profile, c.bundle())
     })
 }
 
@@ -386,7 +387,8 @@ pub(super) async fn resolve_profile_bundles(
     source: &InstalledSource,
     profile: &str,
 ) -> anyhow::Result<ActiveBundles> {
-    let target = if pure || selection.is_bare() {
+    let selection = &selection.clone().for_launch(pure);
+    let target = if selection.is_bare() {
         None
     } else {
         source.target()?
@@ -1001,12 +1003,12 @@ impl InstalledBundleRefresh {
         #[cfg(all(unix, feature = "native-v3"))]
         let _owner_transfer = self.host_runtime().map(|h| {
             h.governor().stage_owner_transfer(|id| {
-                self.builtin_selection.is_enabled(id)
-                    && installed.iter().any(|c| {
-                        let bundle = c.bundle();
-                        bundle.identity().id == id
-                            && profile_overrides.allows_bundle(&self.profile, bundle)
-                    })
+                installed.iter().any(|c| {
+                    let bundle = c.bundle();
+                    bundle.identity().id == id
+                        && self.builtin_selection.admits(id, c.is_official_provider())
+                        && profile_overrides.allows_bundle(&self.profile, bundle)
+                })
             })
         });
         #[cfg(all(unix, feature = "native-v3"))]
@@ -1023,7 +1025,9 @@ impl InstalledBundleRefresh {
             let b = catalog.bundle();
             let id = b.identity().id.clone();
             if !profile_overrides.allows_bundle(&self.profile, b)
-                || !self.builtin_selection.is_enabled(&id)
+                || !self
+                    .builtin_selection
+                    .admits(&id, catalog.is_official_provider())
             {
                 slots.push((catalog, None));
                 continue;

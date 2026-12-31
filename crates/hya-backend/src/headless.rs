@@ -2,18 +2,25 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{Read as _, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_domain::domain::{Envelope, Event, FinishCause, FinishReason, Projection, SessionId};
+use hya_domain::domain::{
+    Envelope, Event, FinishCause, FinishReason, MessageId, PartProjection, Projection, Role,
+    SessionId,
+};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{BuiltSessionEngine, RunFlags, open_store, prepare_driver, run_headless_lead};
+use crate::app::commands::{CatalogPlace, CommandCatalog, expand_session_prompt, split_command};
+use crate::app::{
+    BuiltSessionEngine, LeadPrompt, RunFlags, open_store, prepare_driver, run_headless_lead,
+};
 use crate::cli_args::Cli;
-use crate::engine::{AgentSpec, CreateSession, render_transcript};
+use crate::engine::{AgentSpec, CreateSession, SessionEngine};
 use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::tool::deadline::shutdown_background_jobs;
@@ -47,7 +54,13 @@ enum Launch {
 }
 
 impl HeadlessRt {
-    async fn start(store: SessionStore, flags: RunFlags, launch: Launch) -> Result<Self> {
+    /// `allow` names the flags that allow what the run would have to ask for.
+    async fn start(
+        store: SessionStore,
+        flags: RunFlags,
+        launch: Launch,
+        allow: &'static str,
+    ) -> Result<Self> {
         let (explicit_model, exit_store) = (flags.model.is_some(), store.clone());
         let res = async {
             let (mut rt, yolo, proj_plugins) = if matches!(launch, Launch::Offline) {
@@ -115,7 +128,10 @@ impl HeadlessRt {
             }
         };
         let _ = built.take_questions();
-        let responder = crate::app::permission::spawn_reject_responder(asks);
+        let mut declined = Declined::new(allow);
+        let responder = crate::app::permission::spawn_reject_responder(asks, move |ask| {
+            declined.note(ask.action.as_str());
+        });
         Ok(Self {
             built,
             agent,
@@ -158,6 +174,13 @@ impl HeadlessRt {
                 self.default_agent.as_deref(),
             )
             .await?;
+            let (model, warnings) = self.built.project_model(&a.model, &a.workdir).await?;
+            for line in warnings {
+                eprintln!("hya: {line}");
+            }
+            if !self.explicit_model {
+                a.model = model;
+            }
             let model = if self.explicit_model {
                 a.model.clone()
             } else {
@@ -229,23 +252,26 @@ struct JsonStream<W: Write> {
     out: W,
     root: SessionId,
     tree: Option<(HashSet<SessionId>, HashSet<SessionId>, SessionStore)>,
+    /// The last event before this run; a resumed session's history is not printed.
+    after: u64,
     printed: HashSet<u64>,
     lag_fault: Option<String>,
 }
 
 impl<W: Write> JsonStream<W> {
-    fn new(out: W, root: SessionId, tree_store: Option<SessionStore>) -> Self {
+    fn new(out: W, root: SessionId, tree_store: Option<SessionStore>, after: u64) -> Self {
         let tree = tree_store.map(|s| (HashSet::from([root]), HashSet::new(), s));
         Self {
             out,
             root,
             tree,
+            after,
             printed: HashSet::new(),
             lag_fault: None,
         }
     }
     fn print(&mut self, env: &Envelope) -> std::io::Result<bool> {
-        let ok = env.seq.0 != 0
+        let ok = env.seq.0 > self.after
             && match &self.tree {
                 None => env.event.session() == Some(self.root),
                 Some((ss, _, _)) => env.event.session().is_some_and(|id| ss.contains(&id)),
@@ -280,7 +306,10 @@ impl<W: Write> JsonStream<W> {
             } else {
                 st.event_seqs(self.root).await?
             };
-            let Some(first) = seqs.into_iter().find(|s| !self.printed.contains(&s.0)) else {
+            let Some(first) = seqs
+                .into_iter()
+                .find(|s| s.0 > self.after && !self.printed.contains(&s.0))
+            else {
                 return Ok(Vec::new());
             };
             if is_tree {
@@ -456,6 +485,36 @@ async fn create_remote_session(sdk: &Sdk, wd: &str, model: Option<String>) -> Re
     Ok(s.id)
 }
 
+const ALLOW_YOLO: &str = "--yolo";
+const ALLOW_EXEC: &str =
+    "--yolo, or choose a mode with --permission-mode (`accept_edits` allows file edits)";
+/// A running server refuses `--yolo` for a session it already has.
+const ALLOW_RESUMED_ON_SERVER: &str =
+    "another --permission-mode (`accept_edits` allows file edits)";
+
+/// Says on stderr, once for each kind of action, that an unattended run
+/// declined it and which flag allows it.
+struct Declined {
+    allow: &'static str,
+    seen: HashSet<String>,
+}
+impl Declined {
+    fn new(allow: &'static str) -> Self {
+        Self {
+            allow,
+            seen: HashSet::new(),
+        }
+    }
+    fn note(&mut self, action: &str) {
+        if self.seen.insert(action.to_owned()) {
+            eprintln!(
+                "hya: declined `{action}`: this session asks before it, and nobody can answer in an unattended run. To allow it, use {}.",
+                self.allow
+            );
+        }
+    }
+}
+
 pub(crate) struct Asks {
     root: String,
     in_tree: HashMap<String, bool>,
@@ -493,13 +552,19 @@ impl Asks {
         }
         verdict
     }
-    async fn reject_pending(&mut self, sdk: &Sdk) {
+    async fn reject_pending(&mut self, sdk: &Sdk, declined: &mut Declined) {
         let Ok(pending) = sdk.list_interactions().await else {
             return;
         };
         for i in pending {
             if self.answered.contains(&i.id) || !self.belongs(sdk, &i.session).await {
                 continue;
+            }
+            if i.r#type != pb::InteractionType::Question as i32 {
+                let payload = i.payload.as_ref();
+                let payload = payload.and_then(|p| serde_json::to_value(p).ok());
+                let action = payload.as_ref().and_then(|p| p["action"].as_str());
+                declined.note(action.unwrap_or(&i.title));
             }
             if i.group.is_some() {
                 let r = pb::PermissionGroupResponse {
@@ -527,6 +592,42 @@ impl Asks {
             self.answered.insert(i.id);
         }
     }
+}
+
+fn message_ids(proj: &Projection) -> HashSet<MessageId> {
+    proj.session.messages.iter().map(|m| m.id).collect()
+}
+
+/// What the assistant wrote in this run, for a text-mode run's stdout: one block
+/// for each stretch of text between tool calls. Notices to the model, tool calls
+/// and the `earlier` messages of a resumed session are left out.
+fn run_reply(proj: &Projection, earlier: &HashSet<MessageId>) -> String {
+    let mut out = String::new();
+    for m in &proj.session.messages {
+        if m.role != Role::Assistant || earlier.contains(&m.id) {
+            continue;
+        }
+        let blocks = m
+            .parts
+            .split(|p| matches!(p, PartProjection::Tool { .. }))
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        PartProjection::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>()
+            });
+        for text in blocks {
+            let text = text.trim_matches('\n');
+            if !text.trim().is_empty() {
+                out.push_str(text);
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 /// The stderr line for a model round the engine will retry, so a text-mode
@@ -622,6 +723,67 @@ async fn replay_remote(sdk: &Sdk, id: &str, since: u64) -> Result<(Vec<Envelope>
     Ok((envs, r.next_seq.max(since)))
 }
 
+/// The command turn for a prompt that names a command template or skill of the
+/// session. The server expands it. Other text stays a prompt.
+async fn remote_command(sdk: &Sdk, id: &str, prompt: &str) -> Result<Option<pb::CommandTurn>> {
+    let Some((name, args)) = split_command(prompt) else {
+        return Ok(None);
+    };
+    let mut page = pb::PageRequest::default();
+    loop {
+        let r = sdk
+            .list_session_commands(id, &page)
+            .await
+            .map_err(sdk_err)?;
+        if let Some(c) = r.commands.iter().find(|c| c.name == name) {
+            // A client-side command such as `/compact` has no template.
+            return Ok((!c.template.is_empty()).then(|| pb::CommandTurn {
+                command: name.into(),
+                arguments: args.into(),
+                ..Default::default()
+            }));
+        }
+        match r.page {
+            Some(p) if p.has_more => page.cursor = p.next_cursor,
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// The prompt that opens the run, with a slash command of the session expanded.
+async fn lead_prompt(
+    engine: &Arc<SessionEngine>,
+    session: SessionId,
+    text: String,
+) -> Result<LeadPrompt> {
+    let command = match split_command(&text) {
+        None => None,
+        Some((name, args)) => {
+            let user_root = crate::version::paths::config_dir();
+            let catalog = CommandCatalog {
+                engine,
+                trust_configured: true,
+                user_root: user_root.as_deref(),
+            };
+            let place = CatalogPlace::for_session(catalog, session).await?;
+            expand_session_prompt(catalog, session, &place, name, args)
+                .await
+                .map_err(|e| anyhow::anyhow!("/{name}: {}", e.message))?
+                .map(|expanded| (expanded, (name.to_owned(), args.to_owned())))
+        }
+    };
+    Ok(match command {
+        Some((text, command)) => LeadPrompt {
+            text,
+            command: Some(command),
+        },
+        None => LeadPrompt {
+            text,
+            command: None,
+        },
+    })
+}
+
 async fn routed_exec(
     url: &str,
     prompt: String,
@@ -659,9 +821,16 @@ async fn routed_exec(
             page.cursor = info.next_cursor;
         }
     } else {
-        create_remote_session(&sdk, &wd, model).await?
+        create_remote_session(&sdk, &wd, model.clone()).await?
     };
     let sid: SessionId = id.parse()?;
+    // The run reports only what comes after this, not a resumed session's history.
+    // Creating the session can already lower its effort.
+    let before = if created {
+        0
+    } else {
+        sdk.get_session(&id).await.map_err(sdk_err)?.last_seq
+    };
     if let Some(mode) = permission_mode {
         if !created {
             ensure!(
@@ -680,19 +849,23 @@ async fn routed_exec(
         };
         sdk.update_session(req).await.map_err(sdk_err)?;
     }
-    // Text mode reports only this run's retries, not a resumed session's
-    // history. Creating the session can already lower its effort.
-    let mut retries_since = if json {
-        None
-    } else if created {
-        Some(0)
-    } else {
-        Some(sdk.get_session(&id).await.map_err(sdk_err)?.last_seq)
+    let mut retries_since = (!json).then_some(before);
+    // A new session was created with the model; a resumed one still has its own.
+    if !created && model.is_some() {
+        let req = pb::UpdateSessionRequest {
+            session: id.clone(),
+            model,
+            ..Default::default()
+        };
+        sdk.update_session(req).await.map_err(sdk_err)?;
+    }
+    let kind = match remote_command(&sdk, &id, &prompt).await? {
+        Some(command) => pb::create_turn_request::Kind::Command(command),
+        None => pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
+            text: prompt,
+            ..Default::default()
+        }),
     };
-    let kind = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
-        text: prompt,
-        ..Default::default()
-    });
     // The server keeps the turn open until the jobs and subagents it starts
     // have reported, as `exec` waits for them in process; an older daemon
     // ends it with the model's reply.
@@ -704,8 +877,13 @@ async fn routed_exec(
         None => (sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id, false),
     };
     let mut sigs = Signals::install()?;
-    let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None));
-    let (mut since, mut asks, mut stop, mut idle) = (0u64, Asks::new(id.clone()), None, 0u8);
+    let mut declined = Declined::new(if created {
+        ALLOW_EXEC
+    } else {
+        ALLOW_RESUMED_ON_SERVER
+    });
+    let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None, before));
+    let (mut since, mut asks, mut stop, mut idle) = (before, Asks::new(id.clone()), None, 0u8);
     let info = loop {
         if let Some(p) = printer.as_mut() {
             let (envs, next) = replay_remote(&sdk, &id, since).await?;
@@ -717,7 +895,7 @@ async fn routed_exec(
         } else if let Some(from) = retries_since {
             retries_since = Some(print_remote_retries(&sdk, &id, from).await);
         }
-        asks.reject_pending(&sdk).await;
+        asks.reject_pending(&sdk, &mut declined).await;
         tokio::select! {
             info = sdk.wait_turn(&id, &turn, POLL) => {
                 let info = info.map_err(sdk_err)?;
@@ -751,12 +929,10 @@ async fn routed_exec(
         }
         p.out.flush()?;
     } else if !failed {
-        print!(
-            "{}",
-            render_transcript(&Projection::from_events(
-                &replay_remote(&sdk, &id, 0).await?.0
-            ))
-        );
+        let log = replay_remote(&sdk, &id, 0).await?.0;
+        let earlier = log.partition_point(|e| e.seq.0 <= before);
+        let earlier = message_ids(&Projection::from_events(&log[..earlier]));
+        print!("{}", run_reply(&Projection::from_events(&log), &earlier));
     }
     exit_if_stopped(stop);
     if failed {
@@ -855,6 +1031,10 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                     "--pure cannot apply to a running server (it loaded its own context)",
                 ),
                 (
+                    flags.model.as_deref().is_some_and(|m| m.starts_with('@')),
+                    "--model @role cannot apply to a running server; name the model itself",
+                ),
+                (
                     run.time_budget.is_some(),
                     "--time-budget cannot apply to a running server (its clock is not this run's)",
                 ),
@@ -941,7 +1121,10 @@ async fn cmd_exec(
     } else {
         Launch::FreshRun
     };
-    let mut rt = match race_start(&mut sigs, &es, || HeadlessRt::start(store, flags, launch)).await
+    let mut rt = match race_start(&mut sigs, &es, || {
+        HeadlessRt::start(store, flags, launch, ALLOW_EXEC)
+    })
+    .await
     {
         Ok(r) => r,
         Err(e) => {
@@ -959,6 +1142,24 @@ async fn cmd_exec(
             bail!("--actions needs the tool `{name}`, which is turned off under `tools.builtin`");
         }
     }
+    // `--json` prints what the run commits, from opening the session on.
+    let before = match existing {
+        Some(s) if output != ExecOutput::Transcript => {
+            let seqs = if output == ExecOutput::TreeJson {
+                es.tree_event_seqs(s).await
+            } else {
+                es.event_seqs(s).await
+            };
+            match seqs {
+                Ok(seqs) => seqs.iter().map(|s| s.0).max().unwrap_or(0),
+                Err(e) => {
+                    let _ = rt.shutdown().await;
+                    return Err(e.into());
+                }
+            }
+        }
+        _ => 0,
+    };
     let session = match race_start(&mut sigs, &es, || rt.open_session(existing, "headless")).await {
         Ok(s) => s,
         Err(e) => {
@@ -994,15 +1195,20 @@ async fn cmd_exec(
         let focused =
             actions.map(|mode| engine.for_actions(mode == crate::cli_args::ActionOutput::Tables));
         let eng = focused.as_ref().unwrap_or(&engine);
-        let mut jp = (output != ExecOutput::Transcript).then(|| {
+        let jp = (output != ExecOutput::Transcript).then(|| {
             let ts = (output == ExecOutput::TreeJson).then(|| rt.built.store().clone());
             let (tx, rx) = oneshot::channel();
-            let js = JsonStream::new(std::io::stdout(), session, ts);
+            let js = JsonStream::new(std::io::stdout(), session, ts, before);
             (
                 tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, rt.built.store().clone())),
                 tx,
             )
         });
+        let earlier = if existing.is_some() {
+            message_ids(&*eng.read_projection_shared(session).await?)
+        } else {
+            HashSet::new()
+        };
         let retries = (output == ExecOutput::Transcript).then(|| {
             let rx = eng
                 .bus()
@@ -1012,6 +1218,14 @@ async fn cmd_exec(
             let done = CancellationToken::new();
             (print_retries(rx, session, done.clone()), done)
         });
+        // A new session was created with the model; a resumed one still has its own.
+        if existing.is_some() && rt.explicit_model {
+            let model = rt.agent.model.clone();
+            crate::app::sessions::switch_session_model(eng, session, model.clone())
+                .await
+                .map_err(|e| anyhow::anyhow!("--model {model}: {}", e.message))?;
+        }
+        let prompt = lead_prompt(&engine, session, prompt).await?;
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
             .run_work(&mut sigs, &cancel, || {
@@ -1034,31 +1248,32 @@ async fn cmd_exec(
             sigs.guard_drain(&es, false, || rt.built.drain_turns(cause))
                 .await;
         }
-        if let Some((task, tx)) = jp.take() {
-            let st = rt.built.store().clone();
-            sigs.guard_drain(&es, stopped, || async move {
-                let _ = tx.send(());
-                task.await
-                    .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))??
-                    .finish(&st)
-                    .await
-            })
-            .await?;
-        } else if turn.is_ok() {
+        if jp.is_none() && turn.is_ok() {
             let proj = sigs
                 .guard_drain(&es, stopped, || eng.read_projection_shared(session))
                 .await?;
-            print!("{}", render_transcript(&proj));
+            print!("{}", run_reply(&proj, &earlier));
             let _ = std::io::stdout().flush();
         }
-        Ok::<_, anyhow::Error>((turn, stop))
+        Ok::<_, anyhow::Error>((turn, stop, jp))
     }
     .await;
-    let stopped = body.as_ref().ok().is_some_and(|(_, s)| s.is_some());
+    let stopped = body.as_ref().ok().is_some_and(|(_, s, _)| s.is_some());
     let shut = sigs.guard_drain(&es, stopped, || rt.shutdown()).await;
     sigs.guard_drain(&es, stopped, shutdown_background_jobs)
         .await;
-    let (turn, stop) = body?;
+    let (turn, stop, jp) = body?;
+    // The shutdown can still commit events of this run, such as an agent going idle.
+    if let Some((task, tx)) = jp {
+        sigs.guard_drain(&es, stopped, || async {
+            let _ = tx.send(());
+            task.await
+                .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))??
+                .finish(&es)
+                .await
+        })
+        .await?;
+    }
     shut?;
     exit_if_stopped(stop);
     ensure!(
@@ -1076,7 +1291,7 @@ pub(crate) async fn cmd_driver(
     let mut sigs = Signals::install()?;
     let st = open_store("").await?;
     let mut rt = race_start(&mut sigs, &st, || {
-        HeadlessRt::start(st.clone(), flags, Launch::Driver)
+        HeadlessRt::start(st.clone(), flags, Launch::Driver, ALLOW_YOLO)
     })
     .await?;
     let session = match rt.open_session(None, "headless").await {
@@ -1211,9 +1426,10 @@ pub(crate) async fn cmd_database_api(
                     None => create_remote_session(&sdk, &wd, flags.model).await?,
                 };
                 let mut asks = Asks::new(s.clone());
+                let mut declined = Declined::new(ALLOW_YOLO);
                 tokio::select! {
                     r = sdk.invoke_session_bundle_api_unbounded(&s, bundle, method, &ep.path, None, Some(&body)) => r.map_err(failed)?,
-                    _ = async { loop { asks.reject_pending(&sdk).await; tokio::time::sleep(POLL).await; } } => unreachable!(),
+                    _ = async { loop { asks.reject_pending(&sdk, &mut declined).await; tokio::time::sleep(POLL).await; } } => unreachable!(),
                 }
             };
             print_api_report(bundle, api, reply)
@@ -1243,7 +1459,7 @@ pub(crate) async fn cmd_bundle_api(
         } else {
             Launch::Configured
         };
-        let mut rt = HeadlessRt::start(store, flags, launch).await?;
+        let mut rt = HeadlessRt::start(store, flags, launch, ALLOW_YOLO).await?;
         let prep = async {
             let ep = rt
                 .built
@@ -1455,7 +1671,7 @@ mod tests {
                 title: format!("t{seq}"),
             },
         };
-        let mut p = JsonStream::new(Vec::<u8>::new(), s, None);
+        let mut p = JsonStream::new(Vec::<u8>::new(), s, None, 0);
         assert!(!p.print(&env(0, s)).unwrap() && !p.print(&env(1, other)).unwrap());
         assert!(
             p.print(&env(3, s)).unwrap()
@@ -1479,7 +1695,7 @@ mod tests {
             }
         }
         let all = st.replay(s).await.unwrap();
-        let mut p = JsonStream::new(Vec::<u8>::new(), s, None);
+        let mut p = JsonStream::new(Vec::<u8>::new(), s, None, 0);
         for e in &all {
             p.print(e).unwrap();
         }

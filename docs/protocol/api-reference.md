@@ -4451,7 +4451,7 @@ clears the existing roots. The same validation as for creation applies.
 |---|---|---|
 | `session` (1) | `string` | Session identifier. |
 | `title` (2) | `optional string` | New title when set. |
-| `model` (3) | `optional string` | New model reference string when set. An explicitly empty value clears the session override. |
+| `model` (3) | `optional string` | New model reference string when set. An explicitly empty value clears the session override. A model that no provider serves is `invalid_argument`. |
 | `agent` (4) | `optional string` | New agent name when set. |
 | `background` (5) | `optional bool` | New background flag when set. |
 | `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`, `danger`, `bypassPermissions` (`bypass`); responses report the canonical ID. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the tree's pending permission asks under the new mode; explicit `deny` rules still apply unless `bypass_ignores_deny` is set. |

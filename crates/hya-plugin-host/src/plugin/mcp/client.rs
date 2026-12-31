@@ -157,10 +157,10 @@ impl McpClient {
     pub fn spawn(
         command: &[String],
         env: Option<&BTreeMap<String, String>>,
-        bundle_root: Option<&Path>,
+        dir: Option<&Path>,
+        clear_env: bool,
     ) -> Result<(Self, ChildGuard), McpError> {
-        let (reaper, stdout, stdin) =
-            spawn_child::<McpError>(command, bundle_root, env, bundle_root.is_some(), false)?;
+        let (reaper, stdout, stdin) = spawn_child::<McpError>(command, dir, env, clear_env, false)?;
         let client = Self::new(stdout, stdin);
         Ok((client.clone(), ChildGuard { reaper, client }))
     }
@@ -178,6 +178,11 @@ impl McpClient {
             Transport::Stdio(io) => io.closer.close(McpError::Closed),
             Transport::Http(t) => t.stop_now(),
         }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+            || matches!(&self.transport, Transport::Stdio(io) if io.closer.closed.load(Ordering::Acquire))
     }
 
     pub async fn initialize(&self, timeout: Duration) -> Result<Value, McpError> {

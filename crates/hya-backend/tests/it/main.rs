@@ -28,6 +28,7 @@ mod engine;
 mod environment;
 #[path = "../../../../tests/fixtures/events.rs"]
 mod events;
+mod exec_runs;
 #[cfg(unix)]
 mod fault_injection;
 #[path = "../../../../tests/fixtures/engine.rs"]

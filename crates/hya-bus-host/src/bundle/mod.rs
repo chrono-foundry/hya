@@ -384,6 +384,9 @@ pub struct BuiltinBundleSelection {
     pub profile: BuiltinBundleProfile,
     pub enable: Vec<String>,
     pub disable: Vec<String>,
+    /// `--pure`: only official model providers and what `enable` names.
+    #[serde(skip)]
+    pub pure: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageFormat {
@@ -455,6 +458,19 @@ pub trait NativeArchive {
 }
 
 impl PreparedCatalog {
+    /// Whether this bundle declares that it provides models.
+    #[must_use]
+    pub fn provides_models(&self) -> bool {
+        self.bundle().runtime().is_some_and(|rt| {
+            rt.capabilities
+                .contains(&PreparedNativeCapability::Providers)
+        })
+    }
+    /// A bundle that a `--pure` process loads without being told to.
+    #[must_use]
+    pub fn is_official_provider(&self) -> bool {
+        self.trust_tier == TrustTier::Official && self.provides_models()
+    }
     pub fn set_verified_trust(&mut self, tier: TrustTier) {
         self.trust_tier = tier
     }
@@ -854,6 +870,19 @@ impl BuiltinBundleSelection {
     pub fn is_bare(&self) -> bool {
         self.profile == BuiltinBundleProfile::Bare && self.enable.is_empty()
     }
+    /// The selection of a process that does or does not run with `--pure`.
+    pub fn for_launch(self, pure: bool) -> Self {
+        Self { pure, ..self }
+    }
+    /// Whether an installed bundle takes part in this selection.
+    pub fn admits(&self, id: &str, official_provider: bool) -> bool {
+        self.is_enabled(id)
+            && (official_provider || !self.pure || self.enable.iter().any(|e| e == id))
+    }
+    /// Whether the bundles of a project's checkout take part in this selection.
+    pub fn admits_project_bundles(&self) -> bool {
+        !self.is_bare() && !self.pure
+    }
     pub fn parse_spec(spec: &str) -> Res<Self> {
         let help = || {
             format!(
@@ -925,7 +954,7 @@ impl BuiltinBundleSelection {
                     }
                 } else {
                     sel.disable.retain(|e| e != &id);
-                    if sel.profile == BuiltinBundleProfile::Bare && !sel.enable.contains(&id) {
+                    if !sel.enable.contains(&id) {
                         sel.enable.push(id);
                     }
                 }
@@ -2377,6 +2406,22 @@ mod tests {
     fn an_agent_reference_may_belong_to_a_bundle_named_agent() {
         assert_eq!(agent_ref_name("bundle:acme/agent/agent/scout"), "scout");
         assert_eq!(agent_ref_name("scout"), "scout");
+    }
+
+    #[test]
+    fn a_pure_launch_keeps_official_providers_and_named_bundles() {
+        let named = BuiltinBundleSelection::parse_spec("acme/mine")
+            .unwrap()
+            .for_launch(true);
+        assert!(named.admits("acme/mine", false));
+        assert!(!named.admits("hya/provider-x", true) && !named.admits_project_bundles());
+        let full = BuiltinBundleSelection::full().for_launch(true);
+        assert!(full.admits("hya/provider-x", true) && !full.admits("hya/goal", false));
+        assert!(BuiltinBundleSelection::full().admits("acme/mine", false));
+        let both = BuiltinBundleSelection::parse_spec("full,hya/goal")
+            .unwrap()
+            .for_launch(true);
+        assert!(both.admits("hya/provider-x", true) && both.admits("hya/goal", false));
     }
 
     #[test]

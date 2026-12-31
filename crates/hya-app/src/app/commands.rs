@@ -419,6 +419,14 @@ pub async fn expand_session_prompt(
         .and_then(|c| c.expand(arguments)))
 }
 
+/// The command name and arguments of a prompt that has the form of a slash
+/// command. Whether the command exists is for [`expand_session_prompt`] to say.
+pub fn split_command(prompt: &str) -> Option<(&str, &str)> {
+    let line = prompt.strip_prefix('/')?;
+    let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    (!name.is_empty()).then_some((name, args.trim()))
+}
+
 fn commands_within(
     roots: &[PathBuf],
     boundary: Option<&Path>,

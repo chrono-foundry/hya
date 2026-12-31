@@ -291,11 +291,23 @@ pub struct RuntimeSource {
     /// Shared by all clones, so the provider is marked in every scope at once.
     available: Arc<AtomicBool>,
 }
+/// What a scope's own configuration sets for its new sessions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeDefaults {
+    /// The default model: the first of these that a provider serves.
+    pub models: Vec<ModelRef>,
+    pub agent: Option<String>,
+}
 #[derive(Clone)]
 pub struct ScopeOverlay {
     pub catalog: Arc<AgentCatalog>,
     pub bundle_sources: Vec<RuntimeSource>,
     pub plugin_sources: Vec<RuntimeSource>,
+    pub mcp_sources: Vec<RuntimeSource>,
+    /// MCP servers of the user that the scope sets differently or turns off.
+    /// They stay out even when the scope's own server does not start.
+    pub replaced_mcp: BTreeSet<RuntimeSourceId>,
+    pub defaults: ScopeDefaults,
     pub bundle_models: BTreeMap<String, BTreeMap<String, ModelRef>>,
     pub bundle_efforts: BTreeMap<String, BTreeMap<String, crate::provider::ReasoningEffort>>,
     pub project_bundle_dirs: BTreeMap<String, PathBuf>,
@@ -316,6 +328,9 @@ impl ScopeOverlay {
             catalog,
             bundle_sources: Vec::new(),
             plugin_sources: Vec::new(),
+            mcp_sources: Vec::new(),
+            replaced_mcp: BTreeSet::new(),
+            defaults: ScopeDefaults::default(),
             bundle_models: BTreeMap::new(),
             bundle_efforts: BTreeMap::new(),
             project_bundle_dirs: BTreeMap::new(),
@@ -638,6 +653,7 @@ pub struct TurnBinding {
 struct ScopedBundles {
     dirs: BTreeMap<String, PathBuf>,
     efforts: BTreeMap<String, BTreeMap<String, ReasoningEffort>>,
+    defaults: ScopeDefaults,
 }
 struct Place {
     binding_revision: u64,
@@ -957,6 +973,11 @@ impl RuntimeSource {
             installed_at: 0,
             available: Arc::new(AtomicBool::new(true)),
         }
+    }
+    /// Whether the process behind this source ended.
+    #[must_use]
+    pub fn has_stopped(&self) -> bool {
+        self.owner.has_stopped()
     }
     /// When this source comes from a bundle with explicit `mounts`, verify that
     /// every runtime export corresponds to a declared mount point in `mount_nodes`.
@@ -2194,6 +2215,7 @@ impl RuntimeRegistry {
         for scope in lock(&self.scopes).values() {
             sources.extend(scope.overlay.bundle_sources.iter().cloned());
             sources.extend(scope.overlay.plugin_sources.iter().cloned());
+            sources.extend(scope.overlay.mcp_sources.iter().cloned());
         }
         for session in lock(&self.session_sources).entries.values() {
             sources.extend(session.sources.iter().cloned());
@@ -2731,6 +2753,7 @@ impl RuntimeRegistry {
             bundles: Arc::new(ScopedBundles {
                 dirs: overlay.project_bundle_dirs.clone(),
                 efforts: overlay.bundle_efforts.clone(),
+                defaults: overlay.defaults.clone(),
             }),
             overlay: Arc::new(overlay),
             inherits_base_catalog: inherits,
@@ -3072,6 +3095,15 @@ impl TurnBinding {
     pub fn project_bundle_dirs(&self) -> &BTreeMap<String, PathBuf> {
         static EMPTY: BTreeMap<String, PathBuf> = BTreeMap::new();
         self.place.bundles.as_ref().map_or(&EMPTY, |b| &b.dirs)
+    }
+    /// The defaults that the scope's own configuration sets.
+    pub fn scope_defaults(&self) -> Option<&ScopeDefaults> {
+        self.place.bundles.as_ref().map(|b| &b.defaults)
+    }
+    /// The default agent that the scope's configuration sets, if it is loaded.
+    pub fn scope_default_agent(&self) -> Option<&str> {
+        let agent = self.scope_defaults()?.agent.as_deref()?;
+        self.resolve_agent(agent).map(|_| agent)
     }
     pub fn with_workdir(&self, workdir: PathBuf) -> Self {
         if self.place.workdir == workdir {
@@ -5684,6 +5716,20 @@ fn compose_scope(
             cand.upsert_sources_isolating(plugins);
         } else {
             cand.upsert_sources(plugins).map_err(fail)?;
+        }
+    }
+    if !ov.replaced_mcp.is_empty() {
+        cand.remove_sources(&ov.replaced_mcp);
+    }
+    if !ov.mcp_sources.is_empty() {
+        let servers = ov.mcp_sources.iter().cloned();
+        let servers: Vec<_> = servers
+            .map(|s| s.with_scope_tier(ScopeTier::Project))
+            .collect();
+        if ov.isolate_invalid_sources {
+            cand.upsert_sources_isolating(servers);
+        } else {
+            cand.upsert_sources(servers).map_err(fail)?;
         }
     }
     for iso in &ov.isolated_sources {

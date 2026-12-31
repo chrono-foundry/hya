@@ -68,8 +68,8 @@ pub use {
         AgentModelConfiguration, AgentResourcePolicy, BuiltinCommand, BundleCommandTemplate,
         CatalogPublisher, IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
         RuntimeRefreshError, RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport,
-        RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema,
-        TurnBinding, elected_reducers,
+        RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeDefaults, ScopeOverlay,
+        SourceSchema, TurnBinding, elected_reducers,
     },
     sidecar::{
         BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
@@ -80,21 +80,3 @@ pub use {
         Tokenizer,
     },
 };
-
-pub fn render_transcript(projection: &hya_domain::domain::Projection) -> String {
-    let mut s = String::new();
-    for m in &projection.session.messages {
-        let mut text = String::new();
-        for p in &m.parts {
-            match p {
-                hya_domain::domain::PartProjection::Text { text: t, .. } => text.push_str(t),
-                hya_domain::domain::PartProjection::Tool { name, state, .. } => {
-                    text.push_str(&format!("[tool:{name}:{state:?}]"))
-                }
-                hya_domain::domain::PartProjection::Reasoning { .. } => {}
-            }
-        }
-        s.push_str(&format!("[{:?}] {}\n", m.role, text));
-    }
-    s
-}

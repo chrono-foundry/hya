@@ -360,6 +360,10 @@ impl ServerReloader {
             });
         }
 
+        if !watched {
+            self.catalog_refresh.retry_project_mcp().await;
+        }
+
         // Step 5: Optionally refresh a specific project directory's scope if requested.
         if let Some(dir) = directory
             .as_deref()

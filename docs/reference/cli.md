@@ -56,7 +56,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-m, --model <MODEL>` | Config `default_model` | Override the active model (`provider/model`, `provider/model#effort`, or `@role`). |
+| `-m, --model <MODEL>` | Config `default_model` | Override the active model (`provider/model`, `provider/model#effort`, or `@role`). When `hya exec` resumes a session, it switches the session to this model, also for later turns; a model that no provider serves is an error and changes nothing. A running server refuses `@role`; name the model. |
 | `--effort <EFFORT>` | Model/agent default | Reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). An [unsupported level](../guide/models-and-auth.md#unsupported-effort-levels) is lowered with a warning. Requires `--model` without a `#effort` suffix. |
 
 </div>
@@ -76,7 +76,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | --- | --- | --- |
 | `--bare` | `false` | Run with zero bundles (`hya-bare` agent and core tools only; conflicts with `--bundles`). Keeps `AGENTS.md`, disk skills, MCP, and plugins. |
 | `--bundles <SPEC>` | `$HYA_BUILTIN_BUNDLES` or `config.toml` | Enable a specific subset of installed bundles for this run (conflicts with `--bare`). |
-| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and plugins, disk skills, and REPL Mode). Combinable with `--bare` or `--bundles`. |
+| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, plugins, disk skills, and REPL Mode) and all bundles except the installed official model providers. Another bundle loads only when `--bundles`, or `enable` under `[bundles.builtin]`, names it: `--bundles full,hya/goal`. Combinable with `--bare` or `--bundles`. |
 
 </div>
 
@@ -120,7 +120,7 @@ hya --bundles full,-network,-multi-agent server run --bind 127.0.0.1:8080
   - **Bundle ID or short name** — e.g. `multi-agent` (`hya/multi-agent`), `provider-openai` (`hya/provider-openai`).
   - **Group presets** — `static` / `presets` (`core-agents`, `core-skills`, `core-commands`), `tui` (`basic-tui-components` + `static`), `providers` (`provider-anthropic`, `provider-google`, `provider-openai`, `provider-grok`).
   - **Negation (`-<name>` or `-<preset>`)** — exclude a bundle or group (e.g. `full,-network,-multi-agent`).
-- **Bundle CLI commands:** Enabled bundles can contribute CLI subcommands (labeled `[from: <publisher/name>]` in `--help`), such as `hya goal` and `hya loop`. Bundle commands cannot shadow core commands or reserved flags; `--bare` disables built-in bundle commands and `--pure` disables user/project bundle commands.
+- **Bundle CLI commands:** Enabled bundles can contribute CLI subcommands (labeled `[from: <publisher/name>]` in `--help`), such as `hya goal` and `hya loop`. Bundle commands cannot shadow core commands or reserved flags; `--bare` disables all of them, and `--pure` those of bundles that `--bundles` does not name.
 
 </details>
 
@@ -225,7 +225,9 @@ Fresh local headless runs start in `bypass` unless a mode, `allow` or `ask` rule
 
 ### `hya exec` and `hya -p`
 
-Run one prompt non-interactively and print the assistant reply (`-` reads the prompt from `stdin`).
+Run one prompt non-interactively and print the assistant reply (`-` reads the prompt from `stdin`). Standard output holds only the text the assistant writes in this run. Tool calls, notices to the model, and the earlier turns of a resumed session are left out; use `--json` or [`hya session events`](#hya-session) to see them.
+
+A prompt that starts with the name of a [command template](../guide/skills-commands-and-mcp.md#reusable-commands-in-hyacommands) or a skill, such as `/check-pr` or `/skill:<name>`, runs that command. Any other text after a `/`, including commands of the TUI such as `/compact`, is sent to the model as written.
 
 ```sh
 hya exec [OPTIONS] <PROMPT | ->
@@ -238,7 +240,7 @@ hya -p <PROMPT | ->
 
 | Flag | Description |
 | --- | --- |
-| `--json` | Stream committed `Event` envelopes as JSONL on `stdout`. |
+| `--json` | Stream the `Event` envelopes this run commits as JSONL on `stdout`, instead of the reply. A resumed session's stream starts at this run's first event, so it has no `session_created`; every event names its `session`. |
 | `--include-subagents` | Include child and grandchild subagent events in `--json` output (in-process mode). |
 | `--time-budget <SECS>` | Wall-clock deadline in seconds; injects wrap-up notices, caps per-call `bash` waits, and turns on the deliverable gate: the run does not end while an absolute path that the prompt names, and that was missing at the start, still does not exist ([details](../advanced/automation.md)). |
 
@@ -251,7 +253,7 @@ hya -p <PROMPT | ->
 | `-c, --continue` | Continue the latest active session on `--db` (conflicts with `-s` and `--ephemeral`). |
 | `-s, --session <SESSION_ID>` | Continue a specific session ID on `--db` (conflicts with `-c` and `--ephemeral`). |
 | `--ephemeral` | Run against a transient in-memory store without touching `--db`. |
-| `--permission-mode <ID>` | For `hya exec`, set the session mode before running the prompt. Accepts built-in modes such as `plan` and installed bundle modes such as [`Auto`](../guide/auto-review.md). Set this on a root session. Conflicts with `--yolo`. A running server refuses `bypass` and its aliases on resumed sessions. |
+| `--permission-mode <ID>` | A resumed session keeps its permission policy, and an unattended run declines what that policy would ask for. For `hya exec`, set the session mode before running the prompt. Accepts built-in modes such as `plan` and installed bundle modes such as [`Auto`](../guide/auto-review.md). Set this on a root session. Conflicts with `--yolo`. A running server refuses `bypass` and its aliases on resumed sessions. |
 
 </div>
 

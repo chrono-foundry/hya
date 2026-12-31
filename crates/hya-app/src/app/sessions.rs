@@ -53,6 +53,7 @@ impl SessionDefaults<'_> {
     ) -> Result<(AgentName, ModelRef), ApiError> {
         let cand = requested
             .map(str::to_owned)
+            .or_else(|| binding.scope_default_agent().map(str::to_owned))
             .or_else(|| self.preferred.current())
             .unwrap_or_else(|| binding.agent_catalog().default_agent_id().to_owned());
         let def = binding.resolve_agent(&cand).ok_or_else(|| {
@@ -94,6 +95,80 @@ pub(super) async fn require_session(engine: &SessionEngine, s: SessionId) -> Res
     }
 }
 
+/// Check a requested model reference and lower an effort its catalog row
+/// does not list. When no lower level fits, the reference stays as it is:
+/// without its suffix a default effort would apply. `#default` asks for
+/// that and is dropped. An unknown effort is refused for a catalogued model.
+fn resolve_model_effort_ref(
+    engine: &SessionEngine,
+    model: ModelRef,
+) -> Result<(ModelRef, Option<EffortFallback>), ApiError> {
+    let Some((base, suffix)) = model.as_str().split_once('#') else {
+        return Ok((model, None));
+    };
+    if suffix.trim().is_empty() {
+        return Err(ApiError::invalid_argument(format!(
+            "model reference `{model}` ends with an empty `#effort` suffix"
+        )));
+    }
+    if suffix.trim().eq_ignore_ascii_case("default") {
+        return Ok((ModelRef::new(base), None));
+    }
+    let row = catalog_model(engine, base);
+    let Some(requested) = ReasoningEffort::parse(suffix) else {
+        if row.is_some() {
+            return Err(ApiError::invalid_argument(format!(
+                "unknown thinking effort `{suffix}` for `{base}`"
+            )));
+        }
+        return Ok((model, None));
+    };
+    let fallback = row.and_then(|r| EffortFallback::for_row(&r, base, requested));
+    let lowered = fallback.as_ref().and_then(EffortFallback::effective);
+    Ok((with_effort(base, lowered.unwrap_or(requested)), fallback))
+}
+
+/// Refuse a model for a session to keep that no provider serves: every later
+/// turn would fail.
+pub fn require_served_model(engine: &SessionEngine, model: &ModelRef) -> Result<(), ApiError> {
+    let id = model.as_str();
+    let base = ModelRef::new(id.split_once('#').map_or(id, |(base, _)| base));
+    if engine.provider_router().resolve(&base).is_some() {
+        return Ok(());
+    }
+    Err(ApiError::invalid_argument(format!(
+        "no provider serves the model `{model}`"
+    )))
+}
+
+/// Record `model` for the next turns of `s` and for its agent, as a model
+/// switch in a client does.
+pub async fn switch_session_model(
+    engine: &SessionEngine,
+    s: SessionId,
+    model: ModelRef,
+) -> Result<(), ApiError> {
+    engine.ensure_external_turn_allowed(s).await?;
+    let (model, fallback) = resolve_model_effort_ref(engine, model)?;
+    require_served_model(engine, &model)?;
+    engine.switch_model(s, model.clone()).await?;
+    if let Some(agent) = engine
+        .read_projection_shared(s)
+        .await?
+        .session
+        .agent
+        .clone()
+    {
+        engine
+            .set_agent_model_override(s, agent, Some(model))
+            .await?;
+    }
+    if let Some(fb) = fallback {
+        engine.emit_effort_fallback(s, fb).await?;
+    }
+    Ok(())
+}
+
 /// Borrow a host's current capabilities only for the duration of the request.
 pub struct Sessions<'a> {
     pub engine: &'a Arc<SessionEngine>,
@@ -111,38 +186,6 @@ impl Sessions<'_> {
     async fn proj_core(&self, id: SessionId) -> Result<Arc<Projection>, ApiError> {
         Ok(self.storage.sessions().read_projection_core(id).await?)
     }
-    /// Check a requested model reference and lower an effort its catalog row
-    /// does not list. When no lower level fits, the reference stays as it is:
-    /// without its suffix a default effort would apply. `#default` asks for
-    /// that and is dropped. An unknown effort is refused for a catalogued model.
-    fn resolve_model_effort_ref(
-        &self,
-        model: ModelRef,
-    ) -> Result<(ModelRef, Option<EffortFallback>), ApiError> {
-        let Some((base, suffix)) = model.as_str().split_once('#') else {
-            return Ok((model, None));
-        };
-        if suffix.trim().is_empty() {
-            return Err(ApiError::invalid_argument(format!(
-                "model reference `{model}` ends with an empty `#effort` suffix"
-            )));
-        }
-        if suffix.trim().eq_ignore_ascii_case("default") {
-            return Ok((ModelRef::new(base), None));
-        }
-        let row = catalog_model(self.engine, base);
-        let Some(requested) = ReasoningEffort::parse(suffix) else {
-            if row.is_some() {
-                return Err(ApiError::invalid_argument(format!(
-                    "unknown thinking effort `{suffix}` for `{base}`"
-                )));
-            }
-            return Ok((model, None));
-        };
-        let fallback = row.and_then(|r| EffortFallback::for_row(&r, base, requested));
-        let lowered = fallback.as_ref().and_then(EffortFallback::effective);
-        Ok((with_effort(base, lowered.unwrap_or(requested)), fallback))
-    }
     pub async fn require(&self, s: SessionId) -> Result<(), ApiError> {
         require_session(self.engine, s).await
     }
@@ -156,7 +199,7 @@ impl Sessions<'_> {
         let (explicit, effort_fallback) = match req.model.trim() {
             "" => (None, None),
             m => {
-                let (m, fb) = self.resolve_model_effort_ref(ModelRef::new(m))?;
+                let (m, fb) = resolve_model_effort_ref(self.engine, ModelRef::new(m))?;
                 (Some(m), fb)
             }
         };
@@ -409,7 +452,7 @@ impl Sessions<'_> {
         // commits, so a later refusal would leave the update half applied.
         let (model, effort_fallback) = match req.model.filter(|m| !m.is_empty()) {
             Some(m) => {
-                let (m, fb) = self.resolve_model_effort_ref(ModelRef::new(m))?;
+                let (m, fb) = resolve_model_effort_ref(self.engine, ModelRef::new(m))?;
                 (Some(m), fb)
             }
             None => (None, None),
@@ -419,7 +462,7 @@ impl Sessions<'_> {
             .filter(|_| model.is_some() || clear_model)
         {
             Some(m) if m.is_empty() => None,
-            Some(m) => Some(self.resolve_model_effort_ref(ModelRef::new(m))?.0),
+            Some(m) => Some(resolve_model_effort_ref(self.engine, ModelRef::new(m))?.0),
             None => model.clone(),
         };
         if let Some(roots) = req.additional_roots {
