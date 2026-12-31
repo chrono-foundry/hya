@@ -163,6 +163,8 @@ pub fn validate_mounts_decl(
             target,
         } = &raw.point
             && target != bid
+            // Not a bundle ID, but the short name that older manifests give their own.
+            && target.contains('/')
             && !(raw.replaces.contains(target)
                 && raw.schema_version.is_some()
                 && raw.schema_sha256.is_some())
@@ -563,6 +565,9 @@ mod tests {
         ] {
             assert!(validate_mounts_decl("acme/new", &bad).is_err());
         }
+        let mut short = takeover(&[], None);
+        short.exports[0].point = MountPoint::parse("hya.reducer/new").unwrap();
+        assert!(validate_mounts_decl("acme/new", &short).is_ok());
 
         let bad_pipeline = PreparedBundleMounts {
             exports: vec![MountExportDecl {
