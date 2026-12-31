@@ -18,6 +18,7 @@ use super::{
 };
 use crate::app::provider_sources::StartupProviders;
 use crate::bundle::BuiltinBundleSelection;
+use crate::engine::builtin_contracts::BuiltinSwitches;
 use crate::engine::{
     AgentModelConfiguration, CatalogScopeCacheConfig, CategoryRegistry, StreamGovernorPolicy,
     TokenAccountingMode,
@@ -115,16 +116,23 @@ impl EngineSettings {
     }
 
     /// Scripts are on by default, except in the bare kernel, for a host that
-    /// supplies its own tools, and in a build without them.
+    /// supplies its own tools, in a build without them, and without the other
+    /// built-in tools.
     fn default_code_mode(&self) -> CodeMode {
         if cfg!(feature = "code-mode")
             && self.base_tools.is_none()
             && !self.builtin_bundles().is_bare()
+            && !self.file.has_no_optional_tools()
         {
             CodeMode::WithTools
         } else {
             CodeMode::Normal
         }
+    }
+
+    /// The tools of hya itself that this configuration turns off.
+    pub fn builtin_tools(&self) -> anyhow::Result<BuiltinSwitches> {
+        self.file.builtin_tools()
     }
 
     pub(crate) fn take_base_tools(&mut self) -> Option<crate::tool::ToolRegistry> {
@@ -430,6 +438,10 @@ mod tests {
         assert_eq!(
             mode(&format!("{bare}[tools.code]\nmode = \"only\""))?,
             CodeMode::Only
+        );
+        assert_eq!(
+            mode("[tools.builtin]\ndisable_all = true")?,
+            CodeMode::Normal
         );
         let own = EngineSettings::default().with_base_tools(crate::tool::ToolRegistry::default());
         assert_eq!(own.code_mode(), CodeMode::Normal);

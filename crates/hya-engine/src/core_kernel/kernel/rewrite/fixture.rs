@@ -187,9 +187,15 @@ impl Rewriter for NativeRewriter {
                 .unwrap()
                 .compact_window(cx.model, &messages)
                 .await?;
-            let plan = plan_rewrite(cx.projection, cx.message, Initiator::Harness, true)
-                .unwrap()
-                .unwrap();
+            let plan = plan_rewrite(
+                cx.projection,
+                cx.message,
+                Initiator::Harness,
+                true,
+                cx.todo_offered,
+            )
+            .unwrap()
+            .unwrap();
             let (mut events, _, _) = build_events(
                 cx.session,
                 Initiator::Harness,
@@ -226,7 +232,7 @@ pub(crate) fn compact_events(
     session: SessionId,
     message: MessageId,
 ) -> Vec<Event> {
-    rewrite_events(projection, session, message, Initiator::Model, None)
+    rewrite_events(projection, session, message, Initiator::Model, None, true)
         .unwrap()
         .unwrap()
         .0

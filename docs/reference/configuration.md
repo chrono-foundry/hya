@@ -284,7 +284,7 @@ Configure native TypeScript REPL Mode (`repl-mode__run`) and the optional Jev cl
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"with_tools"` | `"normal"` disables REPL Mode, and is the default of the bare kernel (`--bare`); `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. |
+| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"with_tools"` | `"normal"` disables REPL Mode, and is the default of the bare kernel (`--bare`) and with `tools.builtin.disable_all`; `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. |
 | `tools.code.repl` | `bool` | `true` | `true` keeps variables for the later scripts of a session. `false` selects the traditional Code Mode: the tool is `code-mode__run` instead and every script starts empty. A change applies after a restart. |
 | `tools.code.judge.endpoint` | `string` | `"https://api.typesafe.ai/v1/systemone"` | Non-blank Jev request URL. |
 | `tools.code.judge.model` | `string` | `"jev-1.14.0"` | Non-blank Jev model ID. |
@@ -307,6 +307,33 @@ timeout_ms = 20000
 </details>
 
 Limits on a single run are set by the script itself, see [REPL Mode scripts](tools-and-bundles.md#repl-mode-scripts).
+
+### `tools.builtin`
+
+Leave out tools that hya itself provides. Their schemas and their lines in the system prompt are no longer sent, which saves tokens on every request. A permission rule only refuses the call.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tools.builtin.disable` | `string[]` | `[]` | Built-in tools to leave out: `write`, `edit`, `bash` (and its alias `shell`), `grep`, `job`, `skill`, `todo`, `rewrite`. |
+| `tools.builtin.disable_all` | `bool` | `false` | Leave out every built-in tool except `read`, and the script tool. |
+| `tools.builtin.dangerously_disable_read_and_leave_model_without_any_tools` | `bool` | `false` | Offer no tool at all, including those of bundles, plugins and MCP servers. Needs `disable_all = true`. Providers, hooks and agents still load. |
+
+A change applies after a restart. Set these keys in the user configuration or a profile. A project configuration cannot contain them.
+
+**This is not a security boundary.** A bundle that provides a tool such as `bash` still offers it. Remove the bundle to leave that tool out, and use [permission rules](../guide/projects-and-permissions.md#custom-rules-in-permissionstoml) to refuse calls. Without `todo`, hya also skips the reminder to record criteria when the context is 60% full. Automatic compaction does not change.
+
+<details class="guide-detail">
+<summary>Leave out the shell</summary>
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+[tools.builtin]
+disable = ["bash", "job"]
+```
+
+</details>
 
 ### `plugins.<id>`
 

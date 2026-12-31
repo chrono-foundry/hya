@@ -2101,6 +2101,21 @@ fn reload_keeps_the_registered_script_tool_until_a_restart() -> TestResult {
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
     let url = start()?;
     assert_eq!(tools(&url, "restarted-turn")?, ["repl-mode__run"]);
+
+    // The built-in tools follow the same rule.
+    std::fs::write(
+        &config,
+        format!("{MOCK_CONFIG}\n[tools.builtin]\ndisable_all = true\n"),
+    )?;
+    let (status, reply) = http_json(&url, "POST", "/v2/server:reload", Some(&json!({})))?;
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply["errors"].to_string().contains("restart hya"),
+        "{reply}"
+    );
+    assert_eq!(tools(&url, "switched-turn")?, ["repl-mode__run"]);
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    assert_eq!(tools(&start()?, "switched-restart")?, [""; 0]);
     Ok(())
 }
 

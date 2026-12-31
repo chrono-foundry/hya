@@ -949,6 +949,16 @@ async fn cmd_exec(
             return Err(e);
         }
     };
+    if actions.is_some() {
+        let off = rt.built.engine().runtime_registry().switches();
+        if let Some(name) = ["bash", "write"]
+            .into_iter()
+            .find(|name| off.turns_off(name))
+        {
+            let _ = rt.shutdown().await;
+            bail!("--actions needs the tool `{name}`, which is turned off under `tools.builtin`");
+        }
+    }
     let session = match race_start(&mut sigs, &es, || rt.open_session(existing, "headless")).await {
         Ok(s) => s,
         Err(e) => {

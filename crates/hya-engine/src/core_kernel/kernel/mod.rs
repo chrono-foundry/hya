@@ -47,7 +47,15 @@ pub use {
     round::{CompleteText, DeadlineCut, Failure, Round, ToolCall},
     workspace::{ToolFileCheckpoint, WorkspaceWatches},
 };
-const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls or in the todo list.";
+const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls";
+fn reasoning_dropped_notice(todo_offered: bool) -> String {
+    let list = if todo_offered {
+        " or in the todo list"
+    } else {
+        ""
+    };
+    format!("{REASONING_DROPPED_NOTICE}{list}.")
+}
 const fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
@@ -329,7 +337,14 @@ async fn execute_calls(
             .hint("Call the tool again with its arguments as one valid JSON object.")
             .retryable(false))
         } else if call.name == tools::REWRITE {
-            model_rewrite(scope, model, compact_max, &call).await?
+            model_rewrite(
+                scope,
+                model,
+                compact_max,
+                &call,
+                kernel.contains(&tools::TODO),
+            )
+            .await?
         } else {
             let proj = scope.store.read_projection_shared(session).await?;
             let cur = proj.session.todos.as_deref().unwrap_or_default();
@@ -733,7 +748,8 @@ pub async fn drive(
             return Ok(FR::Stop);
         }
         if notify {
-            pending_notice = Some(emit_sys(emit, session, REASONING_DROPPED_NOTICE.into()).await?);
+            let todo = tools::is_offered(harness.offered_tools(), tools::TODO);
+            pending_notice = Some(emit_sys(emit, session, reasoning_dropped_notice(todo)).await?);
         }
         prev = had_calls.then_some(this);
         step += 1;
@@ -744,6 +760,7 @@ async fn model_rewrite(
     model: &ModelRef,
     compact_max: u32,
     call: &ToolCall,
+    todo_offered: bool,
 ) -> Result<Result<Value, ToolFailure>, CoreError> {
     if let Err(e) = tools::check_rewrite_input(&call.input) {
         return Ok(Err(e.failure()));
@@ -754,7 +771,14 @@ async fn model_rewrite(
         .capabilities(model)
         .map(|c| crate::tool::rewrite::effective_compact_window(c.max_context, compact_max));
     let (pressure, s) = (rewrite::recorded_pressure(&proj, cap), scope.session);
-    let evs = rewrite::rewrite_events(&proj, s, scope.message, Initiator::Model, pressure)?;
+    let evs = rewrite::rewrite_events(
+        &proj,
+        s,
+        scope.message,
+        Initiator::Model,
+        pressure,
+        todo_offered,
+    )?;
     let Some((events, removed)) = evs else {
         return Ok(Err(ToolFailure::new(
             FailureKind::Conflict,

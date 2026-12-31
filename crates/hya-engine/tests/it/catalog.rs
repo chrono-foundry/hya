@@ -12,6 +12,7 @@ impl LocalCatalog {
         Self(RwLock::new(Arc::new(RuntimeSnapshot::initial(
             ToolRegistry::default().snapshot(),
             Arc::new(agents),
+            Default::default(),
         ))))
     }
 }

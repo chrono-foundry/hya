@@ -6,7 +6,7 @@ use crate::tool::{
     Action, ResolvedTool, TargetAction, ToolContract, ToolPermission, ToolTarget, UriAccess,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, LazyLock},
 };
 
@@ -88,6 +88,45 @@ static CONTRACTS: LazyLock<BTreeMap<&str, Arc<ToolContract>>> = LazyLock::new(||
 #[must_use]
 pub fn contract(name: &str) -> Option<Arc<ToolContract>> {
     CONTRACTS.get(name).cloned()
+}
+
+/// The built-in tools that can be turned off one by one.
+pub const SWITCHABLE: [&str; 8] = [
+    "write", "edit", "bash", "grep", "job", "skill", "todo", "rewrite",
+];
+
+/// Which of its own tools hya leaves out.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BuiltinSwitches {
+    off: BTreeSet<String>,
+    no_tools: bool,
+}
+
+impl BuiltinSwitches {
+    /// Without the tools `off`, each of them one of [`SWITCHABLE`].
+    #[must_use]
+    pub fn without(off: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            off: off.into_iter().collect(),
+            no_tools: false,
+        }
+    }
+    /// No tool of any provider reaches a model.
+    #[must_use]
+    pub fn no_tools() -> Self {
+        Self {
+            off: BTreeSet::new(),
+            no_tools: true,
+        }
+    }
+    #[must_use]
+    pub fn leaves_no_tools(&self) -> bool {
+        self.no_tools
+    }
+    #[must_use]
+    pub fn turns_off(&self, name: &str) -> bool {
+        self.no_tools || self.off.contains(name)
+    }
 }
 
 /// What a call of the tool `name` does, for a check that has no tool at hand.

@@ -396,6 +396,33 @@
       "properties": {
         "code": {
           "$ref": "#/$defs/CodeToolConfig"
+        },
+        "builtin": {
+          "$ref": "#/$defs/BuiltinToolsConfig"
+        }
+      }
+    },
+    "BuiltinToolsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The tools of hya itself. A bundle can still provide a tool with the same name. A change applies after a restart.",
+      "properties": {
+        "disable": {
+          "type": "array",
+          "items": {
+            "enum": ["write", "edit", "bash", "grep", "job", "skill", "todo", "rewrite"]
+          },
+          "description": "Built-in tools to leave out."
+        },
+        "disable_all": {
+          "type": "boolean",
+          "default": false,
+          "description": "Leave out every built-in tool except `read`."
+        },
+        "dangerously_disable_read_and_leave_model_without_any_tools": {
+          "type": "boolean",
+          "default": false,
+          "description": "Offer no tool of any provider, bundles, plugins and MCP servers included. Needs `disable_all = true`."
         }
       }
     },

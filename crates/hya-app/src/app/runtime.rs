@@ -205,9 +205,13 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         hya_bus_host::load::builtin::add_code_tool(&tools, config)?;
     }
     let runtime = Arc::new(
-        RuntimeRegistry::new(tools, catalog_from_prepared(&[])?)
-            .with_skill_discovery(skill_catalog::discover, Vec::new)
-            .with_pure_skills(options.pure),
+        RuntimeRegistry::with_switches(
+            tools,
+            catalog_from_prepared(&[])?,
+            settings.builtin_tools()?,
+        )
+        .with_skill_discovery(skill_catalog::discover, Vec::new)
+        .with_pure_skills(options.pure),
     );
     let reconciler = Arc::new(
         RuntimeReconciler::new(runtime.clone(), config::resolve_mcp_secrets)

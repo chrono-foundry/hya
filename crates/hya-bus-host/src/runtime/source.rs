@@ -7,7 +7,7 @@ use crate::tool::{
 use futures::future::BoxFuture;
 use std::sync::Arc;
 
-use hya_domain::domain::{SessionId, ToolSchema};
+use hya_domain::domain::SessionId;
 
 pub trait PushService: Send + Sync {
     fn cancel_session<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<bool, HostError>>;
@@ -32,10 +32,6 @@ pub trait RuntimeSourceOwner: Send + Sync {
     }
     fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {
         None
-    }
-    /// The tools that the kernel runs itself. Only the Host source has any.
-    fn kernel_tools(&self) -> &[ToolSchema] {
-        &[]
     }
     fn push_services(&self) -> Vec<Arc<dyn PushService>> {
         Vec::new()

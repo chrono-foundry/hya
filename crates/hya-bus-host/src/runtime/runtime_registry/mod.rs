@@ -217,6 +217,8 @@ pub struct RuntimeSource {
     project_plugin: bool,
     declaration_digest: [u8; 32],
     owner: Arc<dyn RuntimeSourceOwner>,
+    /// The tools of hya itself, for the Host source.
+    builtin: Option<Arc<HostTools>>,
     exports: Vec<RuntimeSourceExport>,
     skills: Vec<RuntimeSourceSkill>,
     resources: Arc<BTreeMap<String, Value>>,
@@ -332,20 +334,16 @@ impl RuntimeSnapshot {
     /// plugins of this snapshot together with `offers`, and no other bundles.
     #[must_use]
     pub fn default_tool_order(&self, offers: Vec<ToolOffer>) -> ToolPriority {
-        let mounts = self.mount_table.entries().values();
-        let layers = mounts.filter_map(ResolvedMount::exclusive);
-        let mut nodes: Vec<_> = layers
-            .filter(|stack| {
-                let tool = stack.point.strip_prefix("hya.tool/");
-                tool.is_some_and(|tool| !crate::tool::is_reserved_kernel_tool(tool))
-            })
-            .flat_map(|stack| &stack.stack)
-            .filter(|n| n.provider_id == BUILTIN_MOUNT_PEER || n.provider_id.starts_with("plugin:"))
-            .cloned()
-            .collect();
+        // The order does not depend on the switches for the builtins.
+        let whole = &host(&self.sources).whole;
+        let agentless = agentless(&self.catalog);
+        let mut nodes = tool_nodes(&self.sources, &agentless, whole, &[]);
+        nodes.retain(|n| {
+            n.provider_id == BUILTIN_MOUNT_PEER || n.provider_id.starts_with("plugin:")
+        });
         for offer in offers {
             if crate::tool::is_reserved_kernel_tool(&offer.tool)
-                || keeps_protected(self.host_tools(), &offer.tool, offer.overrides.as_deref())
+                || keeps_protected(whole, &offer.tool, offer.overrides.as_deref())
             {
                 continue;
             }
@@ -374,11 +372,11 @@ impl RuntimeSnapshot {
     }
     /// The tools of hya itself, whoever serves their names here.
     fn host_tools(&self) -> &ToolRegistrySnapshot {
-        host_tools(&self.sources)
+        &host(&self.sources).tools
     }
     /// The tools that the kernel runs itself.
     pub fn kernel_tools(&self) -> &[ToolSchema] {
-        host(&self.sources).owner.kernel_tools()
+        &host(&self.sources).kernel
     }
     /// Every tool of this catalog, with those that the kernel runs itself.
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
@@ -388,8 +386,12 @@ impl RuntimeSnapshot {
     }
     /// Start a catalog from exactly the supplied tools and agents.
     #[must_use]
-    pub fn initial(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
-        let host = RuntimeSource::host(tools);
+    pub fn initial(
+        tools: ToolRegistrySnapshot,
+        catalog: Arc<AgentCatalog>,
+        switches: BuiltinSwitches,
+    ) -> Self {
+        let host = RuntimeSource::host(tools, switches);
         RuntimeCandidate {
             catalog,
             discover_skills: None,
@@ -638,7 +640,7 @@ pub enum RuntimeRefreshError {
     },
 }
 
-use super::builtin_contracts::{URI_READER, bound, contract};
+use super::builtin_contracts::{BuiltinSwitches, URI_READER, bound, contract};
 pub use super::source::RuntimeSourceOwner;
 
 impl RuntimeSourceId {
@@ -841,11 +843,12 @@ impl RuntimeSource {
             .map(bound)
     }
     /// The source of the tools of hya itself.
-    fn host(tools: ToolRegistrySnapshot) -> Self {
+    fn host(tools: ToolRegistrySnapshot, switches: BuiltinSwitches) -> Self {
         let id = RuntimeSourceId::new(RuntimeSourceKind::Host, BUILTIN_MOUNT_PEER);
-        let kernel = crate::tool::kernel::kernel_tools();
-        let owner = HostTools { tools, kernel };
-        Self::new(id, [0; 32], Arc::new(owner), Vec::new()).with_scope_tier(ScopeTier::Builtin)
+        let tools = Arc::new(HostTools::new(tools, switches));
+        let builtin = Some(Arc::clone(&tools));
+        let source = Self::new(id, [0; 32], tools, Vec::new());
+        Self { builtin, ..source }.with_scope_tier(ScopeTier::Builtin)
     }
     pub fn new(
         id: RuntimeSourceId,
@@ -858,6 +861,7 @@ impl RuntimeSource {
             declaration_digest,
             owner,
             exports,
+            builtin: None,
             project_plugin: false,
             stateful: false,
             skills: Vec::new(),
@@ -1145,20 +1149,20 @@ impl RuntimeCandidate {
         tool: Arc<dyn Tool>,
         p: ToolPermission,
     ) -> RefRes<()> {
-        let tools = ToolRegistry::from_snapshot(host_tools(&self.sources));
+        let tools = ToolRegistry::from_snapshot(&host(&self.sources).whole);
         tools.register_with_permission(tool, p)?;
         self.replace_host_tools(&tools);
         Ok(())
     }
     pub fn remove_tool(&mut self, name: &str) {
-        let tools = ToolRegistry::from_snapshot(host_tools(&self.sources));
+        let tools = ToolRegistry::from_snapshot(&host(&self.sources).whole);
         if tools.resolve(name).is_some() {
             tools.remove(name);
             self.replace_host_tools(&tools);
         }
     }
     fn replace_host_tools(&mut self, tools: &ToolRegistry) {
-        let host = RuntimeSource::host(tools.snapshot());
+        let host = RuntimeSource::host(tools.snapshot(), host(&self.sources).switches.clone());
         self.sources.insert(host.id.clone(), host);
     }
     pub fn refresh_skills(&mut self, w: &Path) {
@@ -1296,7 +1300,7 @@ impl RuntimeCandidate {
     }
     fn logically_matches(&self, s: &RuntimeSnapshot) -> bool {
         self.catalog.bundles().bundles() == s.catalog.bundles().bundles()
-            && ToolRegistry::from_snapshot(host_tools(&self.sources))
+            && ToolRegistry::from_snapshot(&host(&self.sources).tools)
                 .logically_matches(s.host_tools())
             && self.skills == s.skills
             && self.tool_priority == *s.tool_priority
@@ -1350,16 +1354,16 @@ impl RuntimeCandidate {
             scope_priority,
             ..
         } = self;
-        let agentless: HashSet<&str> = catalog
-            .bundles()
-            .bundles()
-            .iter()
-            .filter(|b| b.agents().is_empty())
-            .map(|b| b.identity().id.as_str())
-            .collect();
+        let agentless = agentless(&catalog);
         // The table, the name masks and the registered tools all follow from
         // these nodes, so they agree on who serves a name.
-        let mut nodes = tool_nodes(&sources, &agentless);
+        let own = host(&sources);
+        let no_tools = own.switches.leaves_no_tools();
+        let mut nodes = if no_tools {
+            Vec::new()
+        } else {
+            tool_nodes(&sources, &agentless, &own.tools, &own.kernel)
+        };
         for src in unavailable.iter().filter_map(|id| sources.get(id)) {
             let label = src.provider_label();
             let own = nodes.iter_mut().filter(|n| n.provider_id == label);
@@ -1406,7 +1410,7 @@ impl RuntimeCandidate {
             &catalog,
             sources.values().filter_map(RuntimeSource::directory_slot),
         );
-        let masks = tool_masks(&mount_table);
+        let masks = tool_masks(&mount_table, host(&sources));
         let sources_by_label: HashMap<String, &RuntimeSource> = sources
             .values()
             .map(|src| (src.provider_label(), src))
@@ -1520,9 +1524,10 @@ impl RuntimeCandidate {
             Ok(())
         };
         // The Host comes first, so that a free alias stays with it.
-        let basic = ToolRegistry::from_snapshot(host_tools(&sources));
+        let basic = ToolRegistry::from_snapshot(&host(&sources).tools);
         let exports: Vec<_> = sources
             .values()
+            .filter(|_| !no_tools)
             .flat_map(|s| s.exports.iter().map(move |ex| (s, ex)))
             .collect();
         let tools = (!exports.is_empty()).then(|| ToolRegistry::from_snapshot(&basic.snapshot()));
@@ -1797,7 +1802,7 @@ impl RuntimeCandidate {
                 && t.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         };
-        let host = host_tools(&self.sources);
+        let host = &host(&self.sources).whole;
         let replaced: BTreeSet<_> = incoming.iter().map(|s| &s.id).collect();
         let (mut errs, mut owners) = (Vec::new(), SMap::new());
         for (_, src) in self.sources.iter().filter(|(id, _)| !replaced.contains(id)) {
@@ -1978,10 +1983,29 @@ impl RuntimeRegistry {
     pub fn new(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> Self {
         Self::from_snapshot(tools.snapshot(), catalog)
     }
+    /// [`Self::new`] without the tools that `switches` turns off.
+    pub fn with_switches(
+        tools: ToolRegistry,
+        catalog: Arc<AgentCatalog>,
+        switches: BuiltinSwitches,
+    ) -> Self {
+        Self::with_publisher(ArcSwap::from_pointee(RuntimeSnapshot::initial(
+            tools.snapshot(),
+            catalog,
+            switches,
+        )))
+    }
+    /// The built-in tools that are turned off.
+    #[must_use]
+    pub fn switches(&self) -> BuiltinSwitches {
+        host(&self.publisher.load().sources).switches.clone()
+    }
     /// Preserve the caller's tool selection. Hosts install any defaults before binding.
     pub fn from_snapshot(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
         Self::with_publisher(ArcSwap::from_pointee(RuntimeSnapshot::initial(
-            tools, catalog,
+            tools,
+            catalog,
+            BuiltinSwitches::default(),
         )))
     }
 
@@ -3407,6 +3431,9 @@ impl TurnBinding {
         policy: &AgentResourcePolicy,
         sidecar_tools: &[ResolvedTool],
     ) -> BRes<Arc<CompiledResourceView>> {
+        if host(&self.snapshot.sources).switches.leaves_no_tools() {
+            return Ok(Arc::new(CompiledResourceView::visitor(Vec::new())));
+        }
         let (bid, ns, mut sidecars) = (policy.scope_label(), policy.namespace(), BTreeMap::new());
         for r in sidecar_tools {
             let n = r.tool.name().to_string();
@@ -3430,7 +3457,8 @@ impl TurnBinding {
         // of its own manifest surfaces here, whoever spawned it.
         let mut valias: [AliasMap; 3] = Default::default();
         for (alias, target) in &policy.resource_view.aliases {
-            let (k, canon) = resolve_ref(policy, target, by_kind)?;
+            let (k, canon) = resolve_ref(policy, target, by_kind)
+                .map_err(|e| self.switched_off(bid, ref_slot(target)).unwrap_or(e))?;
             if !ids[k].contains(&canon) {
                 return Err(unknown_ref(bid, KIND[k], target));
             }
@@ -3576,13 +3604,14 @@ impl TurnBinding {
             .iter()
             .find(|n| !tools.contains_key(*n) && !(own_uri_read && *n == URI_READER))
         {
-            return Err(invalid(
-                bid,
-                format!(
-                    "agent `{}` advertise: tool `{n}` not in view",
-                    policy.agent_id
-                ),
-            ));
+            let missing = || {
+                let agent = &policy.agent_id;
+                invalid(
+                    bid,
+                    format!("agent `{agent}` advertise: tool `{n}` not in view"),
+                )
+            };
+            return Err(self.switched_off(bid, n).unwrap_or_else(missing));
         }
         // 2. Take away what the sessions above refused, which cannot fail: a
         // tool matched by every key a spawner may have refused it under, with
@@ -3950,11 +3979,26 @@ impl TurnBinding {
         );
         Ok(withheld)
     }
+    /// Whether `name` is a builtin that the configuration turns off. Another
+    /// provider may still serve it.
+    fn is_switched_off(&self, name: &str) -> bool {
+        host(&self.snapshot.sources).is_switched_off(name)
+    }
+    /// The error for an agent that needs the tool `name` although it is off.
+    fn switched_off(&self, bid: &str, name: &str) -> Option<BE> {
+        self.is_switched_off(name).then(|| {
+            let why = "is turned off under `tools.builtin` in config.toml";
+            invalid(
+                bid,
+                format!("an agent needs the tool `{name}`, which {why}"),
+            )
+        })
+    }
     /// The shared names that refusing `r` refuses. A builtin and its aliases
     /// are one tool, so that an install which takes over one of these names
     /// gives none of them back.
     fn refused_names(&self, r: &str) -> BTreeSet<String> {
-        let (name, builtins) = (ref_slot(r), self.snapshot.host_tools());
+        let (name, builtins) = (ref_slot(r), &host(&self.snapshot.sources).whole);
         let mut names = BTreeSet::from([name.to_owned()]);
         if let Some(builtin) = builtins.resolve(name) {
             names.extend(builtins.aliases_for_canonical(builtin.tool.name()));
@@ -4099,6 +4143,9 @@ impl TurnBinding {
         &self,
         policy: &AgentResourcePolicy,
     ) -> BRes<([CMap; 3], [BTreeSet<String>; 3])> {
+        if host(&self.snapshot.sources).switches.leaves_no_tools() {
+            return Ok(Default::default());
+        }
         let (bundles, srcs, masks) = (
             self.bundle_catalog(),
             &self.snapshot.sources,
@@ -4281,9 +4328,14 @@ impl TurnBinding {
             }
         }
         let (bid, view) = (policy.scope_label(), &policy.resource_view);
-        // Harness skills that only `harness:skill/*` selects.
+        // Harness skills that only `harness:skill/*` selects, or an empty list
+        // where no tool loads skills.
         let mut wildcard_harness_skills = BTreeSet::new();
         let mut sel: [BTreeSet<String>; 3] = if view.allow.is_empty() {
+            if !by_kind[0].keys().any(|id| loads_skills(id)) {
+                let shared = by_kind[1].iter().filter(|(_, c)| !c.local);
+                wildcard_harness_skills = shared.map(|(id, _)| id.clone()).collect();
+            }
             std::array::from_fn(|k| by_kind[k].keys().cloned().collect())
         } else {
             let mut allow: [BTreeSet<String>; 3] = Default::default();
@@ -4298,7 +4350,9 @@ impl TurnBinding {
                     // No such tool here, for one because the bundle that
                     // provides it is not installed: there is nothing to
                     // allow. Unlike a `deny`, skipping it grants nothing.
-                    Err(BE::UnknownResourceReference { .. }) if r.starts_with("harness:tool/") => {
+                    Err(BE::UnknownResourceReference { .. })
+                        if r.starts_with("harness:tool/") || self.is_switched_off(r) =>
+                    {
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -4361,6 +4415,8 @@ impl TurnBinding {
                     return Err(undeniable(bid, r, &by_kind[k][&c]));
                 }
                 Ok(_) => {}
+                Err(BE::UnknownResourceReference { .. })
+                    if !r.starts_with("bundle:") && self.is_switched_off(ref_slot(r)) => {}
                 Err(BE::UnknownResourceReference { .. })
                     if r.strip_prefix("harness:tool/").is_some_and(|n| {
                         self.place.known_bundle_tools.contains(n)
@@ -4927,28 +4983,53 @@ fn keeps_protected(tools: &ToolRegistrySnapshot, name: &str, declared: Option<&s
 /// The owner of the Host source.
 struct HostTools {
     tools: ToolRegistrySnapshot,
+    /// The tools that the kernel runs itself.
     kernel: Vec<ToolSchema>,
+    /// `tools` with those that are turned off.
+    whole: ToolRegistrySnapshot,
+    switches: BuiltinSwitches,
+}
+impl HostTools {
+    fn new(whole: ToolRegistrySnapshot, switches: BuiltinSwitches) -> Self {
+        let tools = ToolRegistry::from_snapshot(&whole);
+        let names = whole.canonical_tools().into_iter().map(|(name, _)| name);
+        for name in names.filter(|name| switches.turns_off(name)) {
+            tools.remove(&name);
+        }
+        let mut kernel = crate::tool::kernel::kernel_tools();
+        kernel.retain(|tool| !switches.turns_off(tool.name.as_str()));
+        Self {
+            tools: tools.snapshot(),
+            kernel,
+            whole,
+            switches,
+        }
+    }
+    fn is_switched_off(&self, name: &str) -> bool {
+        self.whole.resolve(name).is_some() && self.tools.resolve(name).is_none()
+    }
 }
 impl RuntimeSourceOwner for HostTools {
     fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {
         Some(&self.tools)
     }
-    fn kernel_tools(&self) -> &[ToolSchema] {
-        &self.kernel
-    }
 }
 
-fn host(sources: &BTreeMap<RuntimeSourceId, RuntimeSource>) -> &RuntimeSource {
+/// The tools of hya itself.
+fn host(sources: &BTreeMap<RuntimeSourceId, RuntimeSource>) -> &HostTools {
     let mut sources = sources.values().rev();
     sources
-        .find(|s| s.id.kind == RuntimeSourceKind::Host)
+        .find_map(|s| s.builtin.as_deref())
         .unwrap_or_else(|| unreachable!("every catalog has a Host source"))
 }
 
-/// The tools of the Host source.
-fn host_tools(sources: &BTreeMap<RuntimeSourceId, RuntimeSource>) -> &ToolRegistrySnapshot {
-    let tools = host(sources).owner.native_tools();
-    tools.unwrap_or_else(|| unreachable!("the Host source has tools"))
+/// The bundles without agents, whose tools every agent may use.
+fn agentless(catalog: &AgentCatalog) -> HashSet<&str> {
+    let bundles = catalog.bundles().bundles().iter();
+    bundles
+        .filter(|b| b.agents().is_empty())
+        .map(|b| b.identity().id.as_str())
+        .collect()
 }
 
 /// Every provider of every tool name. A source that declares the mount of a
@@ -4956,9 +5037,10 @@ fn host_tools(sources: &BTreeMap<RuntimeSourceId, RuntimeSource>) -> &ToolRegist
 fn tool_nodes(
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
     agentless: &HashSet<&str>,
+    host: &ToolRegistrySnapshot,
+    kernel: &[ToolSchema],
 ) -> Vec<MountNode> {
     let mut nodes = Vec::new();
-    let host = host_tools(sources);
     for src in sources.values() {
         for ex in &src.exports {
             let aliases = ex.aliases.iter().filter(|_| !is_private(src, agentless));
@@ -4967,26 +5049,26 @@ fn tool_nodes(
                 nodes.push(src.tool_node(name, &ex.canonical_name, effect));
             }
         }
-        for tool in src.owner.kernel_tools() {
-            let name = tool.name.as_str();
-            nodes.push(src.tool_node(name, name, Some(EffectClass::SessionControl)));
-        }
-        let Some(native) = src.owner.native_tools() else {
-            continue;
-        };
         if src.id.kind == RuntimeSourceKind::Host {
-            for (name, tool) in native.canonical_tools() {
+            for tool in kernel {
+                let name = tool.name.as_str();
+                nodes.push(src.tool_node(name, name, Some(EffectClass::SessionControl)));
+            }
+            for (name, tool) in host.canonical_tools() {
                 let effect = if tool.permission == ToolPermission::ReadOnly {
                     Some(EffectClass::ReadOnly)
                 } else {
                     src.tool_effect_class(&name)
                 };
-                for slot in std::iter::once(&name).chain(&native.aliases_for_canonical(&name)) {
+                for slot in std::iter::once(&name).chain(&host.aliases_for_canonical(&name)) {
                     nodes.push(src.tool_node(slot, &name, effect));
                 }
             }
             continue;
         }
+        let Some(native) = src.owner.native_tools() else {
+            continue;
+        };
         for (name, _) in native.canonical_tools() {
             if keeps_protected(host, &name, native.declared_override(&name)) {
                 tracing::warn!(source = %src.id, tool = name, "ignoring a tool with a protected name");
@@ -4998,14 +5080,15 @@ fn tool_nodes(
     nodes
 }
 
-/// The tool that serves each name with more than one provider.
-fn tool_masks(table: &BusMountTable) -> SMap {
+/// The tool that serves each name with more than one provider. A builtin that is
+/// turned off still counts as one, so its name goes to the provider below.
+fn tool_masks(table: &BusMountTable, host: &HostTools) -> SMap {
     let mounts = table.entries().iter();
     mounts
         .filter_map(|(point, mount)| {
             let (name, stack) = (point.strip_prefix("hya.tool/")?, mount.exclusive()?);
             let tool = stack.active()?.canonical_name.clone()?;
-            (stack.stack.len() > 1).then(|| (name.to_owned(), tool))
+            (stack.stack.len() > 1 || host.is_switched_off(name)).then(|| (name.to_owned(), tool))
         })
         .collect()
 }
@@ -5204,12 +5287,12 @@ fn skill_index<'a>(
 }
 /// `resource_view.allow` entry that selects every skill in the agent's plane.
 const ALL_SKILLS: &str = "harness:skill/*";
-/// The name in the reference to a harness tool.
 /// Whether the tool with this harness id loads skills.
 fn loads_skills(id: &str) -> bool {
     let contract = harness_name(id).and_then(contract);
     contract.is_some_and(|c| c.action() == Some(TargetAction::Skill))
 }
+/// The name in the reference to a harness tool.
 fn harness_name(r: &str) -> Option<&str> {
     r.strip_prefix("harness:tool/")
         .or_else(|| r.strip_prefix("harness:mcp/"))

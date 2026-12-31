@@ -134,7 +134,10 @@ async fn run_lead(
         work.extend(missing_deliverables(gate));
         let proj = engine.read_projection_shared(session).await?;
         let narr = narration(&proj, finish).or_else(|| {
-            if ran_known_tool || notices != 0 {
+            if ran_known_tool
+                || notices != 0
+                || engine.runtime_registry().switches().leaves_no_tools()
+            {
                 return None;
             }
             let offline = proj

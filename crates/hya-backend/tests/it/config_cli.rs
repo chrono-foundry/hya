@@ -284,15 +284,50 @@ async fn validates_only_trusted_registered_project_layers() -> anyhow::Result<()
             serde_json::to_string(&project)?
         ),
     )?;
-    let output = run(home.path(), &args)?;
-    assert!(!output.status.success());
-    let error: Value = serde_json::from_slice(&output.stdout)?;
-    assert!(
-        error["error"]
-            .as_str()
-            .context("error diagnostic")?
-            .contains("forbidden project key"),
-        "{error}"
-    );
+    for local in [
+        "models_file = 'forbidden.toml'",
+        "[tools.builtin]\ndisable = ['bash']",
+    ] {
+        write(home.path(), "project/.hya/config.local.toml", local)?;
+        let output = run(home.path(), &args)?;
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_slice(&output.stdout)?;
+        assert!(
+            error["error"]
+                .as_str()
+                .context("error diagnostic")?
+                .contains("forbidden project key"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+/// The keys of `tools.builtin` may come from different layers.
+#[test]
+fn builtin_switches_are_checked_after_the_layers_are_merged() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let danger = "dangerously_disable_read_and_leave_model_without_any_tools = true";
+    write(
+        home.path(),
+        "config/profiles/bare-model.toml",
+        &format!("[tools.builtin]\n{danger}\n"),
+    )?;
+    for (all, valid) in [(true, true), (false, false)] {
+        write(
+            home.path(),
+            "config/config.toml",
+            &format!(
+                "schema_version = 3\nprofile = 'bare-model'\n[tools.builtin]\ndisable_all = {all}\n"
+            ),
+        )?;
+        let output = run(home.path(), &["config", "validate", "--json"])?;
+        assert_eq!(
+            output.status.success(),
+            valid,
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     Ok(())
 }

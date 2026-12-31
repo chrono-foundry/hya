@@ -7,6 +7,8 @@ mod bare_launch;
 mod bare_runtime;
 mod break_glass;
 mod bridge_cli;
+#[cfg(unix)]
+mod builtin_switches;
 mod bundle;
 mod bundle_api;
 mod bundle_cli;

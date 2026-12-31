@@ -65,13 +65,18 @@ pub fn compose(
         })
         .map(|(n, l)| format!("- {n}: {l}\n"))
         .collect();
+    let tools = if tools.is_empty() {
+        tools
+    } else {
+        format!("<tools>\n{tools}</tools>\n\n")
+    };
     let rules: String = file_operations
         .into_iter()
         .chain(RULES)
         .map(|r| format!("- {r}\n"))
         .collect();
     format!(
-        "{INTRO}\n\n<tools>\n{tools}</tools>\n\n<rules>\n{rules}</rules>\n\n<cwd>\n{}\n</cwd>",
+        "{INTRO}\n\n{tools}<rules>\n{rules}</rules>\n\n<cwd>\n{}\n</cwd>",
         cwd.display()
     )
 }
@@ -125,6 +130,8 @@ mod tests {
         assert_eq!(prompt.matches("- grep:").count(), 1);
         assert!(prompt.contains("<rules>\n- Custom rule.\n- Task files"));
         assert!(!prompt.contains("Serialize changes"));
+        let without_tools = compose(Path::new("/w"), |_| false, &lead, &[], None);
+        assert!(!without_tools.contains("<tools>"));
 
         assert_eq!(
             shell_rule("bash", &["read", "grep", "edit", "write"]),
