@@ -5,7 +5,6 @@ use super::{
 };
 use ring::digest::{Context, SHA256};
 use sevenz_rust2::{ArchiveReader, ArchiveReaderOptions, EncoderMethod, Password};
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 const BLOCK: usize = 64 * 1024;
@@ -14,8 +13,8 @@ const BLOCK: usize = 64 * 1024;
 // Hash exactly the bytes the strict reader saw, even if the file changes.
 // Accept only a disjoint, gap-free cover of the whole file. Any other access
 // pattern, including duplicate reads, falls back to the in-memory verifier.
-struct ObservedFile {
-    file: io::BufReader<File>,
+struct ObservedFile<R> {
+    file: io::BufReader<R>,
     pos: u64,
     hashed: u64,
     hash: Context,
@@ -23,7 +22,7 @@ struct ObservedFile {
     pending_bytes: usize,
 }
 
-impl Read for ObservedFile {
+impl<R: Read> Read for ObservedFile<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(out)?;
         if n == 0 {
@@ -51,14 +50,14 @@ impl Read for ObservedFile {
     }
 }
 
-impl Seek for ObservedFile {
+impl<R: Seek> Seek for ObservedFile<R> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         self.pos = self.file.seek(to)?;
         Ok(self.pos)
     }
 }
 
-impl ObservedFile {
+impl<R> ObservedFile<R> {
     fn matches(mut self, len: u64, sha: &[u8; 32]) -> bool {
         self.pending.sort_unstable_by_key(|(offset, _)| *offset);
         for (offset, bytes) in self.pending {
@@ -72,10 +71,11 @@ impl ObservedFile {
     }
 }
 
-pub fn try_decode_native_metadata(
+/// `archive` is the signed archive with the SHA-256 that its signature covers.
+pub fn try_decode_native_metadata<R: Read + Seek>(
     len: usize,
     expected_digest: &str,
-    archive: Option<(File, &[u8; 32])>,
+    archive: Option<(R, &[u8; 32])>,
     read: impl FnMut(usize, &mut [u8]) -> bool,
 ) -> Option<PreparedCatalog> {
     PreparedCatalog::try_decode_native_metadata(
@@ -86,9 +86,9 @@ pub fn try_decode_native_metadata(
     )
 }
 
-struct Archive<'a>(File, &'a [u8; 32]);
+struct Archive<'a, R>(R, &'a [u8; 32]);
 
-impl super::NativeArchive for Archive<'_> {
+impl<R: Read + Seek> super::NativeArchive for Archive<'_, R> {
     fn verify(
         self,
         len: usize,
@@ -99,14 +99,15 @@ impl super::NativeArchive for Archive<'_> {
     }
 }
 
-pub(super) fn check_native_archive(
-    file: File,
+pub(super) fn check_native_archive<R: Read + Seek>(
+    mut file: R,
     sha: &[u8; 32],
     prepared_len: usize,
     library: &str,
     decode: impl FnOnce(&mut dyn Read) -> Option<PreparedCatalog>,
 ) -> Option<PreparedCatalog> {
-    let len = file.metadata().ok()?.len();
+    let len = file.seek(SeekFrom::End(0)).ok()?;
+    file.rewind().ok()?;
     if len > PUBLIC_PACKAGE_MAX_BYTES as u64 {
         return None;
     }

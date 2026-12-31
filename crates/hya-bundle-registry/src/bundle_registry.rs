@@ -2594,9 +2594,22 @@ fn stored_bundle_verifier(
     cached_bundle_verifier().ok().map(|(verifier, _)| verifier)
 }
 
+/// A row whose large values stay in SQLite until a worker streams them.
+struct DeferredRecord {
+    len: i64,
+    rowid: i64,
+    /// Length of an inline signed archive.
+    archive_len: Option<i64>,
+    index: usize,
+}
+
+trait ArchiveSource: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ArchiveSource for T {}
+
 // Runtime snapshots only retain metadata after verifying the extracted library.
-// Stream large native records in bounded chunks. Raw snapshots, inline
-// archives, missing libraries and noncanonical rows keep the full path.
+// Stream large native records and their signed archives in bounded chunks,
+// from the archive file or, for an inline archive, from the row. Raw snapshots,
+// missing libraries and noncanonical rows keep the full path.
 async fn runtime_records(
     mut tx: Transaction<'static, Sqlite>,
     dir: PathBuf,
@@ -2613,19 +2626,30 @@ async fn runtime_records(
 > {
     let rows = sqlx::query(
         "SELECT rowid, bundle_id, version, publisher, source_digest, prepared_digest,
-            CASE WHEN trust_tier IN ('local', 'official') AND signed_archive IS NULL
-                AND typeof(prepared_bytes) = 'blob'
-                AND length(prepared_bytes) >= 262144 THEN X'' ELSE prepared_bytes END AS prepared_bytes,
+            iif(large, X'', prepared_bytes) AS prepared_bytes,
             length(prepared_bytes) AS payload_len, installed_at, trust_tier, archive_sha256,
-            sigstore_bundle_json, signed_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY"
-    ).fetch_all(&mut *tx).await?;
+            sigstore_bundle_json, iif(large, NULL, signed_archive) AS signed_archive,
+            length(signed_archive) AS archive_len
+        FROM (SELECT rowid, *, trust_tier IN ('local', 'official')
+                AND typeof(signed_archive) IN ('null', 'blob')
+                AND typeof(prepared_bytes) = 'blob'
+                AND length(prepared_bytes) >= 262144 AS large FROM installed_bundle)
+        ORDER BY bundle_id COLLATE BINARY",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     let mut records = Vec::with_capacity(rows.len());
     let mut deferred = Vec::new();
     for row in rows {
         let record = record_from_row(&row)?;
         let len: i64 = row.try_get("payload_len")?;
         if record.prepared_bytes.is_empty() && len > 0 {
-            deferred.push((len, row.try_get::<i64, _>("rowid")?, records.len()));
+            deferred.push(DeferredRecord {
+                len,
+                rowid: row.try_get("rowid")?,
+                archive_len: row.try_get("archive_len")?,
+                index: records.len(),
+            });
         }
         records.push(record);
     }
@@ -2637,7 +2661,7 @@ async fn runtime_records(
         let policy = OfficialPolicy::hya_official_bundles();
         let verifier = deferred
             .iter()
-            .any(|&(_, _, i)| records[i].trust_tier == TrustTier::Official)
+            .any(|d| records[d.index].trust_tier == TrustTier::Official)
             .then(|| {
                 stored_bundle_verifier(
                     #[cfg(test)]
@@ -2651,8 +2675,8 @@ async fn runtime_records(
             let db = std::sync::Mutex::new(
                 tokio::runtime::Handle::current().block_on(tx.lock_handle())?,
             );
-            let decode = |record: &BundleRegistryRecord, rowid, len| {
-                let (len, blob) = blob::Blob::open(&db, rowid, len)?;
+            let decode = |record: &BundleRegistryRecord, row: &DeferredRecord| {
+                let (len, blob) = blob::Blob::open(&db, c"prepared_bytes", row.rowid, row.len)?;
                 // The label alone cannot grant official trust. Verify the signature
                 // before opening the archive. A miss falls back to full verification.
                 let official = record.trust_tier == TrustTier::Official;
@@ -2666,8 +2690,14 @@ async fn runtime_records(
                         .as_ref()?
                         .verify_artifact_bundle(*sha, sig, &policy)
                         .ok()?;
-                    let path = archive_path_in(archive_cache_dir.as_deref()?, sha);
-                    Some((open_archive(&path).ok()?.0, sha))
+                    let source: Box<dyn ArchiveSource> = if let Some(len) = row.archive_len {
+                        let blob = blob::Blob::open(&db, c"signed_archive", row.rowid, len)?;
+                        Box::new(blob::BlobReader::new(blob))
+                    } else {
+                        let path = archive_path_in(archive_cache_dir.as_deref()?, sha);
+                        Box::new(open_archive(&path).ok()?.0)
+                    };
+                    Some((source, sha))
                 } else {
                     None
                 };
@@ -2682,14 +2712,14 @@ async fn runtime_records(
                 }
                 Some(catalog)
             };
-            deferred.sort_unstable_by_key(|&(len, _, _)| std::cmp::Reverse(len));
+            deferred.sort_unstable_by_key(|d| std::cmp::Reverse(d.len));
             let work = deferred.into_iter().enumerate().collect();
-            for (rowid, index, catalog) in map_queue(work, |(len, rowid, index)| {
-                let record = &records[index];
-                let verified = decode(record, rowid, len)
+            for (rowid, index, catalog) in map_queue(work, |row: DeferredRecord| {
+                let record = &records[row.index];
+                let verified = decode(record, &row)
                     .and_then(|p| check_record_identity(record, p).ok())
                     .filter(|p| extract_native_library(&dir, p.bundle()).is_ok());
-                (rowid, index, verified)
+                (row.rowid, row.index, verified)
             }) {
                 if let Some(p) = catalog {
                     ready.insert(
@@ -2706,11 +2736,12 @@ async fn runtime_records(
     .await
     .map_err(|e| data_err(format!("runtime bundle reader failed: {e}")))??;
     for (rowid, index) in misses {
-        records[index].prepared_bytes =
-            sqlx::query_scalar("SELECT prepared_bytes FROM installed_bundle WHERE rowid = ?")
-                .bind(rowid)
-                .fetch_one(&mut *tx)
-                .await?;
+        (records[index].prepared_bytes, records[index].signed_archive) = sqlx::query_as(
+            "SELECT prepared_bytes, signed_archive FROM installed_bundle WHERE rowid = ?",
+        )
+        .bind(rowid)
+        .fetch_one(&mut *tx)
+        .await?;
     }
     Ok((tx, records, ready))
 }

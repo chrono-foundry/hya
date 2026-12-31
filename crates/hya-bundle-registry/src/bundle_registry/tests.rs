@@ -597,7 +597,7 @@ async fn large_runtime_catalogs_stream_without_trusting_cached_files()
     let stripped = crate::bundle::try_decode_native_metadata(
         bytes.len(),
         prep.digest(),
-        None,
+        None::<(File, _)>,
         |offset, out| {
             assert!(out.len() <= 64 * 1024);
             out.copy_from_slice(&bytes[offset..offset + out.len()]);
@@ -1239,6 +1239,40 @@ async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
     assert_archive_tier(&reg, TrustTier::Local).await?;
     std::fs::write(&path, &archive)?;
     assert_archive_tier(&reg, TrustTier::Official).await?;
+
+    // An archive kept in the row is streamed with the same checks.
+    std::fs::remove_file(&path)?;
+    assert_archive_tier(&reg, TrustTier::Local).await?;
+    let mut flipped = archive.clone();
+    flipped[archive.len() / 2] ^= 1;
+    for (inline, tier) in [
+        (&archive, TrustTier::Official),
+        (&other, TrustTier::Local),
+        (&flipped, TrustTier::Local),
+        (&archive[..archive.len() / 2].to_vec(), TrustTier::Local),
+        (&Vec::new(), TrustTier::Local),
+        (&archive, TrustTier::Official),
+    ] {
+        sqlx::query("UPDATE installed_bundle SET signed_archive = ?")
+            .bind(inline.as_slice())
+            .execute(&reg.pool)
+            .await?;
+        assert_archive_tier(&reg, tier).await?;
+        let (tx, records, ready) = runtime_records(
+            reg.pool.begin().await?,
+            reg.native_cache_dir(),
+            None,
+            None,
+            reg.trusted_root_dir.clone(),
+        )
+        .await?;
+        drop(tx);
+        // Only a verified row stays out of memory. Any other gets the full check.
+        let streamed = tier == TrustTier::Official;
+        assert_eq!(ready.contains_key("test/arch"), streamed);
+        assert_eq!(records[0].prepared_bytes.is_empty(), streamed);
+        assert_eq!(records[0].signed_archive.is_none(), streamed);
+    }
     sqlx::query("UPDATE installed_bundle SET sigstore_bundle_json = '{}'")
         .execute(&reg.pool)
         .await?;

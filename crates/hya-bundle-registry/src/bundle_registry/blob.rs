@@ -3,6 +3,8 @@
 
 use libsqlite3_sys as sqlite;
 use sqlx::sqlite::LockedSqliteHandle;
+use std::ffi::CStr;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Mutex;
 
 type Connection<'a> = Mutex<LockedSqliteHandle<'a>>;
@@ -27,7 +29,12 @@ impl Drop for Blob<'_, '_> {
 }
 
 impl<'a, 'db> Blob<'a, 'db> {
-    pub(super) fn open(db: &'a Connection<'db>, rowid: i64, len: i64) -> Option<(usize, Self)> {
+    pub(super) fn open(
+        db: &'a Connection<'db>,
+        column: &'static CStr,
+        rowid: i64,
+        len: i64,
+    ) -> Option<(usize, Self)> {
         let len = i32::try_from(len).ok()?;
         let mut raw = std::ptr::null_mut();
         {
@@ -39,7 +46,7 @@ impl<'a, 'db> Blob<'a, 'db> {
                     guard.as_raw_handle().as_ptr(),
                     c"main".as_ptr(),
                     c"installed_bundle".as_ptr(),
-                    c"prepared_bytes".as_ptr(),
+                    column.as_ptr(),
                     rowid,
                     0,
                     &mut raw,
@@ -65,5 +72,44 @@ impl<'a, 'db> Blob<'a, 'db> {
             sqlite::sqlite3_blob_read(self.raw, buf.as_mut_ptr().cast(), size, offset)
                 == sqlite::SQLITE_OK
         }
+    }
+}
+
+/// Reads a blob like a file.
+pub(super) struct BlobReader<'a, 'db> {
+    blob: Blob<'a, 'db>,
+    len: usize,
+    pos: usize,
+}
+
+impl<'a, 'db> BlobReader<'a, 'db> {
+    pub(super) fn new((len, blob): (usize, Blob<'a, 'db>)) -> Self {
+        Self { blob, len, pos: 0 }
+    }
+}
+
+impl Read for BlobReader<'_, '_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = out.len().min(self.len.saturating_sub(self.pos));
+        if n > 0 && !self.blob.read(self.pos, &mut out[..n]) {
+            return Err(io::Error::other("read registry blob"));
+        }
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Seek for BlobReader<'_, '_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let (base, offset) = match to {
+            SeekFrom::Start(pos) => (pos, 0),
+            SeekFrom::End(offset) => (self.len as u64, offset),
+            SeekFrom::Current(offset) => (self.pos as u64, offset),
+        };
+        let pos = base
+            .checked_add_signed(offset)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        self.pos = usize::try_from(pos).map_err(|_| io::ErrorKind::InvalidInput)?;
+        Ok(pos)
     }
 }
