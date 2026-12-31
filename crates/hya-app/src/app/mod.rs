@@ -122,7 +122,9 @@ use hya_bus_host::load::native_rpc;
 #[cfg(not(all(unix, feature = "native-v3")))]
 use hya_bus_host::load::native_v3;
 pub use hya_bus_host::load::{bundle_runtime, plugin_adapter, plugins};
-use hya_bus_host::load::{bus_bridge, project_plugins, runtime_reconcile, runtime_source};
+use hya_bus_host::load::{
+    bus_bridge, project_mcp, project_plugins, runtime_reconcile, runtime_source,
+};
 pub use plugin_adapter::host_info;
 
 #[cfg(test)]

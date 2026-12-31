@@ -225,6 +225,10 @@ After saving the configuration, restart the Hya daemon from your terminal to loa
 hya server restart
 ```
 
+To share a server with everyone who works on a repository, add the same section to `.hya/config.toml` in its root. Hya starts it for sessions of that [Project](projects-and-permissions.md) only, and only after you trust the folder with `hya trust set all .`. The server runs in that root and starts with the first turn in the Project; listing or opening its sessions starts nothing. Its tools appear in the sessions; the `/mcp` list shows the servers from your own configuration.
+
+With `hya server`, a turn waits up to 10 seconds for a server of its Project and then runs without it. The tools join a later turn once the server connects. The next turn applies an edit of the section and restarts a server that exited. A server that failed to connect is tried again after you edit its section or run `hya server reload`.
+
 `hya server` answers while its MCP servers are still connecting. A local `hya exec` run waits for them before its first request, so the model always sees their tools. A server that fails to connect is reported on stderr and the run goes on without it. `timeout_ms` limits how long a server that does not answer can hold a run up (default 30 seconds for each step).
 
 ### Managing servers live with `/mcp`

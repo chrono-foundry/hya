@@ -68,8 +68,8 @@ pub use {
         AgentModelConfiguration, AgentResourcePolicy, BuiltinCommand, BundleCommandTemplate,
         CatalogPublisher, IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
         RuntimeRefreshError, RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport,
-        RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema,
-        TurnBinding, elected_reducers,
+        RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeDefaults, ScopeOverlay,
+        SourceSchema, TurnBinding, elected_reducers,
     },
     sidecar::{
         BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,

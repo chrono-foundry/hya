@@ -41,7 +41,8 @@ pub(crate) async fn agent_rows(
         .bind(st.command_catalog())
         .await
         .map_err(|e| V2Error::internal(e.to_string()))?;
-    let def = st.default_agent();
+    let project = binding.scope_default_agent().map(str::to_owned);
+    let def = project.or_else(|| st.default_agent());
     let def = def.as_deref();
     let mut rows: Vec<_> = binding
         .agent_catalog()

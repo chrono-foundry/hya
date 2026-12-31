@@ -41,6 +41,11 @@ impl PreparedMcpServer {
             self._client.shutdown().await;
         }
     }
+    /// Whether the connection ended, for example because the process exited.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self._client.is_closed()
+    }
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -70,7 +75,16 @@ impl PreparedMcpServer {
 }
 
 pub async fn prepare(name: String, config: McpServerConfig) -> Result<PreparedMcpServer, McpError> {
-    connect_server(name, config, None).await
+    connect_server(name, config, None, false).await
+}
+
+/// Like [`prepare`], with the process of a stdio server started in `dir`.
+pub async fn prepare_in(
+    name: String,
+    config: McpServerConfig,
+    dir: PathBuf,
+) -> Result<PreparedMcpServer, McpError> {
+    connect_server(name, config, Some(dir), false).await
 }
 
 pub async fn prepare_bundle(
@@ -90,13 +104,14 @@ pub async fn prepare_bundle(
         root.to_string_lossy().into_owned(),
     );
     config.env = Some(env);
-    connect_server(name, config, Some(root)).await
+    connect_server(name, config, Some(root), true).await
 }
 
 async fn connect_server(
     name: String,
     config: McpServerConfig,
-    bundle_root: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    clear_env: bool,
 ) -> Result<PreparedMcpServer, McpError> {
     let timeout = config
         .timeout_ms
@@ -116,8 +131,12 @@ async fn connect_server(
             }
         },
         None => {
-            let (c, g) =
-                McpClient::spawn(&config.command, config.env.as_ref(), bundle_root.as_deref())?;
+            let (c, g) = McpClient::spawn(
+                &config.command,
+                config.env.as_ref(),
+                dir.as_deref(),
+                clear_env,
+            )?;
             (c, Some(g))
         }
     };

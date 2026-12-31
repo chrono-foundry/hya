@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -412,7 +413,7 @@ impl RuntimeReconciler {
                 async move {
                     match source.spec {
                         DesiredSpec::Mcp(c) => match resolve_secrets(c) {
-                            Ok(c) => prepare_mcp(source.id, c).await,
+                            Ok(c) => prepare_mcp(source.id, c, None).await,
                             Err(e) => Err((source.id, e)),
                         },
                         DesiredSpec::Plugin(p) => {
@@ -609,9 +610,12 @@ impl RuntimeSourceOwner for McpOwner {
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(self.0.shutdown())
     }
+    fn has_stopped(&self) -> bool {
+        self.0.is_closed()
+    }
 }
 
-fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
+pub(super) fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
     spec.enabled = Some(spec.enabled != Some(false));
     spec.env = Some(spec.env.unwrap_or_default());
     let default_ms = crate::plugin::mcp::client::DEFAULT_CALL_TIMEOUT.as_millis() as u64;
@@ -624,10 +628,19 @@ fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
     spec
 }
 
-async fn prepare_mcp(id: SourceId, config: McpServerConfig) -> PreparedResult {
-    let server = crate::plugin::mcp::prepare(id.configured_id().to_string(), config.clone())
-        .await
-        .map_err(|e| (id.clone(), format!("MCP_START_FAILED: {e}")))?;
+/// Start a server. A stdio server runs in `dir`, or in the directory of this process.
+pub(super) async fn prepare_mcp(
+    id: SourceId,
+    config: McpServerConfig,
+    dir: Option<PathBuf>,
+) -> PreparedResult {
+    use crate::plugin::mcp::{prepare, prepare_in};
+    let name = id.configured_id().to_string();
+    let server = match dir {
+        Some(dir) => prepare_in(name, config.clone(), dir).await,
+        None => prepare(name, config.clone()).await,
+    }
+    .map_err(|e| (id.clone(), format!("MCP_START_FAILED: {e}")))?;
     let (tools, resources) = (server.tools_with_effects(), server.resources());
     let prefix = format!("mcp__{}__", server.name());
     let ns = Arc::new(ToolNamespace {

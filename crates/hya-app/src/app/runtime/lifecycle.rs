@@ -6,7 +6,7 @@ use crate::app::{
     control::McpControl, host_runtime::AppHostRuntime, tasks::TaskGroup,
 };
 use crate::core_kernel::CoreError;
-use crate::engine::{AgentSpec, DRAIN_DEADLINE, SessionEngine, TurnDrainReport};
+use crate::engine::{AgentSpec, CatalogScope, DRAIN_DEADLINE, SessionEngine, TurnDrainReport};
 use crate::permission::AskRequest;
 use crate::tool::{QuestionRequest, host_runtime::HostRuntime, host_runtime::NativeDriver};
 use anyhow::Context as _;
@@ -141,6 +141,42 @@ impl<S: RuntimeLifecycle> BuiltSessionEngine<S> {
         &mut self,
     ) -> Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>> {
         self.questions.take()
+    }
+
+    /// The default model of `workdir`: that of its Project, else `model`. The
+    /// second value says why the Project's settings do not apply in full.
+    pub async fn project_model(
+        &self,
+        model: &ModelRef,
+        workdir: &Path,
+    ) -> anyhow::Result<(ModelRef, Vec<String>)> {
+        let mut binding = self.engine.bind_root_runtime(workdir).await?;
+        // The first turn needs the servers anyway, and the warnings name those that fail.
+        if self.engine.start_turn_sources(binding.scope()).await {
+            binding = self.engine.bind_root_runtime(workdir).await?;
+        }
+        let router = self.engine.provider_router();
+        let base =
+            crate::app::agent_model_control::base_model(&binding, router.as_ref(), model).clone();
+        let shared = self.engine.catalog_diagnostics(&CatalogScope::Global).await;
+        let mut warnings = self.engine.catalog_diagnostics(binding.scope()).await;
+        warnings.retain(|line| !shared.contains(line));
+        let wanted = binding.scope_defaults().map_or(&[][..], |d| &d.models);
+        if let Some(first) = wanted.first()
+            && !wanted.contains(&base)
+        {
+            warnings.push(format!(
+                "project config sets the default model `{first}`, which no provider serves; using `{base}`"
+            ));
+        }
+        if let Some(agent) = binding.scope_defaults().and_then(|d| d.agent.as_ref())
+            && binding.scope_default_agent().is_none()
+        {
+            warnings.push(format!(
+                "project config sets `default_agent = \"{agent}\"`, but no loaded bundle has this agent"
+            ));
+        }
+        Ok((base, warnings))
     }
 
     pub async fn effective_root_model(

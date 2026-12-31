@@ -329,3 +329,197 @@ fn a_known_slash_command_is_expanded_and_other_text_is_not() -> TestResult {
     let _server = r.server()?;
     check("routed")
 }
+
+/// An MCP server with one tool. It appends the directory it starts in to `argv[1]`
+/// and its process ID to `argv[1].pids`.
+const MCP: &str = r#"
+import json, os, sys
+with open(sys.argv[1], "a") as started:
+    started.write(os.getcwd() + "\n")
+with open(sys.argv[1] + ".pids", "a") as pids:
+    pids.write(f"{os.getpid()}\n")
+for line in sys.stdin:
+    call = json.loads(line)
+    if "id" not in call:
+        continue
+    if call["method"] == "initialize":
+        result = {"protocolVersion": call["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "p", "version": "1"}}
+    elif call["method"] == "tools/list":
+        result = {"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]}
+    else:
+        result = {"resources": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}), flush=True)
+"#;
+
+#[test]
+fn the_config_of_a_trusted_project_applies_to_its_own_runs_only() -> TestResult {
+    let r = Runs::new("hya-exec-project", |_| say("fine"))?;
+    let root = r.s.0.canonicalize()?;
+    let script = root.join("mcp.py");
+    std::fs::write(&script, MCP)?;
+    let started = |name: &str| root.join(format!("started-{name}"));
+    let server = |name: &str| {
+        format!(
+            "[mcp.{name}]\ncommand = [\"python3\", {script:?}, {:?}]\nexposure = \"direct\"\n",
+            started(name)
+        )
+    };
+    let user = root.join("config/hya/config.toml");
+    let config = std::fs::read_to_string(&user)?;
+    std::fs::write(&user, format!("{config}{}", server("user")))?;
+
+    let own = |name: &str| {
+        format!(
+            "default_model = \"stub/two\"\nreasoning = \"high\"\n{}[mcp.user]\nenabled = false\n",
+            server(name)
+        )
+    };
+    for (name, config, trust) in [
+        ("alpha", own("alpha"), Some("all")),
+        ("beta", server("beta"), Some("all")),
+        ("gamma", own("gamma"), Some("limited")),
+        ("delta", own("delta"), None),
+    ] {
+        let dir = root.join("work").join(name);
+        std::fs::create_dir_all(dir.join(".hya"))?;
+        std::fs::write(dir.join(".hya/config.toml"), config)?;
+        if let Some(trust) = trust {
+            let dir = dir.to_string_lossy();
+            let out = r.s.hya().args(["trust", "set", trust, &dir]).output()?;
+            assert_success("trust", &out);
+        }
+    }
+    // The model, MCP tools and stderr of one run in the project `name`.
+    let run = |name: &str, flags: &[&str]| -> Res<(String, Vec<String>, String)> {
+        r.requests.try_iter().for_each(drop);
+        let mut cmd = r.hya();
+        cmd.current_dir(root.join("work").join(name));
+        let out = run_bounded(
+            cmd.args(flags).args(["exec", "hello"]),
+            Duration::from_secs(60),
+        )?;
+        assert_success(name, &out);
+        let request = r.requests.try_recv()?;
+        let tools = request["tools"].as_array().into_iter().flatten();
+        let names = tools.filter_map(|t| t["function"]["name"].as_str());
+        let mut mcp: Vec<_> = names
+            .filter_map(|n| n.strip_prefix("mcp__")?.strip_suffix("__echo"))
+            .map(str::to_owned)
+            .collect();
+        mcp.sort_unstable();
+        let model = request["model"].as_str().unwrap_or_default().to_owned();
+        Ok((model, mcp, String::from_utf8(out.stderr)?))
+    };
+    let check = |mode: &str| -> TestResult {
+        // A server of the user can connect after `hya server` starts to answer.
+        let mut tries = 0;
+        let beta = loop {
+            let got = run("beta", &[])?;
+            tries += 1;
+            if got.1.len() > 1 || tries == 20 {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(beta.0, "one", "{mode}");
+        assert_eq!(beta.1, ["beta", "user"], "{mode}");
+        let alpha = run("alpha", &[])?;
+        assert_eq!(alpha.0, "two", "{mode}");
+        assert_eq!(alpha.1, ["alpha"], "{mode}");
+        let chosen = run("alpha", &["-m", "stub/one"])?;
+        assert_eq!(chosen.0, "one", "{mode}");
+        for name in ["gamma", "delta"] {
+            let (model, tools, err) = run(name, &[])?;
+            assert_eq!(model, "one", "{mode} {name}");
+            assert_eq!(tools, ["user"], "{mode} {name}");
+            assert!(!started(name).exists(), "{mode}: {name} started its server");
+            assert!(!err.contains("project config"), "{mode} {name}: {err}");
+        }
+        Ok(())
+    };
+    check("direct")?;
+    let (_, _, err) = run("alpha", &[])?;
+    assert!(
+        err.contains("`reasoning`") && err.lines().count() == 1,
+        "{err}"
+    );
+    let dir = root.join("work/alpha");
+    let starts = std::fs::read_to_string(started("alpha"))?;
+    assert!(
+        starts.lines().all(|cwd| std::path::Path::new(cwd) == dir),
+        "{starts}"
+    );
+
+    std::fs::remove_file(started("alpha"))?;
+    let _server = r.server()?;
+    check("routed")?;
+    // The sessions of the project share one process, until the trust ends.
+    let starts = || std::fs::read_to_string(started("alpha"));
+    assert_eq!(starts()?.lines().count(), 1);
+    let limit =
+        r.s.hya()
+            .args(["trust", "set", "limited"])
+            .arg(&dir)
+            .output()?;
+    assert_success("trust", &limit);
+    let (model, tools, _) = run("alpha", &[])?;
+    assert_eq!(
+        (model.as_str(), &tools[..]),
+        ("one", &["user".to_owned()][..])
+    );
+    assert_eq!(starts()?.lines().count(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_or_dead_project_mcp_server_does_not_break_a_daemon() -> TestResult {
+    let r = Runs::new("hya-exec-project-mcp", |_| say("fine"))?;
+    let root = r.s.0.canonicalize()?;
+    let (script, log) = (root.join("mcp.py"), root.join("started"));
+    std::fs::write(&script, MCP)?;
+    std::fs::create_dir_all(root.join("work/.hya"))?;
+    std::fs::write(
+        root.join("work/.hya/config.toml"),
+        format!(
+            "[mcp.good]\ncommand = [\"python3\", {script:?}, {log:?}]\nexposure = \"direct\"\n[mcp.slow]\ncommand = [\"sleep\", \"600\"]\n"
+        ),
+    )?;
+    let trust = ["trust", "set", "all"];
+    let out = r.s.hya().args(trust).arg(root.join("work")).output()?;
+    assert_success("trust", &out);
+
+    let server = r.server()?;
+    let offers_good = || {
+        r.requests.try_iter().last().is_some_and(|request| {
+            let tools = request["tools"].as_array().into_iter().flatten();
+            tools
+                .filter_map(|t| t["function"]["name"].as_str())
+                .any(|n| n == "mcp__good__echo")
+        })
+    };
+    r.run(&["exec", "first"])?;
+    assert!(offers_good());
+    let begun = std::time::Instant::now();
+    r.run(&["exec", "second"])?;
+    assert!(offers_good() && begun.elapsed() < Duration::from_secs(9));
+
+    // A turn starts a server that exited again.
+    let pids = std::fs::read_to_string(root.join("started.pids"))?;
+    assert_eq!(pids.lines().count(), 1);
+    assert_success("kill", &Command::new("kill").arg(pids.trim()).output()?);
+    std::thread::sleep(Duration::from_millis(500));
+    r.run(&["exec", "third"])?;
+    assert!(offers_good());
+    assert_eq!(std::fs::read_to_string(&log)?.lines().count(), 2);
+
+    // Reading the sessions of a project starts nothing.
+    drop(server);
+    std::fs::remove_file(&log)?;
+    let server = r.server()?;
+    let list = reqwest::get(format!("{}/v2/sessions", server.url)).await?;
+    let list: Value = list.error_for_status()?.json().await?;
+    assert_eq!(list["sessions"].as_array().map(Vec::len), Some(3));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!log.exists());
+    Ok(())
+}

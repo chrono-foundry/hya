@@ -6,6 +6,7 @@ mod launch;
 mod layers;
 mod model_file;
 mod profiles;
+mod project_settings;
 mod toml_input;
 pub(in crate::app) use toml_input::parse_toml_err;
 pub(crate) use toml_input::{format_toml_error, resolve_mcp_secrets, resolve_secret};
@@ -32,6 +33,7 @@ pub use layers::*;
 pub use model_file::*;
 pub use permissions_file::*;
 pub use profiles::*;
+pub(crate) use project_settings::ProjectSettings;
 pub use provider::startup::{ResolvedConfig, resolve};
 pub(crate) use provider::{
     CapturedModels, apply_pending_catalogs, discover_raw, expired_catalogs, fetch_pending_catalogs,

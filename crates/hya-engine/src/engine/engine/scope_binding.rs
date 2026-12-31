@@ -538,6 +538,14 @@ impl SessionEngine {
         }
         .map_err(E::runtime_refresh)
     }
+    /// Start what only turns of `scope` use, and wait a bounded time for it.
+    /// Returns whether to bind the scope again.
+    pub async fn start_turn_sources(&self, scope: &CatalogScope) -> bool {
+        match &self.catalog_refresh {
+            Some(r) => r.start_turn_sources(scope).await,
+            None => false,
+        }
+    }
     pub async fn prepare_turn_runtime(&self, lease: &TurnLease) -> R<TurnBinding> {
         let s = lease.session();
         if let Some(b) = self.active_turn_binding(s) {
@@ -547,7 +555,10 @@ impl SessionEngine {
         self.rebind_for_session_model(s, &p).await?;
         let w = session_workdir(s, &p)?;
         let opts = BindOpts::new(BundleBind::Turn, true, true);
-        let b = self.bind_projected(s, &p, &w, None, opts).await?;
+        let mut b = self.bind_projected(s, &p, &w, None, opts).await?;
+        if self.start_turn_sources(b.scope()).await {
+            b = self.bind_projected(s, &p, &w, None, opts).await?;
+        }
         lease.set_binding(b.clone());
         Ok(b)
     }
@@ -562,7 +573,12 @@ impl SessionEngine {
             None => {
                 let p = self.store.read_projection_core(parent).await?;
                 let opts = BindOpts::new(BundleBind::Work, true, true);
-                self.bind_projected(parent, &p, w, None, opts).await?
+                let b = self.bind_projected(parent, &p, w, None, opts).await?;
+                if self.start_turn_sources(b.scope()).await {
+                    self.bind_projected(parent, &p, w, None, opts).await?
+                } else {
+                    b
+                }
             }
         };
         lease.set_binding(b.clone());

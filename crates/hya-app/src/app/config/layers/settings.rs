@@ -55,6 +55,8 @@ pub struct EngineSettings {
     pub(crate) follow_default_model: bool,
     /// The launch chose its own bundles instead of the configured ones.
     bundles_overridden: bool,
+    /// The launch chose its own model instead of the configured one.
+    pub(crate) launch_model: bool,
     pub(crate) permissions_store: Option<Arc<PermissionsStore>>,
     pub(crate) launch_trust: ProjectTrustStatus,
     pub(crate) permission_mode: RuntimePermissionMode,

@@ -174,6 +174,13 @@ impl HeadlessRt {
                 self.default_agent.as_deref(),
             )
             .await?;
+            let (model, warnings) = self.built.project_model(&a.model, &a.workdir).await?;
+            for line in warnings {
+                eprintln!("hya: {line}");
+            }
+            if !self.explicit_model {
+                a.model = model;
+            }
             let model = if self.explicit_model {
                 a.model.clone()
             } else {

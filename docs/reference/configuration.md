@@ -547,8 +547,20 @@ webfetch = { enabled = false }
 
 Loaded only from registered Project roots with saved `trust = "all"` (`trust = "none"` on any root blocks opening the Project).
 
-- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools` (except [`tools.builtin`](#toolsbuiltin)), `context`, `bundles`, and `plugins`.
+- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools` (except [`tools.builtin`](#toolsbuiltin)), `context`, `bundles`, and `plugins`. Only the keys in the next table change how sessions run.
 - Project files cannot set `permissions_file`, `permission_preset` or permission rules.
+- A Project's settings apply to its own sessions, in `hya exec` and through a running server, and not to other Projects of the same server. `--pure` ignores them.
+
+| Key | Effect in the sessions of the Project |
+| --- | --- |
+| `mcp.<server>` | Starts the server for this Project only. The process of a `command` server runs in the root that configures it. A name that your own config uses too replaces your server in this Project, and `enabled = false` leaves it out. |
+| `default_model` | Model of new sessions, before your own `default_model`. A model you saved for an agent, an agent with its own model, `--model` and `HYA_MODEL` come first. If no connected provider serves the model, yours is used. |
+| `roles.<name>` | Candidates of the role that the Project's `default_model` names, as in `default_model = "@fast"`. Other roles keep your configuration. |
+| `default_agent` | Agent of new sessions, before your own `default_agent`. |
+| `bundles."<id>"` | Configuration of a bundle in the Project's `.hya/bundles`. |
+| `plugins.<id>` | `enabled` and `config` of a plugin in the Project's `.hya/plugins`. |
+
+`reasoning`, `agents`, `tools`, `context`, `bundles.builtin` and settings of bundles and plugins that you installed for yourself are accepted, but take effect in your user configuration only. A local `hya exec`, `hya goal` or `hya loop` that opens a session in the Project names such keys on standard error.
 
 <details class="guide-detail">
 <summary>Restrictions on profiles, bundles and plugins</summary>
@@ -556,6 +568,7 @@ Loaded only from registered Project roots with saved `trust = "all"` (`trust = "
 - Neither file can select a user `profile` whose `permission_preset` switches to `bypass` or sets `bypass_ignores_deny = true`. A bypass preset set in your own base config still applies when a Project file selects a profile without a preset.
 - Under `bundles.builtin`, Project files may only add known first-party IDs to `enable` (cannot change `profile` or set `disable`).
 - Under `plugins.<id>`, Project files may only set `enabled` and `config` for plugins already declared by the user or a Project plugin manifest.
+- A selected `profile` contributes the same keys as the Project file itself. Its other settings do not change a running session.
 
 </details>
 

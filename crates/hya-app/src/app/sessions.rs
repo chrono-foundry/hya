@@ -52,6 +52,7 @@ impl SessionDefaults<'_> {
     ) -> Result<(AgentName, ModelRef), ApiError> {
         let cand = requested
             .map(str::to_owned)
+            .or_else(|| binding.scope_default_agent().map(str::to_owned))
             .or_else(|| self.preferred.current())
             .unwrap_or_else(|| binding.agent_catalog().default_agent_id().to_owned());
         let def = binding.resolve_agent(&cand).ok_or_else(|| {

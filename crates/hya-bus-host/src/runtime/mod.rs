@@ -29,8 +29,8 @@ pub use runtime_registry::{
     AgentModelConfiguration, AgentResourcePolicy, BuiltinCommand, BundleCommandTemplate,
     CatalogPublisher, IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
     RuntimeRefreshError, RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport,
-    RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema,
-    ToolOffer, TurnBinding, elected_reducers,
+    RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeDefaults, ScopeOverlay,
+    SourceSchema, ToolOffer, TurnBinding, elected_reducers,
 };
 pub use sidecar::*;
 pub use source::{PushService, RuntimeSourceOwner};

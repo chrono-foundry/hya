@@ -3,13 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context as _;
 
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
 use crate::app::config::user_settings::SettingsContext;
-use crate::app::config::{PermissionsFile, PermissionsStore, RuntimePermissionMode};
+use crate::app::config::{
+    PermissionsFile, PermissionsStore, ProjectSettings, RuntimePermissionMode, resolve_mcp_secrets,
+};
 use crate::app::file_changes::{FileChanges, Stamp, WatchPath};
 use crate::app::installed_bundle_refresh::{
     BaseCatalogs, InstalledBundleRefresh, LoadedBundle, PrerequisiteFailures, SourceKey,
@@ -20,6 +23,7 @@ use crate::app::project_bundles::{
     bundle_manifests_are_local, contained_bundle_root, directory_digest, install_times,
     prepare_project_bundle_dir, project_roots_digest, root_bundles_dir,
 };
+use crate::app::project_mcp::{self, ProjectMcp};
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
 use crate::app::project_tool_priority::{
     ProjectPriorityEdit, containing_root, merge_project_priorities, project_tool_priority_path,
@@ -34,7 +38,8 @@ use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
 use crate::engine::mount_table::{ScopeTier, ToolPriority};
 use crate::engine::{
-    CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay, SessionEngine,
+    CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeDefaults, ScopeKey, ScopeOverlay,
+    SessionEngine,
 };
 use crate::permission::{PermissionPlane, batch::saved_selector_scope};
 use crate::tool::Action;
@@ -44,6 +49,10 @@ use sha2::Digest as _;
 pub struct ProjectScopeRefresh {
     installed: Arc<InstalledBundleRefresh>,
     plugins: ProjectPluginSettings,
+    /// The launch chose the model, so the default of a Project does not apply.
+    launch_model: bool,
+    /// How long a turn waits for an MCP server of its Project to connect.
+    mcp_wait: Option<Duration>,
     permissions: Option<RuntimePermissions>,
     changes: FileChanges,
     watched_scopes: Mutex<WatchedScopes>,
@@ -95,6 +104,8 @@ struct ProjectSources {
     settings_stamps: Vec<[Option<Stamp>; 3]>,
     plugin_stamps: Vec<(PathBuf, Option<Stamp>)>,
     plugins: ProjectPlugins,
+    mcp: ProjectMcp,
+    defaults: ScopeDefaults,
     inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
     /// Install times of the bundles in each `.hya/bundles` directory.
@@ -141,6 +152,7 @@ struct ScopeInputs {
     permission_preset: Option<String>,
     plugins: BTreeMap<String, crate::plugin::config::PluginEntry>,
     inline: BTreeMap<String, toml::Table>,
+    settings: ProjectSettings,
     /// The order of tool providers in each root, or why its file is invalid.
     tool_priority: BTreeMap<PathBuf, Result<ToolPriority, String>>,
 }
@@ -290,6 +302,8 @@ impl ProjectScopeRefresh {
             tool_priority: ToolPriorityFile::new(installed.config_file()),
             installed,
             plugins: ProjectPluginSettings::default(),
+            launch_model: false,
+            mcp_wait: None,
             permissions: None,
             changes: FileChanges::new(),
             watched_scopes: Mutex::default(),
@@ -322,6 +336,21 @@ impl ProjectScopeRefresh {
     pub(crate) fn with_project_plugins(mut self, settings: ProjectPluginSettings) -> Self {
         self.plugins = settings;
         self
+    }
+    pub(crate) fn with_launch_model(mut self, chosen: bool) -> Self {
+        self.launch_model = chosen;
+        self
+    }
+    pub(crate) fn with_mcp_wait(mut self, limit: Option<Duration>) -> Self {
+        self.mcp_wait = limit;
+        self
+    }
+    /// Let the next turn of each Project try its failed MCP servers again.
+    pub async fn retry_project_mcp(&self) {
+        let scopes: Vec<_> = lock_unpoison(&self.scopes).values().cloned().collect();
+        for scope in scopes {
+            scope.lock().await.mcp.retry_failed();
+        }
     }
     /// Whether this runtime has everything that is installed and may update
     /// `tool-priority.toml`.
@@ -795,6 +824,7 @@ impl ProjectScopeRefresh {
         };
         let bundles_enabled = self.installed.builtin_selection().admits_project_bundles();
         let input_gen = self.watched_scope_generation(&key, roots);
+        let mcp_changed = state.mcp.settle();
         // A direct edit can precede its watcher event. Check the trusted settings
         // files without walking bundle or skill directories on every bind.
         let settings_stamps: Vec<_> = roots
@@ -806,6 +836,7 @@ impl ProjectScopeRefresh {
             .as_ref()
             .is_some_and(|prev| Arc::ptr_eq(prev, &snap) || **prev == *snap);
         if !explicit
+            && !mcp_changed
             && input_gen.is_some()
             && state.bundle_input_generation == input_gen
             && state.settings_stamps == settings_stamps
@@ -843,6 +874,7 @@ impl ProjectScopeRefresh {
                 permission_preset: self.permissions.as_ref().and_then(|p| p.preset.clone()),
                 plugins: BTreeMap::new(),
                 inline: BTreeMap::new(),
+                settings: ProjectSettings::default(),
                 tool_priority: BTreeMap::new(),
             }
         } else {
@@ -878,6 +910,7 @@ impl ProjectScopeRefresh {
         state.plugin_stamps = inputs.plugin_stamps;
         state.permissions_snapshot = Some(snap);
         if !explicit
+            && !mcp_changed
             && !skill_roots_changed
             && state.attempted == Some(inputs.fingerprint)
             && runtime.scope_overlay(&key).is_some()
@@ -910,6 +943,22 @@ impl ProjectScopeRefresh {
         changed |= state.tool_priority != tool_priority;
         state.tool_priority = tool_priority;
         let retained_plugins = prev_overlay.map_or_else(Vec::new, |o| o.plugin_sources.clone());
+        let settings = inputs.settings;
+        state.mcp.configure(settings.mcp);
+        if explicit {
+            state.mcp.retry_failed();
+        }
+        changed |= state.mcp.settle();
+        let defaults = ScopeDefaults {
+            models: if self.launch_model {
+                Vec::new()
+            } else {
+                settings.models
+            },
+            agent: settings.agent,
+        };
+        changed |= state.defaults != defaults;
+        state.defaults = defaults;
         let (plugin_sources, plugin_errors, plugins_changed) =
             crate::plugin::child_io::io_tasks::scope(
                 self.installed.io_tasks(),
@@ -924,6 +973,7 @@ impl ProjectScopeRefresh {
             .await;
         let mut errors: Vec<_> = plugin_errors
             .into_iter()
+            .chain(state.mcp.errors())
             .chain(invalid_orders)
             .map(|e| (key.to_string(), e))
             .collect();
@@ -1070,6 +1120,11 @@ impl ProjectScopeRefresh {
             .chain(&errors[base_end..])
             .map(|(_, m)| m.clone())
             .collect();
+        state.diagnostics.extend(settings.warnings);
+        let no_bundle = settings.bundles.iter().filter(|id| !ids.contains(*id));
+        state.diagnostics.extend(no_bundle.map(|id| {
+            format!("project config sets `bundles.\"{id}\"`, which applies to a bundle in `.hya/bundles` only; move it to your user configuration")
+        }));
         state.bundle_errors = errors[base_end..].iter().cloned().collect();
         if !changed {
             return if errors.is_empty() {
@@ -1161,6 +1216,9 @@ impl ProjectScopeRefresh {
             catalog,
             bundle_sources,
             plugin_sources,
+            mcp_sources: state.mcp.sources(),
+            replaced_mcp: state.mcp.replaced(),
+            defaults: state.defaults.clone(),
             bundle_models: BTreeMap::new(),
             bundle_efforts: BTreeMap::new(),
             project_bundle_dirs,
@@ -1187,6 +1245,7 @@ impl ProjectScopeRefresh {
         self.installed
             .source_cache()
             .commit_scope(key, sources, &runtime.scope_keys());
+        state.mcp.published();
         state.base_revision = base.revision;
         state.roots = roots.to_vec();
         state.skill_roots = skill_roots;
@@ -1294,6 +1353,11 @@ impl ScopeInputs {
             report
                 .validate_project_permission_preset(&permissions)
                 .map_err(inv_err)?;
+            let settings = if pure {
+                ProjectSettings::default()
+            } else {
+                ProjectSettings::new(&config_file, &report)
+            };
             let inline = report.settings.file.bundles.inline;
             let permission_preset = report.settings.file.permission_preset;
             let mut plugin_stamps = Vec::new();
@@ -1339,6 +1403,7 @@ impl ScopeInputs {
             h.update(bundle_inputs);
             h.update(p_dig);
             h.update(serde_json::to_vec(&inline).map_err(|e| CoreError::Invalid(e.to_string()))?);
+            h.update(serde_json::to_vec(&settings).map_err(|e| CoreError::Invalid(e.to_string()))?);
             let orders = roots.iter().filter(|_| !pure).map(|root| {
                 let order = read_project_priority(root).map_err(|e| format!("{e:#}"));
                 (root.clone(), order)
@@ -1354,6 +1419,7 @@ impl ScopeInputs {
                 permission_preset,
                 plugins,
                 inline,
+                settings,
                 tool_priority,
             })
         })
@@ -1597,6 +1663,24 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         s: &'a CatalogScope,
     ) -> BoxFuture<'a, Result<bool, CoreError>> {
         Box::pin(self.refresh_catalog_scope(r, s, true))
+    }
+    fn start_turn_sources<'a>(&'a self, scope: &'a CatalogScope) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            if !matches!(scope, CatalogScope::Project { .. }) {
+                return false;
+            }
+            let tasks = self.installed.io_tasks();
+            let state = self.scope_state(&scope.key());
+            let starting = state
+                .lock()
+                .await
+                .mcp
+                .start(resolve_mcp_secrets, tasks.as_ref());
+            drop(state);
+            let started = !starting.is_empty();
+            project_mcp::wait(starting, self.mcp_wait).await;
+            started
+        })
     }
     fn diagnostics<'a>(&'a self, scope: &'a CatalogScope) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move {
