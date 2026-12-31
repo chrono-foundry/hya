@@ -11,8 +11,8 @@ use crate::store::error::migration;
 use crate::store::error::sqlite;
 use std::collections::{HashMap, HashSet};
 
-use sqlx::Row as _;
 use sqlx::migrate::{MigrateError, Migrator};
+use sqlx::{Executor as _, Row as _};
 
 use crate::store::StoreError;
 use hya_sqlite_migrations::EmbeddedMigrations;
@@ -242,11 +242,8 @@ pub(crate) async fn run_migrations_with_compat(
         // Nothing to compare with in an empty database. SQLx's migrator would switch between
         // tasks and the SQLite thread several times per migration, which takes longer than
         // creating the whole schema.
-        return sqlx::raw_sql(&fresh_schema_script(migrator, compat, compiled_max))
-            .execute(&mut *tx)
-            .await
-            .map(drop)
-            .map_err(sqlite);
+        let script = fresh_schema_script(migrator, compat, compiled_max);
+        return tx.execute(&*script).await.map(drop).map_err(sqlite);
     }
 
     let rows =
