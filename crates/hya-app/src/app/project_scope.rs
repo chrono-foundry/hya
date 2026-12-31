@@ -11,7 +11,7 @@ use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
 use crate::app::config::user_settings::SettingsContext;
 use crate::app::config::{PermissionsFile, PermissionsStore, RuntimePermissionMode};
-use crate::app::file_changes::{FileChanges, WatchPath};
+use crate::app::file_changes::{FileChanges, Stamp, WatchPath};
 use crate::app::installed_bundle_refresh::{
     BaseCatalogs, InstalledBundleRefresh, PrerequisiteFailures, SourceKey, Unsatisfied,
     bundle_requirements, compose, partition_catalog_selection, retain_satisfied,
@@ -57,6 +57,7 @@ pub struct ProjectScopeRefresh {
 struct WatchedScopes {
     // None until the global paths (included in every watch) have been registered.
     generation: Option<u64>,
+    config_stamp: Option<Stamp>,
     scopes: HashMap<ScopeKey, ScopeWatch>,
     next_epoch: u64,
 }
@@ -400,6 +401,8 @@ impl ProjectScopeRefresh {
             providers,
         };
         edit.apply(self.installed.config_file(), trusted)?;
+        // Rebind against our write even when the watcher hasn't delivered it yet.
+        self.invalidate_inputs();
 
         let binding = engine.bind_scope_runtime(&scope, dir).await?;
         let files = trusted()?;
@@ -522,6 +525,9 @@ impl ProjectScopeRefresh {
         // A newly created parent directory or replaced symlink can change the
         // native watch locations even when the requested paths are identical.
         let generation = self.changes.generation();
+        if watched.generation.is_none() {
+            watched.config_stamp = Stamp::read(self.installed.config_file());
+        }
         if force || watched.generation != generation {
             self.changes.set_paths(
                 self.global_paths().into_iter().chain(
@@ -536,7 +542,16 @@ impl ProjectScopeRefresh {
         generation
     }
     fn watched_generation(&self, watched: &mut WatchedScopes) -> Option<u64> {
-        watched.generation?;
+        let previous = watched.generation?;
+        // Both plugin and project settings depend on the user config. A bind can
+        // race ahead of its change event, especially with batched FSEvents.
+        let stamp = Stamp::read(self.installed.config_file());
+        if stamp != watched.config_stamp {
+            watched.config_stamp = stamp;
+            if self.changes.generation() == Some(previous) {
+                self.invalidate_inputs();
+            }
+        }
         self.sync_watches(watched, false)
     }
     fn watched_scope_generation(&self, key: &ScopeKey, roots: &[PathBuf]) -> Option<(u64, u64)> {

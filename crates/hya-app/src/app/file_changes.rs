@@ -358,17 +358,25 @@ fn add_file_target(targets: &mut Targets, path: &Path) {
 }
 
 #[derive(PartialEq, Eq)]
-struct Stamp(FileIdentity, Option<std::time::SystemTime>, u64);
+pub(crate) struct Stamp(FileIdentity, Option<std::time::SystemTime>, u64);
+
+impl Stamp {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(Self::from_metadata(&m))
+    }
+
+    fn from_metadata(m: &std::fs::Metadata) -> Self {
+        Self(FileIdentity::from_metadata(m), m.modified().ok(), m.len())
+    }
+}
 
 fn fingerprint(paths: &Targets) -> BTreeMap<PathBuf, Stamp> {
     fn rec(out: &mut BTreeMap<PathBuf, Stamp>, p: &Path, tree: bool) {
         let Ok(m) = std::fs::symlink_metadata(p) else {
             return;
         };
-        out.insert(
-            p.to_owned(),
-            Stamp(FileIdentity::from_metadata(&m), m.modified().ok(), m.len()),
-        );
+        out.insert(p.to_owned(), Stamp::from_metadata(&m));
         if tree
             && m.is_dir()
             && let Ok(es) = std::fs::read_dir(p)
