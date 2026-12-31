@@ -178,21 +178,33 @@ impl ProviderCatalogSnapshot {
     /// bare ID, else the automatic default.
     #[must_use]
     pub fn default_for(&self, requested: Option<&ModelRef>) -> ModelRef {
+        let find = |s: &str| {
+            if let Some(m) = self.models.iter().find(|m| {
+                s.strip_prefix(m.provider_id.as_str())
+                    .and_then(|r| r.strip_prefix('/'))
+                    == Some(m.model_id.as_str())
+            }) {
+                return Some(m.model_ref());
+            }
+            let mut bare = self.models.iter().filter(|m| m.model_id == s);
+            let m = bare.next()?;
+            bare.next().is_none().then(|| m.model_ref())
+        };
         requested
             .and_then(|req| {
                 let s = req.as_str();
-                if let Some(m) = self.models.iter().find(|m| {
-                    s.strip_prefix(m.provider_id.as_str())
-                        .and_then(|r| r.strip_prefix('/'))
-                        == Some(m.model_id.as_str())
-                }) {
-                    return Some(m.model_ref());
-                }
-                let mut bare = self.models.iter().filter(|m| m.model_id == s);
-                let m = bare.next()?;
-                bare.next().is_none().then(|| m.model_ref())
+                find(s).or_else(|| {
+                    let (base, effort) = s.rsplit_once('#')?;
+                    Some(ModelRef::new(format!("{}#{effort}", find(base)?)))
+                })
             })
-            .or_else(|| self.models.first().map(ProviderModel::model_ref))
+            // Models that the user declared come before merely discovered ones, so
+            // fetching a model list does not change the default.
+            .or_else(|| {
+                let declared = |m: &&ProviderModel| m.source != ModelCatalogSource::Discovered;
+                let first = self.models.iter().find(declared).or(self.models.first())?;
+                Some(first.model_ref())
+            })
             .unwrap_or_else(|| ModelRef::new("hya/offline"))
     }
 }

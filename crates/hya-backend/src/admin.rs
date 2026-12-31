@@ -176,10 +176,31 @@ pub(crate) fn cmd_models(
     Ok(())
 }
 
-pub(crate) fn cmd_model_default(model: Option<String>, json: bool) -> Result<()> {
+pub(crate) async fn cmd_model_default(
+    db: &str,
+    model: Option<String>,
+    json: bool,
+    flags: &crate::app::RuntimeFlags,
+) -> Result<()> {
     let cfg = active_config_path();
     let val = match model {
-        None => config::parse()?.and_then(|p| p.default_model().map(str::to_owned)),
+        None => {
+            let configured = config::parse()?.and_then(|p| p.default_model().map(str::to_owned));
+            let effective = match std::env::var("HYA_MODEL") {
+                Ok(m) => m,
+                Err(_) => load_catalog(db, None, false, true, flags)
+                    .await?
+                    .default_model()
+                    .to_string(),
+            };
+            if json {
+                return print_json(
+                    &jobj! { "default_model": effective, "configured": configured, "config": cfg.display().to_string() },
+                );
+            }
+            println!("{effective}");
+            return Ok(());
+        }
         Some(v) => {
             let t = v.trim();
             let (base, eff) = t.split_once('#').map_or((t, None), |(b, e)| (b, Some(e)));
@@ -197,17 +218,13 @@ pub(crate) fn cmd_model_default(model: Option<String>, json: bool) -> Result<()>
                     .with_context(|| format!("invalid reasoning effort `{e}` in `{t}`"))?;
             }
             config::set_default_model(&cfg, t).map_err(anyhow::Error::msg)?;
-            if !json {
-                println!("Set default_model to `{t}` in {}", cfg.display());
-                return Ok(());
-            }
-            Some(t.to_owned())
+            t.to_owned()
         }
     };
     if json {
         print_json(&jobj! { "default_model": val, "config": cfg.display().to_string() })?;
     } else {
-        println!("{}", val.as_deref().unwrap_or("(not set)"));
+        println!("Set default_model to `{val}` in {}", cfg.display());
     }
     Ok(())
 }

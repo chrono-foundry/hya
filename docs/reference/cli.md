@@ -737,7 +737,7 @@ Logout with `claude-plan` clears local credentials only. Hya warns if it cannot 
 | Command | Description |
 | --- | --- |
 | `hya model list [<PROVIDER>] [--refresh] [--json]` | List available `provider/model` IDs (`--refresh` re-fetches remote catalogs). |
-| `hya model default [<MODEL>] [--json]` | Print or set `default_model` in `config.toml` (`provider/model` or `provider/model#effort`). |
+| `hya model default [<MODEL>] [--json]` | Print the default model new sessions use, or set `default_model` in `config.toml` (`provider/model` or `provider/model#effort`). When the configured value is unset or unavailable, the printed model is the automatic choice described under [`default_model`](configuration.md#top-level-keys). `--json` adds the value from the configuration as `configured`. |
 | `hya agent list [--json]` | List selectable agents and roles from the active catalog. |
 
 ### `hya session`

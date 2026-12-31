@@ -614,3 +614,34 @@ fn guided_login_validates_each_step_and_keeps_existing_providers() -> TestResult
     assert!(secrets.contains("sk-guided") && secrets.contains("sk-second"));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_model_is_a_declared_one_and_is_reported() -> TestResult {
+    let s = Scratch::new("hya-model-default")?;
+    let srv = FakeModels::start("sk-test").await?;
+    let default = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let out = hya(&s).args(["model", "default"]).args(args).output()?;
+        assert_success("model default", &out);
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    assert_eq!(default(&[])?, "hya/offline\n");
+    fs::write(
+        s.0.join("config/hya/models.toml"),
+        format!(
+            "schema_version = 1\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{}\"\napi_key = \"sk-test\"\nmodels = [\"beta\"]\n",
+            srv.base
+        ),
+    )?;
+    assert_eq!(default(&[])?, "gw/beta\n");
+    // Discovery adds `alpha`, which sorts first but was never declared.
+    let list = hya(&s).args(["model", "list", "--refresh"]).output()?;
+    assert!(combined_text(&list).contains("gw/alpha"));
+    assert_eq!(default(&[])?, "gw/beta\n");
+    let report: serde_json::Value = serde_json::from_str(&default(&["--json"])?)?;
+    assert_eq!(report["default_model"], "gw/beta", "{report}");
+    assert_eq!(report["configured"], "hya/offline", "{report}");
+
+    assert!(default(&["gw/alpha#high"])?.contains("Set default_model"));
+    assert_eq!(default(&[])?, "gw/alpha#high\n");
+    Ok(())
+}

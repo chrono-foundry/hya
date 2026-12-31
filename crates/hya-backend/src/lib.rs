@@ -546,7 +546,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         }
         Some(Command::Model { command }) => match command {
             cli_args::ModelCommand::Default { model, json } => {
-                admin::cmd_model_default(model, json)
+                admin::cmd_model_default(&db()?, model, json, &rt_flags()).await
             }
             cli_args::ModelCommand::List {
                 provider,
