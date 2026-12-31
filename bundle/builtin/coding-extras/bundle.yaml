@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/coding-extras
-  version: "0.2.11"
+  version: "0.2.12"
   publisher: hya
 namespace: coding-extras
 runtime:

@@ -76,6 +76,24 @@ fn tool_descriptor_arrays_declare_items() {
     );
 }
 
+/// `"permission": "tool"` would put an approval prompt before the question or
+/// plan that the tool is there to show.
+#[test]
+fn tools_that_ask_the_user_need_no_approval_of_their_own() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../builtin");
+    for path in [
+        "coding-extras/tools/ask_user.json",
+        "plan/tools/plan_exit.json",
+    ] {
+        let d: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(path)).unwrap()).unwrap();
+        assert_eq!(d["permission"], "read_only", "{path}");
+        // The host hides tools of a higher class from an agent whose tools are
+        // all read-only, such as `hya-plan` without the team bundles.
+        assert!(d.get("effects").is_none(), "{path}");
+    }
+}
+
 #[test]
 fn detects_nested_array_without_items() {
     let schema = serde_json::json!({

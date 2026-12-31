@@ -114,6 +114,8 @@ Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directl
 
 **Every mode starts subagents without asking.** Each action of a subagent is still checked. Add `Task` or `Task(<agent>)` to `ask` or `deny` to control which subagents may start, also those started from a REPL Mode script.
 
+**Questions for you are not permission prompts.** `ask_user` and `plan_exit` show their question or plan directly in every mode. A rule such as `Tool(ask_user)` in `ask` or `deny` still applies.
+
 **Headless runs can edit files and run commands without a prompt.** Fresh local runs start in `bypass` when no mode, `allow` rule, or `ask` rule applies. Set `default_mode = "dont_ask"` to decline actions that would require approval. This leaves [checkout trust](../advanced/automation.md#headless-checkout-trust-and-permissions) unchanged.
 
 <details>

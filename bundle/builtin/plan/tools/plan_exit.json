@@ -2,7 +2,7 @@
   "schema_version": 1,
   "name": "plan_exit",
   "description": "Ask the user to approve the finished plan so that it can be implemented.",
-  "permission": "tool",
+  "permission": "read_only",
   "aliases": [
     {
       "name": "plan",

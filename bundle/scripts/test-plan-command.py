@@ -90,6 +90,10 @@ with tempfile.TemporaryDirectory() as scratch:
                     "agent": agent, "model": "fake/model", "workdir": str(project),
                     "projectId": project_id})["session"]["id"]
 
+            def mode(sid, permission_mode):
+                request(f"{base}/v2/sessions/{sid}", {"permissionMode": permission_mode}, "PATCH")
+                return sid
+
             def plan_run(sid, answer):
                 api = f"{base}/v2/sessions/{sid}/bundles/hya%2Fplan"
                 assert request(f"{api}/state") == {"status": "idle"}
@@ -122,7 +126,9 @@ with tempfile.TemporaryDirectory() as scratch:
             assert dict(counts) == {"plan": 1, "after_approval": 1, "implement": 1}, dict(counts)
             print(f"ok /plan approved: {state['outcome']}; session agent {info.get('agent')}", flush=True)
 
-            state, _ = plan_run(session(""), "No")
+            # A mode that asks before tools shows the plan at once: `plan_run`
+            # expects the plan's question to be the first interaction.
+            state, _ = plan_run(mode(session(""), "default"), "No")
             assert state["outcome"] == "plan ready, not approved: nothing was changed", state
             assert dict(counts) == {"plan": 1, "after_refusal": 1}, dict(counts)
             print(f"ok /plan refused: {state['outcome']}", flush=True)
