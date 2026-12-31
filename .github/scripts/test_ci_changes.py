@@ -152,6 +152,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-engine/src/engine/engine/hya_bus.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
             "crates/hya-app/src/app/native_generation.rs",
+            "crates/hya-app/src/app/bundle_host.rs",
             "crates/hya-app/tests/fixtures/test_v3_host_peer.rs",
             "crates/hya-app/tests/fixtures/test_v3_provider_peer.rs",
             "crates/hya-app/src/app/native_v3.rs",

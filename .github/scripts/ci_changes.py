@@ -191,6 +191,7 @@ ABI_V3_FILES = {
     "versions.toml",
     "tests/fixtures/bus_contract.rs",
     "crates/hya-app/Cargo.toml",
+    "crates/hya-app/src/app/bundle_host.rs",
     "crates/hya-app/src/app/native_test_support.rs",
     "crates/hya-app/src/app/provider_loader.rs",
     "crates/xtask/src/package_abi_v3_sdk.rs",

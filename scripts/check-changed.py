@@ -72,6 +72,9 @@ CONSUMERS = {
     "tests/fixtures/offline_catalogs.rs": ("hya-app", "hya-backend", "hya-server"),
     "tests/fixtures/private_home.rs": ("hya-app", "hya-server"),
     "tests/fixtures/native_package.rs": ("hya-bundle-registry", "hya-backend", "hya-bundle-package"),
+    "tests/fixtures/permission_gate.rs": (
+        "hya-builtins", "hya-bus-host", "hya-code-mode", "hya-native-v3-host", "hya-plugin-host",
+    ),
     "tests/fixtures/tool_schema.rs": (
         "hya-app", "hya-backend", "hya-engine", "hya-native-v3-host", "hya-bus-host",
     ),
