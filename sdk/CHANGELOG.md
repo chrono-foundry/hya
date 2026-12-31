@@ -24,6 +24,7 @@
   independently of the session model. When setting `model` in `UpdateSession`,
   pass `agentModelOverride` to restore it separately, or an empty string to
   clear it. Omitting the field keeps the existing model update behavior.
+- `UpdateSession` refuses a model that no provider serves with `invalid_argument`. Before, it stored the model and the next turn failed. No field changes.
 
 - The Rust client adds `Sdk::stream_session_with_descendants` for optional
   descendant events and `Sdk::list_interactions_page` / `Sdk::list_all_interactions`
