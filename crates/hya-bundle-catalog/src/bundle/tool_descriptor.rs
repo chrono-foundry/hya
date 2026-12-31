@@ -1,6 +1,9 @@
 //! Decode prepared tool metadata without opening a runtime or a shared library.
 
-use hya_domain::domain::{bundle::PreparedResource, effects::EffectSelector};
+use hya_domain::domain::{
+    bundle::{Bundle, PreparedResource},
+    effects::EffectSelector,
+};
 use serde_json::Value;
 
 /// Resolve a single tool or its named entry in a multi-tool descriptor.
@@ -22,6 +25,16 @@ pub fn tool_descriptor_value(resource: &PreparedResource) -> Result<Value, Strin
             .ok_or_else(|| format!("{path}: no entry for `{}`", resource.local_id));
     }
     Ok(value)
+}
+
+/// Decode the descriptor of every tool of `bundle`, in the order of `bundle.tools()`.
+pub fn tool_descriptor_values(bundle: &Bundle) -> Result<Vec<Value>, String> {
+    let id = &bundle.identity().id;
+    bundle
+        .tools()
+        .iter()
+        .map(|r| tool_descriptor_value(r).map_err(|e| format!("{id}: {e}")))
+        .collect()
 }
 
 /// Read the alias names declared by a tool descriptor in a prepared bundle.

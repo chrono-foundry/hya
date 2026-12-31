@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -525,4 +526,178 @@ fn percent_decode(seg: &str) -> Result<String, String> {
     }
     String::from_utf8(out)
         .map_err(|_| format!("path segment `{seg}` is not UTF-8 after percent-decoding"))
+}
+
+/// ABI accepted in prepared manifests, including offline package inspection.
+pub const NATIVE_ABI_MAJOR: u32 = 3;
+/// Resource id of the prepared [`NativeV3Metadata`].
+pub const NATIVE_V3_METADATA_ID: &str = ".hya-native-v3";
+/// Source path of the prepared [`NativeV3Metadata`].
+pub const NATIVE_V3_METADATA_PATH: &str = ".hya-native-v3.json";
+
+/// Message encoding that a native v3 bundle asks for.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeV3Encoding {
+    /// Binary protobuf.
+    Protobuf,
+    /// Protobuf JSON.
+    Protojson,
+}
+/// A host interface that a native v3 bundle uses.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NativeV3Interface {
+    /// Interface id of the ABI.
+    pub interface_id: u32,
+    /// Lowest revision that the bundle works with.
+    pub min_revision: u32,
+}
+/// ABI requirements that a native v3 bundle declares in its manifest.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct NativeV3Metadata {
+    /// Encoding of messages, chosen by the host when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<NativeV3Encoding>,
+    /// Interfaces without which the bundle does not load.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub required_interfaces: Vec<NativeV3Interface>,
+    /// Interfaces that the bundle uses when the host has them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub optional_interfaces: Vec<NativeV3Interface>,
+}
+/// A required interface that this host does not provide.
+#[derive(Debug, thiserror::Error)]
+pub struct MissingNativeV3Interface {
+    /// What the bundle requires.
+    pub requirement: NativeV3Interface,
+    /// Name of the interface, if this host knows it.
+    pub interface_name: Option<String>,
+    /// Revision of this host, if it knows the interface.
+    pub available_revision: Option<u32>,
+}
+impl fmt::Display for MissingNativeV3Interface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let NativeV3Interface {
+            interface_id: id,
+            min_revision: min,
+        } = self.requirement;
+        match (&self.interface_name, self.available_revision) {
+            (Some(n), Some(a)) => write!(
+                f,
+                "ABI v3 requires interface {n} revision {min} (ID {id}, host revision: {a})"
+            ),
+            _ => write!(
+                f,
+                "ABI v3 requires interface ID {id} revision {min} (unknown to this host)"
+            ),
+        }
+    }
+}
+
+impl NativeV3Metadata {
+    /// Whether nothing is declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.encoding.is_none()
+            && self.required_interfaces.is_empty()
+            && self.optional_interfaces.is_empty()
+    }
+    /// Check ids and revisions.
+    ///
+    /// # Errors
+    /// Describes the first invalid declaration.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let mut seen = BTreeSet::new();
+        for r in self
+            .required_interfaces
+            .iter()
+            .chain(&self.optional_interfaces)
+        {
+            if r.interface_id == 0 || r.min_revision == 0 {
+                return Err("interface IDs and minimum revisions must be positive");
+            }
+            if !seen.insert(r.interface_id) {
+                return Err("an interface may only be declared once");
+            }
+        }
+        Ok(())
+    }
+    /// Check the required interfaces against `(name, id, revision)` of a host.
+    ///
+    /// # Errors
+    /// Returns the first requirement that the host does not meet.
+    pub fn check_host(&self, revs: &[(&str, u32, u32)]) -> Result<(), MissingNativeV3Interface> {
+        for &req in &self.required_interfaces {
+            let adv = revs.iter().find(|(_, id, _)| *id == req.interface_id);
+            if adv.is_none_or(|(_, _, rev)| *rev < req.min_revision) {
+                return Err(MissingNativeV3Interface {
+                    requirement: req,
+                    available_revision: adv.map(|(_, _, r)| *r),
+                    interface_name: adv.map(|(n, _, _)| (*n).to_owned()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check the ABI major that a native runtime declares.
+///
+/// # Errors
+/// Describes how to move to the supported ABI.
+pub fn check_native_abi(major: Option<u32>) -> Result<(), String> {
+    match major {
+        Some(NATIVE_ABI_MAJOR) => Ok(()),
+        Some(m @ (1 | 2)) => Err(format!(
+            "native ABI {m} is retired; run `hya bundle upgrade --all -y` or port the bundle using docs/developers/native-abi.md"
+        )),
+        Some(m) => Err(format!(
+            "unsupported runtime.abi_version {m}; expected {NATIVE_ABI_MAJOR}"
+        )),
+        None => Err(format!(
+            "native runtime requires explicit runtime.abi_version: {NATIVE_ABI_MAJOR}; see docs/developers/native-abi.md"
+        )),
+    }
+}
+/// Whether `r` holds the prepared [`NativeV3Metadata`].
+#[must_use]
+pub fn is_native_v3_metadata(r: &PreparedResource) -> bool {
+    r.local_id == NATIVE_V3_METADATA_ID
+}
+/// Path of an extracted native library in `dir`, if `sha` is a SHA-256 in hex.
+#[must_use]
+pub fn native_library_path_in(dir: &Path, sha: &str) -> Option<PathBuf> {
+    (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
+        dir.join(format!(
+            "{}.{}",
+            sha.to_ascii_lowercase(),
+            std::env::consts::DLL_EXTENSION
+        ))
+    })
+}
+impl Bundle {
+    /// The native v3 requirements stored with this bundle.
+    ///
+    /// # Errors
+    /// Describes metadata that was not written by the packager.
+    pub fn native_v3_metadata(&self) -> Result<Option<NativeV3Metadata>, String> {
+        let Some(r) = self.extensions().iter().find(|r| is_native_v3_metadata(r)) else {
+            return Ok(None);
+        };
+        let native = self.runtime().is_some_and(|rt| {
+            rt.kind == PreparedRuntimeKind::Native && rt.abi_version == Some(NATIVE_ABI_MAJOR)
+        });
+        if r.source_path != NATIVE_V3_METADATA_PATH
+            || r.binary_base64.is_some()
+            || !r.aliases.is_empty()
+            || !native
+        {
+            return Err("native v3 metadata is not canonical".into());
+        }
+        let meta: NativeV3Metadata =
+            serde_json::from_slice(r.content.as_bytes()).map_err(|e| e.to_string())?;
+        meta.validate()?;
+        Ok(Some(meta))
+    }
 }

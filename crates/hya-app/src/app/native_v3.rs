@@ -70,7 +70,11 @@ pub(super) fn load_read_only(
         None,
     );
     rpc.interfaces.push(crate::tool_loader::BUS_INTERFACE);
-    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(source, rpc)?;
+    let loaded = crate::tool_loader::load_bundle_v3_with_host(
+        source.bundle(),
+        source.native_cache_dir(),
+        rpc,
+    )?;
     loaded.manage_services_externally();
     Ok(loaded)
 }

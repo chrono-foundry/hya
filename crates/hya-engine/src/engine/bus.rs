@@ -313,6 +313,21 @@ mod tests {
     use hya_domain::domain::{EventSeq, MessageId, PartId};
 
     #[test]
+    fn a_bundle_feed_never_sees_compaction_progress() {
+        let bus = EventBus::default();
+        let session = SessionId::new();
+        let mut bundle = bus.subscribe_filtered(Arc::new(|_| true));
+        let mut stream = bus.subscribe_session_arc(session);
+        bus.publish_compaction(CompactionProgress {
+            session,
+            active: true,
+            manual: false,
+        });
+        assert!(stream.try_recv().is_ok());
+        assert!(bundle.try_recv().is_err());
+    }
+
+    #[test]
     fn bus_capacity_clamping_and_post_subscribe_delivery() {
         assert_eq!(
             (

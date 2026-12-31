@@ -22,5 +22,3 @@ pub use v3::{
 };
 #[cfg(unix)]
 pub use v3::{TEARDOWN_DEADLINE, v3_event_kind, wire_finish_cause};
-#[cfg(unix)]
-pub use v3::{has_runtime_v3_library_available, load_runtime_bundle_v3_with_host};

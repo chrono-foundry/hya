@@ -191,7 +191,7 @@ impl Negotiated {
     pub(crate) fn cached(source: &RuntimeBundle, official: bool) -> anyhow::Result<Option<Self>> {
         let bundle = source.bundle();
         crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
-        if !crate::tool_loader::has_runtime_v3_library_available(source) {
+        if !crate::tool_loader::has_v3_library_available(bundle, source.native_cache_dir()) {
             return Ok(None);
         }
         let Some(c) = descriptor_cache::lookup(bundle, official) else {

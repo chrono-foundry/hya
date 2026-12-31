@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::bundle::{Bundle, tool_descriptor_value};
+use crate::bundle::Bundle;
 use crate::tool::effects::{
     EffectClass, EffectQuery, EffectSelector, Exclusivity, ToolCallEffects, apply_patch_effects,
 };
@@ -66,16 +66,18 @@ pub(crate) struct DeclaredTool {
     file_operations_rule: Option<String>,
 }
 
-pub(crate) fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
+pub(crate) fn declared_tools(
+    bundle: &Bundle,
+    descriptors: &[Value],
+) -> Result<Vec<DeclaredTool>, String> {
     let id = bundle.identity().id.as_str();
     bundle
         .tools()
         .iter()
-        .map(|res| {
+        .zip(descriptors)
+        .map(|(res, val)| {
             let path = &res.source_path;
-            let val = tool_descriptor_value(res).map_err(|e| format!("{id}: {e}"))?;
-            let d: ToolDescriptor =
-                serde_json::from_value(val).map_err(|e| format!("{id}: {path}: {e}"))?;
+            let d = ToolDescriptor::deserialize(val).map_err(|e| format!("{id}: {path}: {e}"))?;
             if d.name != res.local_id {
                 return Err(format!(
                     "{id}: {path} declares `{}` but its resource id is `{}`",

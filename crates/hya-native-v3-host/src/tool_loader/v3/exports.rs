@@ -499,8 +499,13 @@ impl NativeTools {
 }
 
 /// Prepare all declared tool exports from a negotiated native bundle.
-pub fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTools, String> {
-    prepare_tools(bundle, &loaded.description, || {
+/// `descriptors` holds the decoded descriptor of each entry of `bundle.tools()`.
+pub fn prepare_v3_tools(
+    bundle: &Bundle,
+    descriptors: &[Value],
+    loaded: &LoadedV3,
+) -> Result<NativeTools, String> {
+    prepare_tools(bundle, descriptors, &loaded.description, || {
         LazyTarget::eager((loaded.client(), loaded.encoding as u32))
     })
 }
@@ -508,14 +513,18 @@ pub fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTool
 /// Prepare all declared tool exports lazily from a cached [`DescribeResponse`].
 pub fn prepare_v3_tools_lazy(
     bundle: &Bundle,
+    descriptors: &[Value],
     desc: &DescribeResponse,
     loader: Arc<dyn LazyV3Loader>,
 ) -> Result<NativeTools, String> {
-    prepare_tools(bundle, desc, || LazyTarget::lazy(Arc::clone(&loader)))
+    prepare_tools(bundle, descriptors, desc, || {
+        LazyTarget::lazy(Arc::clone(&loader))
+    })
 }
 
 fn prepare_tools(
     bundle: &Bundle,
+    descriptors: &[Value],
     desc: &DescribeResponse,
     mk: impl Fn() -> LazyTarget<(V3Client, u32)>,
 ) -> Result<NativeTools, String> {
@@ -546,12 +555,12 @@ fn prepare_tools(
             .schema
             .as_ref()
             .ok_or_else(|| format!("{id}: missing v3 tool schema"))?;
-        let res = bundle
+        let (_, d) = bundle
             .tools()
             .iter()
-            .find(|r| r.local_id == s.name)
+            .zip(descriptors)
+            .find(|(r, _)| r.local_id == s.name)
             .ok_or_else(|| format!("{id}: undeclared tool {}", s.name))?;
-        let d = crate::bundle::tool_descriptor_value(res)?;
         let policy = match b::ToolResultPolicy::try_from(t.result_policy) {
             Ok(b::ToolResultPolicy::Unspecified | b::ToolResultPolicy::Default) => {
                 ToolResultPolicy::Default
@@ -589,7 +598,7 @@ fn prepare_tools(
     let reg = ToolRegistry::default();
     let mut nt = NativeTools {
         bundle: id.clone(),
-        declared: crate::tool_loader::tool_descriptors::declared_tools(bundle)?,
+        declared: crate::tool_loader::tool_descriptors::declared_tools(bundle, descriptors)?,
         tools: list,
         exports: reg.snapshot(),
     };

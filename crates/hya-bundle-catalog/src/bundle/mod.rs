@@ -20,7 +20,9 @@ pub use mounts::{
     auto_project_mounts, effective_mounts, validate_explicit_mounts_completeness,
 };
 #[cfg(feature = "tool-descriptors")]
-pub use tool_descriptor::{tool_descriptor_aliases, tool_descriptor_value, tool_effect_selector};
+pub use tool_descriptor::{
+    tool_descriptor_aliases, tool_descriptor_value, tool_descriptor_values, tool_effect_selector,
+};
 
 #[doc(hidden)]
 #[macro_export]
@@ -83,8 +85,6 @@ pub(crate) const ALL_KINDS: [ExportKind; 6] = [
 const PUBLIC_MAGIC: &[u8; 6] = &[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c];
 pub const PUBLIC_PACKAGE_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub const PREPARED_ARCHIVE_ENTRY: &str = ".hya-prepared.json";
-const V3_META_ID: &str = ".hya-native-v3";
-const V3_META_PATH: &str = ".hya-native-v3.json";
 pub const PREPARED_FORMAT_VERSION: u32 = 5;
 pub const RESERVED_LONG_FLAGS: &[&str] = &[
     "help", "version", "config", "profile", "trust", "model", "effort", "yolo", "bare", "bundles",
@@ -306,51 +306,6 @@ pub enum ChatParamsScope {
     LastMessage,
     FullHistory,
 }
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum NativeV3Encoding {
-    Protobuf,
-    Protojson,
-}
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct NativeV3Interface {
-    pub interface_id: u32,
-    pub min_revision: u32,
-}
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
-pub struct NativeV3Metadata {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub encoding: Option<NativeV3Encoding>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub required_interfaces: Vec<NativeV3Interface>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub optional_interfaces: Vec<NativeV3Interface>,
-}
-#[derive(Debug, Error)]
-pub struct MissingNativeV3Interface {
-    pub requirement: NativeV3Interface,
-    pub interface_name: Option<String>,
-    pub available_revision: Option<u32>,
-}
-impl std::fmt::Display for MissingNativeV3Interface {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let NativeV3Interface {
-            interface_id: id,
-            min_revision: min,
-        } = self.requirement;
-        match (&self.interface_name, self.available_revision) {
-            (Some(n), Some(a)) => write!(
-                f,
-                "ABI v3 requires interface {n} revision {min} (ID {id}, host revision: {a})"
-            ),
-            _ => write!(
-                f,
-                "ABI v3 requires interface ID {id} revision {min} (unknown to this host)"
-            ),
-        }
-    }
-}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedBundleIndex {
     pub bundle_id: String,
@@ -483,43 +438,6 @@ impl ChatParamsScope {
             }
             Self::FullHistory => *m = rep,
         }
-    }
-}
-
-impl NativeV3Metadata {
-    pub fn is_empty(&self) -> bool {
-        self.encoding.is_none()
-            && self.required_interfaces.is_empty()
-            && self.optional_interfaces.is_empty()
-    }
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let mut seen = BTreeSet::new();
-        for r in self
-            .required_interfaces
-            .iter()
-            .chain(&self.optional_interfaces)
-        {
-            if r.interface_id == 0 || r.min_revision == 0 {
-                return Err("interface IDs and minimum revisions must be positive");
-            }
-            if !seen.insert(r.interface_id) {
-                return Err("an interface may only be declared once");
-            }
-        }
-        Ok(())
-    }
-    pub fn check_host(&self, revs: &[(&str, u32, u32)]) -> Result<(), MissingNativeV3Interface> {
-        for &req in &self.required_interfaces {
-            let adv = revs.iter().find(|(_, id, _)| *id == req.interface_id);
-            if adv.is_none_or(|(_, _, rev)| *rev < req.min_revision) {
-                return Err(MissingNativeV3Interface {
-                    requirement: req,
-                    available_revision: adv.map(|(_, _, r)| *r),
-                    interface_name: adv.map(|(n, _, _)| (*n).to_owned()),
-                });
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1026,15 +944,6 @@ fn strip_native_payload(b: &mut Bundle) {
 pub fn default_native_cache_dir() -> PathBuf {
     crate::version::paths::bundle_dir().join("native")
 }
-pub fn native_library_path_in(dir: &Path, sha: &str) -> Option<PathBuf> {
-    (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
-        dir.join(format!(
-            "{}.{}",
-            sha.to_ascii_lowercase(),
-            std::env::consts::DLL_EXTENSION
-        ))
-    })
-}
 pub fn default_native_library_path(sha: &str) -> Option<PathBuf> {
     native_library_path_in(&default_native_cache_dir(), sha)
 }
@@ -1055,36 +964,16 @@ pub fn native_library_identity(b: &Bundle) -> Option<(&str, &str)> {
         })?;
     Some((lib, sha))
 }
-/// ABI accepted in prepared manifests, including offline package inspection.
-pub const NATIVE_ABI_MAJOR: u32 = 3;
-
 pub fn require_native_abi(bid: &str, major: Option<u32>) -> Res<()> {
-    match major {
-        Some(NATIVE_ABI_MAJOR) => Ok(()),
-        Some(m @ (1 | 2)) => bail_manifest!(
-            bid,
-            "native ABI {m} is retired; run `hya bundle upgrade --all -y` or port the bundle using docs/developers/native-abi.md"
-        ),
-        Some(m) => bail_manifest!(
-            bid,
-            "unsupported runtime.abi_version {m}; expected {NATIVE_ABI_MAJOR}"
-        ),
-        None => bail_manifest!(
-            bid,
-            "native runtime requires explicit runtime.abi_version: {NATIVE_ABI_MAJOR}; see docs/developers/native-abi.md"
-        ),
-    }
-}
-pub fn is_native_v3_metadata(r: &PreparedResource) -> bool {
-    r.local_id == V3_META_ID
+    check_native_abi(major).map_err(|detail| invalid_manifest(bid, detail))
 }
 #[doc(hidden)]
 pub fn prepare_native_v3_metadata(bid: &str, meta: &NativeV3Metadata) -> Res<PreparedResource> {
     let content = serde_json::to_string(meta).map_err(BundleError::enc)?;
     Ok(PreparedResource {
-        local_id: V3_META_ID.into(),
-        stable_id: format!("bundle:{bid}/extension/{V3_META_ID}"),
-        source_path: V3_META_PATH.into(),
+        local_id: NATIVE_V3_METADATA_ID.into(),
+        stable_id: format!("bundle:{bid}/extension/{NATIVE_V3_METADATA_ID}"),
+        source_path: NATIVE_V3_METADATA_PATH.into(),
         digest: digest_bytes(content.as_bytes()),
         content,
         binary_base64: None,
@@ -1093,22 +982,8 @@ pub fn prepare_native_v3_metadata(bid: &str, meta: &NativeV3Metadata) -> Res<Pre
     })
 }
 pub fn native_v3_metadata(b: &Bundle) -> Res<Option<NativeV3Metadata>> {
-    let Some(r) = b.extensions().iter().find(|r| is_native_v3_metadata(r)) else {
-        return Ok(None);
-    };
-    let nv3 = b
-        .runtime()
-        .is_some_and(|rt| rt.kind == PreparedRuntimeKind::Native && rt.abi_version == Some(3));
-    if r.source_path != V3_META_PATH || r.binary_base64.is_some() || !r.aliases.is_empty() || !nv3 {
-        return Err(BundleError::NonCanonicalPreparedCatalog);
-    }
-    let meta: NativeV3Metadata =
-        serde_json::from_slice(r.content.as_bytes()).map_err(|e| BundleError::PreparedDecode {
-            detail: e.to_string(),
-        })?;
-    meta.validate()
-        .map_err(|d| BundleError::PreparedDecode { detail: d.into() })?;
-    Ok(Some(meta))
+    b.native_v3_metadata()
+        .map_err(|detail| BundleError::PreparedDecode { detail })
 }
 pub fn missing_prerequisites<'a>(
     bundles: &[&'a Bundle],

@@ -716,9 +716,11 @@ pub(crate) async fn prepare_source(
             let stateful = crate::app::native_v3::is_stateful(bundle, &loaded);
             let has_modes = !permission_modes.is_empty();
             let bundle_digest = Some(bundle.digest().to_owned());
+            let descriptors =
+                crate::bundle::tool_descriptor_values(bundle).map_err(CoreError::Invalid)?;
             let (tools, hooks, reducer) = if let Some(raw) = loaded.get_if_loaded() {
                 (
-                    crate::tool_loader::prepare_v3_tools(bundle, raw)
+                    crate::tool_loader::prepare_v3_tools(bundle, &descriptors, raw)
                         .map_err(CoreError::Invalid)?,
                     PeerSource::Eager(raw).hook_entries(bundle, host, has_modes)?,
                     raw.stateful_reducer_with_digest(bundle_digest)?,
@@ -728,6 +730,7 @@ pub(crate) async fn prepare_source(
                 (
                     crate::tool_loader::prepare_v3_tools_lazy(
                         bundle,
+                        &descriptors,
                         &loaded.description,
                         lazy.clone(),
                     )

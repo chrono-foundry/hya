@@ -140,7 +140,11 @@ where
 }
 
 pub(super) fn load_raw(source: &RuntimeBundle, rpc: HostRpc) -> anyhow::Result<LoadedV3> {
-    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(source, rpc)?;
+    let loaded = crate::tool_loader::load_bundle_v3_with_host(
+        source.bundle(),
+        source.native_cache_dir(),
+        rpc,
+    )?;
     loaded.manage_services_externally();
     Ok(loaded)
 }
