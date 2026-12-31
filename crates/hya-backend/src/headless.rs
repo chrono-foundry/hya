@@ -659,7 +659,7 @@ async fn routed_exec(
             page.cursor = info.next_cursor;
         }
     } else {
-        create_remote_session(&sdk, &wd, model).await?
+        create_remote_session(&sdk, &wd, model.clone()).await?
     };
     let sid: SessionId = id.parse()?;
     if let Some(mode) = permission_mode {
@@ -689,6 +689,15 @@ async fn routed_exec(
     } else {
         Some(sdk.get_session(&id).await.map_err(sdk_err)?.last_seq)
     };
+    // A new session was created with the model; a resumed one still has its own.
+    if !created && model.is_some() {
+        let req = pb::UpdateSessionRequest {
+            session: id.clone(),
+            model,
+            ..Default::default()
+        };
+        sdk.update_session(req).await.map_err(sdk_err)?;
+    }
     let kind = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
         text: prompt,
         ..Default::default()
@@ -855,6 +864,10 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                     "--pure cannot apply to a running server (it loaded its own context)",
                 ),
                 (
+                    flags.model.as_deref().is_some_and(|m| m.starts_with('@')),
+                    "--model @role cannot apply to a running server; name the model itself",
+                ),
+                (
                     run.time_budget.is_some(),
                     "--time-budget cannot apply to a running server (its clock is not this run's)",
                 ),
@@ -1012,6 +1025,13 @@ async fn cmd_exec(
             let done = CancellationToken::new();
             (print_retries(rx, session, done.clone()), done)
         });
+        // A new session was created with the model; a resumed one still has its own.
+        if existing.is_some() && rt.explicit_model {
+            let model = rt.agent.model.clone();
+            crate::app::sessions::switch_session_model(eng, session, model.clone())
+                .await
+                .map_err(|e| anyhow::anyhow!("--model {model}: {}", e.message))?;
+        }
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
             .run_work(&mut sigs, &cancel, || {

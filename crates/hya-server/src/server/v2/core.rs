@@ -966,6 +966,10 @@ pub(super) async fn update_session(
         && req.instructions.is_none();
     let op = async {
         let s = parse_session(&id)?;
+        if let Some(model) = req.model.as_deref().filter(|m| !m.is_empty()) {
+            st.await_startup_model(model).await;
+            crate::app::sessions::require_served_model(&st.engine, &ModelRef::new(model))?;
+        }
         st.sessions().update(s, req).await?;
         Ok(Json(projection_info(&st, s).await?))
     };

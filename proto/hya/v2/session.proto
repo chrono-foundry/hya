@@ -353,6 +353,7 @@ message UpdateSessionRequest {
   // New title when set.
   optional string title = 2;
   // New model reference string when set. An explicitly empty value clears the session override.
+  // A model that no provider serves is `invalid_argument`.
   optional string model = 3;
   // New agent name when set.
   optional string agent = 4;

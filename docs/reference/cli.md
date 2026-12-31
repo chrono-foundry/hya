@@ -56,7 +56,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-m, --model <MODEL>` | Config `default_model` | Override the active model (`provider/model`, `provider/model#effort`, or `@role`). |
+| `-m, --model <MODEL>` | Config `default_model` | Override the active model (`provider/model`, `provider/model#effort`, or `@role`). When `hya exec` resumes a session, it switches the session to this model, also for later turns; a model that no provider serves is an error and changes nothing. A running server refuses `@role`; name the model. |
 | `--effort <EFFORT>` | Model/agent default | Reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). An [unsupported level](../guide/models-and-auth.md#unsupported-effort-levels) is lowered with a warning. Requires `--model` without a `#effort` suffix. |
 
 </div>
