@@ -267,6 +267,8 @@ async fn next_events(
 }
 
 const DEFAULTS_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long setting an effort waits for a model that the daemon does not list yet.
+const DISCOVERY_WAIT: Duration = Duration::from_secs(5);
 /// Whether the daemon at `url` has the session-defaults route. `hya acp` also accepts
 /// daemons from before it; those answer 404 for the path.
 async fn serves_session_defaults(url: &str) -> reqwest::Result<bool> {
@@ -2212,7 +2214,20 @@ impl Agent {
                 cfg.needs_model_refresh()
             });
         let fresh_models = if need_models {
-            Some(usable_models(&sdk).await?)
+            let mut models = usable_models(&sdk).await?;
+            // A daemon that just started without a cached list is still asking the provider
+            // which models it has. Do not refuse a valid effort in the meantime.
+            if opt == Some("effort") && val.as_value_id().is_some_and(|v| &*v.0 != "default") {
+                let model = lock(&s.config).3.clone();
+                let until = tokio::time::Instant::now() + DISCOVERY_WAIT;
+                while !models.models.iter().any(|m| m.id == model)
+                    && tokio::time::Instant::now() < until
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    models = usable_models(&sdk).await?;
+                }
+            }
+            Some(models)
         } else {
             None
         };
@@ -11001,6 +11016,47 @@ mod tests {
             lock(&patches).last().and_then(|r| r.model.as_deref()),
             Some("openai/gpt-5#high")
         );
+
+        // A new daemon may still be asking the provider for its models. The effort waits.
+        let known = std::mem::take(&mut *lock(&models));
+        lock(&session.config).1.models = Arc::from([]);
+        let effort = |id: u64| {
+            let params = json!({"sessionId": "S", "configId": "effort", "value": "medium"});
+            (id, "session/set_config_option", params)
+        };
+        let (id, method, params) = effort(5);
+        rpc_send(&editor, Some(id), method, params);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5#high")
+        );
+        *lock(&models) = known;
+        let late = rpc_recv(&mut editor, id).await;
+        assert!(late.get("error").is_none(), "{late}");
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5#medium")
+        );
+
+        // A model that never appears is still refused.
+        lock(&models).clear();
+        lock(&session.config).1.models = Arc::from([]);
+        let (id, method, params) = effort(6);
+        rpc_send(&editor, Some(id), method, params);
+        let err = tokio::time::timeout(DISCOVERY_WAIT * 2, async {
+            loop {
+                if let Some(TransportFrame::Single(frame)) = editor.rx.next().await {
+                    let wire = serde_json::to_value(frame).unwrap();
+                    if wire.get("id") == Some(&json!(id)) {
+                        break wire;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602, "{err}");
 
         drop(editor);
         let _ = task.await;

@@ -141,8 +141,23 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct CatalogScope(String);
+/// The endpoint and credential that a model list was fetched with.
+///
+/// Two scopes are equal when they send the same request, token included. An OAuth token
+/// is renewed about every hour though, and the list it returned is still that account's.
+/// The cache therefore also accepts a list that the same account fetched.
+#[derive(Clone, Debug)]
+pub struct CatalogScope {
+    request: String,
+    account: Option<String>,
+}
+
+impl PartialEq for CatalogScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.request == other.request
+    }
+}
+impl Eq for CatalogScope {}
 
 impl CatalogScope {
     pub fn new(
@@ -151,37 +166,47 @@ impl CatalogScope {
         headers: &BTreeMap<String, String>,
         credential: Option<&RouteCredential>,
     ) -> Self {
-        let mut digest = Sha256::new();
-        let mut add = |value: &str| {
-            digest.update((value.len() as u64).to_be_bytes());
-            digest.update(value.as_bytes());
-        };
-        add(kind);
-        add(url.trim_end_matches('/'));
-        if let Some(credential) = credential {
-            add("credential");
-            add(credential.token.expose_secret());
-            add(credential.oauth_type.as_deref().unwrap_or_default());
-            add(credential.account_id.as_deref().unwrap_or_default());
-        } else {
-            add("anonymous");
-        }
         let mut headers: Vec<(String, &str)> = headers
             .iter()
             .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
             .collect();
         headers.sort_unstable();
-        for (name, value) in &headers {
-            add(name);
-            add(value);
+        let digest = |owner: &[&str]| {
+            let mut digest = Sha256::new();
+            let endpoint = [kind, url.trim_end_matches('/')];
+            let headers = headers.iter().flat_map(|(name, value)| [name, *value]);
+            for value in endpoint
+                .into_iter()
+                .chain(owner.iter().copied())
+                .chain(headers)
+            {
+                digest.update((value.len() as u64).to_be_bytes());
+                digest.update(value.as_bytes());
+            }
+            format!("{:x}", digest.finalize())
+        };
+        let Some(credential) = credential else {
+            return Self {
+                request: digest(&["anonymous"]),
+                account: None,
+            };
+        };
+        let oauth = credential.oauth_type.as_deref().unwrap_or_default();
+        let account = credential.account_id.as_deref().unwrap_or_default();
+        let token = credential.token.expose_secret();
+        Self {
+            request: digest(&["credential", token, oauth, account]),
+            account: (!oauth.is_empty() && !account.is_empty())
+                .then(|| digest(&["account", oauth, account])),
         }
-        Self(format!("{:x}", digest.finalize()))
     }
 }
 
 #[derive(Deserialize, Serialize)]
 struct ProviderCatalogCache<T> {
-    scope: CatalogScope,
+    scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     models: T,
 }
 
@@ -197,10 +222,15 @@ fn provider_path(provider_id: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn read_provider(provider_id: &str, scope: &CatalogScope) -> Option<Vec<CachedModel>> {
-    let raw = std::fs::read(provider_path(provider_id)?).ok()?;
+    read_cached(&provider_path(provider_id)?, scope)
+}
+
+fn read_cached(path: &Path, scope: &CatalogScope) -> Option<Vec<CachedModel>> {
+    let raw = std::fs::read(path).ok()?;
     // Older catalogs lack a scope, so their account cannot be determined.
     let cache: ProviderCatalogCache<Vec<CachedModel>> = serde_json::from_slice(&raw).ok()?;
-    (cache.scope == *scope).then_some(cache.models)
+    let same_account = scope.account.is_some() && cache.account == scope.account;
+    (cache.scope == scope.request || same_account).then_some(cache.models)
 }
 
 pub async fn store_provider_or_warn(
@@ -212,7 +242,8 @@ pub async fn store_provider_or_warn(
         return;
     };
     let Ok(json) = serde_json::to_string_pretty(&ProviderCatalogCache {
-        scope: scope.clone(),
+        scope: scope.request.clone(),
+        account: scope.account.clone(),
         models,
     }) else {
         return;
@@ -451,6 +482,56 @@ mod tests {
         assert_eq!(collision, scope(&[("X-Tenant", "b"), ("x-tenant", "a")]));
         assert_ne!(collision, scope(&[("x-tenant", "a")]));
         assert_ne!(collision, scope(&[("x-tenant", "b")]));
+    }
+
+    #[test]
+    fn a_cached_list_outlives_the_oauth_token_but_not_the_account() -> anyhow::Result<()> {
+        let scope = |token: &str, account: Option<&str>, oauth: Option<&str>, url: &str| {
+            let credential = RouteCredential::new(token, account.map(str::to_owned))
+                .with_oauth_type(oauth.map(str::to_owned));
+            CatalogScope::new(
+                "openai-chatgpt",
+                url,
+                &Default::default(),
+                Some(&credential),
+            )
+        };
+        let (url, plan) = ("https://example.test/v1", Some("chatgpt-plan"));
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(id);
+        let hit = |stored: &CatalogScope, now: &CatalogScope| {
+            let cache = ProviderCatalogCache {
+                scope: stored.request.clone(),
+                account: stored.account.clone(),
+                models: Vec::<CachedModel>::new(),
+            };
+            std::fs::write(&path, serde_json::to_vec(&cache)?)?;
+            anyhow::Ok(read_cached(&path, now).is_some())
+        };
+        let old = scope("old", Some("a"), plan, url);
+        let renewed = scope("new", Some("a"), plan, url);
+        // An answer still belongs to one token, so a refused old token cannot sign out a new one.
+        assert_ne!(old, renewed);
+        assert!(hit(&old, &old)? && hit(&old, &renewed)?);
+        for other in [
+            scope("new", Some("b"), plan, url),
+            scope("new", Some("a"), plan, "https://other.test/v1"),
+            scope("new", None, plan, url),
+            scope("new", Some("a"), None, url),
+        ] {
+            assert!(!hit(&old, &other)?);
+        }
+        // An API key identifies its owner by itself.
+        let key = |token| scope(token, None, None, url);
+        assert!(hit(&key("k1"), &key("k1"))? && !hit(&key("k1"), &key("k2"))?);
+        // A cache from before this field matches only the exact credential.
+        std::fs::write(
+            &path,
+            format!(r#"{{"scope":"{}","models":[]}}"#, old.request),
+        )?;
+        assert!(read_cached(&path, &old).is_some() && read_cached(&path, &renewed).is_none());
+        Ok(())
     }
 
     #[test]
