@@ -393,7 +393,7 @@ pub(crate) fn cmd_config_schema(kind: &str, output: Option<PathBuf>) -> Result<(
     Ok(())
 }
 
-pub(crate) async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>> {
+async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>> {
     let dir = match dir {
         Some(d) => d.canonicalize()?,
         None => std::env::current_dir()?,
@@ -413,7 +413,7 @@ pub(crate) async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<V
 }
 
 /// The `roots` with full trust in `permissions.toml`.
-pub(crate) fn trusted_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+fn trusted_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let permissions = PermissionsStore::open(config::active_permissions_path()?)?;
     Ok(config::effective_roots_trust(&permissions.snapshot(), roots).trusted_all_roots)
 }

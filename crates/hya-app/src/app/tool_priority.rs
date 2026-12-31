@@ -346,7 +346,7 @@ pub(super) fn link_target(path: &Path) -> PathBuf {
 }
 
 /// The tools of an installed bundle under the names that other providers can share.
-pub fn bundle_offers(bundle: &Bundle, installed_at: i64) -> Vec<ToolOffer> {
+pub(crate) fn bundle_offers(bundle: &Bundle, installed_at: i64) -> Vec<ToolOffer> {
     let offer = |tool: &String, overrides| ToolOffer {
         provider: bundle.identity().id.clone(),
         tool: tool.clone(),
@@ -414,7 +414,7 @@ pub struct ToolOrder {
 }
 
 /// Applies the user's order to a runtime and maintains the file.
-pub struct ToolPriorityFile {
+pub(crate) struct ToolPriorityFile {
     path: PathBuf,
     config_file: PathBuf,
     /// Whether this process runs with everything that is installed. Others
@@ -424,8 +424,7 @@ pub struct ToolPriorityFile {
 }
 
 impl ToolPriorityFile {
-    #[must_use]
-    pub fn new(config_file: &Path) -> Self {
+    pub(crate) fn new(config_file: &Path) -> Self {
         Self {
             path: tool_priority_path(config_file),
             config_file: config_file.to_owned(),
@@ -608,21 +607,9 @@ impl ToolPriorityFile {
     pub(crate) fn orders_in_use(&self) -> BTreeMap<String, ToolOrder> {
         lock_unpoison(&self.state).orders.clone()
     }
-    /// The entries that the file has now.
-    pub fn read(&self) -> anyhow::Result<BTreeMap<String, ToolOrder>> {
-        let raw = read_opt(&self.path)?.unwrap_or_default();
-        let edited = parse(&self.path, &raw)?;
-        let user = resolve(&edited, self.record().as_ref(), &ToolPriority::new());
-        let orders = edited.into_iter().map(|(tool, (providers, _))| {
-            let by_user = user.contains_key(&tool);
-            (tool, ToolOrder { providers, by_user })
-        });
-        Ok(orders.collect())
-    }
-
     /// Give `tool` the user's order. Providers that are not in `providers`
     /// follow in the default order.
-    pub fn set_order(
+    pub(crate) fn set_order(
         &self,
         runtime: &RuntimeRegistry,
         installed: &VerifiedRegistrySnapshot,
@@ -640,7 +627,7 @@ impl ToolPriorityFile {
         })
     }
     /// Return `tool` to hya, which keeps it in the default order.
-    pub fn reset_order(
+    pub(crate) fn reset_order(
         &self,
         runtime: &RuntimeRegistry,
         installed: &VerifiedRegistrySnapshot,

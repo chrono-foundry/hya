@@ -816,7 +816,7 @@ For a complete transfer checklist, see [Offline Mirrors & Source Builds](../adva
 
 ### `hya bus`
 
-Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The commands ask the running daemon on `--db`. Without one, they show what a new daemon would load for the directory, and `--session` fails:
+Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The commands are clients of the server that is running on `--db`. Without one, they fail; start it with `hya server start` or `hya`. The flags of that server, such as `--bare`, decide what the bus holds:
 
 <div class="docs-tabs" data-label="Bus commands">
 
@@ -842,7 +842,7 @@ Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The command
 <details class="guide-detail">
 <summary>Priority files, project overrides, and examples</summary>
 
-`hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). If the daemon of `--db` uses the same `config.toml`, the daemon makes the change, and the command succeeds once new turns use the order. Otherwise the command edits the file itself, unless `--pure` is set. An unknown tool, a malformed provider ID or an invalid file is an error, and nothing is written.
+`hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). The server of `--db` makes the change, and the command succeeds once new turns use the order. A server that uses another `config.toml` or runs with `--pure`, an unknown tool, a malformed provider ID and an invalid file are errors, and nothing is written. Without a server, you can edit the file yourself.
 
 The answer is always the order in use in the current directory, or in `--directory <DIR>`. If you change your own order where the Project has one, `hya` saves it and tells you that the Project's order decides there.
 

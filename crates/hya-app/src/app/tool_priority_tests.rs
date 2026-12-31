@@ -666,8 +666,6 @@ fn an_order_is_set_and_returned_to_hya() {
     h.set("grep", &["builtin", "acme/b"]).unwrap();
     let read = "read: acme/later builtin (user)";
     h.expect(&["grep: builtin acme/b acme/a (user)", glob, read]);
-    let orders = h.file.read().unwrap();
-    assert!(orders["grep"].by_user && !orders["glob"].by_user);
 
     h.reset("grep").unwrap();
     h.reset("read").unwrap();
@@ -691,7 +689,6 @@ fn setting_one_order_keeps_the_edits_of_others() {
     );
     h.set("grep", &["builtin"]).unwrap();
     assert!(h.text().contains("# mine\n[glob]"), "{}", h.text());
-    assert!(h.file.read().unwrap()["glob"].by_user);
     h.refresh();
     let glob = "glob: builtin acme/a (user)";
     h.expect(&["grep: builtin acme/a (user)", glob]);

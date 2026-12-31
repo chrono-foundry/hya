@@ -7,11 +7,12 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use hya_backend::bundle::{BundleSource, SourceFile};
 use hya_backend::bundle_tooling::write_public_package;
 
-use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin};
+use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin, run_bounded};
 
 const LIST_HEADER: &str = "NAME VERSION AGENT STATE KIND SCOPE";
 const BUNDLE_ID: &str = "hya/valid-public";
@@ -1265,18 +1266,30 @@ assets:
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn offline_bus_tree_follows_the_bundle_selection() -> TestResult {
-    let scratch = Scratch::new("hya-offline-bus")?;
+fn bus_tree_follows_the_bundle_selection_of_the_server() -> TestResult {
+    use crate::common::Daemons;
+    use crate::hot_reload_server::{json_out, pid_of};
+
+    let scratch = Scratch::new("hya-bus-selection")?;
     let root = scratch.0.as_path();
+    let mut daemons = Daemons(Vec::new());
     let pkg = write_fixture(root)?;
     let pkg = pkg.to_str().ok_or("pkg")?;
     ok("install", root, &["install", "-y", pkg])?;
-    let listed = |flags: &[&str]| -> Result<bool, Box<dyn std::error::Error>> {
-        let mut cmd = bundle_cmd(root);
-        cmd.args(flags).args(["bus", "tree", "--json"]);
-        let out = cmd.output()?;
-        assert_success("bus tree", &out);
+    let mut listed = |flags: &[&str]| -> Result<bool, Box<dyn std::error::Error>> {
+        let call = |args: &[&str]| -> Result<Output, Box<dyn std::error::Error>> {
+            let mut cmd = scratch.hya_with_runtime();
+            cmd.env("XDG_DATA_HOME", root).env("HOME", root);
+            let out = run_bounded(cmd.args(args), Duration::from_secs(60))?;
+            assert_success("hya", &out);
+            Ok(out)
+        };
+        let started = call(&[&["server", "start", "--json"], flags].concat())?;
+        daemons.0.push(pid_of(&json_out(&started)?)?);
+        let out = call(&["bus", "tree", "--json"])?;
+        call(&["server", "stop"])?;
         Ok(String::from_utf8(out.stdout)?.contains(BUNDLE_ID))
     };
     assert!(listed(&[])?);

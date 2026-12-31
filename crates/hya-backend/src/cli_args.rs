@@ -433,7 +433,7 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Provider { command: P::Remove { .. } } => "hya provider remove": DB_ONLY,
         Command::Model { command: M::Default { .. } } => "hya model default": NONE, Command::Model { command: M::List { .. } } => "hya model list": BUNDLES_AND_DB,
         Command::Session { .. } => "hya session": DB_ONLY, Command::Agent { .. } => "hya agent list": BUNDLES_ONLY,
-        Command::Bus { .. } => "hya bus": BUNDLES_AND_DB,
+        Command::Bus { .. } => "hya bus": DB_ONLY,
         Command::Bundle { command: B::List { .. } } => "hya bundle list": BUNDLES_AND_DB, Command::Bundle { command: B::Search { .. } } => "hya bundle search": BUNDLES_ONLY,
         Command::Bundle { command: B::Install { .. } } => "hya bundle install": DB_ONLY, Command::Bundle { command: B::Upgrade { .. } } => "hya bundle upgrade": DB_ONLY,
         Command::Bundle { command: B::Remove { .. } } => "hya bundle remove": DB_ONLY, Command::Bundle { command: B::Enable { .. } } => "hya bundle enable": DB_ONLY,

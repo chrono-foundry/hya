@@ -6,7 +6,7 @@
 //! pinned generation snapshot untouched until interrupted+restarted or explicitly reloaded.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -490,6 +490,10 @@ impl ServerReloadControl for ServerReloader {
 
     fn tool_orders(&self) -> std::collections::BTreeMap<String, ToolOrder> {
         self.catalog_refresh.tool_orders()
+    }
+
+    fn tool_order_errors(&self, roots: &[PathBuf]) -> Vec<String> {
+        self.catalog_refresh.tool_order_errors(roots)
     }
 
     fn set_tool_order<'a>(

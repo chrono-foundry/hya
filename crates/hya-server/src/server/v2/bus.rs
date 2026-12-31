@@ -31,6 +31,9 @@ use super::convert::to_pb_value;
 use super::scope::{catalog_scope, request_scope, scope_directory, scope_session};
 use super::{QMap, V2Error, ep, parse_session};
 
+/// The point of a diagnostic about the order of every tool.
+const TOOLS: &str = "hya.tool";
+
 fn pb_topology(t: MountTopology) -> i32 {
     match t {
         MountTopology::ExclusiveStack => pb::BusMountTopology::ExclusiveStack as i32,
@@ -156,7 +159,7 @@ fn conflict_reason_text(reason: ConflictReason) -> &'static str {
     }
 }
 
-pub fn diagnostics_to_pb(
+fn diagnostics_to_pb(
     diags: &[MountDiagnostic],
     table: &BusMountTable,
 ) -> (Vec<pb::BusMountConflict>, Vec<pb::BusDiagnostic>) {
@@ -296,7 +299,7 @@ pub fn diagnostics_to_pb(
     (conflicts, notes)
 }
 
-pub fn entry_to_pb(
+fn entry_to_pb(
     resolved: &ResolvedMount,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
@@ -314,13 +317,13 @@ pub fn entry_to_pb(
 
 /// Who set the order of each tool: the project of the table, or the user or
 /// hya in `tool-priority.toml`.
-pub struct ToolOrders<'a> {
+struct ToolOrders<'a> {
     project: &'a ToolPriority,
     global: BTreeMap<String, ToolOrder>,
 }
 
 impl<'a> ToolOrders<'a> {
-    pub fn new(table: &'a BusMountTable, global: BTreeMap<String, ToolOrder>) -> Self {
+    fn new(table: &'a BusMountTable, global: BTreeMap<String, ToolOrder>) -> Self {
         Self {
             project: table.scope_priority(),
             global,
@@ -476,7 +479,7 @@ fn mount_to_pb(
 }
 
 /// The tools with more than one provider. They have an order, not a conflict.
-pub fn shared_tools(
+fn shared_tools(
     table: &BusMountTable,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
@@ -517,6 +520,26 @@ impl ScopedTable {
         Ok(Self { binding, table })
     }
 
+    fn diagnostics(&self, st: &ServerState) -> (Vec<pb::BusMountConflict>, Vec<pb::BusDiagnostic>) {
+        let (conflicts, mut notes) = diagnostics_to_pb(self.table.diagnostics(), &self.table);
+        let trusted = self.binding.as_ref().and_then(|b| b.trusted_skill_roots());
+        let errors = st
+            .reload_control()
+            .map(|c| c.tool_order_errors(trusted.unwrap_or_default()));
+        notes.extend(
+            errors
+                .unwrap_or_default()
+                .into_iter()
+                .map(|message| pb::BusDiagnostic {
+                    point: TOOLS.into(),
+                    code: "tool_priority_invalid".into(),
+                    message,
+                    providers: Vec::new(),
+                }),
+        );
+        (conflicts, notes)
+    }
+
     fn orders(&self, st: &ServerState) -> ToolOrders<'_> {
         let global = st.reload_control().map(|c| c.tool_orders());
         ToolOrders::new(&self.table, global.unwrap_or_default())
@@ -537,7 +560,7 @@ impl ScopedTable {
 ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse {
     let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
     let table = &scoped.table;
-    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), table);
+    let (conflicts, diagnostics) = scoped.diagnostics(&st);
     let orders = scoped.orders(&st);
     let kind_filter = req.kind.trim().to_ascii_lowercase();
     let mounts: Vec<pb::BusMountEntry> = table
@@ -570,19 +593,22 @@ ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse 
 ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest) -> pb::InspectMountResponse {
     let point = req.point.trim_start_matches('/');
     let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
-    let table = &scoped.table;
-    let resolved = table
-        .get(point)
-        .ok_or_else(|| V2Error::not_found(format!("mount point not found: {point}")))?;
-    let (all_conflicts, all_diags) = diagnostics_to_pb(table.diagnostics(), table);
-    let mount = entry_to_pb(resolved, &all_conflicts, &all_diags, &scoped.orders(&st));
+    let (all_conflicts, all_diags) = scoped.diagnostics(&st);
+    let orders = scoped.orders(&st);
+    let mount = match (scoped.table.get(point), point.strip_prefix("hya.tool/")) {
+        (Some(resolved), _) => entry_to_pb(resolved, &all_conflicts, &all_diags, &orders),
+        (None, Some(tool)) if !orders.of(tool).1.is_empty() => {
+            tool_entry(&scoped.table, tool, &orders)
+        }
+        _ => return Err(V2Error::not_found(format!("mount point not found: {point}"))),
+    };
     let conflicts = all_conflicts
         .into_iter()
         .filter(|c| c.point == point)
         .collect();
     let diagnostics = all_diags
         .into_iter()
-        .filter(|d| d.point == point)
+        .filter(|d| d.point == point || (d.point == TOOLS && point.starts_with(TOOLS)))
         .collect();
     pb::InspectMountResponse {
         mount: Some(mount),
@@ -594,7 +620,7 @@ ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest)
 ep!(list_conflicts(st, query req: pb::ListConflictsRequest) -> pb::ListConflictsResponse {
     let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
     let table = &scoped.table;
-    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), table);
+    let (conflicts, diagnostics) = scoped.diagnostics(&st);
     pb::ListConflictsResponse {
         shared_tools: shared_tools(table, &conflicts, &diagnostics, &scoped.orders(&st)),
         conflicts,
@@ -623,7 +649,7 @@ ep!(set_tool_priority(st, json req: pb::SetToolPriorityRequest) -> pb::SetToolPr
 });
 
 /// The entry of a tool, which has no mount while none of its providers runs.
-pub fn tool_entry(table: &BusMountTable, tool: &str, orders: &ToolOrders<'_>) -> pb::BusMountEntry {
+fn tool_entry(table: &BusMountTable, tool: &str, orders: &ToolOrders<'_>) -> pb::BusMountEntry {
     let point = format!("hya.tool/{tool}");
     if let Some(mount) = table.get(&point) {
         let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), table);

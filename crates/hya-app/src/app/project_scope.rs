@@ -25,7 +25,9 @@ use crate::app::project_tool_priority::{
     ProjectPriorityEdit, containing_root, merge_project_priorities, project_tool_priority_path,
     read_project_priority, untrusted,
 };
-use crate::app::tool_priority::{CONFIRM_EMPTY_AFTER, ToolOrder, ToolPriorityFile, bundle_offers};
+use crate::app::tool_priority::{
+    CONFIRM_EMPTY_AFTER, ToolOrder, ToolPriorityFile, bundle_offers, validate_tool_priority_file,
+};
 use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
@@ -331,6 +333,21 @@ impl ProjectScopeRefresh {
     /// Why the order in use is not the one in `tool-priority.toml`, if it is not.
     pub fn tool_priority_error(&self) -> Option<String> {
         self.tool_priority.error()
+    }
+    /// What is wrong in the files that order tool providers now: the user's and
+    /// those of the fully trusted project `roots`.
+    pub fn tool_order_errors(&self, roots: &[PathBuf]) -> Vec<String> {
+        if self.is_pure() {
+            return Vec::new();
+        }
+        let user = validate_tool_priority_file(self.tool_priority.path());
+        let projects = roots
+            .iter()
+            .map(|root| read_project_priority(root).map(drop));
+        std::iter::once(user)
+            .chain(projects)
+            .filter_map(|read| Some(format!("{:#}", read.err()?)))
+            .collect()
     }
     /// The entries of `tool-priority.toml` in use.
     pub fn tool_orders(&self) -> BTreeMap<String, ToolOrder> {

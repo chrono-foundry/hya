@@ -554,7 +554,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             admin::cmd_session(resolve_default_db(cli.db.as_deref())?, command).await
         }
         Some(Command::Agent { command }) => admin::cmd_agent(command, &rt_flags()).await,
-        Some(Command::Bus { command }) => bus_cli::cmd_bus(command, &db()?, &rt_flags()).await,
+        Some(Command::Bus { command }) => bus_cli::cmd_bus(command, &db()?).await,
         Some(Command::Bundle { command }) => {
             let sel = app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
             bundle_tooling::cli::dispatch::run_with_selection(
