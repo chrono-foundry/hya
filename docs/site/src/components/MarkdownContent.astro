@@ -3,6 +3,7 @@ import MarkdownContent from '@astrojs/starlight/components/MarkdownContent.astro
 import PlatformTabs from './PlatformTabs.astro';
 import ApiReference from './ApiReference.astro';
 import InstallInstructions from './InstallInstructions.astro';
+import Quickstart from './Quickstart.astro';
 const page = Astro.locals.starlightRoute.entry.id;
 ---
 
@@ -10,6 +11,7 @@ const page = Astro.locals.starlightRoute.entry.id;
 <PlatformTabs />
 {page === 'protocol/api-reference' && <ApiReference />}
 {page === 'getting-started/installation' && <InstallInstructions />}
+{page === 'getting-started/quickstart' && <Quickstart />}
 
 <script>
   const diagrams = document.querySelectorAll<HTMLElement>('pre.mermaid');
