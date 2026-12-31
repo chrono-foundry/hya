@@ -252,7 +252,7 @@ An agent's `resource_view` decides which tools, skills and MCP servers it is off
 <summary>Effect limits and coordination tools</summary>
 
 - **Effect Ceiling Guard:** When a restricted or read-only agent (such as `hya-plan`) resolves `hya.tool/<name>` from an `ExclusiveStack`, any stack-top replacement whose static maximum `EffectClass` exceeds the agent's ceiling is skipped in favor of the highest compliant lower layer (such as builtin read-only `read`), or hidden with a diagnostic if no layer complies.
-- The harness adds its coordination tools on its own: `report` for subagents, `wait`, `send` and `list_channel`, plus `task` and `archive` for an agent with `can_spawn`. Do not list them.
+- The harness adds its coordination tools on its own: `report` for subagents, `wait`, `send` and `list_channel`, plus `task` and `archive` for an agent with `can_spawn`. Do not list them. An agent whose tools are all read-only keeps them, although `report` and `wait` have the effect class `session_control`.
 
 </details>
 
