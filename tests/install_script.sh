@@ -95,6 +95,8 @@ contains "$dry_run" "hya server start"
 
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/hya-install-test.XXXXXX")
 trap 'rm -rf "$fixture"' EXIT
+# Compare physical paths even when TMPDIR is a symlink or ends in a slash.
+fixture=$(cd "$fixture" && pwd -P)
 fake_bin="$fixture/fake-bin"
 target="$fixture/target"
 mkdir -p "$fake_bin"

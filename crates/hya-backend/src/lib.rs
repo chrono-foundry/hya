@@ -143,12 +143,31 @@ fn print_abi_info(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Tell macOS that a user waits for this thread's work. Runtime threads otherwise share one
+/// class with every build and indexer on the machine, and a turn, which hands over between
+/// threads dozens of times, queues behind them at each step.
+///
+/// The class applies to the calling thread only. The commands that tools run and the threads
+/// that other libraries create keep the default.
+#[cfg(target_os = "macos")]
+fn mark_user_initiated() {
+    // SAFETY: only changes the scheduling class of the calling thread. A refusal is harmless.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
 fn build_rt(multi: bool) -> Result<tokio::runtime::Runtime> {
     let mut b = if multi {
         tokio::runtime::Builder::new_multi_thread()
     } else {
         tokio::runtime::Builder::new_current_thread()
     };
+    #[cfg(target_os = "macos")]
+    {
+        mark_user_initiated();
+        b.on_thread_start(mark_user_initiated);
+    }
     b.enable_all().build().context("build the Tokio runtime")
 }
 
@@ -582,5 +601,49 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             print!("{}", admin::render_completions(shell, &cmd));
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(clippy::unwrap_used)]
+mod runtime_tests {
+    /// The scheduling class that `ps` derives from a process's main thread.
+    fn child_priority() -> String {
+        let pid = std::process::Command::new("/bin/sh")
+            .args(["-c", "ps -o pri= -p $$"])
+            .output()
+            .unwrap();
+        String::from_utf8(pid.stdout).unwrap().trim().to_owned()
+    }
+
+    fn class() -> u32 {
+        let (mut class, mut relative) = (libc::qos_class_t::QOS_CLASS_UNSPECIFIED, 0);
+        // SAFETY: both out-pointers are valid for the call.
+        unsafe {
+            libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative);
+        }
+        class as u32
+    }
+
+    #[test]
+    fn only_runtime_threads_run_as_user_initiated_work() {
+        // A thread of its own: the test harness keeps its class.
+        std::thread::spawn(|| {
+            let raised = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
+            let before = (class(), child_priority());
+            assert_ne!(before.0, raised);
+            let rt = super::build_rt(true).unwrap();
+            let (task, blocking, child) = rt.block_on(async {
+                let task = tokio::spawn(async { class() }).await.unwrap();
+                let blocking = tokio::task::spawn_blocking(|| (class(), child_priority()));
+                let (blocking, child) = blocking.await.unwrap();
+                (task, blocking, child)
+            });
+            assert_eq!([class(), task, blocking], [raised; 3]);
+            assert_eq!(child, before.1);
+            assert_ne!(std::thread::spawn(class).join().unwrap(), raised);
+        })
+        .join()
+        .unwrap();
     }
 }

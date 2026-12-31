@@ -66,6 +66,11 @@ tokio = { workspace = true, optional = true, features = ["process"] }
 tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
+# sha2 0.10 uses the CPU's SHA-256 instructions on aarch64 only with this feature.
+# Every daemon start hashes all installed bundle archives.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [dev-dependencies]
 hya-builtins.workspace = true
 tempfile = "3"

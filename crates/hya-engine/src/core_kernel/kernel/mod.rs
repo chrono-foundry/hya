@@ -32,6 +32,7 @@ use hya_domain::domain::{
     event::ViewRef,
 };
 use rewrite::Initiator;
+use round::step_finished;
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -153,6 +154,10 @@ pub trait Harness: ToolGate {
         round: &'a Round,
         offered: &'a [hya_domain::domain::ToolSchema],
     ) -> Res<'a>;
+    /// Whether nothing of this round is recorded between its output and the end of its step.
+    fn ends_step_with_output(&self) -> bool {
+        true
+    }
     fn before_end<'a>(&'a mut self) -> Res<'a, bool>;
     fn done(&self) -> bool;
     fn served_price(&mut self, _model: &ModelRef) -> Option<crate::provider::ModelCost> {
@@ -201,15 +206,6 @@ impl SessionLog for Scope<'_> {
         events: Vec<E>,
     ) -> BoxFuture<'a, Result<(), ToolError>> {
         Box::pin(async move { self.emit.emit(session, events).await.map_err(tool_err) })
-    }
-}
-fn step_finished(s: SessionId, m: MessageId, step: u32, finish: FR, err: Option<String>) -> E {
-    E::StepFinished {
-        session: s,
-        message: m,
-        step,
-        finish,
-        error: err,
     }
 }
 fn preempted(pre: Option<&CancellationToken>) -> bool {
@@ -572,9 +568,10 @@ pub async fn drive(
                     };
                     emit.emit(session, vec![ev]).await?;
                     let price = harness.served_price(&served);
-                    match round::collect_priced_batches(
+                    let close = harness.ends_step_with_output();
+                    match round::collect_step(
                         emit, complete, session, message, step, &served, stream, cancel, pre,
-                        price, started,
+                        price, started, close,
                     )
                     .await
                     {
@@ -622,16 +619,18 @@ pub async fn drive(
         let ended = matches!(round.finish, FR::Refusal | FR::Error);
         if !cancel.is_cancelled() && !ended && (preempted(pre) || round.preempted) {
             harness.reclaim_request(req);
-            seal_preempt(
-                emit,
-                harness,
-                session,
-                message,
-                step,
-                &round.tool_calls,
-                round.deadline_cut.as_ref(),
-            )
-            .await?;
+            if !round.step_closed {
+                seal_preempt(
+                    emit,
+                    harness,
+                    session,
+                    message,
+                    step,
+                    &round.tool_calls,
+                    round.deadline_cut.as_ref(),
+                )
+                .await?;
+            }
             if cancel.is_cancelled() {
                 return Ok(FR::Cancelled);
             }
@@ -672,16 +671,18 @@ pub async fn drive(
         };
         harness.reclaim_request(req);
         if !cancel.is_cancelled() && !ended && (preempted(pre) || round.preempted) {
-            seal_preempt(
-                emit,
-                harness,
-                session,
-                message,
-                step,
-                &round.tool_calls,
-                round.deadline_cut.as_ref(),
-            )
-            .await?;
+            if !round.step_closed {
+                seal_preempt(
+                    emit,
+                    harness,
+                    session,
+                    message,
+                    step,
+                    &round.tool_calls,
+                    round.deadline_cut.as_ref(),
+                )
+                .await?;
+            }
             if cancel.is_cancelled() {
                 return Ok(FR::Cancelled);
             }
@@ -695,7 +696,7 @@ pub async fn drive(
         let finish_step = step_finished(session, message, step, round.finish, None);
         let notify = dropped.is_some() && !notice_sent && had_calls;
         let terminal = matches!(round.finish, FR::Cancelled | FR::Refusal | FR::Error);
-        if !had_calls || terminal || round.deadline_cut.is_some() {
+        if !round.step_closed && (!had_calls || terminal || round.deadline_cut.is_some()) {
             emit.emit(session, vec![finish_step.clone()]).await?;
         }
         if terminal {

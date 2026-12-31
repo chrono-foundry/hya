@@ -1837,6 +1837,11 @@ impl Harness for EngineHarness<'_> {
         })
     }
 
+    // After an effort was refused in the stream, `collected` first records which one works.
+    fn ends_step_with_output(&self) -> bool {
+        !self.s.rejected_in_stream
+    }
+
     fn before_end<'a>(&'a mut self) -> BoxFuture<'a, Result<bool, CoreError>> {
         Box::pin(async move {
             let proj = self.engine.store.read_projection_core(self.session).await?;

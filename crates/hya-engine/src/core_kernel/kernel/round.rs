@@ -67,6 +67,8 @@ pub struct Round {
     pub tokens: Option<TokenUsage>,
     pub deadline_cut: Option<DeadlineCut>,
     pub(crate) preempted: bool,
+    /// The step's end is already recorded.
+    pub(crate) step_closed: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadlineCut {
@@ -108,8 +110,27 @@ struct State {
     cut: Option<DeadlineCut>,
     preempted: bool,
     superseded: Vec<E>,
+    /// The step, model and price that this round's usage is recorded under.
+    priced: Option<(u32, ModelRef, Option<crate::provider::ModelCost>)>,
+    /// The usage event was committed together with the round's output.
+    usage_recorded: bool,
+    close_step: bool,
+    step_closed: bool,
 }
 impl State {
+    fn usage(&self, session: SessionId, message: MessageId) -> Option<E> {
+        let tokens = self.tokens.filter(|u| !u.is_zero())?;
+        let (step, model, price) = self.priced.as_ref()?;
+        Some(E::UsageRecorded {
+            session,
+            message: Some(message),
+            step: Some(*step),
+            model: model.clone(),
+            purpose: UsagePurpose::Turn,
+            tokens,
+            cost: price.and_then(|p| p.usd_for(tokens)),
+        })
+    }
     fn finished(&mut self, finish: FinishReason, tokens: Option<TokenUsage>) {
         self.finish = Some(finish);
         if let Some(u) = tokens {
@@ -259,7 +280,7 @@ pub async fn collect_batches(
     stream: BatchEventStream,
     cancel: &CancellationToken,
 ) -> Result<Round, Failure> {
-    collect_priced_batches(
+    collect_step(
         emit,
         complete,
         session,
@@ -271,11 +292,13 @@ pub async fn collect_batches(
         None,
         None,
         std::time::Instant::now(),
+        false,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) async fn collect_priced_batches(
     emit: &dyn Emit,
     complete: Option<&dyn CompleteText>,
@@ -289,8 +312,34 @@ pub(super) async fn collect_priced_batches(
     price: Option<crate::provider::ModelCost>,
     started: std::time::Instant,
 ) -> Result<Round, Failure> {
+    collect_step(
+        emit, complete, session, message, step, model, stream, cancel, preempt, price, started,
+        false,
+    )
+    .await
+}
+
+/// Collect one round. With `close_step`, an answer that ends its step also records the step's
+/// end in the commit of its output ([`Round::step_closed`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn collect_step(
+    emit: &dyn Emit,
+    complete: Option<&dyn CompleteText>,
+    session: SessionId,
+    message: MessageId,
+    step: u32,
+    model: &ModelRef,
+    stream: BatchEventStream,
+    cancel: &CancellationToken,
+    preempt: Option<&CancellationToken>,
+    price: Option<crate::provider::ModelCost>,
+    started: std::time::Instant,
+    close_step: bool,
+) -> Result<Round, Failure> {
     let mut b = State {
         waiting: Some((step, started)),
+        priced: Some((step, model.clone(), price)),
+        close_step,
         ..Default::default()
     };
     let mut res = drain(
@@ -303,16 +352,10 @@ pub(super) async fn collect_priced_batches(
         preempt,
     )
     .await;
-    if let Some(tokens) = b.tokens.filter(|u| !u.is_zero()) {
-        let ev = E::UsageRecorded {
-            session,
-            message: Some(message),
-            step: Some(step),
-            model: model.clone(),
-            purpose: UsagePurpose::Turn,
-            tokens,
-            cost: price.and_then(|p| p.usd_for(tokens)),
-        };
+    // A round that failed or committed no output still records what it cost.
+    if !b.usage_recorded
+        && let Some(ev) = b.usage(session, message)
+    {
         match (&res, emit.emit(session, vec![ev]).await) {
             (Ok(()), Err(e)) => res = Err(e),
             (Err(_), Err(e)) => {
@@ -328,6 +371,7 @@ pub(super) async fn collect_priced_batches(
             tokens: b.tokens,
             deadline_cut: b.cut,
             preempted: b.preempted,
+            step_closed: b.step_closed,
         }),
         Err(error) => Err(Failure {
             error,
@@ -687,12 +731,50 @@ async fn drain(
             |event| !matches!(event, E::ToolInputStart { part, .. } if open.contains(part)),
         );
     }
-    if !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) && !b.preempted {
+    let before_tools =
+        !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) && !b.preempted;
+    if batch.is_empty() && !before_tools {
+        return Ok(());
+    }
+    // One transaction for the output and its usage: a crash cannot keep only one of them.
+    let usage = b.usage(s, m);
+    let has_usage = usage.is_some();
+    batch.extend(usage);
+    // Nothing can follow an answer without tool calls in its step. A steer or a cancel that
+    // came during the stream still ends the step its own way.
+    let finish = b.finish.unwrap_or(FinishReason::Stop);
+    let closes = b.close_step
+        && b.calls.is_empty()
+        && b.cut.is_none()
+        && !b.preempted
+        && matches!(finish, FinishReason::Stop | FinishReason::Length)
+        && !cancel.is_cancelled()
+        && !preempted(preempt);
+    if closes && let Some((step, ..)) = &b.priced {
+        batch.push(step_finished(s, m, *step, finish, None));
+    }
+    if before_tools {
         emit.emit_before_tools(s, batch, cancel).await?;
-    } else if !batch.is_empty() {
+    } else {
         emit.emit(s, batch).await?;
     }
+    (b.usage_recorded, b.step_closed) = (has_usage, closes);
     Ok(())
+}
+pub(super) fn step_finished(
+    session: SessionId,
+    message: MessageId,
+    step: u32,
+    finish: FinishReason,
+    error: Option<String>,
+) -> E {
+    E::StepFinished {
+        session,
+        message,
+        step,
+        finish,
+        error,
+    }
 }
 pub fn system_message_events(session: SessionId, message: MessageId, text: String) -> Vec<E> {
     let part = PartId::new();
@@ -873,6 +955,141 @@ mod tests {
                 .any(|e| matches!(e, Event::TextReplace { text, .. } if text == "HELLO"))
         );
         assert!(dur.iter().any(|e| matches!(e, Event::UsageRecorded { .. })));
+    }
+
+    /// Records each commit, and rejects the first one if told to.
+    #[derive(Default)]
+    struct Commits(Mutex<Vec<Vec<Event>>>, std::sync::atomic::AtomicBool);
+    impl Emit for Commits {
+        fn emit<'a>(
+            &'a self,
+            _: SessionId,
+            evs: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                if self.1.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    return Err(CoreError::Invalid("rejected".into()));
+                }
+                self.0.lock().unwrap().push(evs);
+                Ok(())
+            })
+        }
+        fn emit_before_tools<'a>(
+            &'a self,
+            s: SessionId,
+            evs: Vec<Event>,
+            _: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            self.emit(s, evs)
+        }
+        fn live(&self, _: Event) {}
+    }
+
+    #[tokio::test]
+    async fn an_answer_closes_its_step_unless_a_steer_or_cancel_came_first() {
+        let (s, m, p) = (SessionId::new(), MessageId::new(), PartId::new());
+        let batch = |finish| {
+            vec![
+                crate::events::text_start(s, m, p),
+                crate::events::text_delta(s, m, p, "answer".into()),
+                crate::events::text_end(s, m, p),
+                Event::MessageFinished {
+                    session: s,
+                    message: m,
+                    role: Role::Assistant,
+                    finish,
+                    tokens: None,
+                    cause: None,
+                },
+            ]
+        };
+        // (finish, asked to close, steered during the text, step closed)
+        for (finish, close, steer, closed) in [
+            (FinishReason::Stop, true, false, true),
+            (FinishReason::Length, true, false, true),
+            (FinishReason::Stop, false, false, false),
+            (FinishReason::Stop, true, true, false),
+            (FinishReason::Refusal, true, false, false),
+            (FinishReason::Error, true, false, false),
+        ] {
+            let (sink, token) = (Commits::default(), CancellationToken::new());
+            let hook = SteerOnTextEnd(token.clone());
+            let Ok(round) = collect_step(
+                &sink,
+                steer.then_some(&hook as &dyn CompleteText),
+                s,
+                m,
+                3,
+                &ModelRef::new("p/m"),
+                Box::pin(futures::stream::iter(vec![Ok(batch(finish))])),
+                &CancellationToken::new(),
+                Some(&token),
+                None,
+                std::time::Instant::now(),
+                close,
+            )
+            .await
+            else {
+                panic!("{finish:?}: round failed");
+            };
+            assert_eq!(round.step_closed, closed, "{finish:?} {steer}");
+            let commits = sink.0.lock().unwrap();
+            assert_eq!(commits.len(), 1);
+            let ends = commits[0].iter().filter(|e| {
+                matches!(e, Event::StepFinished { step: 3, finish: f, error: None, .. } if *f == finish)
+            });
+            assert_eq!(ends.count(), usize::from(closed), "{finish:?} {steer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn output_and_its_usage_share_one_commit() {
+        let (s, m, p) = (SessionId::new(), MessageId::new(), PartId::new());
+        let finished = Event::MessageFinished {
+            session: s,
+            message: m,
+            role: Role::Assistant,
+            finish: FinishReason::Stop,
+            tokens: Some(TokenUsage {
+                input: 10,
+                output: 4,
+                ..Default::default()
+            }),
+            cause: None,
+        };
+        let text = vec![
+            crate::events::text_start(s, m, p),
+            crate::events::text_delta(s, m, p, "answer".into()),
+            crate::events::text_end(s, m, p),
+        ];
+        let is_usage = |e: &Event| matches!(e, Event::UsageRecorded { .. });
+        // (output, first commit rejected, events in each commit)
+        for (output, reject, want) in [
+            (text.clone(), false, vec![4]),
+            // Nothing else to commit, or the commit failed: the cost is still recorded, once.
+            (Vec::new(), false, vec![1]),
+            (text, true, vec![1]),
+        ] {
+            let sink = Commits::default();
+            sink.1.store(reject, std::sync::atomic::Ordering::Relaxed);
+            let batch = [output, vec![finished.clone()]].concat();
+            let round = collect_batches(
+                &sink,
+                None,
+                s,
+                m,
+                0,
+                &ModelRef::new("p/m"),
+                Box::pin(futures::stream::iter(vec![Ok(batch)])),
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(round.is_err(), reject);
+            let commits = sink.0.lock().unwrap();
+            assert_eq!(commits.iter().map(Vec::len).collect::<Vec<_>>(), want);
+            assert!(commits[0].last().is_some_and(is_usage));
+            assert_eq!(commits.iter().flatten().filter(|e| is_usage(e)).count(), 1);
+        }
     }
 
     fn pending_after_cancel(token: CancellationToken, events: Vec<Event>) -> BatchEventStream {

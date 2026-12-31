@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use hya_app::app::runs::{BusyUpdate, RunRegistry};
-use hya_domain::domain::{FinishCause, ProjectId, SessionId};
+use hya_domain::domain::{FinishCause, ModelRef, ProjectId, SessionId};
 use serde_json::Value;
 use tokio::sync::{RwLock, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -58,6 +58,9 @@ pub struct AppState {
     pub(crate) handlers: Arc<TaskGroup>,
     pub(super) state: SharedState,
 }
+/// How long a new session or turn waits for startup's model discovery.
+const STARTUP_MODELS_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct ServerState {
     pub(super) storage: ServiceStorage,
@@ -110,6 +113,8 @@ pub struct ServerState {
     pub(crate) session_handoffs: broadcast::Sender<SessionId>,
     pub(crate) update_progress: broadcast::Sender<hya_api::v2::UpdateProgress>,
     pub(crate) reload_control: Arc<std::sync::OnceLock<Arc<dyn ServerReloadControl>>>,
+    /// Whether the model lists that startup queued are still being fetched.
+    pub(crate) startup_models: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl std::ops::Deref for AppState {
@@ -203,6 +208,39 @@ impl ServerState {
     }
     pub(crate) fn spawn_background(&self, fut: impl Future<Output = ()> + Send + 'static) {
         spawn_cancellable(&self.tasks, &self.stop, fut);
+    }
+    /// Waits for startup's model discovery if only that can tell which provider serves
+    /// `model` (the default model if empty). A session keeps the providers it was created
+    /// with, so one created too early could never use the model.
+    pub(crate) async fn await_startup_model(&self, model: &str) {
+        let mut loading = self.startup_models.subscribe();
+        if !*loading.borrow() {
+            return;
+        }
+        let model = match model.trim() {
+            "" => self.agent.model.as_str(),
+            model => model,
+        };
+        let model = ModelRef::new(model.split_once('#').map_or(model, |(id, _)| id));
+        if self
+            .engine
+            .provider_snapshot()
+            .router()
+            .resolve(&model)
+            .is_none()
+        {
+            let _ = tokio::time::timeout(STARTUP_MODELS_WAIT, loading.wait_for(|l| !l)).await;
+        }
+    }
+    /// The same for a turn in a session from before this server started.
+    pub(crate) async fn await_session_model(&self, session: SessionId) {
+        if *self.startup_models.borrow()
+            && let Ok(p) = self.store().read_projection_core(session).await
+        {
+            let model = p.session.model.as_ref();
+            self.await_startup_model(model.map_or("", |m| m.as_str()))
+                .await;
+        }
     }
     pub fn notify_catalog_updated(&self) {
         self.controls

@@ -150,6 +150,18 @@ pub struct ParsedConfig {
     file: FileConfig,
     models: ModelsFile,
     permissions_store: Arc<PermissionsStore>,
+    prices: Option<tokio::task::JoinHandle<Option<LiteLlmPrices>>>,
+}
+impl ParsedConfig {
+    /// Start reading the cached price list, which `resolve` needs, while the caller still
+    /// loads the bundles. Parsing it takes about as long as verifying a large bundle.
+    pub(crate) fn prefetch_prices(&mut self) {
+        let catalog = &self.models.catalog;
+        if catalog.litellm && !self.models.providers.is_empty() {
+            let ttl = catalog.refresh_ttl_hours;
+            self.prices = Some(tokio::spawn(mc::startup_litellm(true, ttl)));
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct DiscoveryResult {
@@ -1966,6 +1978,7 @@ fn parse_at_with_models(
             report.file.permission_preset.clone(),
         )?),
         file: report.file,
+        prices: None,
     }))
 }
 

@@ -109,6 +109,7 @@ impl AppState {
                 session_handoffs: broadcast::channel(256).0,
                 update_progress: broadcast::channel(64).0,
                 reload_control: Arc::new(std::sync::OnceLock::new()),
+                startup_models: Arc::new(tokio::sync::watch::channel(false).0),
                 engine,
                 agent,
             },

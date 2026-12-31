@@ -213,7 +213,7 @@ pub async fn resolve_runtime_at(
     source: InstalledSource,
 ) -> anyhow::Result<RuntimeConfig> {
     let config_file = std::path::absolute(config_file)?;
-    let (overridden, parsed) = (
+    let (overridden, mut parsed) = (
         config::selection_override(flags.bare, flags.bundles.as_deref())?,
         config::parse_at(&config_file)?,
     );
@@ -226,9 +226,14 @@ pub async fn resolve_runtime_at(
             .as_ref()
             .map_or_else(Default::default, |p| p.builtin_bundles().clone())
     });
+    if let Some(p) = &mut parsed {
+        p.prefetch_prices();
+    }
     let active_bundles = resolve_profile_bundles(&selection, flags.pure, &source, &profile).await?;
+    crate::app::startup_trace::mark("bundles_verified", None);
     let startup =
         crate::app::provider_loader::load_from_file(&active_bundles, &config_file).await?;
+    crate::app::startup_trace::mark("providers_loaded", None);
     let kinds = Arc::clone(&startup.kinds);
     let perm_settings = parsed
         .as_ref()

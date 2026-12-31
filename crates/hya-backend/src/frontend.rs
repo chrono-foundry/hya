@@ -676,7 +676,7 @@ pub(crate) async fn run_with_bridge(
         let safe_url = sanitize_url_for_log(url);
         let safe_base = safe_url.trim_end_matches('/');
         ensure!(
-            crate::discovery::probe(url, Duration::from_secs(2)).await,
+            crate::discovery::probe_backend(url, Duration::from_secs(2)).await,
             "no hya server answers at {safe_base} (GET {safe_base}/v2/health); start one (`hya server start`) or check the URL"
         );
         (

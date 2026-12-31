@@ -183,6 +183,8 @@ pub struct WriteQueueMetrics {
     pub raw_tx_wait: Duration,
     /// Completed writer groups and time spent processing them.
     pub writer_groups: u64,
+    /// Times the writer held writes back so that overlapping ones share a commit.
+    pub coalesce_waits: u64,
     /// Elapsed time from successful writer acquisition through commit.
     pub writer_time: Duration,
     /// Completed guarded/mutation/snapshot operations, including rejected guards.
@@ -2270,10 +2272,14 @@ async fn run_writer_task(inner: &Arc<Inner>) {
     let mut high_water = 0;
     let mut dynamic = false;
     let mut last_commit_at: Option<Instant> = None;
+    let mut last_group = 0;
     loop {
         if ops.is_empty() {
             let notified = inner.wake.notified();
             submit_pending_snapshot(inner);
+            // Every submitter waits for its commit. While one session writes alone, no
+            // second write can arrive to share the transaction, so holding its write back
+            // only delays the turn. Wait briefly only if several writers overlap.
             let coalesce_wait = {
                 let st = inner.state();
                 if st.flush_halted.is_none()
@@ -2283,6 +2289,7 @@ async fn run_writer_task(inner: &Arc<Inner>) {
                     && st.interactive.is_empty()
                     && !st.dynamic_active
                     && !st.bulk.is_empty()
+                    && (last_group > 1 || st.queue.len() + st.bulk.len() > 1)
                     && st.queue.len() + st.bulk.len() < 128
                     && last_commit_at.is_some_and(|t| t.elapsed() < Duration::from_millis(5))
                 {
@@ -2298,6 +2305,7 @@ async fn run_writer_task(inner: &Arc<Inner>) {
                 }
             };
             if let Some(wait) = coalesce_wait {
+                inner.state().metrics.coalesce_waits += 1;
                 tokio::select! {
                     biased;
                     _ = inner.urgent_wake.notified() => {}
@@ -2347,6 +2355,7 @@ async fn run_writer_task(inner: &Arc<Inner>) {
             }
         }
 
+        last_group = ops.len();
         let durable_ops = ops.iter().filter(|op| op.durable.is_some()).count();
         let mixed = durable_ops != 0;
         let executed = {

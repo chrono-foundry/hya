@@ -35,11 +35,26 @@ fn distinct_non_utf8_names_have_independent_locks() -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
     let dir = tempfile::tempdir()?;
-    let lock_inode = |name: &[u8]| -> anyhow::Result<u64> {
-        let path = dir.path().join(std::ffi::OsStr::from_bytes(name));
-        Ok(lock_for(&path)?.metadata()?.ino())
-    };
-    assert_ne!(lock_inode(b"a\xfe")?, lock_inode(b"a\xff")?);
+    let path = |name: &[u8]| dir.path().join(std::ffi::OsStr::from_bytes(name));
+    let a = path(b"a\xfe");
+    let b = path(b"a\xff");
+    // APFS rejects non-UTF-8 names. A lossy conversion would incorrectly
+    // succeed there by creating a lock with a replacement character.
+    #[cfg(target_os = "macos")]
+    if File::create(&a).is_err_and(|e| e.raw_os_error() == Some(libc::EILSEQ)) {
+        for name in [&a, &b] {
+            let err = lock_for(name)
+                .err()
+                .context("lock name must preserve invalid bytes")?;
+            assert_eq!(
+                err.downcast::<std::io::Error>()?.raw_os_error(),
+                Some(libc::EILSEQ)
+            );
+        }
+        return Ok(());
+    }
+    let inode = |name: &Path| -> anyhow::Result<u64> { Ok(lock_for(name)?.metadata()?.ino()) };
+    assert_ne!(inode(&a)?, inode(&b)?);
     Ok(())
 }
 

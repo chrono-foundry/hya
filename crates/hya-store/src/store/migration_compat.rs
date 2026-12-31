@@ -11,8 +11,8 @@ use crate::store::error::migration;
 use crate::store::error::sqlite;
 use std::collections::{HashMap, HashSet};
 
-use sqlx::Row as _;
 use sqlx::migrate::{MigrateError, Migrator};
+use sqlx::{Executor as _, Row as _};
 
 use crate::store::StoreError;
 use hya_sqlite_migrations::EmbeddedMigrations;
@@ -173,6 +173,53 @@ pub(crate) async fn record_migration_compat_metadata(
     Ok(())
 }
 
+/// Everything SQLx's migrator and [`record_migration_compat_metadata`] write to an empty
+/// database, as one script. The caller's transaction makes it atomic.
+fn fresh_schema_script(
+    migrator: &Migrator,
+    compat: &[(i64, MigrationCompat)],
+    version: i64,
+) -> String {
+    use std::fmt::Write as _;
+    let text = |s: &str| s.replace('\'', "''");
+    // The same table as `Migrate::ensure_migrations_table` of sqlx-sqlite.
+    let mut sql = String::from(
+        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+    version BIGINT PRIMARY KEY,
+    description TEXT NOT NULL,
+    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    success BOOLEAN NOT NULL,
+    checksum BLOB NOT NULL,
+    execution_time BIGINT NOT NULL
+);\n",
+    );
+    for m in migrator.iter() {
+        let _ = write!(
+            sql,
+            "{}\n;INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+             execution_time) VALUES ({}, '{}', TRUE, X'",
+            m.sql,
+            m.version,
+            text(&m.description)
+        );
+        for byte in m.checksum.iter() {
+            let _ = write!(sql, "{byte:02x}");
+        }
+        sql.push_str("', 0);\n");
+    }
+    for &(version, level) in compat {
+        let _ = writeln!(
+            sql,
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('{MIGRATION_COMPAT_META_PREFIX}{version}', '{}');",
+            text(level.as_str())
+        );
+    }
+    if version > 0 {
+        let _ = writeln!(sql, "PRAGMA user_version = {version};");
+    }
+    sql
+}
+
 /// Apply embedded migrations inside an open `BEGIN IMMEDIATE` transaction while
 /// tolerating higher-numbered applied rows in `_sqlx_migrations` that were
 /// recorded as [`MigrationCompat::OnlineAdditive`] under `format_version = 2`.
@@ -199,15 +246,11 @@ pub(crate) async fn run_migrations_with_compat(
     .await.map_err(sqlite)?;
 
     if has_migrations_table == 0 {
-        migrator.run_direct(&mut *tx).await.map_err(migration)?;
-        record_migration_compat_metadata(&mut *tx, compat).await?;
-        if compiled_max > 0 {
-            sqlx::query(&format!("PRAGMA user_version = {compiled_max}"))
-                .execute(&mut *tx)
-                .await
-                .map_err(sqlite)?;
-        }
-        return Ok(());
+        // Nothing to compare with in an empty database. SQLx's migrator would switch between
+        // tasks and the SQLite thread several times per migration, which takes longer than
+        // creating the whole schema.
+        let script = fresh_schema_script(migrator, compat, compiled_max);
+        return tx.execute(&*script).await.map(drop).map_err(sqlite);
     }
 
     let rows =

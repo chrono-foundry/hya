@@ -39,6 +39,7 @@ pub async fn resolve(
         file,
         mut models,
         permissions_store,
+        prices,
     } = parsed;
     let permission = compile_effective_policy(
         &permissions_store.snapshot(),
@@ -88,7 +89,15 @@ pub async fn resolve(
     let ttl = models.catalog.refresh_ttl_hours;
     let (litellm, reg) = tokio::join!(
         biased;
-        mc::startup_litellm(!providers.is_empty() && models.catalog.litellm, ttl),
+        async {
+            match prices {
+                Some(read) => read.await.ok().flatten(),
+                None => {
+                    let enabled = !providers.is_empty() && models.catalog.litellm;
+                    mc::startup_litellm(enabled, ttl).await
+                }
+            }
+        },
         mc::startup_registry(filtered_reg && models.catalog.models_dev, ttl, Some(&fams)),
     );
     let (reg, litellm) = (reg.map(Arc::new), litellm.map(Arc::new));
@@ -99,6 +108,14 @@ pub async fn resolve(
         {
             p.registry.clone_from(&reg);
         }
+    }
+    // The first request to an HTTPS provider needs the system's trusted roots. Loading
+    // them takes over 100 ms on macOS, so start before a prompt waits for it.
+    if providers
+        .iter()
+        .any(|(p, ..)| p.base_url.starts_with("https://"))
+    {
+        tokio::task::spawn_blocking(crate::provider::warm_tls);
     }
     let mut pending_discovery = Vec::new();
     for (mut p, cred, pr, cached) in providers {

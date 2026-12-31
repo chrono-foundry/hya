@@ -1,5 +1,11 @@
 # 5.0.0 (major)
 
+- The Rust SDK adds `Sdk::health()` to read daemon health and capabilities
+  without loading the full bootstrap response. `Sdk::for_local_daemon` and
+  `RemoteTarget::new` skip loading system trust roots for direct `http://`
+  connections. HTTPS certificate verification is unchanged. Existing callers
+  need no changes.
+
 - `MessageInfo.isCompaction` (`is_compaction`) marks system messages produced by
   context compaction (`ContextCompacted`) directly on message projections so
   clients do not need to replay raw session events to identify compaction

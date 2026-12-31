@@ -1710,6 +1710,63 @@ async fn upsert_proxy_routes_discovery_shows_redacted_and_is_removable() {
 }
 
 #[tokio::test]
+async fn a_session_waits_for_startup_discovery_only_if_its_model_is_unknown() {
+    crate::common::isolate!(
+        a_session_waits_for_startup_discovery_only_if_its_model_is_unknown,
+        Some("app_provider_control_startup_models")
+    );
+    let _lock = env_lock().await;
+    let (base_url, gate) = Gate::serve().await;
+    let files = env("startup-models", Some(&gateway_config(&base_url, &["gw"])));
+    let store = SessionStore::connect_memory().await.unwrap();
+    let config = hya_backend::app::resolve_runtime(None, hya_backend::app::RuntimeFlags::default())
+        .await
+        .unwrap();
+    let mut runtime = hya_backend::app::ServerEngine::build(store, config)
+        .await
+        .unwrap()
+        .assemble(|state| state)
+        .unwrap();
+    let router = hya_backend::server::router(runtime.app_state().clone());
+    let turn = |model: &'static str| {
+        let (router, dir) = (router.clone(), files.config.parent().unwrap().to_owned());
+        async move {
+            let new = json!({"workdir": dir, "model": model});
+            let session = ok(&router, Method::POST, "/v2/sessions", new).await;
+            let id = session["session"]["id"].as_str().unwrap().to_owned();
+            let prompt = json!({"prompt": {"text": "hi"}});
+            let turns = format!("/v2/sessions/{id}/turns");
+            let created = ok(&router, Method::POST, &turns, prompt).await;
+            let turn = created["turn"]["id"].as_str().unwrap();
+            let wait = format!("{turns}/{turn}/wait?timeoutMs=20000");
+            ok(&router, Method::POST, &wait, Value::Null).await
+        }
+    };
+    let unknown = "unknown provider for model";
+
+    runtime.spawn_provider_catalog_refresh(|error| panic!("startup discovery: {error:#}"));
+    gate.wait_asked().await;
+    // A configured model is known, so nothing waits for the list.
+    let known = tokio::time::timeout(Duration::from_secs(4), turn("gw/pinned"));
+    let known = known.await.expect("a known model waited").to_string();
+    assert!(!known.contains(unknown), "{known}");
+
+    let waiting = tokio::spawn(turn("gw/new"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished());
+    gate.answer.add_permits(1);
+    // The endpoint serves no completions. What matters is that the request got that far.
+    let found = waiting.await.unwrap().to_string();
+    assert!(!found.contains(unknown), "{found}");
+
+    // Nothing is being discovered any more: an unknown model fails at once.
+    let began = Instant::now();
+    let missing = turn("gw/missing").await.to_string();
+    assert!(missing.contains(unknown), "{missing}");
+    assert!(began.elapsed() < Duration::from_secs(4));
+}
+
+#[tokio::test]
 async fn read_endpoints_do_not_stall_during_slow_refresh_pending_and_refresh_provider() {
     crate::common::isolate!(
         read_endpoints_do_not_stall_during_slow_refresh_pending_and_refresh_provider,

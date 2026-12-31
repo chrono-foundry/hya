@@ -266,18 +266,15 @@ async fn next_events(
     Ok((p.next_seq > since).then_some((p.next_seq, p.events)))
 }
 
-fn defaults_http() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .build()
-}
+const DEFAULTS_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long setting an effort waits for a model that the daemon does not list yet.
+const DISCOVERY_WAIT: Duration = Duration::from_secs(5);
 /// Whether the daemon at `url` has the session-defaults route. `hya acp` also accepts
 /// daemons from before it; those answer 404 for the path.
 async fn serves_session_defaults(url: &str) -> reqwest::Result<bool> {
-    let probe = defaults_http()?
+    let probe = crate::discovery::daemon_http()?
         .get(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
+        .timeout(DEFAULTS_TIMEOUT)
         .send()
         .await?;
     Ok(probe.status() != reqwest::StatusCode::NOT_FOUND)
@@ -286,9 +283,10 @@ async fn session_defaults(
     url: &str,
     req: &AcpSessionDefaultsRequest,
 ) -> Result<AcpSessionDefaultsResponse> {
-    let response = defaults_http()
+    let response = crate::discovery::daemon_http()
         .map_err(Error::into_internal_error)?
         .post(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
+        .timeout(DEFAULTS_TIMEOUT)
         .json(req)
         .send()
         .await
@@ -369,9 +367,15 @@ struct Config(
 );
 impl Config {
     async fn read(sdk: &Sdk, s: &pb::SessionInfo) -> Result<Self> {
-        let modes = ok(sdk.list_session_permission_modes(&s.id).await)?.modes;
-        let models = usable_models(sdk).await?;
-        let mut c = Self(modes, models, String::new(), String::new(), String::new());
+        let modes = async { ok(sdk.list_session_permission_modes(&s.id).await) };
+        let (modes, models) = tokio::try_join!(modes, usable_models(sdk))?;
+        let mut c = Self(
+            modes.modes,
+            models,
+            String::new(),
+            String::new(),
+            String::new(),
+        );
         c.follow(s);
         Ok(c)
     }
@@ -1206,6 +1210,8 @@ struct Agent {
     temp: bool,
     /// The daemon found at startup serves the session-defaults route.
     options: bool,
+    /// Whether that daemon takes steers, for an `initialize` that follows at once.
+    steers: Mutex<Option<(tokio::time::Instant, bool)>>,
     client: OnceLock<ClientCapabilities>,
     init_lock: tokio::sync::Mutex<()>,
     last_auth: tokio::sync::Mutex<Option<AuthStatusResponse>>,
@@ -1456,7 +1462,14 @@ impl Agent {
             .agent_info(info)
             .agent_capabilities(caps)
             .auth_methods(methods);
-        if self.backend.supports_steering().await {
+        let startup = lock(&self.steers)
+            .take()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(5));
+        let steers = match startup {
+            Some((_, steers)) => steers,
+            None => self.backend.supports_steering().await,
+        };
+        if steers {
             let mut meta = serde_json::Map::new();
             meta.insert("steering".into(), json!({"supported": true}));
             response = response.meta(meta);
@@ -1820,16 +1833,16 @@ impl Agent {
         };
         let replace = existing.is_some();
         let created = fork || !replace;
-        let id = if let (Some(id), false) = (existing, fork) {
-            id.to_owned()
+        let (id, new) = if let (Some(id), false) = (existing, fork) {
+            (id.to_owned(), None)
         } else {
             let client = sdk.clone();
-            let mut write: BoxFuture<'static, Result<String>> = match existing {
+            let mut write: BoxFuture<'static, Result<pb::SessionInfo>> = match existing {
                 Some(id) => {
                     let id = id.to_owned();
-                    Box::pin(async move {
-                        roots_session_result(&id, client.fork_session(&id).await).map(|s| s.id)
-                    })
+                    Box::pin(
+                        async move { roots_session_result(&id, client.fork_session(&id).await) },
+                    )
                 }
                 None => {
                     let req = pb::CreateSessionRequest {
@@ -1841,18 +1854,15 @@ impl Agent {
                         instructions: instructions.take(),
                         ..Default::default()
                     };
-                    Box::pin(async move {
-                        client
-                            .create_session(req)
-                            .await
-                            .map_err(roots_error)
-                            .map(|s| s.id)
-                    })
+                    Box::pin(async move { client.create_session(req).await.map_err(roots_error) })
                 }
             };
             tokio::select! {
                 biased;
-                result = &mut write => result?,
+                result = &mut write => {
+                    let info = result?;
+                    (info.id.clone(), Some(info))
+                }
                 () = cancel.cancelled() => {
                     // The daemon may already have committed the write. Keep its response
                     // alive so cancellation cannot strand a fork with an unknown ID.
@@ -1865,8 +1875,8 @@ impl Agent {
                                 result
                             }
                         };
-                        if let Ok(id) = result {
-                            delete_orphan(&sdk, &id, &shutdown).await;
+                        if let Ok(info) = result {
+                            delete_orphan(&sdk, &info.id, &shutdown).await;
                         }
                     });
                     return Err(Error::request_cancelled());
@@ -1875,18 +1885,26 @@ impl Agent {
         };
         let mut replayed_users = HashSet::new();
         let setup = async {
-            let mut info = root_session(&sdk, &id).await?;
+            // The daemon answers a creation with the session itself.
+            let mut info = match new {
+                Some(info) => {
+                    require_root(&info)?;
+                    info
+                }
+                None => root_session(&sdk, &id).await?,
+            };
             if !created && Path::new(&info.workdir) != canon {
                 return Err(inv("cwd must match the session workdir"));
             }
             validate_peers(&servers)?;
-            let mut cfg = Config::read(&sdk, &info).await?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
-            let raw = paginate(
-                |p| async move { sr.list_session_commands(ir, &p).await },
-                |r| (r.commands, r.page),
-            )
-            .await?;
+            let (mut cfg, raw) = tokio::try_join!(
+                Config::read(sr, &info),
+                paginate(
+                    |p| async move { sr.list_session_commands(ir, &p).await },
+                    |r| (r.commands, r.page),
+                )
+            )?;
             let (mut cmds, mut names) = (Vec::new(), Vec::new());
             for c in raw {
                 if c.name == recovery::COMMAND
@@ -2216,7 +2234,20 @@ impl Agent {
                 cfg.needs_model_refresh()
             });
         let fresh_models = if need_models {
-            Some(usable_models(&sdk).await?)
+            let mut models = usable_models(&sdk).await?;
+            // A daemon that just started without a cached list is still asking the provider
+            // which models it has. Do not refuse a valid effort in the meantime.
+            if opt == Some("effort") && val.as_value_id().is_some_and(|v| &*v.0 != "default") {
+                let model = lock(&s.config).3.clone();
+                let until = tokio::time::Instant::now() + DISCOVERY_WAIT;
+                while !models.models.iter().any(|m| m.id == model)
+                    && tokio::time::Instant::now() < until
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    models = usable_models(&sdk).await?;
+                }
+            }
+            Some(models)
         } else {
             None
         };
@@ -3764,11 +3795,13 @@ impl<'a> Output<'a> {
                 if !reconn {
                     self.drain_turn(&mut live).await?;
                 }
-                self.replay().await?;
                 // A side call or descendant may have recorded cost after the latest
                 // context update. Refresh from the projection, not the event stream.
+                // The turn is over, so its cost does not depend on the replay.
+                let (session, replayed) = tokio::join!(sdk.get_session(&sid), self.replay());
+                replayed?;
                 if let Some(mut usage) = self.14.take()
-                    && let Ok(session) = sdk.get_session(&sid).await
+                    && let Ok(session) = session
                 {
                     let cost = session.total_cost.map(|c| Cost::new(c.amount, "USD"));
                     if usage.cost != cost {
@@ -4687,13 +4720,22 @@ pub(super) async fn run(
         .await?
         .discovery
         .url;
-    let boot = Sdk::for_local_daemon(&url, "")?.bootstrap().await?;
-    let ver = boot.location.as_ref().map_or("", |l| l.version.as_str());
+    let sdk = Sdk::for_local_daemon(&url, "")?;
+    let options = async { anyhow::Ok(serves_session_defaults(&url).await?) };
+    let (health, options) = tokio::try_join!(async { anyhow::Ok(sdk.health().await?) }, options)?;
+    let steers = health
+        .capabilities
+        .iter()
+        .any(|c| c == hya_api::CAPABILITY_STEERING);
+    let mut ver = health.version;
+    if ver.is_empty() {
+        // A daemon from before the health check told its version.
+        ver = sdk.bootstrap().await?.location.unwrap_or_default().version;
+    }
     anyhow::ensure!(
-        semver::Version::parse(ver).is_ok_and(|v| v >= semver::Version::new(0, 54, 0)),
+        semver::Version::parse(&ver).is_ok_and(|v| v >= semver::Version::new(0, 54, 0)),
         "ACP requires hya backend 0.54.0 or newer (found {ver}). Run `hya server restart` for this database."
     );
-    let options = serves_session_defaults(&url).await?;
     let agent = Arc::new(Agent {
         backend: Arc::new(Backend {
             spec: Some(spec),
@@ -4703,6 +4745,7 @@ pub(super) async fn run(
         model,
         temp,
         options,
+        steers: Mutex::new(Some((tokio::time::Instant::now(), steers))),
         ..Default::default()
     });
     let res = endpoint(&agent).connect_to(Stdio::new()).await;
@@ -11005,6 +11048,47 @@ mod tests {
             lock(&patches).last().and_then(|r| r.model.as_deref()),
             Some("openai/gpt-5#high")
         );
+
+        // A new daemon may still be asking the provider for its models. The effort waits.
+        let known = std::mem::take(&mut *lock(&models));
+        lock(&session.config).1.models = Arc::from([]);
+        let effort = |id: u64| {
+            let params = json!({"sessionId": "S", "configId": "effort", "value": "medium"});
+            (id, "session/set_config_option", params)
+        };
+        let (id, method, params) = effort(5);
+        rpc_send(&editor, Some(id), method, params);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5#high")
+        );
+        *lock(&models) = known;
+        let late = rpc_recv(&mut editor, id).await;
+        assert!(late.get("error").is_none(), "{late}");
+        assert_eq!(
+            lock(&patches).last().and_then(|r| r.model.as_deref()),
+            Some("openai/gpt-5#medium")
+        );
+
+        // A model that never appears is still refused.
+        lock(&models).clear();
+        lock(&session.config).1.models = Arc::from([]);
+        let (id, method, params) = effort(6);
+        rpc_send(&editor, Some(id), method, params);
+        let err = tokio::time::timeout(DISCOVERY_WAIT * 2, async {
+            loop {
+                if let Some(TransportFrame::Single(frame)) = editor.rx.next().await {
+                    let wire = serde_json::to_value(frame).unwrap();
+                    if wire.get("id") == Some(&json!(id)) {
+                        break wire;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602, "{err}");
 
         drop(editor);
         let _ = task.await;

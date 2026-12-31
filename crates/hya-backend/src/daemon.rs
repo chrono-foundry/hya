@@ -562,15 +562,53 @@ pub(crate) async fn cmd_serve(
         )
         .await?;
         match crate::app::open_runtime_store_handoff(&db).await {
-            Ok(s) => (s, Some(cfg), Some(ho)),
+            Ok(s) => (s, Ok(cfg), Some(ho)),
             Err(e) => {
                 abort_successor_handoff(ho.stream, &e.to_string()).await;
                 return Err(e.into());
             }
         }
     } else {
-        let store = match crate::app::open_runtime_store(&db).await {
-            Ok(s) => s,
+        // Creating the database and verifying the bundles do not depend on each other, and both
+        // mostly wait for other threads. Opening first takes the owner lock: if another server
+        // has the database, the rest is dropped before it starts any provider process.
+        let opened = {
+            let resolve = async {
+                crate::app::config::first_run_config_bootstrap()?;
+                let cfg = crate::app::runtime::resolve_runtime(
+                    flags.model.clone(),
+                    flags.runtime.clone(),
+                    crate::app::bundle_registry::installed(),
+                )
+                .await?
+                .with_yolo(flags.yolo);
+                crate::app::startup_trace::mark("runtime_resolved", None);
+                anyhow::Ok(cfg)
+            };
+            let open = crate::app::open_runtime_store(&db);
+            tokio::pin!(open, resolve);
+            let mut cfg = None;
+            let store = loop {
+                tokio::select! {
+                    biased;
+                    store = &mut open => break store,
+                    c = &mut resolve, if cfg.is_none() => cfg = Some(c),
+                }
+            };
+            match store {
+                Ok(store) => {
+                    crate::app::startup_trace::mark("store_open", None);
+                    let cfg = match cfg {
+                        Some(cfg) => cfg,
+                        None => resolve.await,
+                    };
+                    Ok((store, cfg))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        let (store, cfg) = match opened {
+            Ok(opened) => opened,
             Err(e) if e.is_owner_busy() => {
                 if let Some(b) = holder(&db).ok().flatten() {
                     match &b.discovery {
@@ -592,7 +630,8 @@ pub(crate) async fn cmd_serve(
             }
             Err(e) => return Err(e.into()),
         };
-        (store, None, None)
+        // A configuration error is reported below, where the open store is closed first.
+        (store, cfg, None)
     };
 
     let exit_store = store.clone();
@@ -609,23 +648,8 @@ pub(crate) async fn cmd_serve(
 
     let prep = async {
         let has_file = store.paths().is_some();
-        crate::app::startup_trace::mark("store_open", None);
         let yolo = flags.yolo;
-        let cfg = match pre_cfg {
-            Some(c) => c,
-            None => {
-                crate::app::config::first_run_config_bootstrap()?;
-                let c = crate::app::runtime::resolve_runtime(
-                    flags.model.clone(),
-                    flags.runtime.clone(),
-                    crate::app::bundle_registry::installed(),
-                )
-                .await?
-                .with_yolo(yolo);
-                crate::app::startup_trace::mark("runtime_resolved", None);
-                c
-            }
-        };
+        let cfg = pre_cfg?;
         let sel = cfg.settings.builtin_bundles().clone();
         let settings = crate::app::config::user_settings::SettingsContext::capture(
             cfg.settings.permissions_store(),

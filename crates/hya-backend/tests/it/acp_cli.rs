@@ -33,8 +33,15 @@ impl Acp {
         db: &std::path::Path,
         capabilities: Value,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut child = scratch
-            .hya_with_runtime()
+        Self::spawn(scratch.hya_with_runtime(), db, capabilities)
+    }
+
+    fn spawn(
+        mut cmd: std::process::Command,
+        db: &std::path::Path,
+        capabilities: Value,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut child = cmd
             .args(["acp", "--db"])
             .arg(db)
             .stdin(Stdio::piped())
@@ -375,6 +382,52 @@ impl Acp {
             }
         }
     }
+}
+
+/// `hya acp` talks to its daemon over plain loopback HTTP. From startup to the end of a
+/// prompt it must not load the system's trusted roots, which takes over 100 ms each time
+/// on macOS, or send that traffic to a proxy.
+#[cfg(unix)]
+#[test]
+fn acp_reaches_its_daemon_without_the_system_trust_store_or_a_proxy() -> crate::common::TestResult {
+    let scratch = Scratch::new("hya-acp-roots")?;
+    crate::common::configure_mock(&scratch, &background_job_model()?)?;
+    let db = scratch.0.join("acp.sqlite");
+    let mut cmd = scratch.hya_with_runtime();
+    cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+        .arg(&db);
+    let _server = ForegroundServer::start(
+        cmd,
+        "hya server listening on ",
+        Some(&scratch.0.join("acp.sqlite.server.json")),
+    )?;
+    // A store whose only certificate is invalid fails every client that loads it.
+    let roots = scratch.0.join("broken-roots.pem");
+    std::fs::write(
+        &roots,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )?;
+    let mut cmd = scratch.hya_with_runtime();
+    cmd.env("SSL_CERT_FILE", &roots);
+    for key in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        cmd.env(key, "http://127.0.0.1:1");
+    }
+    let mut acp = Acp::spawn(cmd, &db, json!({}))?;
+    let new = acp.new_session(scratch.0.to_str().ok_or("utf-8 workdir")?, json!([]))?;
+    let session = new["result"]["sessionId"]
+        .as_str()
+        .ok_or_else(|| new.to_string())?
+        .to_owned();
+    for text in ["one", "two"] {
+        let reply = acp.prompt(&session, text, None)?;
+        assert_eq!(
+            reply.response["result"]["stopReason"], "end_turn",
+            "{}",
+            reply.response
+        );
+        assert_eq!(reply.text, "ok");
+    }
+    Ok(())
 }
 
 /// `session/prompt` ends only after the background job the turn started has
