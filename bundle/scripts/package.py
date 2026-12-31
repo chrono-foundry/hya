@@ -4,10 +4,14 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 import yaml
+
+# The host is built on Ubuntu 22.04 (release.yml).
+GLIBC_FLOOR = (2, 35)
 
 
 def run(*args):
@@ -32,6 +36,21 @@ def maybe_build_js_bundle(bundle_dir: Path):
         "--omit=optional",
     )
     run("bun", "run", "--cwd", str(bundle_dir), "build")
+
+
+def check_glibc(library: Path, needs: str):
+    """Reject a library that supported systems cannot load.
+
+    `needs` is the output of `readelf -VW`. The loader ignores a missing
+    version with the WEAK flag and refuses to open the library otherwise.
+    """
+    versions = re.findall(r"Name: GLIBC_(\d+)\.(\d+)\S*\s+Flags: (.+?)\s+Version:", needs)
+    if not versions:
+        raise ValueError(f"{library}: no glibc version requirements found")
+    newest = max((int(major), int(minor)) for major, minor, flags in versions if flags != "WEAK")
+    if newest > GLIBC_FLOOR:
+        raise ValueError(f"{library}: needs glibc {newest[0]}.{newest[1]}, but hya supports "
+                         f"{GLIBC_FLOOR[0]}.{GLIBC_FLOOR[1]}; build it on ubuntu-22.04")
 
 
 def main():
@@ -73,6 +92,9 @@ def main():
             if runtime["abi_version"] != 3:
                 raise ValueError(f"{bundle_id}: official native bundles must use ABI v3")
             ctypes.CDLL(str(library)).hya_v3_entry
+            if library.suffix == ".so":
+                check_glibc(library, subprocess.run(["readelf", "-VW", library], check=True,
+                                                    capture_output=True, text=True).stdout)
             run(xtask, "package-native-tool-library", manifest.parent, library, artifact)
         else:
             if kind == "js":

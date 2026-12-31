@@ -34,9 +34,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          # Same images as the host in release.yml: a library built on a newer
+          # one can need a glibc that supported systems do not have.
+          - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
           - runner: macos-15
             target: aarch64-apple-darwin
@@ -47,6 +49,10 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-bun
+      # The scripts need 3.11 or later; Ubuntu 22.04 has 3.10.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Install packaging dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/packaging"

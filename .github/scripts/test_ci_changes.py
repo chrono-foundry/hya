@@ -615,6 +615,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(verify, stage)
         self.assertLess(stage, sdk.index('tar -czf "dist/hya-sdk-tools-'))
 
+    def test_bundles_are_built_on_the_host_release_images(self) -> None:
+        def images(name: str) -> set[tuple[str, str]]:
+            return set(re.findall(r"- target: (\S+-linux-gnu)\n\s+runner: (\S+)", repo_text(name))) | {
+                (target, runner) for runner, target in
+                re.findall(r"- runner: (\S+)\n\s+target: (\S+-linux-gnu)", repo_text(name))
+            }
+
+        host = images(".github/workflows/release.yml")
+        self.assertEqual(len(host), 2)
+        self.assertEqual(images(".github/workflows/release-bundle.yml"), host)
+
     def test_release_and_install_smoke_yaml_and_architecture(self) -> None:
         if yaml is None:
             self.skipTest("PyYAML not installed")
