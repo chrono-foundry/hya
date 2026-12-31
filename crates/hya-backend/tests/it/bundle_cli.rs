@@ -129,8 +129,11 @@ impl BundleDaemon {
     }
 
     fn cmd(&self, args: &[&str]) -> Result<Output, std::io::Error> {
+        self.hya(&[&["bundle"], args].concat())
+    }
+
+    fn hya(&self, args: &[&str]) -> Result<Output, std::io::Error> {
         bundle_cmd(&self.root)
-            .arg("bundle")
             .args(args)
             .args(["--db", &self.db])
             .output()
@@ -589,6 +592,33 @@ async fn bundle_live_daemon_activation_enable_disable_and_unreadable_isolation()
     );
     let text = String::from_utf8(daemon.cmd(&["list"])?.stdout)?;
     assert!(text.contains("acme/dead-process 1.0.0  failed ("), "{text}");
+    // So do the health check, and a run that does without its hooks and tools.
+    let doctor = daemon.hya(&["doctor"])?;
+    let report = String::from_utf8(doctor.stdout)?;
+    let row = report
+        .lines()
+        .find(|l| l.contains("bundles"))
+        .ok_or("bundles row")?;
+    assert!(
+        !doctor.status.success()
+            && row.contains("FAIL")
+            && row.contains("1 bundle(s) failed to load (acme/dead-process: "),
+        "{report}"
+    );
+    let alone = root.join("alone.db");
+    let alone = ["exec", "hi", "--db", alone.to_str().ok_or("alone")?];
+    for out in [
+        daemon.hya(&["exec", "hi"])?,
+        bundle_cmd(root).args(alone).output()?,
+    ] {
+        let exec = String::from_utf8(out.stderr)?;
+        assert_eq!(
+            exec.matches("hya: warning: 1 bundle(s) failed to load: acme/dead-process.")
+                .count(),
+            1,
+            "{exec}"
+        );
+    }
 
     let healthy = checked_pkg(root, "healthy-live", "[true]")?;
     let installed = daemon.cmd(&["install", "-y", healthy.to_str().ok_or("healthy")?])?;

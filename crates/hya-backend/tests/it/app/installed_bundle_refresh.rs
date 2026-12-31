@@ -634,6 +634,14 @@ async fn installed_bundles_with_bad_alias_or_incomplete_mounts_are_isolated_with
             "expected SourceIsolated diagnostic for {bad}, got {diags:?}"
         );
     }
+    // The bundle views name them as failed, also when the refresh itself reported nothing.
+    let failures = hya_app::app::bundle_view::failures(Default::default(), &binding);
+    let named: Vec<_> = failures.keys().map(String::as_str).collect();
+    assert_eq!(
+        named,
+        ["acme/legacy-incomplete-mounts", "acme/legacy-read-alias"]
+    );
+    assert!(failures.values().all(|reason| !reason.is_empty()));
 
     drop(refresh);
     let _ = std::fs::remove_dir_all(&root);

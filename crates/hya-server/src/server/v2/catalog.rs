@@ -30,7 +30,7 @@ use hya_session::store::ModelEffortPreference;
 
 use super::{
     Json, QMap, V2Error, V2Res, ep, paginate, parse_session, query_request,
-    scope::{catalog_scope, request_scope, scope_session},
+    scope::{catalog_scope, scope_session},
 };
 
 pub(crate) async fn agent_rows(
@@ -269,11 +269,14 @@ ep!(search_registry_bundles(st, query req: pb::SearchRegistryBundlesRequest) -> 
 
 pub(crate) async fn bundle_summaries(
     st: &ServerState,
-    dir: Option<&Path>,
+    place: &CatalogPlace,
 ) -> Result<Vec<pb::BundleSummary>, V2Error> {
-    let inv = dir.map(|d| d.join(".hya/bundles"));
-    let scope = st.engine.catalog_scope_for_directory(dir).await?;
-    let mut failed = st.engine.bundle_errors(&scope).await;
+    let inv = place.workdir().map(|d| d.join(".hya/bundles"));
+    let mut failed = st.engine.bundle_errors(place.scope()).await;
+    // The registry still has an answer when the scope can't be composed.
+    if let Ok(binding) = place.bind(st.command_catalog()).await {
+        failed = bundle_view::failures(failed, &binding);
+    }
     Ok(bundles_mgr(st)?
         .list(inv.as_deref())
         .await
@@ -645,10 +648,11 @@ ep!(list_bundles(st, query req: pb::ListBundlesRequest) -> pb::ListBundlesRespon
         let binding = st.engine.acquire_session_catalog(sid).await?;
         let (scope, _) = st.engine.catalog_place_for_session(sid).await?;
         let mut bundles = bundle_view::active(&binding);
-        bundle_view::add_failed(&mut bundles, st.engine.bundle_errors(&scope).await);
+        let failed = bundle_view::failures(st.engine.bundle_errors(&scope).await, &binding);
+        bundle_view::add_failed(&mut bundles, failed);
         return Ok(Json(pb::ListBundlesResponse { bundles }));
     }
-    pb::ListBundlesResponse { bundles: bundle_summaries(&st, request_scope(&req.directory)?.as_deref()).await? }
+    pb::ListBundlesResponse { bundles: bundle_summaries(&st, &catalog_scope(&st, &req.directory).await?).await? }
 });
 ep!(list_models(st, query req: pb::ListModelsRequest) -> pb::ListModelsResponse {
     reload_catalog(&st).await;

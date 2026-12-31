@@ -430,7 +430,7 @@ pub(super) async fn hydrate_tui(
         catalog::saved_rule_rows(&st),
         reader.placed_with_tree(),
         catalog::tui_extension_rows(&st, &place, &known),
-        catalog::bundle_summaries(&st, place.workdir()),
+        catalog::bundle_summaries(&st, &place),
         reader.batch(),
     );
     let (

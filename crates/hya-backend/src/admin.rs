@@ -836,6 +836,16 @@ fn models_file_invalid(cfg: &Path) -> bool {
     })
 }
 
+async fn server_load_failures(
+    running: Option<&hya_daemon::discovery::Discovery>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let Some(server) = running else {
+        return Ok(Default::default());
+    };
+    let dir = std::env::current_dir()?;
+    crate::bundle_tooling::cli::install::load_failures(&server.url, &dir).await
+}
+
 pub(crate) async fn cmd_doctor(
     db: Result<String>,
     flags: &crate::app::RuntimeFlags,
@@ -902,6 +912,10 @@ pub(crate) async fn cmd_doctor(
             }
         },
     };
+    let running = match &db {
+        Ok(db) => crate::discovery::running(db).await,
+        Err(_) => None,
+    };
     let c_bun = match crate::app::builtin_selection_for(flags.bare, flags.bundles.as_deref()) {
         Err(e) => (false, format!("invalid bundle selection: {e}"), None),
         Ok(sel) => {
@@ -914,11 +928,12 @@ pub(crate) async fn cmd_doctor(
                 .await
             {
                 Ok(resolution) => {
+                    let mut healthy = true;
                     let mut detail = format!(
                         "{mode} bundle mode, {} CLI contribution(s)",
                         resolution.active.len()
                     );
-                    let hint = if resolution.inactive.is_empty() {
+                    let mut hint = if resolution.inactive.is_empty() {
                         None
                     } else {
                         let reasons = resolution
@@ -935,7 +950,26 @@ pub(crate) async fn cmd_doctor(
                             "run `hya bundle list` or `hya bundle install` to resolve missing prerequisites",
                         )
                     };
-                    (true, detail, hint)
+                    match server_load_failures(running.as_ref()).await {
+                        Ok(failed) if failed.is_empty() => {}
+                        Ok(failed) => {
+                            let reasons: Vec<_> =
+                                failed.iter().map(|(id, e)| format!("{id}: {e}")).collect();
+                            detail.push_str(&format!(
+                                "; {} bundle(s) failed to load ({})",
+                                reasons.len(),
+                                reasons.join(", ")
+                            ));
+                            healthy = false;
+                            hint = Some(
+                                "upgrade or reinstall the failed bundles, or turn them off with `hya bundle disable <BUNDLE_ID>`",
+                            );
+                        }
+                        Err(e) => detail.push_str(&format!(
+                            "; cannot ask the server which bundles it loaded ({e})"
+                        )),
+                    }
+                    (healthy, detail, hint)
                 }
                 Err(e) => (
                     false,
@@ -951,7 +985,7 @@ pub(crate) async fn cmd_doctor(
             format!("{e:#}"),
             Some("fix `profile` in config.toml, or create the profile with `hya profile create`"),
         ),
-        Ok(db) => match crate::discovery::running(db).await {
+        Ok(db) => match &running {
             Some(f) => (
                 true,
                 format!(

@@ -871,7 +871,7 @@ hya bus priority grep acme/search --project # only in this Project
 
 | Command | Description |
 | --- | --- |
-| `hya doctor [--json]` | Check `config.toml`, `auth.json` permissions, `--db` / daemon health, enabled bundles, and Bun/TUI assets (exits `1` on failure). Inactive bundles and their reasons appear in the bundle check without failing it. |
+| `hya doctor [--json]` | Check `config.toml`, `auth.json` permissions, `--db` / daemon health, enabled bundles, and Bun/TUI assets (exits `1` on failure). Inactive bundles and their reasons appear in the bundle check without failing it. A bundle that the running daemon could not load fails it. |
 | `hya abi info [--json]` | Report host `hya_version`, `target`, `abi_semver`, `abi_major` (`3`), and Native ABI v3 interface IDs, revisions, and lifecycle status. |
 
 </div>
