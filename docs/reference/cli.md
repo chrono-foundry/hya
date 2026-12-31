@@ -93,9 +93,9 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | `acp` | yes | no | yes | yes | no |
 | `attach` | yes | no | no | no | no |
 | `config show` | yes | yes | `--bare` / `--bundles` | yes | no |
-| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bus *`, `bundle list` | no | no | yes | yes | no |
+| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bundle list` | no | no | yes | yes | no |
 | `agent list`, `bundle search`, `completions` | no | no | yes | no | no |
-| `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
+| `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update`, `bus *` | no | no | no | yes | no |
 | `config schema`, `profile *`, `migrate`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
 </details>

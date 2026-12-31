@@ -299,7 +299,7 @@ fn format_priority(entry: &pb::BusMountEntry) -> String {
 pub(crate) fn format_conflicts(resp: &pb::ListConflictsResponse) -> String {
     let mut out = String::new();
     if resp.conflicts.is_empty() {
-        let _ = writeln!(out, "No unresolved mount conflicts.");
+        let _ = writeln!(out, "No mount conflicts.");
     } else {
         let _ = writeln!(out, "Conflicts ({}):", resp.conflicts.len());
         for c in &resp.conflicts {
@@ -384,6 +384,11 @@ async fn cmd_priority(
         }
         // Nothing that runs provides a tool that was just returned to hya.
         Err(SdkError::Api { code, .. }) if code == "not_found" => {
+            if changed.is_none() {
+                // Its order may be in a file that the daemon could not read.
+                let table = sdk.list_bus_mounts(None, Some("tool"), false).await;
+                warn_unused_orders(&table.context("show the order in use")?.diagnostics);
+            }
             changed.with_context(|| format!("unknown tool {tool:?}"))
         }
         Err(e) if changed.is_some() => Err(e).context("the order is saved, but showing it failed"),

@@ -150,7 +150,7 @@ fn candidate_pb(node: &MountNode, role: Role) -> pb::BusMountCandidate {
     }
 }
 
-const FIRST_INSTALLED: &str = "several bundles provide this name; the first installed one keeps it";
+const FIRST_INSTALLED: &str = "several bundles provide this name; it stays with the first installed one or the one that replaces that";
 const BUILT_IN: &str = "hya provides this name itself; no bundle can replace it";
 
 fn conflict_reason_text(reason: ConflictReason) -> &'static str {

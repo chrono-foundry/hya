@@ -294,7 +294,7 @@ cli_enums! {
             #[arg(long, value_name = "DIR", help = "Directory whose order is shown or whose project is changed [default: current directory]")] directory: Option<PathBuf>,
             #[arg(long)] json: bool,
         },
-        #[command(about = "List unresolved mount conflicts, tools with several providers, and diagnostics")]
+        #[command(about = "List mount conflicts, tools with several providers, and diagnostics")]
         Conflicts {
             #[arg(long, value_name = "ID")] session: Option<String>,
             #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
