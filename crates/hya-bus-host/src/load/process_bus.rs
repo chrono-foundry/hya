@@ -21,7 +21,7 @@ use crate::hya_bus::{
     StreamHandler, StreamLimits, StreamPeer, StreamRequest,
 };
 use crate::load::bus_bridge;
-use crate::mount_table::{ExecutionMode, MountNode};
+use crate::mount_table::{ExecutionMode, MountNode, PROCESS_INSTANCE_BIT};
 use crate::plugin::messages::{
     BusInvokeParams, BusInvokeReply, BusSpecWire, BusStreamOpenParams,
     DEFAULT_BUS_STREAM_CREDIT_WINDOW,
@@ -78,19 +78,12 @@ const CONDUIT_HEADER_BYTES: u64 = 64;
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// High bit separates JS process bus instance IDs from native `bus.id()` values.
 static NEXT_PROCESS_BUS_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Allocate a unique non-zero bus instance ID for one JS `mode: process` bundle generation.
 #[must_use]
 pub fn next_process_bus_instance() -> u64 {
-    (1u64 << 63) | NEXT_PROCESS_BUS_INSTANCE.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Whether `instance_id` belongs to a JS `mode: process` bundle generation.
-#[must_use]
-pub const fn is_process_bus_instance(instance_id: u64) -> bool {
-    (instance_id & (1u64 << 63)) != 0
+    PROCESS_INSTANCE_BIT | NEXT_PROCESS_BUS_INSTANCE.fetch_add(1, Ordering::Relaxed)
 }
 
 #[must_use]

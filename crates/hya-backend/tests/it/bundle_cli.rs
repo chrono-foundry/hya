@@ -1270,7 +1270,7 @@ fn an_account_stays_with_the_first_installed_provider_of_its_protocol() -> TestR
     assert_eq!(names()?, [lost, builtin.clone()].concat());
     let own = hya(&["bus", "inspect", "hya.provider/own"])?;
     assert!(
-        own.contains("acme/alpha") && own.contains("native"),
+        own.contains("acme/alpha") && own.contains("process"),
         "{own}"
     );
 

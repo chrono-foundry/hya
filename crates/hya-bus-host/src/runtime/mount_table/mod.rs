@@ -22,8 +22,8 @@ pub use effect_guard::{EffectSelection, effect_allowed, select_within_ceiling};
 pub use providers::{ProviderClaim, ProviderOffer, elect_providers};
 pub use types::{
     ConflictReason, EffectCeiling, ExecutionMode, MountDiagnostic, MountNode, MountPoint,
-    MountStatus, MountTopology, ResolvedExclusiveStack, ResolvedFanOut, ResolvedMount,
-    ResolvedPipeline, ScopeTier, ToolPriority,
+    MountStatus, MountTopology, PROCESS_INSTANCE_BIT, ResolvedExclusiveStack, ResolvedFanOut,
+    ResolvedMount, ResolvedPipeline, ScopeTier, ToolPriority, is_process_bus_instance,
 };
 
 /// Immutable adjudicated mount table for a catalog snapshot.

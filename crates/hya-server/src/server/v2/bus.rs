@@ -19,7 +19,7 @@ use crate::app::project_tool_priority::containing_root;
 use crate::app::tool_priority::ToolOrder;
 use crate::engine::mount_table::{
     BusMountTable, ConflictReason, MountDiagnostic, MountNode, MountStatus, ResolvedExclusiveStack,
-    ResolvedMount, ToolPriority,
+    ResolvedMount, ToolPriority, is_process_bus_instance,
 };
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, BundleApiOutcome, CatalogScope,
@@ -84,7 +84,7 @@ fn runtime_kind_of(node: &MountNode) -> &'static str {
         "builtin"
     } else if node.provider_id.starts_with("mcp:") {
         "mcp"
-    } else if node.provider_id.starts_with("plugin:") {
+    } else if node.provider_id.starts_with("plugin:") || is_process_bus_instance(node.instance_id) {
         "process"
     } else if node.instance_id != 0 {
         "native"
@@ -1210,6 +1210,16 @@ mod tests {
         assert_eq!(events_entry.kind, "events");
         assert_eq!(events_entry.topology, pb::BusMountTopology::FanOut as i32);
         assert_eq!(events_entry.candidates[0].provider_id, "acme/observer");
+    }
+
+    #[test]
+    fn a_js_bundle_runs_as_a_process() {
+        let mut node = api_node("acme/files");
+        assert_eq!(runtime_kind_of(&node), "static");
+        node.instance_id = 7;
+        assert_eq!(runtime_kind_of(&node), "native");
+        node.instance_id = crate::engine::mount_table::PROCESS_INSTANCE_BIT | 7;
+        assert_eq!(runtime_kind_of(&node), "process");
     }
 
     fn api_node(provider: &str) -> MountNode {
