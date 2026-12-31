@@ -225,7 +225,7 @@ Fresh local headless runs start in `bypass` unless a mode, `allow` or `ask` rule
 
 ### `hya exec` and `hya -p`
 
-Run one prompt non-interactively and print the assistant reply (`-` reads the prompt from `stdin`).
+Run one prompt non-interactively and print the assistant reply (`-` reads the prompt from `stdin`). Standard output holds only the text the assistant writes in this run. Tool calls, notices to the model, and the earlier turns of a resumed session are left out; use `--json` or [`hya session events`](#hya-session) to see them.
 
 ```sh
 hya exec [OPTIONS] <PROMPT | ->
@@ -238,7 +238,7 @@ hya -p <PROMPT | ->
 
 | Flag | Description |
 | --- | --- |
-| `--json` | Stream committed `Event` envelopes as JSONL on `stdout`. |
+| `--json` | Stream the `Event` envelopes this run commits as JSONL on `stdout`, instead of the reply. A resumed session's stream starts at this run's first event, so it has no `session_created`; every event names its `session`. |
 | `--include-subagents` | Include child and grandchild subagent events in `--json` output (in-process mode). |
 | `--time-budget <SECS>` | Wall-clock deadline in seconds; injects wrap-up notices, caps per-call `bash` waits, and turns on the deliverable gate: the run does not end while an absolute path that the prompt names, and that was missing at the start, still does not exist ([details](../advanced/automation.md)). |
 

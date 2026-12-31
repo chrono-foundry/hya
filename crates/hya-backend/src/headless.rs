@@ -7,13 +7,16 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_domain::domain::{Envelope, Event, FinishCause, FinishReason, Projection, SessionId};
+use hya_domain::domain::{
+    Envelope, Event, FinishCause, FinishReason, MessageId, PartProjection, Projection, Role,
+    SessionId,
+};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::{BuiltSessionEngine, RunFlags, open_store, prepare_driver, run_headless_lead};
 use crate::cli_args::Cli;
-use crate::engine::{AgentSpec, CreateSession, render_transcript};
+use crate::engine::{AgentSpec, CreateSession};
 use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::tool::deadline::shutdown_background_jobs;
@@ -229,23 +232,26 @@ struct JsonStream<W: Write> {
     out: W,
     root: SessionId,
     tree: Option<(HashSet<SessionId>, HashSet<SessionId>, SessionStore)>,
+    /// The last event before this run; a resumed session's history is not printed.
+    after: u64,
     printed: HashSet<u64>,
     lag_fault: Option<String>,
 }
 
 impl<W: Write> JsonStream<W> {
-    fn new(out: W, root: SessionId, tree_store: Option<SessionStore>) -> Self {
+    fn new(out: W, root: SessionId, tree_store: Option<SessionStore>, after: u64) -> Self {
         let tree = tree_store.map(|s| (HashSet::from([root]), HashSet::new(), s));
         Self {
             out,
             root,
             tree,
+            after,
             printed: HashSet::new(),
             lag_fault: None,
         }
     }
     fn print(&mut self, env: &Envelope) -> std::io::Result<bool> {
-        let ok = env.seq.0 != 0
+        let ok = env.seq.0 > self.after
             && match &self.tree {
                 None => env.event.session() == Some(self.root),
                 Some((ss, _, _)) => env.event.session().is_some_and(|id| ss.contains(&id)),
@@ -280,7 +286,10 @@ impl<W: Write> JsonStream<W> {
             } else {
                 st.event_seqs(self.root).await?
             };
-            let Some(first) = seqs.into_iter().find(|s| !self.printed.contains(&s.0)) else {
+            let Some(first) = seqs
+                .into_iter()
+                .find(|s| s.0 > self.after && !self.printed.contains(&s.0))
+            else {
                 return Ok(Vec::new());
             };
             if is_tree {
@@ -529,6 +538,42 @@ impl Asks {
     }
 }
 
+fn message_ids(proj: &Projection) -> HashSet<MessageId> {
+    proj.session.messages.iter().map(|m| m.id).collect()
+}
+
+/// What the assistant wrote in this run, for a text-mode run's stdout: one block
+/// for each stretch of text between tool calls. Notices to the model, tool calls
+/// and the `earlier` messages of a resumed session are left out.
+fn run_reply(proj: &Projection, earlier: &HashSet<MessageId>) -> String {
+    let mut out = String::new();
+    for m in &proj.session.messages {
+        if m.role != Role::Assistant || earlier.contains(&m.id) {
+            continue;
+        }
+        let blocks = m
+            .parts
+            .split(|p| matches!(p, PartProjection::Tool { .. }))
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        PartProjection::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>()
+            });
+        for text in blocks {
+            let text = text.trim_matches('\n');
+            if !text.trim().is_empty() {
+                out.push_str(text);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 /// The stderr line for a model round the engine will retry, so a text-mode
 /// run that waits on provider retries does not look stuck.
 fn retry_text(r: RoundRetry) -> String {
@@ -662,6 +707,13 @@ async fn routed_exec(
         create_remote_session(&sdk, &wd, model.clone()).await?
     };
     let sid: SessionId = id.parse()?;
+    // The run reports only what comes after this, not a resumed session's history.
+    // Creating the session can already lower its effort.
+    let before = if created {
+        0
+    } else {
+        sdk.get_session(&id).await.map_err(sdk_err)?.last_seq
+    };
     if let Some(mode) = permission_mode {
         if !created {
             ensure!(
@@ -680,15 +732,7 @@ async fn routed_exec(
         };
         sdk.update_session(req).await.map_err(sdk_err)?;
     }
-    // Text mode reports only this run's retries, not a resumed session's
-    // history. Creating the session can already lower its effort.
-    let mut retries_since = if json {
-        None
-    } else if created {
-        Some(0)
-    } else {
-        Some(sdk.get_session(&id).await.map_err(sdk_err)?.last_seq)
-    };
+    let mut retries_since = (!json).then_some(before);
     // A new session was created with the model; a resumed one still has its own.
     if !created && model.is_some() {
         let req = pb::UpdateSessionRequest {
@@ -713,8 +757,8 @@ async fn routed_exec(
         None => (sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id, false),
     };
     let mut sigs = Signals::install()?;
-    let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None));
-    let (mut since, mut asks, mut stop, mut idle) = (0u64, Asks::new(id.clone()), None, 0u8);
+    let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None, before));
+    let (mut since, mut asks, mut stop, mut idle) = (before, Asks::new(id.clone()), None, 0u8);
     let info = loop {
         if let Some(p) = printer.as_mut() {
             let (envs, next) = replay_remote(&sdk, &id, since).await?;
@@ -760,12 +804,10 @@ async fn routed_exec(
         }
         p.out.flush()?;
     } else if !failed {
-        print!(
-            "{}",
-            render_transcript(&Projection::from_events(
-                &replay_remote(&sdk, &id, 0).await?.0
-            ))
-        );
+        let log = replay_remote(&sdk, &id, 0).await?.0;
+        let earlier = log.partition_point(|e| e.seq.0 <= before);
+        let earlier = message_ids(&Projection::from_events(&log[..earlier]));
+        print!("{}", run_reply(&Projection::from_events(&log), &earlier));
     }
     exit_if_stopped(stop);
     if failed {
@@ -972,6 +1014,24 @@ async fn cmd_exec(
             bail!("--actions needs the tool `{name}`, which is turned off under `tools.builtin`");
         }
     }
+    // `--json` prints what the run commits, from opening the session on.
+    let before = match existing {
+        Some(s) if output != ExecOutput::Transcript => {
+            let seqs = if output == ExecOutput::TreeJson {
+                es.tree_event_seqs(s).await
+            } else {
+                es.event_seqs(s).await
+            };
+            match seqs {
+                Ok(seqs) => seqs.iter().map(|s| s.0).max().unwrap_or(0),
+                Err(e) => {
+                    let _ = rt.shutdown().await;
+                    return Err(e.into());
+                }
+            }
+        }
+        _ => 0,
+    };
     let session = match race_start(&mut sigs, &es, || rt.open_session(existing, "headless")).await {
         Ok(s) => s,
         Err(e) => {
@@ -1010,12 +1070,17 @@ async fn cmd_exec(
         let mut jp = (output != ExecOutput::Transcript).then(|| {
             let ts = (output == ExecOutput::TreeJson).then(|| rt.built.store().clone());
             let (tx, rx) = oneshot::channel();
-            let js = JsonStream::new(std::io::stdout(), session, ts);
+            let js = JsonStream::new(std::io::stdout(), session, ts, before);
             (
                 tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, rt.built.store().clone())),
                 tx,
             )
         });
+        let earlier = if existing.is_some() {
+            message_ids(&*eng.read_projection_shared(session).await?)
+        } else {
+            HashSet::new()
+        };
         let retries = (output == ExecOutput::Transcript).then(|| {
             let rx = eng
                 .bus()
@@ -1068,7 +1133,7 @@ async fn cmd_exec(
             let proj = sigs
                 .guard_drain(&es, stopped, || eng.read_projection_shared(session))
                 .await?;
-            print!("{}", render_transcript(&proj));
+            print!("{}", run_reply(&proj, &earlier));
             let _ = std::io::stdout().flush();
         }
         Ok::<_, anyhow::Error>((turn, stop))
@@ -1475,7 +1540,7 @@ mod tests {
                 title: format!("t{seq}"),
             },
         };
-        let mut p = JsonStream::new(Vec::<u8>::new(), s, None);
+        let mut p = JsonStream::new(Vec::<u8>::new(), s, None, 0);
         assert!(!p.print(&env(0, s)).unwrap() && !p.print(&env(1, other)).unwrap());
         assert!(
             p.print(&env(3, s)).unwrap()
@@ -1499,7 +1564,7 @@ mod tests {
             }
         }
         let all = st.replay(s).await.unwrap();
-        let mut p = JsonStream::new(Vec::<u8>::new(), s, None);
+        let mut p = JsonStream::new(Vec::<u8>::new(), s, None, 0);
         for e in &all {
             p.print(e).unwrap();
         }

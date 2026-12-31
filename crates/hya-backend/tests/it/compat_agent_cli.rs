@@ -22,6 +22,14 @@ fn session_created_field(
     Ok(None)
 }
 
+/// The Session every event of a run belongs to.
+fn event_session(output: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let first = output.lines().next().ok_or("the run printed no event")?;
+    let first: Value = serde_json::from_str(first)?;
+    let id = first.pointer("/event/session").and_then(Value::as_str);
+    Ok(id.map(str::to_owned))
+}
+
 fn write_config_with_default_agent(scratch: &Scratch, agent_id: &str) -> TestResult {
     let dir = scratch.0.join("config/hya");
     std::fs::create_dir_all(&dir)?;
@@ -179,7 +187,7 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
     let cont_out = String::from_utf8(cont.stdout)?;
     assert!(cont_out.contains("continued turn"), "{cont_out}");
     assert_eq!(
-        session_created_field(&cont_out, "session")?.as_deref(),
+        event_session(&cont_out)?.as_deref(),
         Some(second_id.as_str()),
         "exec --continue must reuse the latest session rather than creating a new one"
     );
@@ -209,7 +217,7 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
     let by_id_out = String::from_utf8(by_id.stdout)?;
     assert!(by_id_out.contains("targeted turn"));
     assert_eq!(
-        session_created_field(&by_id_out, "session")?.as_deref(),
+        event_session(&by_id_out)?.as_deref(),
         Some(first_id.as_str())
     );
     Ok(())

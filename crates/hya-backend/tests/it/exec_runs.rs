@@ -24,6 +24,31 @@ fn say(text: &str) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
+/// One provider answer that announces `text` and calls `tool`.
+fn call(text: &str, tool: &str, args: &Value) -> String {
+    let chunk = json!({"choices": [{
+        "delta": {"content": text, "tool_calls": [{"index": 0, "id": "c1", "type": "function",
+            "function": {"name": tool, "arguments": args.to_string()}}]},
+        "finish_reason": "tool_calls",
+    }]});
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+/// The content of the last message `role` sent in `request`.
+fn last(request: &Value, role: &str) -> String {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == role)
+        .map(|m| match &m["content"] {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
 impl Runs {
     /// `reply` answers a chat request; the runs work in `work` with models `stub/one` and `stub/two`.
     fn new(prefix: &str, reply: impl Fn(&Value) -> String + Clone + Send + 'static) -> Res<Self> {
@@ -64,6 +89,9 @@ impl Runs {
         assert_success(&args.join(" "), &out);
         Ok(out)
     }
+    fn stdout(&self, args: &[&str]) -> Res<String> {
+        Ok(String::from_utf8(self.run(args)?.stdout)?)
+    }
     fn models(&self) -> Vec<String> {
         self.requests
             .try_iter()
@@ -78,6 +106,21 @@ impl Runs {
         let disc = std::path::PathBuf::from(format!("{}.server.json", self.s.db().display()));
         ForegroundServer::start(cmd, "hya server listening on ", Some(&disc))
     }
+}
+
+fn events(jsonl: &str) -> Res<Vec<Value>> {
+    Ok(jsonl
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?)
+}
+
+/// The Session id the run's events carry.
+fn session(jsonl: &str) -> Res<String> {
+    events(jsonl)?
+        .iter()
+        .find_map(|e| e["event"]["session"].as_str().map(str::to_owned))
+        .ok_or_else(|| "no event names a Session".into())
 }
 
 #[test]
@@ -125,4 +168,78 @@ fn a_resumed_run_uses_and_keeps_the_requested_model() -> TestResult {
     assert!(!role.status.success() && err.contains("@role"), "{err}");
     assert!(r.models().is_empty());
     Ok(())
+}
+
+#[test]
+fn text_output_is_the_reply_of_this_run_only() -> TestResult {
+    let r = Runs::new("hya-exec-text", |req| {
+        if last(req, "user").contains("second question") {
+            return say("SECOND ANSWER");
+        }
+        let ran = req["messages"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|m| m["role"] == "tool"));
+        if ran {
+            say("FIRST ANSWER")
+        } else {
+            call("Looking.", "bash", &json!({"command": "echo tool-output"}))
+        }
+    })?;
+    let first = r.stdout(&["--yolo", "exec", "first question"])?;
+    assert_eq!(first, "Looking.\nFIRST ANSWER\n");
+
+    // No tool runs in the later runs, so the engine asks once more and the model repeats itself.
+    let again = "SECOND ANSWER\nSECOND ANSWER\n";
+    assert_eq!(r.stdout(&["exec", "-c", "second question"])?, again);
+    let _server = r.server()?;
+    let routed = r.stdout(&["exec", "-c", "second question"])?;
+    assert!(
+        ["SECOND ANSWER\n", again].contains(&routed.as_str()),
+        "{routed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn json_output_of_a_resumed_run_starts_at_its_own_events() -> TestResult {
+    let r = Runs::new("hya-exec-json", |_| say("fine"))?;
+    let first = r.stdout(&["exec", "--json", "first question"])?;
+    let id = session(&first)?;
+    let tail =
+        |out: &str| events(out).map(|e| e.last().and_then(|e| e["seq"].as_u64()).unwrap_or(0));
+    let mut end = tail(&first)?;
+    let mut check = |args: &[&str]| -> TestResult {
+        let out = r.stdout(args)?;
+        assert!(
+            !out.contains("first question") && out.contains("second question"),
+            "{args:?}: {out}"
+        );
+        let events = events(&out)?;
+        assert_eq!(session(&out)?, id);
+        assert!(
+            events.iter().all(|e| e["seq"].as_u64() > Some(end)),
+            "{args:?}: {out}"
+        );
+        // Nothing the run committed is missing.
+        let log = r.stdout(&["session", "events", &id])?;
+        let stored: Vec<u64> = self::events(&log)?
+            .iter()
+            .filter_map(|e| e["seq"].as_u64())
+            .filter(|s| *s > end)
+            .collect();
+        let printed: Vec<u64> = events.iter().filter_map(|e| e["seq"].as_u64()).collect();
+        assert_eq!(printed, stored, "{args:?}");
+        end = tail(&out)?;
+        Ok(())
+    };
+    check(&["exec", "-c", "--json", "second question"])?;
+    check(&[
+        "exec",
+        "-c",
+        "--json",
+        "--include-subagents",
+        "second question",
+    ])?;
+    let _server = r.server()?;
+    check(&["exec", "-c", "--json", "second question"])
 }
