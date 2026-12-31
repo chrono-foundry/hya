@@ -1,4 +1,5 @@
-use super::bundle_runtime::{BundleRuntimeConfig, BundleRuntimeParts, prepare_source};
+use super::bundle_config::BundleRuntimeConfig;
+use super::bundle_runtime::{BundleRuntimeParts, prepare_source};
 use crate::core_kernel::CoreError;
 use std::collections::BTreeMap;
 #[tokio::test]
@@ -36,11 +37,13 @@ runtime:
         &catalog,
         BundleRuntimeParts {
             reads: None,
-            host_runtime: None,
+            host: None,
+            fingerprint: config.fingerprint(catalog.bundle(), false)?,
+            config: config.load()?,
+            config_digest: config.digest(),
             official: false,
             preload_process: None,
         },
-        &config,
     )
     .await;
     let reason = "native bundle test/native requires the native-v3 feature";

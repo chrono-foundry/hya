@@ -34,8 +34,8 @@ use hya_native_v3_wire::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::lock_unpoison as lock;
-use crate::app::native_rpc::{Peer, box_async, offer_host_rpc, rpc_handler, scope_token};
+use crate::load::files::lock_unpoison as lock;
+use crate::load::native_rpc::{Peer, offer_host_rpc, scope_token};
 
 struct ReverseCall {
     incoming: Incoming,
@@ -44,10 +44,10 @@ struct ReverseCall {
 }
 
 #[derive(Default)]
-pub(super) struct Scopes(Mutex<HashMap<u64, mpsc::Sender<ReverseCall>>>);
+pub struct Scopes(Mutex<HashMap<u64, mpsc::Sender<ReverseCall>>>);
 
 impl Scopes {
-    pub(super) fn offer(self: &Arc<Self>, rpc: HostRpc) -> HostRpc {
+    pub fn offer(self: &Arc<Self>, rpc: HostRpc) -> HostRpc {
         let scopes = Arc::clone(self);
         let iface = Some((
             "hya.native.v3.host.RewriteHost",
@@ -80,10 +80,10 @@ impl Drop for ScopeGuard<'_> {
     }
 }
 
-pub(super) struct NativeRewriter {
-    pub(super) peer: Peer,
-    pub(super) handle: u64,
-    pub(super) scopes: Arc<Scopes>,
+pub struct NativeRewriter {
+    pub peer: Peer,
+    pub handle: u64,
+    pub scopes: Arc<Scopes>,
 }
 
 impl Rewriter for NativeRewriter {
@@ -413,9 +413,9 @@ fn json_size(v: &serde_json::Value) -> Result<usize, CallError> {
     Ok(s.0)
 }
 
-pub(super) struct Normalizer {
-    pub(super) peer: Peer,
-    pub(super) handle: u64,
+pub struct Normalizer {
+    pub peer: Peer,
+    pub handle: u64,
 }
 
 impl PostWriteNormalizer for Normalizer {

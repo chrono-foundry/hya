@@ -36,14 +36,9 @@ async fn registry_pins_the_serving_generation_and_distinguishes_restarts() {
     let weak = Arc::downgrade(generation);
     let kinds =
         ProviderKinds::from_bundles(&BTreeMap::from([(id.clone(), Arc::clone(&source))])).unwrap();
-    let same = Arc::new(BundleKinds::negotiated(
-        bundle,
-        false,
-        Arc::clone(generation),
-    ));
     assert!(
         kinds
-            .replacement(&BTreeMap::from([(id.clone(), same)]))
+            .replacement(&BTreeMap::from([(id.clone(), Arc::clone(&source))]))
             .unwrap()
             .is_none()
     );

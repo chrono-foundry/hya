@@ -1,4 +1,4 @@
-use crate::app::control::lock_unpoison;
+use crate::app::lock_unpoison;
 use std::sync::{Arc, Mutex};
 
 /// The host may change this between creation of two sessions.

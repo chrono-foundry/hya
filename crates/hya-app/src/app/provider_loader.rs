@@ -1,6 +1,6 @@
 //! Resolve selected bundles and load their provider registrations before publishing the catalog.
-use crate::app::bundle_config::BundleConfigResolver;
-use crate::app::bundle_runtime::{BundleRuntimeConfig, start_process_provider_host};
+use crate::app::bundle_config::{BundleConfigResolver, BundleRuntimeConfig};
+use crate::app::bundle_runtime::start_process_provider_host;
 use crate::app::installed_bundle_refresh::{ActiveBundles, resolve_active_bundles};
 #[cfg(all(unix, feature = "native-v3"))]
 use crate::app::native_generation::{Negotiated, descriptor_cache};
@@ -73,12 +73,13 @@ pub(super) async fn load_from_file(
     {
         let mut misses = Vec::new();
         for (id, b, off) in native_specs {
-            match Negotiated::cached(&b, off) {
-                Ok(Some(neg)) => {
-                    bundles.insert(
-                        id,
-                        Arc::new(BundleKinds::negotiated(b.bundle(), off, Arc::new(neg))),
-                    );
+            let cached = Negotiated::cached(&b, off).and_then(|neg| {
+                neg.map(|n| BundleKinds::negotiated(b.bundle(), off, Arc::new(n)))
+                    .transpose()
+            });
+            match cached {
+                Ok(Some(kinds)) => {
+                    bundles.insert(id, Arc::new(kinds));
                 }
                 Ok(None) => misses.push((id, b, off)),
                 Err(e) => failed.push((id, e)),
@@ -87,15 +88,19 @@ pub(super) async fn load_from_file(
         if !misses.is_empty() {
             let tasks = misses.into_iter().map(|(id, b, off)| {
                 tokio::task::spawn_blocking(move || {
-                    let res = Negotiated::load_eager_with_pending(&b, off);
-                    (id, b, off, res)
+                    let res =
+                        Negotiated::load_eager_with_pending(&b, off).and_then(|(neg, ent)| {
+                            let kinds = BundleKinds::negotiated(b.bundle(), off, Arc::new(neg))?;
+                            Ok((kinds, ent))
+                        });
+                    (id, res)
                 })
             });
             let mut pending = Vec::new();
             for j in futures::future::join_all(tasks).await {
-                let (id, b, off, res) =
+                let (id, res) =
                     j.map_err(|e| anyhow::anyhow!("join provider bundle load task: {e}"))?;
-                let (neg, ent) = match res {
+                let (kinds, ent) = match res {
                     Ok(r) => r,
                     Err(e) => {
                         failed.push((id, e));
@@ -105,10 +110,7 @@ pub(super) async fn load_from_file(
                 if let Some(ent) = ent {
                     pending.push(ent);
                 }
-                bundles.insert(
-                    id,
-                    Arc::new(BundleKinds::negotiated(b.bundle(), off, Arc::new(neg))),
-                );
+                bundles.insert(id, Arc::new(kinds));
             }
             descriptor_cache::store_batch(pending);
         }
@@ -122,7 +124,14 @@ pub(super) async fn load_from_file(
         let tasks = process_specs
             .into_iter()
             .map(|(id, b, proc, cfg, official)| async move {
-                let host = start_process_provider_host(&b, &proc, &cfg, official, None).await;
+                let host = match cfg.load() {
+                    Ok(config) => {
+                        let digest = cfg.digest();
+                        start_process_provider_host(&b, &proc, &config, digest, official, None)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
                 (id, b, host)
             });
         for (id, b, host) in futures::future::join_all(tasks).await {

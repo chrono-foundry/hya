@@ -2,11 +2,6 @@
 //! Handles exact contract calls, mount-point routing, `InvokeNext` stack
 //! delegation from a mounted capability, API or tool, `PreparedEventCapability`
 //! minting, and `OpenStream` between two native bundles or to a JS process.
-mod drivers;
-mod process;
-mod provider;
-mod stream;
-pub(crate) use provider::{Generation, offers};
 
 use std::collections::BTreeMap;
 use std::sync::{
@@ -39,7 +34,8 @@ use crate::app::host_runtime::AppHostRuntime;
 use crate::app::native_rpc::LazyLoaded;
 
 use crate::app::native_generation::bus::{read_spec, write_spec};
-use stream::{conduit, conduit_ref, stream_limits};
+use hya_bus_host::load::native_v3::stream::{conduit, conduit_ref, stream_limits};
+use hya_bus_host::load::process_bus::is_process_bus_instance;
 
 static NEXT_BUS_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -532,9 +528,8 @@ impl Directory {
         match &binding {
             Some(b) if b.mount_handler(&layer.provider, point).is_some() => {
                 let provider = Some(layer.provider.as_str());
-                let fallback_js_api =
-                    crate::app::process_bus::is_process_bus_instance(layer.instance)
-                        && b.bundle_apis(&layer.provider).is_some();
+                let fallback_js_api = is_process_bus_instance(layer.instance)
+                    && b.bundle_apis(&layer.provider).is_some();
                 match self
                     .invoke_point(ctx, port, caller, point, provider, payload.clone())
                     .await
@@ -550,7 +545,7 @@ impl Directory {
             None if engine
                 .runtime_registry()
                 .handles_mount(&layer.provider, point)
-                && !(crate::app::process_bus::is_process_bus_instance(layer.instance)
+                && !(is_process_bus_instance(layer.instance)
                     && engine
                         .runtime_registry()
                         .published_bundle_apis()
@@ -927,7 +922,7 @@ impl BusHost for Directory {
                             layer.cursor as usize,
                         )
                         .map_err(status)?;
-                    if !crate::app::process_bus::is_process_bus_instance(node.instance_id) {
+                    if !is_process_bus_instance(node.instance_id) {
                         return Err(err);
                     }
                     let Some(apis) = binding.bundle_apis(&node.provider_id) else {

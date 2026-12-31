@@ -1,23 +1,27 @@
-//! A single-call driver borrows the directory attached to its native generation.
-//! The consumer supplies the route, while Directory::invoke still makes
+//! A single-call driver borrows the bus attached to its native generation.
+//! The consumer supplies the route, while `BusHost::invoke` still makes
 //! every policy, binding, retirement and provider decision.
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use super::{BusContext, Directory};
-use crate::app::native_rpc::{Peer, envelope_overflow_error, rpc_error};
-use crate::engine::hya_bus::MAX_PAYLOAD;
+use crate::hya_bus::MAX_PAYLOAD;
+use crate::load::native_rpc::{LazyLoaded, Peer, envelope_overflow_error, rpc_error};
 use crate::tool::call_chain::CallChain;
 use crate::tool::host_runtime::{
     BinaryDriverReport, BinaryDriverRequest, DriverReport, DriverRequest, HostError,
 };
-use crate::tool_loader::{HOST_MESSAGE_BYTES, V3Client};
+use crate::tool_loader::{BusContext, BusHost, HOST_MESSAGE_BYTES, V3Client};
 use hya_native_v3_wire::ffi::{STATUS_DEADLINE_EXCEEDED, STATUS_UNIMPLEMENTED};
 use hya_native_v3_wire::{
     dispatch::bundle::driver, ffi::ENCODING_PROTOBUF, rpc::Packet, wire::bundle::RunResponse,
 };
 use tokio_util::sync::CancellationToken;
 
-impl Directory {
+pub(super) struct DriverBus {
+    pub(super) bus: Arc<dyn BusHost>,
+    pub(super) caller: Weak<LazyLoaded>,
+}
+
+impl DriverBus {
     /// `None` means the calling generation is retired. A pinned binding may
     /// still use its ordinary Run, but no new bus route may start.
     async fn activate_driver(
@@ -50,8 +54,8 @@ impl Directory {
         }
     }
 
-    pub(in crate::app::native_v3) async fn try_json(
-        self: &Arc<Self>,
+    pub(in crate::load::native_v3) async fn try_json(
+        &self,
         peer: &Peer,
         handle: u64,
         request: &mut DriverRequest,
@@ -69,7 +73,7 @@ impl Directory {
             return Ok(None);
         };
         let Some(stdout) = client
-            .try_json_driver(handle, ctx, &mut request.args, self.clone())
+            .try_json_driver(handle, ctx, &mut request.args, self.bus.clone())
             .await
             .map_err(driver_error)?
         else {
@@ -106,8 +110,8 @@ impl Directory {
         }))
     }
 
-    pub(in crate::app::native_v3) async fn run_binary(
-        self: &Arc<Self>,
+    pub(in crate::load::native_v3) async fn run_binary(
+        &self,
         peer: &Peer,
         handle: u64,
         request: BinaryDriverRequest,
@@ -135,7 +139,7 @@ impl Directory {
                 ctx,
                 request.schema_sha256,
                 request.payload,
-                self.clone(),
+                self.bus.clone(),
             )
             .await
             .map_err(binary_error)?;

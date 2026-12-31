@@ -20,14 +20,19 @@ pub mod usage;
 
 pub use agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
 pub use builtin_agents::{BARE_AGENT_ID, MAIN_AGENT_ID};
+pub use bundle_apis::*;
 pub use error::CoreError;
+pub use hooks::*;
+pub use permission_mode::*;
 pub use runtime_registry::{
     AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
     IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput, RuntimeRefreshError,
     RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
     RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema, ToolOffer, TurnBinding,
 };
+pub use sidecar::*;
 pub use source::{PushService, RuntimeSourceOwner};
+pub use usage::*;
 
 #[cfg(test)]
 #[path = "../../../../tests/fixtures/tool_schema.rs"]

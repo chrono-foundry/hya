@@ -3,10 +3,10 @@
 
 pub mod app;
 use hya_bundle_package::bundle;
-use hya_engine::{core_kernel, engine};
+use hya_bus_host::plugin;
 #[cfg(all(unix, feature = "native-v3"))]
-use hya_native_v3_host::tool_loader;
-use hya_plugin_host::plugin;
+use hya_bus_host::tool_loader;
+use hya_engine::{core_kernel, engine};
 use hya_providers::provider;
 use hya_session::store;
 use hya_tool_runtime::tool;

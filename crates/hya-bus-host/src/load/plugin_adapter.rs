@@ -13,21 +13,21 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::app::runtime_source::{PreparedResult, ReconcileError, SourceId, update_bytes};
-use crate::engine::hooks::{self as eh, ChatParamsHook, GUARD_FAILED_SAFE, HostHook, HostToolHook};
-use crate::engine::runtime_registry::RuntimeSourceSkill;
-use crate::engine::{
-    BundleApiProvider, BundleApiReply, BundleApiRequest, HookPoint, HostSessionReads, NativeHook,
-    RuntimeSource, RuntimeSourceExport, RuntimeSourceOwner, UsageScope,
-};
+use crate::hooks::{self as eh, ChatParamsHook, GUARD_FAILED_SAFE, HostHook, HostToolHook};
+use crate::load::runtime_source::{PreparedResult, ReconcileError, SourceId, update_bytes};
 use crate::plugin::config::PluginSpec;
 use crate::plugin::messages::{self as pm, HookId, HookName, SkillContribution};
 use crate::plugin::{PluginHost, PreparedPlugin, SessionUsageReader, SessionUsageScope};
 use crate::provider::ReasoningEffort;
+use crate::runtime_registry::RuntimeSourceSkill;
 use crate::tool::host_runtime::{self as hr, HostError};
 use crate::tool::{
     Action, Decision, NamedTool, Resource, SkillCatalogEntry, Tool, ToolCtx, ToolError,
     ToolPermission, ToolResultPolicy,
+};
+use crate::{
+    BundleApiProvider, BundleApiReply, BundleApiRequest, HookPoint, HostSessionReads, NativeHook,
+    RuntimeSource, RuntimeSourceExport, RuntimeSourceOwner, UsageScope,
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::{Envelope, ModelRef, SessionId, ToolCallId, ToolSchema};
@@ -48,11 +48,11 @@ pub struct PluginHostAdapter {
     host: Arc<PluginHost>,
     points: Vec<HookPoint>,
     declared: Vec<String>,
-    pub(crate) tool_hooks: Arc<[HostToolHook]>,
+    pub tool_hooks: Arc<[HostToolHook]>,
 }
 
 impl PluginHostAdapter {
-    pub(crate) fn plugins(&self) -> &[PreparedPlugin] {
+    pub fn plugins(&self) -> &[PreparedPlugin] {
         self.host.plugins()
     }
 
@@ -106,7 +106,7 @@ impl PluginHostAdapter {
         }
     }
 
-    pub(crate) fn named_tool(self: &Arc<Self>, name: String, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
+    pub fn named_tool(self: &Arc<Self>, name: String, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
         Arc::new(PluginSourceTool {
             _owner: self.clone(),
             inner: NamedTool::new(name, tool),
@@ -495,7 +495,7 @@ async fn enrich<P: Serialize + Sync, O: DeserializeOwned>(
         .ok()
 }
 
-pub(crate) async fn prepare_plugin_source(id: SourceId, spec: PluginSpec) -> PreparedResult {
+pub async fn prepare_plugin_source(id: SourceId, spec: PluginSpec) -> PreparedResult {
     let (host, fails) = PluginHost::connect_all_observed(vec![spec], host_info()).await;
     if let Some(e) = fails.into_values().next() {
         return Err((id, format!("PLUGIN_START_FAILED: {e}")));
@@ -503,11 +503,11 @@ pub(crate) async fn prepare_plugin_source(id: SourceId, spec: PluginSpec) -> Pre
     prepared_plugin_host(host).map_err(|e| (id, e.to_string()))
 }
 
-pub(crate) fn parse_skill_contribution(
+pub fn parse_skill_contribution(
     c: &SkillContribution,
     path: PathBuf,
 ) -> Result<SkillCatalogEntry, ReconcileError> {
-    let p = crate::engine::skill_catalog::parse_skill(&c.content).ok_or_else(|| {
+    let p = crate::skill_catalog::parse_skill(&c.content).ok_or_else(|| {
         ReconcileError::InvalidPrepared(format!(
             "Skill contribution `{}` has invalid SKILL.md frontmatter",
             c.id
@@ -533,7 +533,7 @@ pub(crate) fn parse_skill_contribution(
     })
 }
 
-pub(crate) fn prepared_plugin_host(host: PluginHost) -> Result<RuntimeSource, ReconcileError> {
+pub fn prepared_plugin_host(host: PluginHost) -> Result<RuntimeSource, ReconcileError> {
     let plugin = host.prepared_plugins().into_iter().next().ok_or_else(|| {
         ReconcileError::InvalidPrepared("plugin host has no prepared plugin".into())
     })?;
@@ -581,7 +581,7 @@ pub(crate) fn prepared_plugin_host(host: PluginHost) -> Result<RuntimeSource, Re
         })
         .collect();
     let d: [u8; 32] = digest.finalize().into();
-    let mount_nodes: Vec<crate::engine::mount_table::MountNode> = contribs
+    let mount_nodes: Vec<crate::mount_table::MountNode> = contribs
         .mounts
         .iter()
         .map(|offer| {
@@ -589,17 +589,17 @@ pub(crate) fn prepared_plugin_host(host: PluginHost) -> Result<RuntimeSource, Re
                 .topology
                 .unwrap_or_else(|| offer.point.default_topology());
             let mode = offer.mode.unwrap_or_else(|| offer.point.default_mode());
-            let mut node = crate::engine::mount_table::MountNode::new(
+            let mut node = crate::mount_table::MountNode::new(
                 offer.point.canonical(),
                 format!("plugin:{}", plugin.id()),
                 topology,
                 mode,
-                crate::engine::mount_table::ScopeTier::Global,
+                crate::mount_table::ScopeTier::Global,
             );
             node.replaces = offer.replaces.clone();
             node.before = offer.before.clone();
             node.after = offer.after.clone();
-            node.mutable = topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+            node.mutable = topology == crate::mount_table::MountTopology::OrderedPipeline;
             node.supports_stream = offer.supports_stream;
             node
         })

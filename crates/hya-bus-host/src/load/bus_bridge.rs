@@ -30,15 +30,15 @@ use tokio_util::sync::CancellationToken;
 
 /// Host ends of one bundle's conduits.
 #[cfg(all(unix, feature = "native-v3"))]
-pub(crate) struct NativeSide {
+pub struct NativeSide {
     /// Records for the bundle.
-    pub(crate) to_bundle: Conduit,
+    pub to_bundle: Conduit,
     /// Records from the bundle.
-    pub(crate) from_bundle: Conduit,
+    pub from_bundle: Conduit,
 }
 
 /// The side of a provider that accepted the stream.
-pub(crate) enum Provider {
+pub enum Provider {
     #[cfg(all(unix, feature = "native-v3"))]
     Native {
         side: NativeSide,
@@ -50,7 +50,7 @@ pub(crate) enum Provider {
 impl Provider {
     /// Resolves when the provider's generation retires. A process ends its
     /// stream itself, because its connection closes.
-    pub(crate) fn retired(&self) -> CancellationToken {
+    pub fn retired(&self) -> CancellationToken {
         match self {
             #[cfg(all(unix, feature = "native-v3"))]
             Self::Native { retired, .. } => retired.clone(),
@@ -87,7 +87,7 @@ async fn ended(
 /// closed, the caller's `call` has ended or `revoked` resolves with a reason.
 /// Every conduit is closed on return.
 #[cfg(all(unix, feature = "native-v3"))]
-pub(crate) async fn run(
+pub async fn run(
     stream_id: u64,
     caller: NativeSide,
     provider: Provider,
@@ -138,7 +138,7 @@ pub(crate) async fn run(
 
 /// Carry records both ways for a JS `ProcessBus` v2 caller (`Process <-> Process`
 /// and `Process <-> Native`).
-pub(crate) async fn run_process_caller(
+pub async fn run_process_caller(
     stream_id: u64,
     caller: BusStreamHandle,
     provider: Provider,

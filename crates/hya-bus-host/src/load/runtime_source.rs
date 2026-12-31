@@ -1,13 +1,13 @@
 //! Common result and declaration format for plugin and MCP sources.
-use crate::engine::{RuntimeRefreshError, RuntimeSource, RuntimeSourceId};
+use crate::{RuntimeRefreshError, RuntimeSource, RuntimeSourceId};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-pub(crate) type SourceId = RuntimeSourceId;
-pub(crate) type PreparedResult = Result<RuntimeSource, (SourceId, String)>;
+pub type SourceId = RuntimeSourceId;
+pub type PreparedResult = Result<RuntimeSource, (SourceId, String)>;
 
 #[derive(Debug, Error)]
-pub(crate) enum ReconcileError {
+pub enum ReconcileError {
     #[error("desired revision exhausted")]
     RevisionExhausted,
     #[error("duplicate desired source {0}")]
@@ -23,7 +23,7 @@ pub(crate) enum ReconcileError {
 }
 
 // The protocol hashes a native-width big-endian length before each field.
-pub(crate) fn update_bytes(digest: &mut Sha256, value: &[u8]) {
+pub fn update_bytes(digest: &mut Sha256, value: &[u8]) {
     digest.update(value.len().to_be_bytes());
     digest.update(value);
 }

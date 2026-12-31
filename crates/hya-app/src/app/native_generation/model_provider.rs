@@ -26,7 +26,8 @@ use hya_native_v3_wire::{
     wire::{self as w, provider as p},
 };
 
-use crate::app::native_rpc::{LazyLoaded, Peer, box_async, decode_json, rpc_error, scope_token};
+use crate::app::native_rpc::{LazyLoaded, Peer, decode_json, rpc_error, scope_token};
+use hya_bus_host::box_async;
 /// Maximum encoded control message size for large provider codec RPCs
 /// (`Protocol.Encode`, `Protocol.CompactRequest`, and their replies).
 const PROVIDER_PROTOCOL_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -39,7 +40,7 @@ pub(crate) struct NativeKind {
 
 pub(in crate::app) use oauth::Flows;
 
-pub(super) fn registrations(
+pub(in crate::app) fn registrations(
     bundle: &Bundle,
     loaded: &Arc<LazyLoaded>,
     oauth_flows: &Arc<Flows>,
@@ -627,9 +628,9 @@ mod oauth {
     use crate::app::auth::decode_jwt_payload;
     use crate::app::lock_unpoison as lock;
     use crate::app::native_rpc::{
-        LazyLoaded, Peer, attach_json, box_async, decode_json, offer_host_rpc, rpc_handler,
-        scope_token,
+        LazyLoaded, Peer, attach_json, decode_json, offer_host_rpc, scope_token,
     };
+    use hya_bus_host::{box_async, rpc_handler};
 
     #[derive(Default)]
     pub(in crate::app) struct Flows(Mutex<HashMap<u64, Arc<Operation>>>);

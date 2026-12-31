@@ -1,12 +1,12 @@
 //! Validate published capabilities at negotiation, before binding a live host.
-use crate::engine::hya_bus::{self as bus, Error, Spec};
+use crate::hya_bus::{self as bus, Error, Spec};
 use hya_native_v3_wire::{
     dispatch::bundle::{capability_provider, service},
     wire::{self as w, handshake::DescribeResponse},
 };
 use std::collections::{HashMap, HashSet};
 
-pub(in crate::app) fn write_spec(s: Spec) -> w::CapabilitySpec {
+pub fn write_spec(s: Spec) -> w::CapabilitySpec {
     w::CapabilitySpec {
         namespace: s.namespace,
         operation: s.operation,
@@ -16,7 +16,7 @@ pub(in crate::app) fn write_spec(s: Spec) -> w::CapabilitySpec {
     }
 }
 
-pub(in crate::app) fn read_spec(s: w::CapabilitySpec) -> Result<Spec, Error> {
+pub fn read_spec(s: w::CapabilitySpec) -> Result<Spec, Error> {
     let spec = Spec {
         namespace: s.namespace,
         operation: s.operation,
@@ -30,7 +30,7 @@ pub(in crate::app) fn read_spec(s: w::CapabilitySpec) -> Result<Spec, Error> {
 
 const INTERFACE: &str = "hya.native.v3.bundle.CapabilityProvider";
 
-pub(crate) fn validate(d: &DescribeResponse, apis: bool) -> anyhow::Result<()> {
+pub fn validate(d: &DescribeResponse, apis: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         d.capability_offers
             .len()

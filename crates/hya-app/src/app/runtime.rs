@@ -207,8 +207,10 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         rt_reg
     };
     let runtime = Arc::new(rt_reg.with_pure_skills(options.pure));
-    let reconciler =
-        Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
+    let reconciler = Arc::new(
+        RuntimeReconciler::new(runtime.clone(), config::resolve_mcp_secrets)
+            .with_io_tasks(lifecycle.io_tasks.clone()),
+    );
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));
     let (permission, asks) = PermissionPlane::new(PermissionPolicy::with_mode(process_model));
     if settings.launch_trust.is_some() {
@@ -275,6 +277,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     let bus = EventBus::new(config::resolve_event_bus_capacity());
     let sidecar_env = Arc::new(BundleSidecarEnvironment::production(
         lifecycle.io_tasks.clone(),
+        Arc::new(super::bundle_config::for_sidecar),
     ));
     let (agent_cfg, agent_efforts) =
         settings.agents(&categories, |m| router.resolve(m).is_some())?;

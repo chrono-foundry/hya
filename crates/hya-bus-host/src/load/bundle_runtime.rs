@@ -2,36 +2,43 @@
 
 mod commands;
 pub use commands::commands_from_bundles;
+mod command;
+#[cfg(all(unix, feature = "native-v3"))]
+mod generation;
+#[cfg(all(unix, feature = "native-v3"))]
+pub use generation::NativeGeneration;
+#[cfg(all(unix, feature = "native-v3"))]
+mod offers;
+pub use command::resolve_process_command;
+use command::{argv_vars, expand_vars};
+#[cfg(all(unix, feature = "native-v3"))]
+pub use offers::offers;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 #[cfg(all(unix, feature = "native-v3"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use crate::app::bundle_config::{
-    BundleConfigLocation, argv_vars, expand_vars, resolve_process_command,
-};
-use crate::app::plugin_adapter::{
-    PluginHostAdapter, parse_skill_contribution, session_usage_reader,
-};
-use crate::app::runtime_source::ReconcileError;
-use crate::app::{
-    files::DirGuard,
-    provider_sources::{BundleKinds, ProcessProviderHost},
-};
+use crate::CoreError;
 use crate::bundle::{
     Bundle, PreparedApi, PreparedCatalog, PreparedProcessExtension, PreparedProcessKind,
     PreparedResource, PreparedSchema,
 };
-use crate::core_kernel::CoreError;
-use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
-use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
+#[cfg(all(unix, feature = "native-v3"))]
+use crate::load::native_generation::Negotiated;
+use crate::load::plugin_adapter::{
+    PluginHostAdapter, parse_skill_contribution, session_usage_reader,
+};
+use crate::load::runtime_source::ReconcileError;
+use crate::load::{HostServices, files::DirGuard};
 use crate::plugin::PluginHost;
 use crate::plugin::config::PluginSpec;
 use crate::plugin::mcp::{McpServerConfig, PreparedMcpServer};
 use crate::plugin::messages::{PluginContributionSet, SkillContribution};
+use crate::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use crate::tool::{NamedTool, SkillCatalogEntry, Tool, ToolPermission};
+use crate::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
 use sha2::{Digest, Sha256};
 
 pub const PROVIDER_FORWARDED_ENV: &[&str] = &[
@@ -61,24 +68,80 @@ macro_rules! ensure_inv {
     };
 }
 
+/// The live peer that serves the model providers of a bundle.
 #[derive(Clone)]
-pub(crate) struct CachedBundleSource {
-    pub(crate) source: RuntimeSource,
-    pub(crate) providers: Option<Arc<BundleKinds>>,
+pub enum ProviderPeer {
     #[cfg(all(unix, feature = "native-v3"))]
-    pub(crate) native: Option<Arc<NativeGeneration>>,
+    Native(Arc<Negotiated>),
+    Process(Arc<ProcessProviderHost>),
+}
+
+/// A plugin process that provides models, with the inputs it was started from.
+pub struct ProcessProviderHost {
+    pub host: Arc<PluginHost>,
+    pub official: bool,
+    pub config_digest: Option<[u8; 32]>,
+    _root: DirGuard,
+}
+
+/// Where the configuration of a bundle is.
+#[derive(Clone)]
+pub struct BundleConfig {
+    pub dir: PathBuf,
+    pub file: PathBuf,
+    /// The merged configuration with its secrets, if that differs from `file`.
+    /// The bundle reads a private copy.
+    pub effective: Option<String>,
+}
+
+impl BundleConfig {
+    /// Store the merged configuration in the bundle's private directory.
+    fn place(&self, root: &Path) -> Result<Self, CoreError> {
+        let Some(text) = &self.effective else {
+            return Ok(self.clone());
+        };
+        let file = root.join(".hya-effective-config.toml");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        opts.open(&file)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+            .map_err(|e| invalid("prepare bundle configuration", e))?;
+        Ok(Self {
+            file,
+            ..self.clone()
+        })
+    }
+
+    fn env(&self) -> BTreeMap<String, String> {
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        BTreeMap::from([
+            ("HYA_BUNDLE_CONFIG_DIR".into(), text(&self.dir)),
+            ("HYA_BUNDLE_CONFIG_FILE".into(), text(&self.file)),
+        ])
+    }
+}
+
+/// Finds the configuration of a bundle, given the directories of project bundles.
+pub type BundleConfigLookup =
+    dyn Fn(&str, &BTreeMap<String, PathBuf>) -> Result<BundleConfig, CoreError> + Send + Sync;
+
+#[derive(Clone)]
+pub struct CachedBundleSource {
+    pub source: RuntimeSource,
+    pub provider: Option<ProviderPeer>,
+    #[cfg(all(unix, feature = "native-v3"))]
+    pub native: Option<Arc<NativeGeneration>>,
     process: Option<std::sync::Weak<PluginHost>>,
 }
 
 impl CachedBundleSource {
     /// Whether the source can only be replaced: its native services failed to
     /// start, which shut its library down, or its process will not start again.
-    pub(crate) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         #[cfg(all(unix, feature = "native-v3"))]
-        let failed = self
-            .native
-            .as_ref()
-            .is_some_and(|n| n.failed.load(Ordering::Acquire) || n.loaded.bus.stale());
+        let failed = self.native.as_ref().is_some_and(|n| n.failed());
         #[cfg(not(all(unix, feature = "native-v3")))]
         let failed = false;
         failed
@@ -90,25 +153,6 @@ impl CachedBundleSource {
     }
 }
 
-#[cfg(all(unix, feature = "native-v3"))]
-pub(crate) struct NativeGeneration {
-    pub(crate) loaded: Arc<crate::app::native_rpc::LazyLoaded>,
-    pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
-    pub(crate) reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
-    pub(crate) governor: Option<Arc<super::governor::Instance>>,
-    retired: AtomicBool,
-    failed: AtomicBool,
-    drivers: Vec<Arc<dyn crate::tool::host_runtime::NativeDriver>>,
-    tools: crate::tool_loader::NativeTools,
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct BundleRuntimeConfig {
-    location: BundleConfigLocation,
-    digest: Option<[u8; 32]>,
-    watched: bool,
-}
-
 struct BundleOwner {
     plugin: Option<Arc<PluginHostAdapter>>,
     _process_host: Option<Arc<ProcessProviderHost>>,
@@ -118,121 +162,31 @@ struct BundleOwner {
     _root: Option<DirGuard>,
 }
 
-pub(crate) struct BundleRuntimeParts<'a> {
-    pub(crate) reads: Option<&'a Arc<dyn crate::engine::HostSessionReads>>,
-    pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
-    pub(crate) official: bool,
+pub struct BundleRuntimeParts<'a> {
+    pub reads: Option<&'a Arc<dyn crate::HostSessionReads>>,
+    pub host: Option<Arc<dyn HostServices>>,
+    /// Identifies the bundle, its configuration and its trust.
+    pub fingerprint: [u8; 32],
+    pub config: BundleConfig,
+    pub config_digest: Option<[u8; 32]>,
+    pub official: bool,
     #[cfg(all(unix, feature = "native-v3"))]
-    pub(crate) preload: Option<Arc<crate::app::native_generation::Negotiated>>,
-    pub(crate) preload_process: Option<Arc<ProcessProviderHost>>,
+    pub preload: Option<Arc<crate::load::native_generation::Negotiated>>,
+    pub preload_process: Option<Arc<ProcessProviderHost>>,
     #[cfg(all(unix, feature = "native-v3"))]
-    pub(crate) defer_cached_services: bool,
+    pub defer_cached_services: bool,
     #[cfg(all(unix, feature = "native-v3"))]
-    pub(crate) skip_services: bool,
+    pub skip_services: bool,
 }
 
-#[cfg(all(unix, feature = "native-v3"))]
-impl crate::app::native_v3::bus::Generation for NativeGeneration {
-    fn peer(&self) -> &Arc<crate::app::native_rpc::LazyLoaded> {
-        &self.loaded
-    }
-
-    fn has_services(&self) -> bool {
-        !self.services.is_empty()
-    }
-}
-
-#[cfg(all(unix, feature = "native-v3"))]
-impl NativeGeneration {
-    pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
-        if self.retired.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let res = futures::future::join_all(
-            self.services
-                .iter()
-                .map(|s| async move { (s.name(), s.start(&self.retired).await) }),
-        )
-        .await;
-        if let Some((name, Err(e))) = res.into_iter().find(|(_, r)| r.is_err()) {
-            self.failed.store(true, Ordering::Release);
-            if let Some(g) = &self.governor {
-                g.retire();
-            }
-            self.loaded.shutdown().await;
-            return Err(CoreError::Invalid(format!(
-                "start native v3 service `{name}`: {e}"
-            )));
-        }
-        self.loaded.bus.started();
-        Ok(())
-    }
-
-    pub(crate) fn retire(&self) {
-        self.loaded.bus.retire();
-        self.retired.store(true, Ordering::Release);
-    }
-
-    pub(crate) async fn stop_services(self: &Arc<Self>) {
-        self.retire();
-        let generation = self.clone();
-        self.loaded
-            .bus
-            .after_drain(async move {
-                generation.stop_ready_services().await;
-            })
-            .await;
-    }
-
-    async fn stop_ready_services(&self) {
-        let deadline = tokio::time::Instant::now() + crate::tool_loader::TEARDOWN_DEADLINE;
-        futures::future::join_all(self.services.iter().map(|s| async move {
-            if let Err(e) = s
-                .stop(hya_domain::domain::FinishCause::Shutdown, deadline)
-                .await
-            {
-                tracing::warn!(service = s.name(), %e, "native v3 service stop failed");
-            }
-        }))
-        .await;
-    }
-}
-
-impl BundleRuntimeConfig {
-    pub(crate) fn capture(
-        bundle: &Bundle,
-        process: Option<&PreparedProcessExtension>,
-        location: BundleConfigLocation,
-    ) -> Self {
-        let has_js_res = bundle.agents().is_empty()
-            && (!bundle.tools().is_empty() || !bundle.hooks().is_empty());
-        let watched = !is_native_runtime(bundle)
-            && (process.is_some() || !bundle.mcp().is_empty() || has_js_res);
-        Self {
-            digest: watched.then(|| location.content_digest()).flatten(),
-            location,
-            watched,
-        }
-    }
-    pub(crate) fn location(&self) -> &BundleConfigLocation {
-        &self.location
-    }
-    pub(crate) fn watched(&self) -> bool {
-        self.watched
-    }
-    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
-        self.digest
-    }
-}
-
-impl crate::engine::RuntimeSourceOwner for BundleOwner {
-    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
+impl crate::RuntimeSourceOwner for BundleOwner {
+    fn tool_hooks(&self) -> Option<Arc<[crate::hooks::HostToolHook]>> {
         self.plugin.as_ref().map(|p| p.tool_hooks.clone())
     }
-    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
+    fn chat_params_hook(&self) -> Option<&dyn crate::hooks::ChatParamsHook> {
         self.plugin
             .as_deref()
-            .map(|p| p as &dyn crate::engine::hooks::ChatParamsHook)
+            .map(|p| p as &dyn crate::hooks::ChatParamsHook)
     }
     #[cfg(all(unix, feature = "native-v3"))]
     fn register_native_tools(
@@ -250,11 +204,11 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
         Some(self.native.as_ref()?.tools.exports())
     }
     #[cfg(all(unix, feature = "native-v3"))]
-    fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+    fn push_services(&self) -> Vec<Arc<dyn crate::PushService>> {
         self.native
             .iter()
             .flat_map(|n| n.services.iter().cloned())
-            .map(|s| s as Arc<dyn crate::engine::PushService>)
+            .map(|s| s as Arc<dyn crate::PushService>)
             .collect()
     }
     #[cfg(all(unix, feature = "native-v3"))]
@@ -292,23 +246,14 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
     }
 }
 
-pub(super) fn is_native_runtime(b: &Bundle) -> bool {
+pub fn is_native_runtime(b: &Bundle) -> bool {
     b.runtime()
         .is_some_and(|rt| rt.kind == crate::bundle::PreparedRuntimeKind::Native)
 }
 fn invalid(ctx: &str, e: impl std::fmt::Display) -> CoreError {
     CoreError::Invalid(format!("{ctx}: {e}"))
 }
-pub(crate) fn fingerprint(
-    bundle: &Bundle,
-    config: &BundleRuntimeConfig,
-    official: bool,
-) -> Result<[u8; 32], CoreError> {
-    let bytes = serde_json::to_vec(&(bundle.digest(), config.watched.then_some(config), official))
-        .map_err(|e| invalid("encode bundle runtime identity", e))?;
-    Ok(Sha256::digest(bytes).into())
-}
-pub(crate) fn validate_rel_path(p: &str) -> Result<(), CoreError> {
+pub fn validate_rel_path(p: &str) -> Result<(), CoreError> {
     let ok = crate::bundle::is_safe_rel_path(p, usize::MAX, usize::MAX)
         && Path::new(p)
             .components()
@@ -400,7 +345,7 @@ fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 
 fn process_env(
     root: &Path,
-    cfg: &BundleConfigLocation,
+    cfg: &BundleConfig,
     provider_id: Option<&str>,
     official: bool,
 ) -> BTreeMap<String, String> {
@@ -431,12 +376,13 @@ fn process_env(
     env
 }
 
-pub(crate) async fn start_process_provider_host(
+pub async fn start_process_provider_host(
     bundle: &Bundle,
     proc: &PreparedProcessExtension,
-    config: &BundleRuntimeConfig,
+    config: &BundleConfig,
+    config_digest: Option<[u8; 32]>,
     official: bool,
-    reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
+    reads: Option<Arc<dyn crate::HostSessionReads>>,
 ) -> Result<Arc<ProcessProviderHost>, CoreError> {
     let id = &bundle.identity().id;
     let root_guard = materialize(bundle)?;
@@ -444,12 +390,9 @@ pub(crate) async fn start_process_provider_host(
         .0
         .as_deref()
         .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
-    let eff = config
-        .location()
-        .materialize(root)
-        .map_err(|e| invalid("prepare bundle configuration", e))?;
+    let eff = config.place(root)?;
     let (command, kind) =
-        resolve_process_command(bundle.namespace(), proc, root, eff.file(), eff.dir())?;
+        resolve_process_command(bundle.namespace(), proc, root, &eff.file, &eff.dir)?;
     let spec = PluginSpec {
         id: bundle.namespace().into(),
         kind,
@@ -463,7 +406,7 @@ pub(crate) async fn start_process_provider_host(
     let host = Arc::new(
         PluginHost::connect(
             spec.in_bundle(root.to_path_buf()),
-            crate::app::host_info(),
+            crate::load::plugin_adapter::host_info(),
             reads.map(session_usage_reader),
         )
         .await
@@ -478,15 +421,12 @@ pub(crate) async fn start_process_provider_host(
     Ok(Arc::new(ProcessProviderHost {
         host,
         official,
-        config_digest: config.digest(),
+        config_digest,
         _root: root_guard,
     }))
 }
 
-fn source_apis(
-    bundle: &Bundle,
-    apis: &[PreparedApi],
-) -> Result<Vec<crate::engine::SourceApi>, CoreError> {
+fn source_apis(bundle: &Bundle, apis: &[PreparedApi]) -> Result<Vec<crate::SourceApi>, CoreError> {
     let id = &bundle.identity().id;
     let schema = |path: &Option<String>| -> Result<Option<serde_json::Value>, CoreError> {
         let Some(path) = path else { return Ok(None) };
@@ -503,13 +443,13 @@ fn source_apis(
     };
     apis.iter()
         .map(|api| {
-            let path = crate::engine::ApiPathTemplate::parse(&api.path).map_err(|r| {
+            let path = crate::ApiPathTemplate::parse(&api.path).map_err(|r| {
                 CoreError::Invalid(format!(
                     "bundle `{id}` API `{}` path `{}` {r}",
                     api.id, api.path
                 ))
             })?;
-            Ok(crate::engine::SourceApi {
+            Ok(crate::SourceApi {
                 id: api.id.clone(),
                 method: api.method,
                 scope: api.scope,
@@ -522,7 +462,7 @@ fn source_apis(
         .collect()
 }
 
-pub(crate) fn adapt_prepared_bundle_skills(
+pub fn adapt_prepared_bundle_skills(
     bundle_id: &str,
     resources: &[PreparedResource],
     contributions: &PluginContributionSet,
@@ -535,7 +475,7 @@ pub(crate) fn adapt_prepared_bundle_skills(
     )
 }
 
-pub(crate) fn bundle_schema_claims(
+pub fn bundle_schema_claims(
     bundle_id: &str,
     schemas: &[PreparedSchema],
     tools: &[PreparedResource],
@@ -558,7 +498,7 @@ pub(crate) fn bundle_schema_claims(
         .collect()
 }
 
-pub(crate) fn prepared_bundle_skill_exports(
+pub fn prepared_bundle_skill_exports(
     bundle_id: &str,
     resources: &[PreparedResource],
     contributions: &PluginContributionSet,
@@ -628,17 +568,15 @@ pub(crate) fn prepared_bundle_skill_exports(
         .collect()
 }
 
-pub(crate) async fn prepare_source(
+pub async fn prepare_source(
     catalog: &PreparedCatalog,
     parts: BundleRuntimeParts<'_>,
-    config: &BundleRuntimeConfig,
 ) -> Result<CachedBundleSource, CoreError> {
     let bundle = catalog.bundle();
     let id = &bundle.identity().id;
     let process = catalog.bundle_process(id);
     let apis = catalog.bundle_apis(id);
     let permission_modes = catalog.bundle_permission_modes(id);
-    let fp = fingerprint(bundle, config, parts.official)?;
     let commands = commands_from_bundles([bundle]).map_err(CoreError::Invalid)?;
     let implicit = if !is_native_runtime(bundle) && process.is_none() && bundle.agents().is_empty()
     {
@@ -651,7 +589,7 @@ pub(crate) async fn prepare_source(
         if eps.is_empty() {
             None
         } else {
-            let mut cmd = crate::app::plugins::bundle_sidecar_command().ok_or_else(|| {
+            let mut cmd = crate::load::plugins::bundle_sidecar_command().ok_or_else(|| {
                 CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
             })?;
             cmd.extend(["--plugin-id".into(), bundle.namespace().into()]);
@@ -694,15 +632,15 @@ pub(crate) async fn prepare_source(
     });
     let eff_mounts = crate::bundle::effective_mounts(bundle);
     #[cfg(all(unix, feature = "native-v3"))]
-    let (native, mut bundle_providers, regs, native_hooks, native_apis, stateful) =
+    let (native, mut provider, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
-            use crate::app::native_v3::PeerSource;
-            let host = parts.host_runtime.ok_or_else(|| {
+            use crate::load::native_rpc::PeerSource;
+            let host = parts.host.clone().ok_or_else(|| {
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
-            let (generation, mut regs, services) = crate::app::native_v3::load_generation_async(
+            let (generation, mut regs, services) = crate::load::native_v3::load_generation(
                 catalog.runtime_bundle(),
-                host,
+                &host,
                 parts.official,
                 parts.preload,
                 parts.defer_cached_services,
@@ -711,9 +649,8 @@ pub(crate) async fn prepare_source(
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
             let loaded = Arc::clone(&generation.loaded);
-            let providers = declares_providers
-                .then(|| Arc::new(BundleKinds::negotiated(bundle, parts.official, generation)));
-            let stateful = crate::app::native_v3::is_stateful(bundle, &loaded);
+            let provider = declares_providers.then(|| ProviderPeer::Native(generation));
+            let stateful = crate::load::native_v3::is_stateful(bundle, &loaded);
             let has_modes = !permission_modes.is_empty();
             let bundle_digest = Some(bundle.digest().to_owned());
             let descriptors =
@@ -722,7 +659,8 @@ pub(crate) async fn prepare_source(
                 (
                     crate::tool_loader::prepare_v3_tools(bundle, &descriptors, raw)
                         .map_err(CoreError::Invalid)?,
-                    PeerSource::Eager(raw).hook_entries(bundle, host, has_modes)?,
+                    host.clone()
+                        .native_hooks(bundle, PeerSource::Eager(raw), has_modes)?,
                     raw.stateful_reducer_with_digest(bundle_digest)?,
                 )
             } else {
@@ -735,7 +673,8 @@ pub(crate) async fn prepare_source(
                         lazy.clone(),
                     )
                     .map_err(CoreError::Invalid)?,
-                    PeerSource::Lazy(&loaded).hook_entries(bundle, host, has_modes)?,
+                    host.clone()
+                        .native_hooks(bundle, PeerSource::Lazy(&loaded), has_modes)?,
                     crate::tool_loader::stateful_reducer_lazy_with_digest(
                         &loaded.description,
                         lazy,
@@ -758,7 +697,7 @@ pub(crate) async fn prepare_source(
             });
             (
                 Some(native_gen),
-                providers,
+                provider,
                 regs,
                 hooks,
                 native_apis,
@@ -775,7 +714,7 @@ pub(crate) async fn prepare_source(
             )
         };
     #[cfg(not(all(unix, feature = "native-v3")))]
-    let (mut bundle_providers, stateful) = {
+    let (mut provider, stateful) = {
         if is_native_runtime(bundle) {
             return Err(CoreError::Invalid(super::native_v3::unavailable(id)));
         }
@@ -795,7 +734,7 @@ pub(crate) async fn prepare_source(
     let mut process_host = None;
     let mut process_bus_instance: Option<u64> = None;
     let mut decl = Sha256::new();
-    decl.update(fp);
+    decl.update(parts.fingerprint);
     if process.is_some() || !bundle.mcp().is_empty() {
         let reuse_preloaded =
             declares_providers && process.is_some() && parts.preload_process.is_some();
@@ -808,12 +747,7 @@ pub(crate) async fn prepare_source(
             let root =
                 rg.0.as_deref()
                     .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
-            Some(
-                config
-                    .location()
-                    .materialize(root)
-                    .map_err(|e| invalid("prepare bundle configuration", e))?,
-            )
+            Some(parts.config.place(root)?)
         } else {
             None
         };
@@ -822,10 +756,7 @@ pub(crate) async fn prepare_source(
             let host = if let Some(preloaded) = parts.preload_process.filter(|_| declares_providers)
             {
                 let h = Arc::clone(&preloaded.host);
-                bundle_providers = Some(Arc::new(BundleKinds::process(
-                    bundle,
-                    Arc::clone(&preloaded),
-                )));
+                provider = Some(ProviderPeer::Process(Arc::clone(&preloaded)));
                 owner._process_host = Some(preloaded);
                 h
             } else {
@@ -837,7 +768,7 @@ pub(crate) async fn prepare_source(
                     .as_ref()
                     .ok_or_else(|| CoreError::Invalid("bundle config missing".into()))?;
                 let (command, kind) =
-                    resolve_process_command(bundle.namespace(), proc, root, eff.file(), eff.dir())?;
+                    resolve_process_command(bundle.namespace(), proc, root, &eff.file, &eff.dir)?;
                 let spec = PluginSpec {
                     id: bundle.namespace().into(),
                     kind,
@@ -856,7 +787,7 @@ pub(crate) async fn prepare_source(
                 let h = Arc::new(
                     PluginHost::connect(
                         spec.in_bundle(root.to_path_buf()),
-                        crate::app::host_info(),
+                        crate::load::plugin_adapter::host_info(),
                         parts.reads.cloned().map(session_usage_reader),
                     )
                     .await
@@ -868,15 +799,10 @@ pub(crate) async fn prepare_source(
                 h
             };
             process_host = Some(Arc::downgrade(&host));
-            let bus_inst = crate::app::process_bus::next_process_bus_instance();
+            let bus_inst = crate::load::process_bus::next_process_bus_instance();
             process_bus_instance = Some(bus_inst);
-            if let Some(host_runtime) = parts.host_runtime {
-                let handler = Arc::new(crate::app::process_bus::ProcessBusReverseHandler::new(
-                    Arc::clone(host_runtime),
-                    id.clone(),
-                    bus_inst,
-                ));
-                host.set_bus_handler(id, handler);
+            if let Some(services) = parts.host {
+                host.set_bus_handler(id, services.process_bus(id.clone(), bus_inst));
             }
             let declared_providers = host.declared_providers();
             if declares_providers {
@@ -916,7 +842,7 @@ pub(crate) async fn prepare_source(
             );
             let adapter = Arc::new(PluginHostAdapter::new(host.clone()));
             if !apis.is_empty() {
-                api_provider = Some(adapter.clone() as Arc<dyn crate::engine::BundleApiProvider>);
+                api_provider = Some(adapter.clone() as Arc<dyn crate::BundleApiProvider>);
             }
             for (_, set) in host.contributions() {
                 prepared_bundle_skill_exports(id, bundle.skills(), set)
@@ -954,7 +880,7 @@ pub(crate) async fn prepare_source(
             for p in host.prepared_plugins() {
                 decl.update(p.canonical_declaration());
             }
-            hooks = Some(adapter.clone() as Arc<dyn crate::engine::NativeHook>);
+            hooks = Some(adapter.clone() as Arc<dyn crate::NativeHook>);
             owner.plugin = Some(adapter);
         }
         if !bundle.mcp().is_empty() {
@@ -983,12 +909,12 @@ pub(crate) async fn prepare_source(
                         "`headers` can carry credentials and belongs to `[mcp.<server>]` in the user's config",
                     ));
                 }
-                mc.command = argv_vars(&mc.command, root, eff.file(), eff.dir());
+                mc.command = argv_vars(&mc.command, root, &eff.file, &eff.dir);
                 let mut env = eff.env();
                 if let Some(d) = mc.env.take() {
                     env.extend(
                         d.into_iter()
-                            .map(|(k, v)| (k, expand_vars(&v, root, eff.file(), eff.dir()))),
+                            .map(|(k, v)| (k, expand_vars(&v, root, &eff.file, &eff.dir))),
                     );
                 }
                 mc.env = Some(env);
@@ -1056,35 +982,31 @@ pub(crate) async fn prepare_source(
             let proc_host = Arc::new(ProcessProviderHost {
                 host,
                 official: parts.official,
-                config_digest: config.digest(),
+                config_digest: parts.config_digest,
                 _root: root_guard,
             });
-            bundle_providers = Some(Arc::new(BundleKinds::process(
-                bundle,
-                Arc::clone(&proc_host),
-            )));
+            provider = Some(ProviderPeer::Process(Arc::clone(&proc_host)));
             owner._process_host = Some(proc_host);
         } else {
             owner._root = root_guard;
         }
     }
     let explicit_mounts = bundle.mounts().is_some();
-    let mut mount_nodes: Vec<crate::engine::mount_table::MountNode> = eff_mounts
+    let mut mount_nodes: Vec<crate::mount_table::MountNode> = eff_mounts
         .exports
         .iter()
         .map(|decl| {
-            let mut node = crate::engine::mount_table::MountNode::new(
+            let mut node = crate::mount_table::MountNode::new(
                 decl.point.canonical(),
                 id,
                 decl.topology,
                 decl.mode,
-                crate::engine::mount_table::ScopeTier::Global,
+                crate::mount_table::ScopeTier::Global,
             );
             node.replaces = decl.replaces.clone();
             node.before = decl.before.clone();
             node.after = decl.after.clone();
-            node.mutable =
-                decl.topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+            node.mutable = decl.topology == crate::mount_table::MountTopology::OrderedPipeline;
             node.supports_stream = decl.streams;
             if let Some(hex_sha) = decl.schema_sha256.as_deref().or_else(|| {
                 decl.contract
@@ -1129,18 +1051,17 @@ pub(crate) async fn prepare_source(
                     .topology
                     .unwrap_or_else(|| offer.point.default_topology());
                 let mode = offer.mode.unwrap_or_else(|| offer.point.default_mode());
-                let mut node = crate::engine::mount_table::MountNode::new(
+                let mut node = crate::mount_table::MountNode::new(
                     point,
                     id,
                     topology,
                     mode,
-                    crate::engine::mount_table::ScopeTier::Global,
+                    crate::mount_table::ScopeTier::Global,
                 );
                 node.replaces = offer.replaces.clone();
                 node.before = offer.before.clone();
                 node.after = offer.after.clone();
-                node.mutable =
-                    topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+                node.mutable = topology == crate::mount_table::MountTopology::OrderedPipeline;
                 node.supports_stream = offer.supports_stream;
                 node.contract_digest = offer_digest;
                 mount_nodes.push(node);
@@ -1157,8 +1078,11 @@ pub(crate) async fn prepare_source(
     let mut stream_handlers = Vec::new();
     if let Some(plugin) = &owner.plugin {
         for conn in plugin.plugins() {
-            let offers =
-                crate::app::process_bus::process_endpoints(conn, &eff_mounts.exports, &mount_nodes);
+            let offers = crate::load::process_bus::process_endpoints(
+                conn,
+                &eff_mounts.exports,
+                &mount_nodes,
+            );
             bus_offers.extend(offers.contracts);
             mount_handlers.extend(offers.mounts);
             stream_handlers.extend(offers.streams);
@@ -1171,11 +1095,10 @@ pub(crate) async fn prepare_source(
             node.instance_id = inst;
         }
         for offer in &n.loaded.description.mount_offers {
-            let topology =
-                crate::engine::mount_table::MountTopology::from_proto_u32(offer.topology)
-                    .unwrap_or(crate::engine::mount_table::MountTopology::ExclusiveStack);
-            let mode = crate::engine::mount_table::ExecutionMode::from_proto_u32(offer.mode)
-                .unwrap_or(crate::engine::mount_table::ExecutionMode::Scoped);
+            let topology = crate::mount_table::MountTopology::from_proto_u32(offer.topology)
+                .unwrap_or(crate::mount_table::MountTopology::ExclusiveStack);
+            let mode = crate::mount_table::ExecutionMode::from_proto_u32(offer.mode)
+                .unwrap_or(crate::mount_table::ExecutionMode::Scoped);
             if let Some(existing) = mount_nodes.iter_mut().find(|m| m.point == offer.point) {
                 existing.supports_stream |= offer.supports_stream;
                 existing.needs_start |= offer.needs_start;
@@ -1187,18 +1110,18 @@ pub(crate) async fn prepare_source(
                 "bundle `{id}` native runtime offered undeclared mount `{}` not listed in explicit `mounts.exports`",
                 offer.point
             );
-            let mut node = crate::engine::mount_table::MountNode::new(
+            let mut node = crate::mount_table::MountNode::new(
                 offer.point.clone(),
                 id,
                 topology,
                 mode,
-                crate::engine::mount_table::ScopeTier::Global,
+                crate::mount_table::ScopeTier::Global,
             );
             node.instance_id = inst;
             node.replaces = offer.replaces.clone();
             node.before = offer.before.clone();
             node.after = offer.after.clone();
-            node.mutable = topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+            node.mutable = topology == crate::mount_table::MountTopology::OrderedPipeline;
             node.supports_stream = offer.supports_stream;
             node.needs_start = offer.needs_start;
             mount_nodes.push(node);
@@ -1242,8 +1165,7 @@ pub(crate) async fn prepare_source(
             && (!n.loaded.description.capability_offers.is_empty()
                 || !n.loaded.description.mount_offers.is_empty())
         {
-            let offers = crate::app::native_v3::bus::offers(n)
-                .map_err(|e| CoreError::Invalid(e.to_string()))?;
+            let offers = offers(n).map_err(|e| CoreError::Invalid(e.to_string()))?;
             stream_handlers.extend(
                 offers
                     .streams
@@ -1272,7 +1194,7 @@ pub(crate) async fn prepare_source(
     if publishes_modes {
         let modes = permission_modes
             .iter()
-            .map(|m| crate::engine::RuntimePermissionMode {
+            .map(|m| crate::RuntimePermissionMode {
                 id: m.id.clone(),
                 title: m.title.clone(),
                 description: m.description.clone(),
@@ -1289,42 +1211,45 @@ pub(crate) async fn prepare_source(
     }
     Ok(CachedBundleSource {
         source,
-        providers: bundle_providers,
+        provider,
         #[cfg(all(unix, feature = "native-v3"))]
         native,
         process: process_host,
     })
 }
 
-pub(crate) mod sidecar {
+pub mod sidecar {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::path::{Component, Path, PathBuf};
     use std::sync::Arc;
 
-    use super::{DirGuard, adapt_prepared_bundle_skills, invalid, validate_rel_path};
-    use crate::app::host_info;
-    use crate::app::plugin_adapter::PluginHostAdapter;
-    use crate::app::plugins;
-    use crate::bundle::{ExportKind, PreparedResource};
-    use crate::core_kernel::CoreError;
-    use crate::engine::{
-        BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
-        TurnBinding,
+    use super::{
+        BundleConfigLookup, DirGuard, adapt_prepared_bundle_skills, invalid, validate_rel_path,
     };
+    use crate::CoreError;
+    use crate::bundle::{ExportKind, PreparedResource};
+    use crate::load::plugin_adapter::PluginHostAdapter;
+    use crate::load::plugin_adapter::host_info;
+    use crate::load::plugins;
     use crate::plugin::config::{PluginSpec, ProcessLaunch};
     use crate::plugin::messages::{
         ActivationLifecycle, ActivationMetadata, HookId, HookName, HookRegistration, PluginKindWire,
     };
     use crate::plugin::{PluginContributionSet, PluginHost, PreparedPlugin};
     use crate::tool::{ResolvedTool, ToolPermission};
+    use crate::{
+        BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
+        TurnBinding,
+    };
     use futures::future::BoxFuture;
 
-    pub(crate) struct BundleSidecarEnvironment {
+    pub struct BundleSidecarEnvironment {
         io_tasks: Option<tokio_util::task::TaskTracker>,
         command: Option<Vec<String>>,
         staging_root: PathBuf,
+        config: Arc<BundleConfigLookup>,
     }
     struct BundleSidecarFactory {
         io_tasks: Option<tokio_util::task::TaskTracker>,
@@ -1332,22 +1257,27 @@ pub(crate) mod sidecar {
         stable_agent_id: String,
         command: Vec<String>,
         staging_root: PathBuf,
+        config: Arc<BundleConfigLookup>,
     }
     struct BundleSidecarHandle {
         host: Option<Arc<PluginHost>>,
         loss: tokio_util::sync::CancellationToken,
         activation_dir: Option<PathBuf>,
         tools: Arc<[ResolvedTool]>,
-        hooks: Option<crate::engine::HookEntry>,
+        hooks: Option<crate::HookEntry>,
     }
 
     impl BundleSidecarEnvironment {
-        pub(crate) fn production(io_tasks: tokio_util::task::TaskTracker) -> Self {
+        pub fn production(
+            io_tasks: tokio_util::task::TaskTracker,
+            config: Arc<BundleConfigLookup>,
+        ) -> Self {
             let staging_root = crate::version::paths::bundle_dir().join("activations");
             Self {
                 io_tasks: Some(io_tasks),
                 command: plugins::bundle_sidecar_command(),
                 staging_root,
+                config,
             }
         }
     }
@@ -1382,6 +1312,7 @@ pub(crate) mod sidecar {
                 stable_agent_id: agent.into(),
                 command: command.clone(),
                 staging_root: self.staging_root.clone(),
+                config: Arc::clone(&self.config),
             })))
         }
     }
@@ -1440,14 +1371,9 @@ pub(crate) mod sidecar {
                     .origin
                     .bundle_id()
                     .ok_or_else(|| CoreError::Invalid("activation has no owning bundle".into()))?;
-                let env = crate::app::bundle_config::BundleConfigResolver::new(
-                    crate::app::config::active_config_path(),
-                    self.binding.project_bundle_dirs().clone(),
-                )
-                .location(bundle_id)
-                .and_then(|l| l.materialize(act_dir))
-                .map_err(|e| CoreError::Invalid(format!("prepare bundle configuration: {e:#}")))?
-                .env();
+                let env = (self.config)(bundle_id, self.binding.project_bundle_dirs())?
+                    .place(act_dir)?
+                    .env();
                 let lifecycle = match start.lifecycle {
                     SidecarLifecycle::Transient => ActivationLifecycle::Transient,
                     SidecarLifecycle::Persistent => ActivationLifecycle::Persistent,
@@ -1572,7 +1498,7 @@ pub(crate) mod sidecar {
         fn tool_bindings(&self) -> Arc<[ResolvedTool]> {
             Arc::clone(&self.tools)
         }
-        fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {
+        fn hook_dispatcher(&self) -> Option<crate::HookEntry> {
             self.hooks.clone()
         }
     }

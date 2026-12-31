@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use crate::app::plugin_adapter::prepared_plugin_host;
-use crate::engine::{RuntimeSource, RuntimeSourceId};
+use crate::load::plugin_adapter::prepared_plugin_host;
 use crate::plugin::{HostInfo, PluginHost};
+use crate::{RuntimeSource, RuntimeSourceId};
 
 #[derive(Clone, Debug)]
-pub(crate) struct ProjectPluginSettings {
+pub struct ProjectPluginSettings {
     enabled: bool,
     configured: BTreeSet<String>,
     host: HostInfo,
@@ -16,7 +16,7 @@ pub(crate) struct ProjectPluginSettings {
 
 impl Default for ProjectPluginSettings {
     fn default() -> Self {
-        Self::new(crate::app::host_info())
+        Self::new(crate::load::plugin_adapter::host_info())
     }
 }
 
@@ -30,25 +30,25 @@ impl ProjectPluginSettings {
         }
     }
     #[must_use]
-    pub(crate) fn disabled() -> Self {
+    pub fn disabled() -> Self {
         Self {
             enabled: false,
             ..Self::default()
         }
     }
     #[must_use]
-    pub(crate) fn with_configured_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+    pub fn with_configured_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
         self.configured.extend(ids);
         self
     }
     #[must_use]
-    pub(crate) fn enabled(&self) -> bool {
+    pub fn enabled(&self) -> bool {
         self.enabled
     }
 }
 
 #[derive(Default)]
-pub(crate) struct ProjectPlugins {
+pub struct ProjectPlugins {
     records: BTreeMap<PathBuf, PluginRecord>,
 }
 
@@ -60,7 +60,7 @@ struct PluginRecord {
 }
 
 impl ProjectPlugins {
-    pub(crate) async fn refresh(
+    pub async fn refresh(
         &mut self,
         roots: &[PathBuf],
         settings: &ProjectPluginSettings,
@@ -81,12 +81,12 @@ impl ProjectPlugins {
         );
         let (mut present, mut sources, mut errors) = (BTreeSet::new(), Vec::new(), Vec::new());
         for root in roots {
-            let inputs = match crate::app::plugins::project_plugin_inputs(root, &entries) {
+            let inputs = match crate::load::plugins::project_plugin_inputs(root, &entries) {
                 Ok(i) => i,
                 Err(e) => {
                     errors.push(format!("project plugins {}: {e}", root.display()));
                     for (path, rec) in &self.records {
-                        if path.starts_with(crate::app::plugins::root_plugins_dir(root)) {
+                        if path.starts_with(crate::load::plugins::root_plugins_dir(root)) {
                             present.insert(path.clone());
                             if let Some(id) = &rec.source
                                 && let Some(s) = retained.iter().find(|s| s.id() == id)
@@ -99,7 +99,7 @@ impl ProjectPlugins {
                     continue;
                 }
             };
-            for crate::app::plugins::ProjectPluginInput { path, digest, spec } in inputs {
+            for crate::load::plugins::ProjectPluginInput { path, digest, spec } in inputs {
                 present.insert(path.clone());
                 let prev = self.records.entry(path.clone()).or_default();
                 let mut source = prev

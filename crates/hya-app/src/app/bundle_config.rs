@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::config::{FileConfig, split_bundle_id, user_bundle_config_root};
+use crate::app::bundle_runtime::{BundleConfig, is_native_runtime};
+use crate::bundle::{Bundle, PreparedProcessExtension};
+use crate::core_kernel::CoreError;
 use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
 
@@ -34,23 +37,8 @@ pub(crate) struct BundleConfigResolver<'a> {
 }
 
 impl BundleConfigLocation {
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
     pub(crate) fn file(&self) -> &Path {
         &self.file
-    }
-    pub(crate) fn env(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
-            (
-                "HYA_BUNDLE_CONFIG_DIR".into(),
-                self.dir.to_string_lossy().into_owned(),
-            ),
-            (
-                "HYA_BUNDLE_CONFIG_FILE".into(),
-                self.file.to_string_lossy().into_owned(),
-            ),
-        ])
     }
     fn layers(&self) -> anyhow::Result<(Option<toml::Table>, Option<toml::Table>)> {
         let ext = match std::fs::read_to_string(&self.file) {
@@ -90,17 +78,19 @@ impl BundleConfigLocation {
         })?;
         Ok((Some(eff), had || interp))
     }
-    pub(crate) fn materialize(&self, root: &Path) -> anyhow::Result<Self> {
+    /// What the bundle reads. The merged text is present if inline settings or
+    /// secret references make it differ from the bundle's own file.
+    pub(crate) fn load(&self) -> anyhow::Result<BundleConfig> {
         let (eff, needs) = self.effective()?;
-        if let Some(eff) = eff.filter(|_| needs) {
-            let file = root.join(".hya-effective-config.toml");
-            crate::app::files::atomic_replace(&file, &toml::to_string(&eff)?)?;
-            return Ok(Self {
-                file,
-                ..self.clone()
-            });
-        }
-        Ok(self.clone())
+        let effective = match eff.filter(|_| needs) {
+            Some(eff) => Some(toml::to_string(&eff)?),
+            None => None,
+        };
+        Ok(BundleConfig {
+            dir: self.dir.clone(),
+            file: self.file.clone(),
+            effective,
+        })
     }
     pub(crate) fn content_digest(&self) -> Option<[u8; 32]> {
         let (e, i) = self.layers().ok()?;
@@ -140,6 +130,78 @@ impl<'a> BundleConfigResolver<'a> {
     }
 }
 
+/// The configuration that a bundle's running source was built from.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct BundleRuntimeConfig {
+    location: BundleConfigLocation,
+    digest: Option<[u8; 32]>,
+    watched: bool,
+}
+
+impl BundleRuntimeConfig {
+    pub(crate) fn capture(
+        bundle: &Bundle,
+        process: Option<&PreparedProcessExtension>,
+        location: BundleConfigLocation,
+    ) -> Self {
+        let has_js_res = bundle.agents().is_empty()
+            && (!bundle.tools().is_empty() || !bundle.hooks().is_empty());
+        let watched = !is_native_runtime(bundle)
+            && (process.is_some() || !bundle.mcp().is_empty() || has_js_res);
+        Self {
+            digest: watched.then(|| location.content_digest()).flatten(),
+            location,
+            watched,
+        }
+    }
+    pub(crate) fn location(&self) -> &BundleConfigLocation {
+        &self.location
+    }
+    pub(crate) fn watched(&self) -> bool {
+        self.watched
+    }
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
+        self.digest
+    }
+    /// The configuration to start the bundle with. Only a watched bundle gets
+    /// the merged text.
+    pub(crate) fn load(&self) -> Result<BundleConfig, CoreError> {
+        if self.watched {
+            return self
+                .location
+                .load()
+                .map_err(|e| CoreError::Invalid(format!("prepare bundle configuration: {e}")));
+        }
+        Ok(BundleConfig {
+            dir: self.location.dir.clone(),
+            file: self.location.file.clone(),
+            effective: None,
+        })
+    }
+    pub(crate) fn fingerprint(
+        &self,
+        bundle: &Bundle,
+        official: bool,
+    ) -> Result<[u8; 32], CoreError> {
+        let id = (bundle.digest(), self.watched.then_some(self), official);
+        let bytes = serde_json::to_vec(&id)
+            .map_err(|e| CoreError::Invalid(format!("encode bundle runtime identity: {e}")))?;
+        Ok(Sha256::digest(bytes).into())
+    }
+}
+
+/// The configuration of a bundle that a sidecar runs for.
+pub(crate) fn for_sidecar(
+    id: &str,
+    project: &BTreeMap<String, PathBuf>,
+) -> Result<BundleConfig, CoreError> {
+    let config_file = super::config::active_config_path();
+    BundleConfigResolver::new(config_file, project.clone())
+        .location(id)
+        .and_then(|l| l.load())
+        .map_err(|e| CoreError::Invalid(format!("prepare bundle configuration: {e:#}")))
+}
+
 pub(crate) fn bundle_config_location(
     cfg: &Path,
     id: &str,
@@ -170,70 +232,6 @@ pub fn is_bundle_config_entry(rel: &str) -> bool {
             .strip_prefix('.')
             .and_then(|r| r.strip_prefix(BUNDLE_CONFIG_FILE_NAME))
             .is_some_and(|r| r.starts_with('.'))
-}
-pub(crate) fn expand_vars(v: &str, root: &Path, cfg_file: &Path, cfg_dir: &Path) -> String {
-    let r = root.to_string_lossy();
-    v.replace("${BUNDLE_ROOT}", &r)
-        .replace("${CLAUDE_PLUGIN_ROOT}", &r)
-        .replace("${BUNDLE_CONFIG_DIR}", &cfg_dir.to_string_lossy())
-        .replace("${BUNDLE_CONFIG_FILE}", &cfg_file.to_string_lossy())
-}
-pub(crate) fn argv_vars(
-    cmd: &[String],
-    root: &Path,
-    cfg_file: &Path,
-    cfg_dir: &Path,
-) -> Vec<String> {
-    cmd.iter()
-        .map(|a| {
-            let exp = expand_vars(a, root, cfg_file, cfg_dir);
-            let p = Path::new(&exp);
-            if p.is_relative() && root.join(p).is_file() {
-                root.join(p).to_string_lossy().into_owned()
-            } else {
-                exp
-            }
-        })
-        .collect()
-}
-pub fn resolve_process_command(
-    namespace: &str,
-    proc: &crate::bundle::PreparedProcessExtension,
-    root: &Path,
-    cfg_file: &Path,
-    cfg_dir: &Path,
-) -> Result<(Vec<String>, crate::plugin::messages::PluginKindWire), crate::core_kernel::CoreError> {
-    use crate::bundle::PreparedProcessKind;
-    use crate::plugin::messages::PluginKindWire;
-    let mut cmd = argv_vars(&proc.command, root, cfg_file, cfg_dir);
-    let kind = match proc.kind {
-        PreparedProcessKind::Rust => PluginKindWire::Rust,
-        PreparedProcessKind::Bun => {
-            if cmd.first().is_some_and(|p| p == "bun")
-                && let Some(bun) = crate::app::plugins::find_bun()
-            {
-                cmd[0] = bun.to_string_lossy().into_owned();
-            }
-            PluginKindWire::Bun
-        }
-        PreparedProcessKind::Claude => {
-            let bun = crate::app::plugins::find_bun().ok_or_else(|| {
-                crate::core_kernel::CoreError::Invalid("Claude bundle requires Bun".into())
-            })?;
-            let adapter = crate::app::plugins::claude_adapter_dir().join("src/main.ts");
-            let mut runner = vec![
-                bun.to_string_lossy().into_owned(),
-                "run".into(),
-                adapter.to_string_lossy().into_owned(),
-                "--plugin-id".into(),
-                namespace.into(),
-            ];
-            runner.append(&mut cmd);
-            cmd = runner;
-            PluginKindWire::Claude
-        }
-    };
-    Ok((cmd, kind))
 }
 fn merge_tables(base: &mut toml::Table, higher: toml::Table) {
     for (k, v) in higher {

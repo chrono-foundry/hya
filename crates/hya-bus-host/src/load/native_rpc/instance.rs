@@ -1,6 +1,6 @@
 //! Activation, admission, and retirement are scoped to one native generation.
-use crate::app::lock_unpoison as lock;
-use crate::engine::hya_bus::Error;
+use crate::hya_bus::Error;
+use crate::load::files::lock_unpoison as lock;
 use crate::tool_loader::LoadedV3;
 use futures::{
     FutureExt,
@@ -13,7 +13,7 @@ use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 type Load = BoxFuture<'static, Result<Arc<LoadedV3>, Error>>;
 
 #[derive(Default)]
-pub(crate) struct Instance {
+pub struct Instance {
     id: std::sync::OnceLock<u64>,
     retired: tokio_util::sync::CancellationToken,
     started: AtomicBool,
@@ -23,32 +23,32 @@ pub(crate) struct Instance {
 }
 
 impl Instance {
-    pub(crate) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         *self.id.get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
     }
-    pub(crate) fn closed(&self) -> bool {
+    pub fn closed(&self) -> bool {
         self.retired.is_cancelled() || self.stale()
     }
 
-    pub(crate) fn stale(&self) -> bool {
+    pub fn stale(&self) -> bool {
         self.stale.load(Ordering::Acquire)
     }
 
-    pub(crate) fn invalidate(&self) {
+    pub fn invalidate(&self) {
         self.stale.store(true, Ordering::Release);
     }
 
-    pub(crate) fn started(&self) {
+    pub fn started(&self) {
         self.started.store(true, Ordering::Release);
     }
 
-    pub(in crate::app) fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.started.load(Ordering::Acquire)
     }
 
     /// Register before observing retirement so cleanup cannot race an admitted call.
-    pub(in crate::app) fn admit(&self) -> Result<TaskTrackerToken, Error> {
+    pub fn admit(&self) -> Result<TaskTrackerToken, Error> {
         let token = self.active.token();
         if self.closed() {
             return Err(Error::Unavailable);
@@ -56,8 +56,8 @@ impl Instance {
         Ok(token)
     }
 
-    #[cfg(test)]
-    pub(in crate::app) fn drained(&self) -> bool {
+    /// Whether no call runs and no load is under way.
+    pub fn drained(&self) -> bool {
         self.active.is_empty()
             && lock(&self.attempt)
                 .as_ref()
@@ -65,24 +65,24 @@ impl Instance {
                 .is_none()
     }
 
-    pub(crate) fn retire(&self) {
+    pub fn retire(&self) {
         self.retired.cancel();
         self.active.close();
     }
 
-    pub(in crate::app) async fn retiring(&self) {
+    pub async fn retiring(&self) {
         self.retired.cancelled().await;
     }
 
     /// Observe retirement without keeping this instance alive.
-    pub(in crate::app) fn retirement(&self) -> tokio_util::sync::CancellationToken {
+    pub fn retirement(&self) -> tokio_util::sync::CancellationToken {
         self.retired.clone()
     }
 
     /// A native endpoint may ignore cancellation. Detach cleanup after the
     /// normal teardown budget, keeping its generation alive until the last
     /// callback. Never send STOP concurrently with an admitted execution.
-    pub(crate) async fn after_drain(&self, cleanup: impl Future<Output = ()> + Send + 'static) {
+    pub async fn after_drain(&self, cleanup: impl Future<Output = ()> + Send + 'static) {
         let wait = self.active.wait();
         if tokio::time::timeout(crate::tool_loader::TEARDOWN_DEADLINE, wait)
             .await
@@ -104,7 +104,7 @@ impl Instance {
 
     // Every waiter observes exactly its attempt, including a load failure.
     // The weak reference cannot retain a retired generation or cache a failure.
-    pub(in crate::app) async fn load(
+    pub async fn load(
         &self,
         activate: impl Future<Output = Result<Arc<LoadedV3>, String>> + Send + 'static,
     ) -> Result<Arc<LoadedV3>, Error> {

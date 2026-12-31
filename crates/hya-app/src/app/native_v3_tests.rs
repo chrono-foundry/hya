@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::app::InstalledBundleRefresh;
 use crate::app::bundle_config::BundleConfigResolver;
-use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
+use crate::app::bundle_config::BundleRuntimeConfig;
 use crate::app::native_test_support::{agent_only_catalog, host_catalog, prepare_host_peer};
 use crate::app::test_registry;
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
@@ -43,16 +43,16 @@ use tokio_util::sync::CancellationToken;
 use super::{
     host_runtime::AppHostRuntime,
     native_generation::Negotiated,
-    native_rpc::attach_json,
+    native_rpc::{PeerSource, attach_json},
     native_v3::{
-        PeerSource, bus,
         fixture::{attach_without_services, load, send_observation},
-        load_generation_async,
+        hooks::hook_entries,
     },
 };
 use crate::app::native_generation::{model_provider, reverse_route};
+use crate::tool_loader::LoadedV3;
 use crate::tool_loader::{Attachment, CallOptions, RUNTIME_HOST_INTERFACES, V3Client};
-use crate::tool_loader::{HostRpc, LoadedV3};
+use hya_bus_host::load::native_v3::load_generation;
 use hya_domain::domain::Event;
 use hya_native_v3_wire::dispatch::provider::oauth_host;
 use hya_native_v3_wire::{
@@ -61,7 +61,10 @@ use hya_native_v3_wire::{
     wire::{self as w, bundle as b},
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 const ID: &str = "test/host-peer";
 
@@ -70,7 +73,7 @@ async fn pending_and_attached_generation_route_oauth_independently() {
     let fixture = Fixture::build_without_direct_load().await;
     let bundle = &host_catalog().bundles()[0];
     let generation = Arc::new(Negotiated::load(&bundle.clone().into(), false).unwrap());
-    let oauth = Arc::new(model_provider::Flows::default()).offer();
+    let oauth = OnceLock::from(Arc::new(model_provider::Flows::default()).offer());
     let runtime = &generation.runtime;
     assert!(matches!(
         reverse_route(session_store::ID, &oauth, runtime),
@@ -78,10 +81,10 @@ async fn pending_and_attached_generation_route_oauth_independently() {
     ));
     assert!(std::ptr::eq(
         reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
-        &oauth
+        oauth.get().unwrap()
     ));
     assert!(matches!(
-        reverse_route(oauth_host::ID, &HostRpc::default(), runtime),
+        reverse_route(oauth_host::ID, &OnceLock::new(), runtime),
         Err(STATUS_UNAVAILABLE)
     ));
     attach_without_services(bundle, &fixture.host, generation.clone()).unwrap();
@@ -89,7 +92,7 @@ async fn pending_and_attached_generation_route_oauth_independently() {
     assert!(first.interfaces.starts_with(RUNTIME_HOST_INTERFACES));
     assert!(std::ptr::eq(
         reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
-        &oauth
+        oauth.get().unwrap()
     ));
     let error = attach_without_services(bundle, &fixture.host, generation.clone())
         .err()
@@ -194,9 +197,7 @@ impl Fixture {
         if install_hooks {
             let loaded = loaded.as_ref().unwrap();
             engine = engine.with_hook_chain(crate::engine::HookChain::new(
-                PeerSource::Eager(loaded)
-                    .hook_entries(bundle, &host, false)
-                    .unwrap(),
+                hook_entries(PeerSource::Eager(loaded), bundle, &host, false).unwrap(),
             ));
         }
         if let Some(hook) = extra_hook {
@@ -356,10 +357,16 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
     let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
     let key = (
         ID.to_owned(),
-        fingerprint(bundle, &config, false).unwrap(),
+        config.fingerprint(bundle, false).unwrap(),
         false,
     );
-    let native = refresh.source_cache().get(&key).unwrap().native.unwrap();
+    let native = refresh
+        .source_cache()
+        .get(&key)
+        .unwrap()
+        .bundle
+        .native
+        .unwrap();
     let loaded = native.loaded.get_if_loaded().unwrap();
     let report = loaded.shutdown_result();
     let peer = loaded.client();
@@ -670,10 +677,16 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
         let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
         let key = (
             ID.to_owned(),
-            fingerprint(bundle, &config, false).unwrap(),
+            config.fingerprint(bundle, false).unwrap(),
             false,
         );
-        let native = refresh.source_cache().get(&key).unwrap().native.unwrap();
+        let native = refresh
+            .source_cache()
+            .get(&key)
+            .unwrap()
+            .bundle
+            .native
+            .unwrap();
         let loaded = native.loaded.get_if_loaded().unwrap();
         let peer = loaded.client();
         let mut shutdown = loaded.shutdown_result();
@@ -832,9 +845,9 @@ async fn cached_service_observer_is_loaded_before_the_first_event() {
             .unwrap();
         hook.health_service_handle = bound.then_some(service);
         assert!(lazy.get_if_loaded().is_none());
-        let (generation, _, services) = load_generation_async(
+        let (generation, _, services) = load_generation(
             bundle,
-            &f.host,
+            &(f.host.clone() as _),
             false,
             Some(Arc::new(generation)),
             true,
@@ -868,10 +881,16 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
         let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
         let key = (
             ID.to_owned(),
-            fingerprint(bundle, &config, false).unwrap(),
+            config.fingerprint(bundle, false).unwrap(),
             false,
         );
-        refresh.source_cache().get(&key).unwrap().native.unwrap()
+        refresh
+            .source_cache()
+            .get(&key)
+            .unwrap()
+            .bundle
+            .native
+            .unwrap()
     };
     let first = Arc::downgrade(
         native(&refresh, host_catalog())
@@ -1055,10 +1074,16 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
         let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
         let key = (
             ID.to_owned(),
-            fingerprint(bundle, &config, false).unwrap(),
+            config.fingerprint(bundle, false).unwrap(),
             false,
         );
-        let cached = refresh.source_cache().get(&key).unwrap().native.unwrap();
+        let cached = refresh
+            .source_cache()
+            .get(&key)
+            .unwrap()
+            .bundle
+            .native
+            .unwrap();
         assert!(!Arc::ptr_eq(&cached, &failed));
         let peer = cached.loaded.get_if_loaded().unwrap().client();
         assert_eq!(service_calls(&peer).await, (1, 0));
@@ -1119,9 +1144,13 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;
     let chain = HookChain::new(
-        PeerSource::Eager(f.loaded())
-            .hook_entries(&host_catalog().bundles()[0], &f.host, false)
-            .unwrap(),
+        hook_entries(
+            PeerSource::Eager(f.loaded()),
+            &host_catalog().bundles()[0],
+            &f.host,
+            false,
+        )
+        .unwrap(),
     );
     for point in HookPoint::ALL {
         assert!(chain.handles(point), "{}", point.name());
@@ -1880,9 +1909,13 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
 async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
     use crate::tool::permission::{Action, Resource};
     let f = Fixture::build(vec![], false).await;
-    let entries = PeerSource::Eager(f.loaded())
-        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
-        .unwrap();
+    let entries = hook_entries(
+        PeerSource::Eager(f.loaded()),
+        &host_catalog().bundles()[0],
+        &f.host,
+        false,
+    )
+    .unwrap();
     let hook = entries[0].hook();
     let resource = Resource::Command("echo defer".into());
     let ask = |agent| {
@@ -1904,9 +1937,7 @@ async fn recorded_permission_asks(f: &Fixture, session: SessionId) -> Vec<serde_
 /// Runs one turn in a new session that has the fixture's bundle hooks, including `permission.ask`.
 async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId {
     let bundle = &host_catalog().bundles()[0];
-    let hooks = PeerSource::Eager(f.loaded())
-        .hook_entries(bundle, &f.host, false)
-        .unwrap();
+    let hooks = hook_entries(PeerSource::Eager(f.loaded()), bundle, &f.host, false).unwrap();
     let (apis, provider) = PeerSource::Eager(f.loaded()).apis(bundle).unwrap().unwrap();
     f.engine
         .runtime_registry()
@@ -2000,9 +2031,13 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
     use crate::tool::permission::{Action, Resource};
     use hya_native_v3_wire::domain::ToolCallId;
     let f = Fixture::build(vec![], false).await;
-    let entries = PeerSource::Eager(f.loaded())
-        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
-        .unwrap();
+    let entries = hook_entries(
+        PeerSource::Eager(f.loaded()),
+        &host_catalog().bundles()[0],
+        &f.host,
+        false,
+    )
+    .unwrap();
     let hook = entries[0].hook();
     let path = Resource::Path("notes.md".into());
     let huge = "x".repeat(64 * 1024);
@@ -2042,9 +2077,13 @@ async fn v3_permission_ask_says_what_a_foreground_command_reads() {
     use crate::tool::permission::{Action, Resource};
     use hya_native_v3_wire::domain::ToolCallId;
     let f = Fixture::build(vec![], false).await;
-    let entries = PeerSource::Eager(f.loaded())
-        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
-        .unwrap();
+    let entries = hook_entries(
+        PeerSource::Eager(f.loaded()),
+        &host_catalog().bundles()[0],
+        &f.host,
+        false,
+    )
+    .unwrap();
     let hook = entries[0].hook();
     let cases = [
         (

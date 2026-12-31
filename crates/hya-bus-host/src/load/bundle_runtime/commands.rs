@@ -2,8 +2,8 @@
 
 use serde::Deserialize;
 
+use crate::BundleCommandTemplate;
 use crate::bundle::Bundle;
-use crate::engine::BundleCommandTemplate;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

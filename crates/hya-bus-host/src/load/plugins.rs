@@ -9,18 +9,18 @@ use crate::plugin::manifest::Manifest;
 use crate::plugin::messages::PluginKindWire;
 use sha2::{Digest as _, Sha256};
 
-pub(crate) fn root_plugins_dir(root: &Path) -> PathBuf {
+pub fn root_plugins_dir(root: &Path) -> PathBuf {
     root.join(".hya/plugins")
 }
 
-pub(crate) fn resolve(config: BTreeMap<String, PluginEntry>) -> Vec<PluginSpec> {
+pub fn resolve(config: BTreeMap<String, PluginEntry>) -> Vec<PluginSpec> {
     resolve_js_specs(crate::plugin::config::merge(config, Vec::new()))
 }
 
-pub(crate) struct ProjectPluginInput {
-    pub(crate) path: PathBuf,
-    pub(crate) digest: [u8; 32],
-    pub(crate) spec: Result<Option<PluginSpec>, String>,
+pub struct ProjectPluginInput {
+    pub path: PathBuf,
+    pub digest: [u8; 32],
+    pub spec: Result<Option<PluginSpec>, String>,
 }
 
 fn sorted_plugin_dirs(root: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
@@ -36,7 +36,7 @@ fn sorted_plugin_dirs(root: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
     Ok(Some(dirs))
 }
 
-pub(crate) fn project_plugin_inputs(
+pub fn project_plugin_inputs(
     root: &Path,
     overrides_by_id: &BTreeMap<String, PluginEntry>,
 ) -> std::io::Result<Vec<ProjectPluginInput>> {
@@ -87,7 +87,7 @@ pub(crate) fn project_plugin_inputs(
     Ok(inputs)
 }
 
-pub(crate) fn bundle_sidecar_command() -> Option<Vec<String>> {
+pub fn bundle_sidecar_command() -> Option<Vec<String>> {
     Some(bun_cmd(
         find_bun()?,
         adapter_dir(
@@ -257,7 +257,7 @@ fn resolve_js_specs(specs: Vec<PluginSpec>) -> Vec<PluginSpec> {
         .collect()
 }
 
-pub(crate) fn project_plugins_digest(root: &Path, hasher: &mut Sha256) -> bool {
+pub fn project_plugins_digest(root: &Path, hasher: &mut Sha256) -> bool {
     let dirs = match sorted_plugin_dirs(root) {
         Ok(Some(d)) => d,
         Ok(None) => {

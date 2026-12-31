@@ -26,7 +26,9 @@ async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
     let mut pending = refresh.take_deferred_services();
     assert_eq!(pending.len(), 1);
     let (generation, ready) = pending.pop().unwrap();
-    let offers = bus::offers(&generation).unwrap().contracts;
+    let offers = crate::app::bundle_runtime::offers(&generation)
+        .unwrap()
+        .contracts;
     let offer = &offers[0];
     let mut calls = Vec::new();
     let mut cancels = Vec::new();

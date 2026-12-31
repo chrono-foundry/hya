@@ -1,6 +1,6 @@
 //! Lazy peer lifetime, bounded RPC calls and attachment codecs.
-use crate::app::lock_unpoison as lock;
 use crate::bundle::RuntimeBundle;
+use crate::load::files::lock_unpoison as lock;
 use crate::tool::host_runtime::HostError;
 use crate::tool_loader::{
     Attachment, Call, CallOptions, EventStager, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3,
@@ -20,39 +20,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-macro_rules! box_async {
-    ($self:ident; $($name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty { $($body:tt)* })*) => {
-        $(fn $name<'a>(&'a $self, $($arg: $ty),*) -> BoxFuture<'a, $ret> { Box::pin(async move { $($body)* }) })*
-    };
-    (mut $self:ident; $($name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty { $($body:tt)* })*) => {
-        $(fn $name<'a>(&'a mut $self, $($arg: $ty),*) -> BoxFuture<'a, $ret> { Box::pin(async move { $($body)* }) })*
-    };
-}
-pub(super) use box_async;
-
-macro_rules! rpc_handler {
-    ($self:ident; $($name:ident ( $in_pat:ident : $req:ty ) -> $res:ty { $($body:tt)* })*) => {
-        $(async fn $name(&$self, _: &Incoming, $in_pat: Packet<$req, Attachment>) -> Result<Packet<$res, Attachment>, CallError> { $($body)* })*
-    };
-}
-pub(super) use rpc_handler;
-
-macro_rules! offer_dispatch {
-    ($rpc:expr, $iface:expr, $mod:ident, $handler:expr) => {{
-        let h = Arc::new($handler);
-        offer_host_rpc($rpc, $iface, $mod::ID, true, move |call, pkt| {
-            let h = Arc::clone(&h);
-            async move {
-                let o = call.options;
-                Reply::from(
-                    $mod::dispatch(&*h, &call, $mod::REVISION, o.method_id, o.encoding, pkt).await,
-                )
-            }
-        })
-    }};
-}
-pub(super) use offer_dispatch;
-
 fn format_rpc_target(interface_id: u32, method_id: u32, method_name: Option<&str>) -> String {
     let iface = hya_native_v3_wire::dispatch::INTERFACES
         .iter()
@@ -64,7 +31,7 @@ fn format_rpc_target(interface_id: u32, method_id: u32, method_name: Option<&str
     }
 }
 
-pub(super) fn envelope_overflow_error(
+pub fn envelope_overflow_error(
     phase: &str,
     interface_id: u32,
     method_id: u32,
@@ -98,7 +65,7 @@ fn peer_resource_exhausted_error(
     }
 }
 
-pub(super) fn offer_host_rpc<F, Fut>(
+pub fn offer_host_rpc<F, Fut>(
     mut rpc: HostRpc,
     iface: Option<(&'static str, u32, u32)>,
     id: u32,
@@ -139,7 +106,7 @@ where
     rpc
 }
 
-pub(super) fn load_raw(source: &RuntimeBundle, rpc: HostRpc) -> anyhow::Result<LoadedV3> {
+pub fn load_raw(source: &RuntimeBundle, rpc: HostRpc) -> anyhow::Result<LoadedV3> {
     let loaded = crate::tool_loader::load_bundle_v3_with_host(
         source.bundle(),
         source.native_cache_dir(),
@@ -153,9 +120,9 @@ mod instance;
 
 type Activate = dyn Fn(&LazyLoaded) -> Result<LoadedV3, String> + Send + Sync;
 
-pub(crate) struct LazyLoaded {
-    pub(crate) description: Arc<w::handshake::DescribeResponse>,
-    pub(crate) bus: instance::Instance,
+pub struct LazyLoaded {
+    pub description: Arc<w::handshake::DescribeResponse>,
+    pub bus: instance::Instance,
     granted_interfaces: Vec<u32>,
     activate: Box<Activate>,
     loaded: OnceLock<Arc<LoadedV3>>,
@@ -165,7 +132,7 @@ pub(crate) struct LazyLoaded {
 }
 
 impl LazyLoaded {
-    pub(super) fn new(
+    pub fn new(
         description: Arc<w::handshake::DescribeResponse>,
         granted_interfaces: Vec<u32>,
         eager: Option<Arc<LoadedV3>>,
@@ -186,11 +153,11 @@ impl LazyLoaded {
         }
     }
 
-    pub(crate) fn set_services_ready_rx(&self, rx: tokio::sync::watch::Receiver<bool>) {
+    pub fn set_services_ready_rx(&self, rx: tokio::sync::watch::Receiver<bool>) {
         let _ = self.services_ready.set(rx);
     }
 
-    pub(crate) async fn wait_services_ready(&self) {
+    pub async fn wait_services_ready(&self) {
         let Some(rx) = self.services_ready.get().filter(|r| !*r.borrow()) else {
             return;
         };
@@ -198,16 +165,16 @@ impl LazyLoaded {
         while !*rx.borrow_and_update() && rx.changed().await.is_ok() {}
     }
 
-    #[cfg(test)]
-    pub(super) fn loaded_for_test(&mut self) -> Option<&mut LoadedV3> {
+    /// The loaded library, while nothing else holds it.
+    pub fn loaded_mut(&mut self) -> Option<&mut LoadedV3> {
         Arc::get_mut(self.loaded.get_mut()?)
     }
 
-    pub(crate) fn get_if_loaded(&self) -> Option<&Arc<LoadedV3>> {
+    pub fn get_if_loaded(&self) -> Option<&Arc<LoadedV3>> {
         self.loaded.get()
     }
 
-    pub(crate) fn get_or_load_sync(&self) -> Result<Arc<LoadedV3>, String> {
+    pub fn get_or_load_sync(&self) -> Result<Arc<LoadedV3>, String> {
         let _gate = lock(&self.load_gate);
         if let Some(l) = self.loaded.get() {
             return Ok(Arc::clone(l));
@@ -216,11 +183,9 @@ impl LazyLoaded {
         Ok(Arc::clone(self.loaded.get_or_init(|| Arc::new(raw))))
     }
 
-    pub(super) async fn load_for_bus(
-        self: &Arc<Self>,
-    ) -> Result<Arc<LoadedV3>, crate::engine::hya_bus::Error> {
+    pub async fn load_for_bus(self: &Arc<Self>) -> Result<Arc<LoadedV3>, crate::hya_bus::Error> {
         if self.bus.closed() {
-            return Err(crate::engine::hya_bus::Error::Unavailable);
+            return Err(crate::hya_bus::Error::Unavailable);
         }
         if let Some(loaded) = self.get_if_loaded() {
             return Ok(loaded.clone());
@@ -231,7 +196,7 @@ impl LazyLoaded {
             .await
     }
 
-    pub(crate) async fn get_or_load_async(self: &Arc<Self>) -> Result<Arc<LoadedV3>, String> {
+    pub async fn get_or_load_async(self: &Arc<Self>) -> Result<Arc<LoadedV3>, String> {
         if let Some(l) = self.loaded.get() {
             return Ok(Arc::clone(l));
         }
@@ -241,12 +206,12 @@ impl LazyLoaded {
             .map_err(|e| format!("join native v3 load task: {e}"))?
     }
 
-    pub(crate) fn granted(&self, id: u32) -> bool {
+    pub fn granted(&self, id: u32) -> bool {
         self.get_if_loaded()
             .map_or_else(|| self.granted_interfaces.contains(&id), |l| l.granted(id))
     }
 
-    pub(crate) async fn shutdown(&self) -> crate::tool_loader::ShutdownReport {
+    pub async fn shutdown(&self) -> crate::tool_loader::ShutdownReport {
         match self.get_if_loaded() {
             Some(l) => l.shutdown().await,
             None => crate::tool_loader::ShutdownReport {
@@ -265,24 +230,24 @@ impl crate::tool_loader::LazyV3Loader for LazyLoaded {
     }
 }
 
-pub(super) type StageBinding<I> = (Arc<EventStager>, fn(&mut I, u64));
+pub type StageBinding<I> = (Arc<EventStager>, fn(&mut I, u64));
 
 /// The lazy peer itself pins the generation, including during asynchronous cleanup.
 #[derive(Clone)]
-pub(crate) enum Peer {
+pub enum Peer {
     Eager(V3Client, u32, String),
     Lazy(Arc<LazyLoaded>),
 }
 
 impl Peer {
-    pub(super) fn bundle(&self) -> &str {
+    pub fn bundle(&self) -> &str {
         match self {
             Self::Eager(_, _, id) => id,
             Self::Lazy(l) => &l.description.bundle_id,
         }
     }
 
-    pub(super) async fn resolve(&self, wait_services: bool) -> Result<(V3Client, u32), HostError> {
+    pub async fn resolve(&self, wait_services: bool) -> Result<(V3Client, u32), HostError> {
         match self {
             Self::Eager(c, e, _) => Ok((c.clone(), *e)),
             Self::Lazy(lazy) => {
@@ -298,7 +263,7 @@ impl Peer {
         }
     }
 
-    pub(super) fn try_resolved(&self) -> Option<(V3Client, u32)> {
+    pub fn try_resolved(&self) -> Option<(V3Client, u32)> {
         match self {
             Self::Eager(c, e, _) => Some((c.clone(), *e)),
             Self::Lazy(l) => l.get_if_loaded().map(|x| (x.client(), x.encoding as u32)),
@@ -385,7 +350,7 @@ impl Peer {
         }
     }
 
-    pub(super) async fn start_async<I: WireMessage, O>(
+    pub async fn start_async<I: WireMessage, O>(
         &self,
         method: Method<I, O>,
         req: Packet<I, Attachment>,
@@ -410,7 +375,7 @@ impl Peer {
         Ok((call, c, e))
     }
 
-    pub(super) fn start_if_loaded<I: WireMessage, O>(
+    pub fn start_if_loaded<I: WireMessage, O>(
         &self,
         method: Method<I, O>,
         req: Packet<I, Attachment>,
@@ -421,7 +386,7 @@ impl Peer {
         Some(Self::start_raw(&c, e, method, req, session, ctx, None).map_err(rpc_error))
     }
 
-    pub(super) async fn wait_with(
+    pub async fn wait_with(
         client: &V3Client,
         call: Call,
         cancel: Option<&CancellationToken>,
@@ -443,7 +408,7 @@ impl Peer {
         r
     }
 
-    pub(super) fn decode_reply_raw<I, O: WireMessage>(
+    pub fn decode_reply_raw<I, O: WireMessage>(
         encoding: u32,
         method: Method<I, O>,
         reply: Reply,
@@ -497,7 +462,7 @@ impl Peer {
         .map_err(rpc_error)
     }
 
-    pub(super) async fn call<I: WireMessage, O: WireMessage>(
+    pub async fn call<I: WireMessage, O: WireMessage>(
         &self,
         method: Method<I, O>,
         req: Packet<I, Attachment>,
@@ -508,7 +473,7 @@ impl Peer {
             .await
     }
 
-    pub(super) async fn call_bounded<I: WireMessage, O: WireMessage>(
+    pub async fn call_bounded<I: WireMessage, O: WireMessage>(
         &self,
         method: Method<I, O>,
         req: Packet<I, Attachment>,
@@ -523,7 +488,7 @@ impl Peer {
             .await
     }
 
-    pub(super) async fn call_ctx<I: WireMessage, O: WireMessage>(
+    pub async fn call_ctx<I: WireMessage, O: WireMessage>(
         &self,
         method: Method<I, O>,
         req: I,
@@ -536,7 +501,7 @@ impl Peer {
             .await
     }
 
-    pub(super) async fn call_lifecycle<I: WireMessage, O: WireMessage>(
+    pub async fn call_lifecycle<I: WireMessage, O: WireMessage>(
         &self,
         method: Method<I, O>,
         req: Packet<I, Attachment>,
@@ -547,7 +512,7 @@ impl Peer {
             .await
     }
 
-    pub(super) async fn call_optional<I: WireMessage, O: WireMessage>(
+    pub async fn call_optional<I: WireMessage, O: WireMessage>(
         &self,
         method: Method<I, O>,
         req: Packet<I, Attachment>,
@@ -564,7 +529,7 @@ impl Peer {
         }
     }
 
-    pub(super) async fn call_staged<I: WireMessage, O: WireMessage>(
+    pub async fn call_staged<I: WireMessage, O: WireMessage>(
         &self,
         method: Method<I, O>,
         session: Option<SessionId>,
@@ -582,11 +547,11 @@ impl Peer {
     clippy::expect_used,
     reason = "the process cannot issue u64::MAX scope tokens"
 )]
-pub(super) fn scope_token() -> u64 {
+pub fn scope_token() -> u64 {
     crate::tool_loader::reserve_v3_scope_token().expect("native v3 scope token space exhausted")
 }
 
-pub(super) fn rpc_error(e: CallError) -> HostError {
+pub fn rpc_error(e: CallError) -> HostError {
     let m = if e.message.is_empty() {
         match e.code {
             STATUS_RESOURCE_EXHAUSTED => {
@@ -607,7 +572,7 @@ pub(super) fn rpc_error(e: CallError) -> HostError {
     }
 }
 
-pub(super) fn attach_json_val<M>(
+pub fn attach_json_val<M>(
     pkt: &mut Packet<M, Attachment>,
     body: &impl Serialize,
     map_err: fn(CallError) -> HostError,
@@ -619,7 +584,7 @@ pub(super) fn attach_json_val<M>(
     )))
     .map_err(map_err)
 }
-pub(super) fn attach_json<M>(
+pub fn attach_json<M>(
     pkt: &mut Packet<M, Attachment>,
     body: &Value,
 ) -> Result<Option<w::AttachmentRef>, HostError> {
@@ -629,7 +594,7 @@ pub(super) fn attach_json<M>(
         attach_json_val(pkt, body, rpc_error).map(Some)
     }
 }
-pub(super) fn attachment<'a, M>(
+pub fn attachment<'a, M>(
     pkt: &'a Packet<M, Attachment>,
     r: &w::AttachmentRef,
     map_err: fn(CallError) -> HostError,
@@ -639,7 +604,7 @@ pub(super) fn attachment<'a, M>(
         Attachment::Slab(s) => (s.media(), s.bytes()),
     })
 }
-pub(super) fn decode_json_as<M, T: DeserializeOwned>(
+pub fn decode_json_as<M, T: DeserializeOwned>(
     pkt: &Packet<M, Attachment>,
     r: &w::AttachmentRef,
     map_err: fn(CallError) -> HostError,
@@ -650,7 +615,7 @@ pub(super) fn decode_json_as<M, T: DeserializeOwned>(
     }
     serde_json::from_slice(bytes).map_err(|e| HostError::InvalidInput(e.to_string()))
 }
-pub(super) fn decode_json<M>(
+pub fn decode_json<M>(
     pkt: &Packet<M, Attachment>,
     r: Option<&w::AttachmentRef>,
 ) -> Result<Option<Value>, HostError> {
@@ -658,7 +623,7 @@ pub(super) fn decode_json<M>(
 }
 
 /// Events that `bundle` offers with a reply. They always carry its own ID.
-pub(super) fn offered_events<M>(
+pub fn offered_events<M>(
     reply: &Packet<M, Attachment>,
     offers: &[w::PreparedEventOffer],
     bundle: &str,
@@ -678,4 +643,31 @@ pub(super) fn offered_events<M>(
             })
         })
         .collect()
+}
+
+/// A loaded library, or one that loads when it is first called.
+#[derive(Clone, Copy)]
+pub enum PeerSource<'a> {
+    Eager(&'a LoadedV3),
+    Lazy(&'a Arc<LazyLoaded>),
+}
+
+impl<'a> PeerSource<'a> {
+    pub fn desc(self) -> &'a w::handshake::DescribeResponse {
+        match self {
+            Self::Eager(l) => &l.description,
+            Self::Lazy(l) => &l.description,
+        }
+    }
+
+    pub fn peer(self) -> Peer {
+        match self {
+            Self::Eager(l) => Peer::Eager(
+                l.client(),
+                l.encoding as u32,
+                l.description.bundle_id.clone(),
+            ),
+            Self::Lazy(l) => Peer::Lazy(Arc::clone(l)),
+        }
+    }
 }

@@ -234,16 +234,48 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
                         | "gif"
                         | "image-webp"
                         | "zune-jpeg"
-                        | "hya-plugin-host"
-                        | "hya-plugin-wire"
                         | "hya-code-mode"
                         | "hya-providers"
-                        | "reqwest"
                         | "rquickjs"
                         | "oxc_parser"
                 ),
                 "{package} pulled in implementation {dependency}"
             );
+            assert!(
+                matches!(package, "hya-engine" | "hya-bus-host")
+                    || !matches!(
+                        dependency.as_str(),
+                        // MCP servers are reached over HTTP.
+                        "hya-plugin-host" | "hya-plugin-wire" | "reqwest"
+                    ),
+                "{package} pulled in implementation {dependency}"
+            );
+        }
+    }
+}
+
+// The backend is the executable: it cleans up plugin processes that an earlier
+// run left and re-exports the interfaces.
+#[test]
+fn only_the_bus_loads_plugins_and_native_bundles() {
+    for path in tracked_files().iter().filter(|p| {
+        p.starts_with("crates/")
+            && p.ends_with("/Cargo.toml")
+            && !matches!(
+                p.as_str(),
+                "crates/hya-bus-host/Cargo.toml"
+                    | "crates/hya-backend/Cargo.toml"
+                    | "crates/hya-abi-v3-conformance/Cargo.toml"
+            )
+    }) {
+        let manifest = toml_file(path);
+        for table in ["dependencies", "dev-dependencies"] {
+            for name in ["hya-plugin-host", "hya-native-v3-host"] {
+                assert!(
+                    get(&manifest, &format!("{table}.{name}")).is_none(),
+                    "{path} must reach {name} through hya-bus-host"
+                );
+            }
         }
     }
 }
@@ -412,7 +444,7 @@ fn release_layout_is_independent_of_daemon_and_database() {
 #[test]
 fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
     for (package, allowed) in [
-        ("hya-bus-host", &["runtime"][..]),
+        ("hya-bus-host", &["native-v3", "runtime"][..]),
         (
             "hya-app",
             &["default", "builtins", "code-mode", "native-v3"][..],

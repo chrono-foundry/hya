@@ -1,20 +1,20 @@
 //! A published slot belongs to one native generation. Do not look it up by
 //! bundle name after activation, even if another generation has taken over.
-use super::process::is_tool;
-use super::stream::{accept_budget, conduit, conduit_ref, lifetime};
-use crate::app::bus_bridge::{self, NativeSide};
-use crate::app::native_generation::bus::{read_spec, write_spec};
-use crate::app::native_rpc::{LazyLoaded, Peer, offered_events};
-use crate::engine::hya_bus::{
+use super::generation::NativeGeneration;
+use crate::hya_bus::{
     self as bus, CallContext, Endpoint, Error, MountHandler, Offer, Reply, Spec, StreamEndpoint,
     StreamHandler, StreamPeer, StreamRequest,
 };
-use crate::engine::mount_table::ExecutionMode;
+use crate::load::bus_bridge::{self, NativeSide};
+use crate::load::native_generation::bus::{read_spec, write_spec};
+use crate::load::native_rpc::{Peer, offered_events};
+use crate::load::native_v3::stream::{accept_budget, conduit, conduit_ref, lifetime};
+use crate::mount_table::ExecutionMode;
 use crate::tool_loader::{
     BusLayer, Call, CallOptions, HOST_MESSAGE_BYTES, LoadedV3, Payload, V3Client,
 };
 use futures::future::BoxFuture;
-use hya_domain::domain::bus_mount::MountPoint;
+use hya_domain::domain::bus_mount::{MountPoint, SystemMountKind};
 use hya_native_v3_wire::{
     dispatch::bundle::capability_provider,
     ffi::*,
@@ -28,32 +28,37 @@ use std::sync::{Arc, Weak};
 
 const _: () = assert!(bus::MAX_PAYLOAD == BUS_MAX_PAYLOAD);
 
-/// Hold the complete generation during dispatch, without importing the bundle owner.
-pub(crate) trait Generation: Send + Sync + 'static {
-    fn peer(&self) -> &Arc<LazyLoaded>;
-    fn has_services(&self) -> bool;
+/// A tool runs through its own export, never through the bus.
+fn is_tool(point: &str) -> bool {
+    matches!(
+        MountPoint::parse(point),
+        Ok(MountPoint::System {
+            kind: SystemMountKind::Tool,
+            ..
+        })
+    )
 }
 
-struct Provider<G> {
-    generation: Weak<G>,
+struct Provider {
+    generation: Weak<NativeGeneration>,
     handle: u64,
     mode: ExecutionMode,
 }
 
 /// Callable endpoints of one generation.
 #[derive(Default)]
-pub(crate) struct Offers {
-    pub(crate) contracts: Vec<Offer>,
-    pub(crate) mounts: Vec<MountHandler>,
+pub struct Offers {
+    pub contracts: Vec<Offer>,
+    pub mounts: Vec<MountHandler>,
     /// Every mount whose export implements `OpenStream`, whether or not the
     /// mount advertises streams.
-    pub(crate) streams: Vec<StreamHandler>,
+    pub streams: Vec<StreamHandler>,
 }
 
-pub(crate) fn offers<G: Generation>(generation: &Arc<G>) -> Result<Offers, Error> {
-    let desc = &generation.peer().description;
+pub fn offers(generation: &Arc<NativeGeneration>) -> Result<Offers, Error> {
+    let desc = &generation.loaded.description;
     // A project-only copy or a server-only service in a CLI host cannot START.
-    if !generation.has_services()
+    if generation.services.is_empty()
         && desc
             .exports
             .iter()
@@ -117,13 +122,17 @@ pub(crate) fn offers<G: Generation>(generation: &Arc<G>) -> Result<Offers, Error
     Ok(out)
 }
 
-impl<G: Generation> Provider<G> {
-    async fn load(&self, generation: &G, ctx: &CallContext) -> Result<Arc<LoadedV3>, Error> {
-        let lazy = generation.peer();
+impl Provider {
+    async fn load(
+        &self,
+        generation: &NativeGeneration,
+        ctx: &CallContext,
+    ) -> Result<Arc<LoadedV3>, Error> {
+        let lazy = &generation.loaded;
         // Hot providers without a service have no START barrier. Avoid
         // registering two waiters for a load that has already completed.
         // Admission still checks retirement, revocation and cancellation.
-        if !generation.has_services()
+        if generation.services.is_empty()
             && let Some(raw) = lazy.get_if_loaded()
         {
             return Ok(Arc::clone(raw));
@@ -134,7 +143,7 @@ impl<G: Generation> Provider<G> {
             () = lazy.bus.retiring() => Err(Error::Unavailable),
             result = async {
                 lazy.wait_services_ready().await;
-                if generation.has_services() && !lazy.bus.ready() {
+                if !generation.services.is_empty() && !lazy.bus.ready() {
                     return Err(Error::Unavailable)
                 }
                 lazy.load_for_bus().await
@@ -201,7 +210,7 @@ fn echoes(exact: Option<hya_native_v3_wire::wire::CapabilitySpec>, spec: Option<
     matches!(exact.map(read_spec).transpose(), Ok(reply) if reply.as_ref() == spec)
 }
 
-impl<G: Generation> Endpoint for Provider<G> {
+impl Endpoint for Provider {
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
@@ -210,7 +219,7 @@ impl<G: Generation> Endpoint for Provider<G> {
     ) -> BoxFuture<'a, Result<Reply, Error>> {
         Box::pin(async move {
             let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
-            let lazy = generation.peer();
+            let lazy = &generation.loaded;
             let loaded = self.load(&generation, &ctx).await?;
             let method = capability_provider::EXECUTE;
             let encoding = loaded.encoding as u32;
@@ -275,7 +284,7 @@ fn options(
     }
 }
 
-impl<G: Generation> StreamEndpoint for Provider<G> {
+impl StreamEndpoint for Provider {
     fn open_stream<'a>(
         &'a self,
         ctx: CallContext,
@@ -296,16 +305,16 @@ impl<G: Generation> StreamEndpoint for Provider<G> {
     }
 }
 
-impl<G: Generation> Provider<G> {
+impl Provider {
     async fn accept(
         &self,
-        generation: &Arc<G>,
+        generation: &NativeGeneration,
         loaded: &LoadedV3,
         ctx: &CallContext,
         spec: Option<&Spec>,
         request: StreamRequest,
     ) -> Result<StreamPeer, Error> {
-        let lazy = generation.peer();
+        let lazy = &generation.loaded;
         let method = capability_provider::OPEN_STREAM;
         let encoding = loaded.encoding as u32;
         let client = loaded.client();

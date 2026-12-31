@@ -6,21 +6,52 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use super::runtime_source::{PreparedResult, ReconcileError, SourceId, update_bytes};
-use crate::app::lock_unpoison;
-use crate::engine::{
-    RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceKind, RuntimeSourceOwner,
-};
+use crate::load::files::lock_unpoison;
 use crate::plugin::config::PluginSpec;
 use crate::plugin::mcp::{McpExposure, McpServerConfig, McpStatus, PreparedMcpServer};
 use crate::tool::{ToolNamespace, ToolPermission};
+use crate::{
+    RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceKind, RuntimeSourceOwner,
+};
+use futures::future::BoxFuture;
 use hya_domain::domain::ConfigGeneration;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-type ControlFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type McpMap = BTreeMap<String, McpServerConfig>;
+
+pub trait McpControl: Send + Sync {
+    fn status(&self) -> BoxFuture<'_, BTreeMap<String, McpStatus>>;
+    fn upsert(&self, name: String, config: McpServerConfig) -> BoxFuture<'_, Result<(), String>>;
+    fn set_enabled(&self, name: String, enabled: bool) -> BoxFuture<'_, Result<bool, String>>;
+    fn resources(&self) -> BoxFuture<'_, BTreeMap<String, Value>>;
+    fn tools(&self) -> BoxFuture<'_, BTreeMap<String, Vec<String>>> {
+        Box::pin(async { BTreeMap::new() })
+    }
+}
+
+pub struct EmptyMcpControl;
+impl McpControl for EmptyMcpControl {
+    fn status(&self) -> BoxFuture<'_, BTreeMap<String, McpStatus>> {
+        Box::pin(async { BTreeMap::new() })
+    }
+    fn upsert(&self, _: String, _: McpServerConfig) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("MCP reconciliation is unavailable".into()) })
+    }
+    fn set_enabled(&self, _: String, _: bool) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn resources(&self) -> BoxFuture<'_, BTreeMap<String, Value>> {
+        Box::pin(async { BTreeMap::new() })
+    }
+}
+
+/// Replaces the secret references in a server's environment and headers. An
+/// error starts with its code.
+pub type ResolveMcpSecrets = fn(McpServerConfig) -> Result<McpServerConfig, String>;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum DesiredSpec {
+pub enum DesiredSpec {
     Mcp(McpServerConfig),
     Plugin(PluginSpec),
 }
@@ -31,18 +62,18 @@ impl DesiredSpec {
 }
 
 #[derive(Clone)]
-pub(crate) struct DesiredSource {
-    pub(crate) id: SourceId,
-    pub(crate) spec: DesiredSpec,
+pub struct DesiredSource {
+    pub id: SourceId,
+    pub spec: DesiredSpec,
 }
 impl DesiredSource {
-    pub(crate) fn mcp(id: SourceId, spec: McpServerConfig) -> Self {
+    pub fn mcp(id: SourceId, spec: McpServerConfig) -> Self {
         Self {
             id,
             spec: DesiredSpec::Mcp(normalize_mcp(spec)),
         }
     }
-    pub(crate) fn plugin(id: SourceId, spec: PluginSpec) -> Self {
+    pub fn plugin(id: SourceId, spec: PluginSpec) -> Self {
         Self {
             id,
             spec: DesiredSpec::Plugin(spec),
@@ -51,7 +82,7 @@ impl DesiredSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ObservedState {
+pub enum ObservedState {
     Connecting,
     Ready,
     Failed,
@@ -82,30 +113,32 @@ struct ReconcileState {
     attempt: BTreeMap<SourceId, u64>,
     observed: BTreeMap<SourceId, ObservedRecord>,
 }
-pub(crate) struct RuntimeReconciler {
+pub struct RuntimeReconciler {
     io_tasks: Option<tokio_util::task::TaskTracker>,
-    pub(crate) registry: Arc<RuntimeRegistry>,
+    pub registry: Arc<RuntimeRegistry>,
+    resolve_secrets: ResolveMcpSecrets,
     state: Mutex<ReconcileState>,
 }
-pub(crate) struct ReconcilePlan {
+pub struct ReconcilePlan {
     tickets: BTreeMap<SourceId, u64>,
     sources: Vec<DesiredSource>,
 }
 
 impl RuntimeReconciler {
     #[must_use]
-    pub fn new(registry: Arc<RuntimeRegistry>) -> Self {
+    pub fn new(registry: Arc<RuntimeRegistry>, resolve_secrets: ResolveMcpSecrets) -> Self {
         Self {
             registry,
+            resolve_secrets,
             state: Mutex::new(ReconcileState::default()),
             io_tasks: None,
         }
     }
-    pub(crate) fn with_io_tasks(mut self, tasks: tokio_util::task::TaskTracker) -> Self {
+    pub fn with_io_tasks(mut self, tasks: tokio_util::task::TaskTracker) -> Self {
         self.io_tasks = Some(tasks);
         self
     }
-    pub(crate) fn replace_desired(
+    pub fn replace_desired(
         &self,
         desired: Vec<DesiredSource>,
     ) -> Result<ReconcilePlan, ReconcileError> {
@@ -118,7 +151,7 @@ impl RuntimeReconciler {
         let mut state = lock_unpoison(&self.state);
         self.apply_desired_locked(&mut state, next, &BTreeSet::new())
     }
-    pub(crate) fn replace_plugins(
+    pub fn replace_plugins(
         &self,
         specs: Option<Vec<PluginSpec>>,
         explicit: bool,
@@ -138,10 +171,10 @@ impl RuntimeReconciler {
         };
         self.apply_desired_locked(&mut state, next, &retry)
     }
-    pub(crate) fn replace_config_mcp(
+    pub fn replace_config_mcp(
         &self,
-        old: &super::control::McpMap,
-        new: &super::control::McpMap,
+        old: &McpMap,
+        new: &McpMap,
     ) -> Result<ReconcilePlan, ReconcileError> {
         let mut state = lock_unpoison(&self.state);
         let mut next = state.desired.clone();
@@ -158,7 +191,7 @@ impl RuntimeReconciler {
         }
         self.apply_desired_locked(&mut state, next, &BTreeSet::new())
     }
-    pub(crate) fn upsert_mcp(
+    pub fn upsert_mcp(
         &self,
         name: String,
         config: McpServerConfig,
@@ -169,7 +202,7 @@ impl RuntimeReconciler {
         next.insert(id.clone(), DesiredSpec::Mcp(normalize_mcp(config)));
         self.apply_desired_locked(&mut state, next, &BTreeSet::from([id]))
     }
-    pub(crate) fn set_mcp_enabled(
+    pub fn set_mcp_enabled(
         &self,
         name: &str,
         enabled: bool,
@@ -318,7 +351,7 @@ impl RuntimeReconciler {
                 if let Err(err) = &res
                     && id.kind() == RuntimeSourceKind::Plugin
                 {
-                    let iso = crate::engine::IsolatedSource {
+                    let iso = crate::IsolatedSource {
                         id: id.clone(),
                         provider_id: provider_id.clone(),
                         point: format!("source/{provider_id}"),
@@ -357,7 +390,7 @@ impl RuntimeReconciler {
         );
         outcome.map(|_| published)
     }
-    pub(crate) async fn reconcile_plan(
+    pub async fn reconcile_plan(
         &self,
         plan: ReconcilePlan,
         stop: tokio_util::sync::CancellationToken,
@@ -373,13 +406,17 @@ impl RuntimeReconciler {
         let mut tasks = BTreeMap::new();
         for source in plan.sources.iter().cloned() {
             let id = source.id.clone();
+            let resolve_secrets = self.resolve_secrets;
             let h = set.spawn(crate::plugin::child_io::io_tasks::scope(
                 self.io_tasks.clone(),
                 async move {
                     match source.spec {
-                        DesiredSpec::Mcp(c) => prepare_mcp(source.id, c).await,
+                        DesiredSpec::Mcp(c) => match resolve_secrets(c) {
+                            Ok(c) => prepare_mcp(source.id, c).await,
+                            Err(e) => Err((source.id, e)),
+                        },
                         DesiredSpec::Plugin(p) => {
-                            crate::app::plugin_adapter::prepare_plugin_source(source.id, p).await
+                            crate::load::plugin_adapter::prepare_plugin_source(source.id, p).await
                         }
                     }
                 },
@@ -446,7 +483,7 @@ impl Drop for CancelUnfinished<'_> {
     }
 }
 
-pub(crate) struct RuntimeMcpControl {
+pub struct RuntimeMcpControl {
     reconciler: Arc<RuntimeReconciler>,
 }
 impl RuntimeMcpControl {
@@ -466,8 +503,8 @@ impl RuntimeMcpControl {
     }
 }
 
-impl crate::app::control::McpControl for RuntimeMcpControl {
-    fn status(&self) -> ControlFuture<'_, BTreeMap<String, McpStatus>> {
+impl McpControl for RuntimeMcpControl {
+    fn status(&self) -> BoxFuture<'_, BTreeMap<String, McpStatus>> {
         Box::pin(async move {
             let state = lock_unpoison(&self.reconciler.state);
             let eff = self.reconciler.registry.effective_manifest();
@@ -510,11 +547,7 @@ impl crate::app::control::McpControl for RuntimeMcpControl {
                 .collect()
         })
     }
-    fn upsert(
-        &self,
-        name: String,
-        config: McpServerConfig,
-    ) -> ControlFuture<'_, Result<(), String>> {
+    fn upsert(&self, name: String, config: McpServerConfig) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             if !crate::plugin::mcp::valid_server_name(&name) {
                 return Err(format!(
@@ -528,7 +561,7 @@ impl crate::app::control::McpControl for RuntimeMcpControl {
             self.run_plan(plan, ()).await
         })
     }
-    fn set_enabled(&self, name: String, enabled: bool) -> ControlFuture<'_, Result<bool, String>> {
+    fn set_enabled(&self, name: String, enabled: bool) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(async move {
             let Some(plan) = self
                 .reconciler
@@ -540,7 +573,7 @@ impl crate::app::control::McpControl for RuntimeMcpControl {
             self.run_plan(plan, true).await
         })
     }
-    fn resources(&self) -> ControlFuture<'_, BTreeMap<String, Value>> {
+    fn resources(&self) -> BoxFuture<'_, BTreeMap<String, Value>> {
         Box::pin(async move {
             self.reconciler
                 .registry
@@ -557,7 +590,7 @@ impl crate::app::control::McpControl for RuntimeMcpControl {
                 .collect()
         })
     }
-    fn tools(&self) -> ControlFuture<'_, BTreeMap<String, Vec<String>>> {
+    fn tools(&self) -> BoxFuture<'_, BTreeMap<String, Vec<String>>> {
         Box::pin(async move {
             self.reconciler
                 .registry
@@ -591,19 +624,7 @@ fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
     spec
 }
 
-async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResult {
-    for v in config.env.iter_mut().flat_map(|e| e.values_mut()) {
-        match crate::app::config::resolve_secret(v) {
-            Ok(r) => *v = r,
-            Err(e) => return Err((id, format!("MCP_ENV_FAILED: {e:#}"))),
-        }
-    }
-    for v in config.headers.iter_mut().flat_map(|h| h.values_mut()) {
-        match crate::app::config::resolve_embedded_secrets(v) {
-            Ok(r) => *v = r,
-            Err(e) => return Err((id, format!("MCP_HEADERS_FAILED: {e:#}"))),
-        }
-    }
+async fn prepare_mcp(id: SourceId, config: McpServerConfig) -> PreparedResult {
     let server = crate::plugin::mcp::prepare(id.configured_id().to_string(), config.clone())
         .await
         .map_err(|e| (id.clone(), format!("MCP_START_FAILED: {e}")))?;
@@ -658,21 +679,23 @@ async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResul
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::app::control::McpControl as _;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
     fn reconciler() -> Arc<RuntimeReconciler> {
         let catalog = Arc::new(
-            crate::engine::agent_catalog::AgentCatalog::new(Arc::new(
+            crate::agent_catalog::AgentCatalog::new(Arc::new(
                 crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap(),
             ))
             .unwrap(),
         );
-        Arc::new(RuntimeReconciler::new(Arc::new(RuntimeRegistry::new(
-            crate::app::bare_tool_registry(),
-            catalog,
-        ))))
+        Arc::new(RuntimeReconciler::new(
+            Arc::new(RuntimeRegistry::new(
+                crate::tool::ToolRegistry::default(),
+                catalog,
+            )),
+            Ok,
+        ))
     }
 
     // A stdio MCP server that never answers the handshake.
@@ -681,52 +704,6 @@ mod tests {
             command: vec!["sleep".into(), "5".into()],
             ..McpServerConfig::default()
         }
-    }
-
-    #[tokio::test]
-    async fn remote_headers_resolve_references_and_reach_the_server() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                assert_ne!(socket.read_buf(&mut head).await.unwrap(), 0);
-            }
-            socket
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            String::from_utf8_lossy(&head).into_owned()
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let token = dir.path().join("token");
-        std::fs::write(&token, "s3cret\n").unwrap();
-        let remote = |authorization: String| McpServerConfig {
-            url: Some(url.clone()),
-            headers: Some(BTreeMap::from([("Authorization".into(), authorization)])),
-            ..McpServerConfig::default()
-        };
-        let connect = |spec| async {
-            match prepare_mcp(SourceId::mcp("remote"), spec).await {
-                Err((_, error)) => error,
-                Ok(_) => panic!("the server refuses every request"),
-            }
-        };
-
-        let error = connect(remote("Bearer {env:HYA_TEST_UNSET_REFERENCE}".into())).await;
-        assert!(
-            error.starts_with("MCP_HEADERS_FAILED") && error.contains("HYA_TEST_UNSET_REFERENCE"),
-            "{error}"
-        );
-        let error = connect(remote(format!("Bearer {{file:{}}}", token.display()))).await;
-        assert!(
-            error.contains("401") && !error.contains("s3cret"),
-            "{error}"
-        );
-        let head = server.await.unwrap();
-        assert!(head.contains("authorization: Bearer s3cret\r\n"), "{head}");
     }
 
     #[tokio::test]

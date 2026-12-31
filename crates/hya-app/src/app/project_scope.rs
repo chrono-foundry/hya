@@ -7,14 +7,13 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 
 use crate::app::bundle_config::BundleConfigResolver;
-use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
 use crate::app::config::user_settings::SettingsContext;
 use crate::app::config::{PermissionsFile, PermissionsStore, RuntimePermissionMode};
 use crate::app::file_changes::{FileChanges, WatchPath};
 use crate::app::installed_bundle_refresh::{
-    BaseCatalogs, InstalledBundleRefresh, PrerequisiteFailures, SourceKey, Unsatisfied,
-    bundle_requirements, compose, partition_catalog_selection, retain_satisfied,
+    BaseCatalogs, InstalledBundleRefresh, LoadedBundle, PrerequisiteFailures, SourceKey,
+    Unsatisfied, bundle_requirements, compose, partition_catalog_selection, retain_satisfied,
 };
 use crate::app::lock_unpoison;
 use crate::app::project_bundles::{
@@ -127,7 +126,7 @@ struct BundleRecord {
 struct PublishedBundle {
     enabled: bool,
     catalog: PreparedCatalog,
-    sources: BTreeMap<SourceKey, CachedBundleSource>,
+    sources: BTreeMap<SourceKey, LoadedBundle>,
 }
 struct ScopeInputs {
     fingerprint: [u8; 32],
@@ -981,7 +980,7 @@ impl ProjectScopeRefresh {
                             .published
                             .iter()
                             .flat_map(|p| p.sources.values())
-                            .any(CachedBundleSource::failed)));
+                            .any(|s| s.bundle.failed())));
             if need_prep {
                 rec.attempted = attempted;
                 let res = match digest {
@@ -1085,7 +1084,7 @@ impl ProjectScopeRefresh {
                 let times = dir.parent().and_then(|root| state.installed_at.get(root));
                 let time = times.and_then(|t| t.get(id)).copied().unwrap_or_default();
                 b_srcs.extend(p.sources.values().map(|c| {
-                    let source = c.source.clone().with_scope_tier(ScopeTier::Project);
+                    let source = c.bundle.source.clone().with_scope_tier(ScopeTier::Project);
                     source.with_installed_at(time)
                 }));
             }
@@ -1639,7 +1638,13 @@ async fn unwatched_global_refresh_rereads_plugin_config() -> anyhow::Result<()> 
         InstalledBundleRefresh::new(crate::app::InstalledSource::default())
             .with_config_file(config.clone()),
     ))
-    .with_config_plugins(Arc::new(RuntimeReconciler::new(runtime.clone())), false)?;
+    .with_config_plugins(
+        Arc::new(RuntimeReconciler::new(
+            runtime.clone(),
+            crate::app::config::resolve_mcp_secrets,
+        )),
+        false,
+    )?;
     refresh.refresh_if_changed(&runtime).await?;
     std::fs::write(&config, "[plugins.invalid")?;
     assert!(refresh.refresh_if_changed(&runtime).await.is_err());
@@ -1669,7 +1674,13 @@ async fn global_refresh_tracks_symlinked_profile_target() -> anyhow::Result<()> 
         InstalledBundleRefresh::new(crate::app::InstalledSource::default())
             .with_config_file(tmp.path().join("config.toml")),
     ))
-    .with_config_plugins(Arc::new(RuntimeReconciler::new(runtime.clone())), false)?;
+    .with_config_plugins(
+        Arc::new(RuntimeReconciler::new(
+            runtime.clone(),
+            crate::app::config::resolve_mcp_secrets,
+        )),
+        false,
+    )?;
     refresh.watch_global();
     let before = refresh.input_generation();
     refresh.refresh_if_changed(&runtime).await?;

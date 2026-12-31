@@ -17,9 +17,8 @@ mod bundle_cli;
 /// Per-bundle `config.toml` location, environment contract, and scope resolver.
 pub mod bundle_config;
 pub mod bundle_control;
-pub mod bundle_runtime;
+mod bundle_host;
 pub mod bundle_view;
-mod bus_bridge;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 #[cfg(feature = "code-mode")]
 mod code_mode;
@@ -45,23 +44,10 @@ pub mod mcp;
 pub mod model_cache;
 #[cfg(all(unix, feature = "native-v3"))]
 mod native_generation;
-#[cfg(all(unix, feature = "native-v3"))]
-mod native_rpc;
 #[cfg(all(test, unix, feature = "native-v3"))]
 mod native_test_support;
 #[cfg(all(unix, feature = "native-v3"))]
 mod native_v3;
-#[cfg(not(all(unix, feature = "native-v3")))]
-mod native_v3 {
-    pub(super) fn unavailable(id: &str) -> String {
-        let requirement = if cfg!(feature = "native-v3") {
-            "a Unix host"
-        } else {
-            "the native-v3 feature"
-        };
-        format!("native bundle {id} requires {requirement}")
-    }
-}
 /// Interactive OAuth login and access-token refresh.
 pub mod oauth;
 pub mod pending;
@@ -71,12 +57,7 @@ pub mod permission;
 mod permissions_control;
 pub use permissions_control::PermissionsManager;
 mod options;
-/// Adapt plugin process handles to the engine runtime.
-pub mod plugin_adapter;
-/// Resolve plugin specs from config and per-root `.hya/plugins` manifests.
-pub mod plugins;
 pub mod project_bundles;
-pub(crate) mod project_plugins;
 mod project_scope;
 pub mod projects;
 pub mod provider_catalog;
@@ -104,8 +85,6 @@ pub mod sessions;
 pub use options::RunFlags;
 /// A project's own order, in its `.hya/tool-priority.toml`.
 pub mod project_tool_priority;
-mod runtime_reconcile;
-mod runtime_source;
 /// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya server` startup.
 pub mod startup_trace;
 pub mod tasks;
@@ -136,7 +115,13 @@ pub use runtime::{
     agent_for_runtime, installed_agent_catalog, offline_runtime, resolve_headless_agent_name,
 };
 
-pub use control::lock_unpoison;
+pub use hya_bus_host::load::files::lock_unpoison;
+#[cfg(all(unix, feature = "native-v3"))]
+use hya_bus_host::load::native_rpc;
+#[cfg(not(all(unix, feature = "native-v3")))]
+use hya_bus_host::load::native_v3;
+pub use hya_bus_host::load::{bundle_runtime, plugin_adapter, plugins};
+use hya_bus_host::load::{bus_bridge, project_plugins, runtime_reconcile, runtime_source};
 pub use plugin_adapter::host_info;
 
 #[cfg(test)]

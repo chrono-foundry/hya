@@ -16,7 +16,7 @@ use hya_native_v3_wire::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::app::lock_unpoison as lock;
+use crate::load::files::lock_unpoison as lock;
 
 const CACHE_FILE: &str = "native-v3-descriptors-v2.bin";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -41,11 +41,11 @@ struct DiskFile {
 }
 
 #[derive(Clone)]
-pub(crate) struct CachedDescriptor {
-    pub(crate) description: Arc<DescribeResponse>,
-    pub(crate) granted_interfaces: Vec<u32>,
+pub struct CachedDescriptor {
+    pub description: Arc<DescribeResponse>,
+    pub granted_interfaces: Vec<u32>,
 }
-pub(crate) struct PendingDescriptor {
+pub struct PendingDescriptor {
     key: CacheKey,
     entry: StoredEntry,
 }
@@ -114,7 +114,7 @@ fn ensure_loaded(state: &mut CacheState, path: &Path) {
     }
 }
 
-pub(crate) fn lookup(bundle: &Bundle, official: bool) -> Option<CachedDescriptor> {
+pub fn lookup(bundle: &Bundle, official: bool) -> Option<CachedDescriptor> {
     let (path, key) = (cache_path()?, bundle_key(bundle, official)?);
     let stored = {
         let mut s = lock(&CACHE);
@@ -127,7 +127,7 @@ pub(crate) fn lookup(bundle: &Bundle, official: bool) -> Option<CachedDescriptor
     })
 }
 
-pub(crate) fn prepare_entry(
+pub fn prepare_entry(
     bundle: &Bundle,
     official: bool,
     desc: &DescribeResponse,
@@ -147,7 +147,7 @@ pub(crate) fn prepare_entry(
     })
 }
 
-pub(crate) fn store_batch(entries: Vec<PendingDescriptor>) {
+pub fn store_batch(entries: Vec<PendingDescriptor>) {
     if entries.is_empty() {
         return;
     }

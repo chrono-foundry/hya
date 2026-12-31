@@ -1,6 +1,6 @@
 //! A driver reads its arguments during Run. The outbound call keeps borrowed
 //! bytes alive until completion, so no transferable slab is needed.
-use crate::app::native_rpc::rpc_error;
+use crate::load::native_rpc::rpc_error;
 use crate::tool::host_runtime::{DriverRequest, HostError};
 use crate::tool_loader::Attachment;
 use hya_native_v3_wire::{
@@ -10,7 +10,7 @@ use hya_native_v3_wire::{
 };
 use serde_json::Value;
 
-pub(super) fn attach(
+pub fn attach(
     pkt: &mut Packet<b::RunRequest, Attachment>,
     args: Value,
 ) -> Result<Option<w::AttachmentRef>, HostError> {
@@ -29,7 +29,7 @@ pub(super) fn attach(
 // The CLI supplies agent and model even for context-independent drivers.
 // Larger metadata takes the ordinary path to preserve the control limit,
 // including worst-case escaping in ProtoJSON.
-pub(super) fn can_project(req: &DriverRequest) -> bool {
+pub fn can_project(req: &DriverRequest) -> bool {
     req.args.is_object()
         && req.workdir.as_os_str().len()
             + req.agent.as_ref().map_or(0, |a| a.as_str().len())

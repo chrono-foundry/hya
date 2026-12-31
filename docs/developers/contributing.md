@@ -82,7 +82,7 @@ Start with [the change map](#where-should-my-change-go) if you know what you wan
 | `crates/hya-plugin-wire` | Host (`contracts`) | Process plugin protocol shared by the plugin host and provider adapters. |
 | `crates/hya-tool-runtime` | Host (`contracts`) | Tool registry, permissions, project scopes, jobs, deadlines and host capabilities. |
 | `crates/hya-bundle-package` | Host (`package`) | Prepare, inspect and package `.hyabundle` archives. |
-| `crates/hya-bus-host` | Host (`catalog`) | Bundle manifests, selection and verified profile snapshots. With the `runtime` feature, the live hya-bus: mounted tools, agents and hooks, generation leases, bundle API dispatch and the session capability directory. |
+| `crates/hya-bus-host` | Host (`catalog`) | Bundle manifests, selection and verified profile snapshots. With the `runtime` feature, the live hya-bus: the loading of bundles, plugins and MCP servers, mounted tools, agents and hooks, generation leases, bundle API dispatch and the session capability directory. |
 | `crates/hya-engine` | Host (`engine`) | Kernel, session orchestration, guarded writes, runtime binding and turn lifecycle. |
 
 <details class="guide-detail">
@@ -108,7 +108,7 @@ Start with [the change map](#where-should-my-change-go) if you know what you wan
 
 | Path | Ring / Role | What lives here |
 | --- | --- | --- |
-| `crates/hya-app` | Host (`application`) | Session bootstrap, provider management, host controls, scope refresh and native generations. |
+| `crates/hya-app` | Host (`application`) | Session bootstrap, provider management, host controls, scope refresh and the services that loaded bundles call. |
 | `crates/hya-server` | Host (`transport`) | HTTP, gRPC, PTY and Relay over a prepared application, with optional host controls. |
 | `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP and server assembly. |
 
@@ -285,6 +285,7 @@ actual filesystem tools.
 | Daemon startup and live reload | `crates/hya-backend/src/daemon.rs` and `crates/hya-backend/src/daemon/reload.rs` |
 | Pending permissions or user questions | `crates/hya-app/src/app/pending.rs`. The runtime connects these queues to the server and native host. |
 | Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` and `crates/hya-builtins/src` |
+| How bundles, plugins or MCP servers are loaded | `crates/hya-bus-host/src/load`. A bundle reaches the application through its `HostServices` trait, implemented in `crates/hya-app/src/app/bundle_host.rs`. |
 | Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine`, `crates/hya-bus-host/src/runtime` and `crates/hya-app/src/app` |
 | Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-runtime/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
@@ -302,9 +303,9 @@ actual filesystem tools.
 <summary>Shared values, native integration and host capabilities</summary>
 
 Import shared values from `hya_domain::domain`. The native loader and the engine
-compile independently. Use `hya_native_v3_host::tool_loader` for native
-integration. The application binds bundle identity, host services and lifetime
-to each loaded generation. Use `hya_abi_v3_conformance::conformance` for
+compile independently. Use `hya_bus_host::tool_loader` for native
+integration. The bus binds bundle identity, host services and lifetime to each
+loaded generation. Use `hya_abi_v3_conformance::conformance` for
 supervised library checks. Both depend on `hya-native-v3-transport` and
 can be built separately. The CLI calls the verification runner directly.
 

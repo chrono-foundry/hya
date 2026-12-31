@@ -1,10 +1,8 @@
 //! Limits and time budgets of a stream, shared by both sides that open one.
 use std::time::Duration;
 
-use crate::engine::hya_bus::{CallContext, Error, StreamLimits};
+use crate::hya_bus::{CallContext, Error, StreamLimits};
 use crate::plugin::BUS_STREAM_RECORD_BYTES;
-#[cfg(test)]
-use crate::plugin::messages::DEFAULT_BUS_STREAM_CREDIT_WINDOW;
 use crate::tool_loader::BusContext;
 use hya_native_v3_wire::{
     ffi::*,
@@ -15,7 +13,7 @@ use hya_native_v3_wire::{
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Time for the provider to accept, within the caller's own deadline.
-pub(super) fn accept_budget(ctx: &CallContext) -> Result<Duration, Error> {
+pub fn accept_budget(ctx: &CallContext) -> Result<Duration, Error> {
     match lifetime(ctx).remaining() {
         Some(Duration::ZERO) => Err(Error::Deadline),
         left => Ok(left.map_or(ACCEPT_TIMEOUT, |left| left.min(ACCEPT_TIMEOUT))),
@@ -24,7 +22,7 @@ pub(super) fn accept_budget(ctx: &CallContext) -> Result<Duration, Error> {
 
 /// Zero asks for the host's default, and other values are clamped. A conduit
 /// needs room for two full sessions, so that one cannot block the others.
-pub(super) fn stream_limits(req: &h::OpenBusStreamRequest) -> StreamLimits {
+pub fn stream_limits(req: &h::OpenBusStreamRequest) -> StreamLimits {
     const SESSION_BYTES: u64 = 1024 * 1024;
     const MAX_SESSION_BYTES: u64 = 16 * SESSION_BYTES;
     const SESSION_RECORDS: u32 = 256;
@@ -47,7 +45,7 @@ pub(super) fn stream_limits(req: &h::OpenBusStreamRequest) -> StreamLimits {
     }
 }
 
-pub(super) fn conduit(limits: &StreamLimits, direction: u32) -> ConduitConfig {
+pub fn conduit(limits: &StreamLimits, direction: u32) -> ConduitConfig {
     ConduitConfig {
         struct_size: size_of::<ConduitConfig>() as u32,
         direction,
@@ -62,7 +60,7 @@ pub(super) fn conduit(limits: &StreamLimits, direction: u32) -> ConduitConfig {
 
 /// Advertise records that every kind of provider can carry. The caller does not
 /// know which kind accepted its stream.
-pub(super) fn conduit_ref(limits: &StreamLimits) -> w::ConduitRef {
+pub fn conduit_ref(limits: &StreamLimits) -> w::ConduitRef {
     w::ConduitRef {
         id: 0,
         conduit_cap: limits.total_bytes,
@@ -71,20 +69,7 @@ pub(super) fn conduit_ref(limits: &StreamLimits) -> w::ConduitRef {
     }
 }
 
-/// Frames that a process may send ahead of the caller's reads. In-flight bytes
-/// are bounded separately by `limits.total_bytes` via dual byte + frame credit.
-#[cfg(test)]
-pub(super) fn process_credit(limits: &StreamLimits) -> u32 {
-    crate::app::process_bus::process_frame_credit(limits)
-}
-
-/// Byte budget advertised alongside [`process_credit`] for dual flow control.
-#[cfg(test)]
-pub(super) fn process_byte_credit(limits: &StreamLimits) -> u64 {
-    crate::app::process_bus::process_byte_credit(limits)
-}
-
-pub(super) fn lifetime(ctx: &CallContext) -> BusContext {
+pub fn lifetime(ctx: &CallContext) -> BusContext {
     BusContext {
         session: Some(ctx.session),
         cancel: ctx.cancel.clone(),
@@ -97,6 +82,8 @@ pub(super) fn lifetime(ctx: &CallContext) -> BusContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::process_bus::{process_byte_credit, process_frame_credit as process_credit};
+    use crate::plugin::messages::DEFAULT_BUS_STREAM_CREDIT_WINDOW;
 
     #[test]
     fn every_requested_limit_gives_a_valid_conduit() {
