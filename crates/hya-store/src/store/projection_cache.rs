@@ -173,6 +173,7 @@ impl Entry {
             persisted_seq: self.persisted_seq,
             unpersisted: self.unpersisted,
             bytes: Some(self.view_bytes),
+            degraded: false,
         }
     }
 
@@ -532,6 +533,8 @@ pub(crate) struct Base {
     pub(crate) persisted_seq: u64,
     pub(crate) unpersisted: u64,
     pub(crate) bytes: Option<usize>,
+    /// See [`Folded::degraded`].
+    pub(crate) degraded: bool,
 }
 
 /// Database read completed; applying the decoded tail requires no await.
@@ -638,6 +641,7 @@ impl Folded {
             persisted_seq,
             unpersisted,
             bytes: None,
+            degraded: self.degraded,
         }
     }
 }
@@ -2126,6 +2130,7 @@ pub(crate) async fn load_base(
         unpersisted: 0,
         projection: Arc::new(projection),
         bytes: None,
+        degraded: false,
     }))
 }
 

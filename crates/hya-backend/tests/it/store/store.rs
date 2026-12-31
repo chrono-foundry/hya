@@ -58,19 +58,20 @@ async fn replay_list_and_session_info_are_scoped_and_handle_hysec_ids() {
     let a = SessionId::new();
     let b = SessionId::new();
     for (s, titles) in [(a, ["a1", "a2"].as_slice()), (b, ["b1"].as_slice())] {
+        store.append_ok(s, &created(s, None)).await;
         for title in titles {
             store
                 .append_ok(s, &crate::events::title(s, (*title).into()))
                 .await;
         }
     }
-    assert_eq!(store.replay(a).await.unwrap().len(), 2);
-    assert_eq!(store.replay(b).await.unwrap().len(), 1);
+    assert_eq!(store.replay(a).await.unwrap().len(), 3);
+    assert_eq!(store.replay(b).await.unwrap().len(), 2);
 
     let sessions = store.list_sessions().await.unwrap();
     assert_eq!(sessions.len(), 2);
     let info_a = sessions.iter().find(|s| s.session == a).unwrap().clone();
-    assert_eq!(info_a.events, 2);
+    assert_eq!(store.session_event_count(a).await.unwrap(), 3);
     assert_eq!(store.session_info(a).await.unwrap(), Some(info_a));
     assert_eq!(store.session_info(SessionId::new()).await.unwrap(), None);
 
@@ -82,7 +83,7 @@ async fn replay_list_and_session_info_are_scoped_and_handle_hysec_ids() {
     assert_eq!(envelopes.len(), 1);
     assert_eq!((envelopes[0].seq, envelopes[0].ts_millis), (seq, ts));
     assert_eq!(envelopes[0].event, ev);
-    assert_eq!(store.session_info(hysec).await.unwrap().unwrap().events, 1);
+    assert_eq!(store.session_event_count(hysec).await.unwrap(), 1);
     assert!(store.delete_session(hysec).await.unwrap());
     assert!(store.replay(hysec).await.unwrap().is_empty());
     assert!(

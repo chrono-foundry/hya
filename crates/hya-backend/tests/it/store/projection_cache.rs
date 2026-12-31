@@ -271,8 +271,8 @@ async fn real_database_cached_reads_equal_full_replay() {
         assert_eq!(from_snapshot, truth, "snapshot read of {}", row.session);
         assert_eq!(*warm, truth, "warm read of {}", row.session);
         eprintln!(
-            "{} events={} full_replay={replay_ms}ms cold={cold_ms}ms snapshot={snapshot_ms}ms warm={warm_ms}ms",
-            row.session, row.events
+            "{} full_replay={replay_ms}ms cold={cold_ms}ms snapshot={snapshot_ms}ms warm={warm_ms}ms",
+            row.session
         );
         for (total, ms) in totals
             .iter_mut()

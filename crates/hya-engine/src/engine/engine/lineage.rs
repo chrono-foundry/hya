@@ -98,7 +98,7 @@ impl SessionEngine {
         let mut cost = projection.session.cost;
         if let Some(root) = projection.session.id {
             for (child, _) in self.store.list_descendant_sessions(root).await? {
-                cost.merge(self.store.read_projection_core(child).await?.session.cost);
+                cost.merge(self.store.read_session_head_core(child).await?.session.cost);
             }
         }
         Ok(cost)

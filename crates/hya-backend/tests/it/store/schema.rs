@@ -214,7 +214,8 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
             "saved_permission",
             "schema_meta",
             "session",
-            "session_file_change"
+            "session_file_change",
+            "session_head"
         ]
     );
     let format_version: String =
@@ -227,7 +228,7 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     let claim_columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('bundle_claim')")
             .fetch_all(&pool)
@@ -504,7 +505,7 @@ async fn bundle_state_enforces_injective_scope_key_and_concurrent_version_cas() 
 /// the `_sqlx_migrations` rows the former `sqlx::migrate!("./migrations")` wrote.
 #[tokio::test]
 async fn migration_rows_match_the_sqlx_macro_checksums() {
-    const MACRO_ROWS: [(i64, &str, &str); 9] = [
+    const MACRO_ROWS: [(i64, &str, &str); 10] = [
         (
             1,
             "init",
@@ -549,6 +550,11 @@ async fn migration_rows_match_the_sqlx_macro_checksums() {
             9,
             "extension event index",
             "ed1c699af4215d6c79944b6f09c1a6388e2828e3a5b8de4b71003481bb7bf0fdb57308d366350cc3eb7d812429135e9c",
+        ),
+        (
+            10,
+            "session head",
+            "db2bad33a6229b2445eb1f9e065457f560eee7cac4eceeda2edba379b069c8365b3a59572339152a18febcdc1762cdbb",
         ),
     ];
     let db = TempDb::new();

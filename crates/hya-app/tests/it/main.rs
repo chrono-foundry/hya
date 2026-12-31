@@ -1398,6 +1398,8 @@ async fn retention_respects_busy_runs_dropped_claims_and_late_writes() -> anyhow
     let chat = create(true, false).await.unwrap();
     let idle = create(false, true).await.unwrap();
     let plain = create(false, false).await.unwrap();
+    let used = create(false, true).await.unwrap();
+    engine.set_title(used, "Used".into()).await?;
     let mut hints = HashSet::new();
     commands
         .scan_unwatched(|s| {

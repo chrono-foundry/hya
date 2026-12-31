@@ -24,17 +24,61 @@ pub(super) fn hit_ceiling(error: &StoreError) -> bool {
             .is_some_and(|code| code.parse() == Ok(WAL_FULL)))
 }
 
+/// Work of an open that grows with the database: migrations, and the recovery
+/// and checkpoint of a WAL over the ceiling. Neither the ceiling nor the open
+/// timeout may stop it, because every later open would fail in the same way.
+#[derive(Default)]
+pub(super) struct Unbounded {
+    active: AtomicBool,
+    ended: AtomicBool,
+}
+
+pub(super) struct UnboundedWork(Arc<Unbounded>);
+
+impl Drop for UnboundedWork {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::Release);
+        self.0.active.store(false, Ordering::Release);
+    }
+}
+
+impl Unbounded {
+    pub(super) fn begin(self: &Arc<Self>) -> UnboundedWork {
+        self.active.store(true, Ordering::Release);
+        UnboundedWork(Arc::clone(self))
+    }
+
+    /// Whether such work runs, or ended since the last call. The rest of the
+    /// open then gets a full timeout.
+    pub(super) fn extends_timeout(&self) -> bool {
+        self.active.load(Ordering::Acquire) || self.ended.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// The size of the WAL of `database`.
+pub(super) fn wal_bytes(database: &std::path::Path) -> std::io::Result<u64> {
+    let mut path = database.as_os_str().to_owned();
+    path.push("-wal");
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) struct WalProgress {
     ceiling: u64,
+    unbounded: Arc<Unbounded>,
     bytes: AtomicU64,
     pressure: AtomicBool,
     wake: Notify,
 }
 
 impl WalProgress {
-    pub(super) fn new(ceiling: u64) -> Self {
+    pub(super) fn new(ceiling: u64, unbounded: Arc<Unbounded>) -> Self {
         Self {
             ceiling,
+            unbounded,
             bytes: AtomicU64::new(0),
             pressure: AtomicBool::new(false),
             wake: Notify::new(),
@@ -222,7 +266,15 @@ impl WalCheckpointer {
             .bytes
             .fetch_max(existing_bytes, Ordering::Relaxed);
         if existing_bytes >= self.progress.ceiling {
-            self.prepare_write(true).await?;
+            let _work = self.progress.unbounded.begin();
+            match self.prepare_write(true).await {
+                // A reader in another process pins the WAL. The next write
+                // tries again.
+                Err(StoreError::StorageTimeout { .. }) => {
+                    self.progress.pressure.store(true, Ordering::Relaxed);
+                }
+                done => done?,
+            }
         } else if existing_bytes >= self.progress.passive_interval() {
             self.progress.wake.notify_one();
         }
@@ -476,7 +528,10 @@ unsafe extern "C" fn write_wal(
     // SQLite invokes this only for WAL files opened by open_file.
     unsafe {
         let cap = &*(*file).pMethods.cast::<CappedFile>();
-        if offset as u64 + len as u64 >= cap.ceiling {
+        let unbounded = |p: &Arc<WalProgress>| p.unbounded.active.load(Ordering::Acquire);
+        if offset as u64 + len as u64 >= cap.ceiling
+            && !cap.progress.as_ref().is_some_and(unbounded)
+        {
             // The caller may execute arbitrary SQL through a raw transaction.
             // Record spill and COMMIT failures before SQLx returns the error.
             if let Some(progress) = &cap.progress {
@@ -501,7 +556,7 @@ mod tests {
 
     #[tokio::test]
     async fn soft_pressure_does_not_open_a_writer_side_checkpoint() -> Result<(), StoreError> {
-        let progress = Arc::new(WalProgress::new(TEST_CEILING));
+        let progress = Arc::new(WalProgress::new(TEST_CEILING, Arc::default()));
         progress
             .bytes
             .store(TEST_CEILING * 3 / 4, Ordering::Relaxed);
@@ -518,7 +573,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_and_close_takes_the_connection_and_blocks_reopening() {
-        let progress = Arc::new(WalProgress::new(TEST_CEILING));
+        let progress = Arc::new(WalProgress::new(TEST_CEILING, Arc::default()));
         let checkpointer = WalCheckpointer::lazy(
             SqliteConnectOptions::new(),
             progress,

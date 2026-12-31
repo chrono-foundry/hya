@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hya_backend::store::{DatabasePaths, database_paths};
+use hya_version::handoff::STORE_SCHEMA_VERSION;
 use serde_json::{Value, json};
 
 use crate::common::{
@@ -1856,27 +1857,29 @@ fn system_update_check_and_release_manifest_build_ids() -> TestResult {
     std::fs::create_dir_all(&releases_feed)?;
     std::fs::write(
         releases_feed.join("release-manifest.json"),
-        r#"{
+        format!(
+            r#"{{
             "schema_version": 1,
             "version": "0.99.0",
             "tag": "v0.99.0",
-            "handoff": {
+            "handoff": {{
                 "min_protocol_version": 1,
                 "max_protocol_version": 2,
                 "event_codec_version": 1
-            },
-            "store_schema": {
-                "version": 9,
+            }},
+            "store_schema": {{
+                "version": {STORE_SCHEMA_VERSION},
                 "min_online_handoff_from_version": 4,
                 "migration_class": "online_additive"
-            },
-            "bundles": {
+            }},
+            "bundles": {{
                 "default_profile": "default",
-                "min_official_versions": {
+                "min_official_versions": {{
                     "hya/basic-tui-components": "0.99.0"
-                }
-            }
-        }"#,
+                }}
+            }}
+        }}"#
+        ),
     )?;
 
     // Start the daemon via the immutable layout entry binary so self_release_root() resolves.

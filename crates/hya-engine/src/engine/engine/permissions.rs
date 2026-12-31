@@ -408,7 +408,7 @@ impl SessionEngine {
         Ok((
             root,
             self.store
-                .read_projection_core(root)
+                .read_session_head_core(root)
                 .await?
                 .session
                 .permission_mode

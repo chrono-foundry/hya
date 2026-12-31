@@ -313,7 +313,7 @@ unsafe extern "C" fn capture_query_work(
     // The profile callback runs after SQLite finishes the actual prepared statement.
     unsafe {
         let sql = std::ffi::CStr::from_ptr(sqlite::sqlite3_sql(statement)).to_bytes();
-        if !(sql.starts_with(b"SELECT e.session_id, MIN")
+        if !(sql.starts_with(b"SELECT s.id, s.created_at")
             || sql.starts_with(b"SELECT id, last_event_ts FROM session")
             || sql.starts_with(b"SELECT session_id, ts, path, created"))
         {

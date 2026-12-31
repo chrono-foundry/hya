@@ -1,17 +1,15 @@
 //! Values exchanged by the session log, its readers and the durable writer.
 use hya_domain::domain::{AgentName, Event, EventSeq, MessageId, ProjectId, SessionId};
 
-/// One session row from `list_sessions`: id, time bounds, and event count.
+/// One session row from `list_sessions`: id and time bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     /// Session identity.
     pub session: SessionId,
-    /// Earliest event timestamp in the log (unix millis).
+    /// Creation time, that of the first event (unix millis).
     pub started_millis: i64,
     /// Latest event timestamp in the log (unix millis).
     pub updated_millis: i64,
-    /// Number of rows in `event_log` for this session.
-    pub events: u64,
 }
 
 /// One Project row with its ordered roots.

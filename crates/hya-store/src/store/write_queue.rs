@@ -6,7 +6,6 @@
 
 use crate::store::error::sqlite;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,7 +23,7 @@ use crate::store::projection_cache::{
     Folded, PreparedFold, ProjectionCache, STATEFUL_PUBLICATION_LIMIT, encode_snapshot_bounded,
     is_snapshot_too_large,
 };
-use crate::store::session_index::SessionSummaryIndex;
+use crate::store::session_index::{self, SessionSummaryIndex};
 use crate::store::session_placement::PlacementFeed;
 use crate::store::wal::{self, WalCheckpointer};
 use hya_session::store::BundleClaim;
@@ -907,13 +906,7 @@ impl WriteQueue {
         let id_path = db_path.clone();
         let (db_identity, wal_bytes) = crate::store::run_on_detached_thread(move || {
             let identity = FileIdentity::read(&id_path)?;
-            let mut wal_path = id_path.into_os_string();
-            wal_path.push("-wal");
-            let bytes = match std::fs::metadata(wal_path) {
-                Ok(metadata) => metadata.len(),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                Err(error) => return Err(sqlite(sqlx::Error::Io(error))),
-            };
+            let bytes = wal::wal_bytes(&id_path).map_err(|e| sqlite(sqlx::Error::Io(e)))?;
             Ok((identity, bytes))
         })
         .await?;
@@ -1277,8 +1270,7 @@ impl WriteQueue {
     }
 
     /// Lazily seed the in-memory session summary index so non-empty databases
-    /// skip the full-log `GROUP BY` scan at `connect()`. The scan reads a
-    /// snapshot from `reads`; the writer barrier covers only the later tail.
+    /// read no session row at `connect()`.
     pub(crate) async fn ensure_session_index_seeded(
         &self,
         reads: &sqlx::SqlitePool,
@@ -1291,15 +1283,18 @@ impl WriteQueue {
         if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
             return Ok(());
         }
-        let seed = inner.session_index.read_seed(reads).await?;
+        // This read only warms the page cache, so the one under the barrier is short.
+        let mut conn = reads.acquire().await.map_err(sqlite)?;
+        session_index::read_rows(&mut conn, true, None).await?;
+        drop(conn);
         let _guard = self.acquire_raw_barrier().await?;
         if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
             return Ok(());
         }
-        inner
-            .session_index
-            .finish_seed(&inner.writer_pool, seed)
-            .await
+        let mut conn = inner.writer_pool.acquire().await.map_err(sqlite)?;
+        let entries = session_index::read_rows(&mut conn, true, None).await?;
+        inner.session_index.seed(entries);
+        Ok(())
     }
 
     /// Wait for queued appends ahead to complete, then acquire an exclusive writer tx and guard.
