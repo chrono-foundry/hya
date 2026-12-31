@@ -258,6 +258,16 @@ fn resolve_js_specs(specs: Vec<PluginSpec>) -> Vec<PluginSpec> {
 }
 
 pub fn project_plugins_digest(root: &Path, hasher: &mut Sha256) -> bool {
+    project_plugins_digest_with_manifests(root, hasher, |_| {})
+}
+
+/// Observe each manifest path before reading it so callers can detect later
+/// edits without walking the plugin directories again.
+pub fn project_plugins_digest_with_manifests(
+    root: &Path,
+    hasher: &mut Sha256,
+    mut observe: impl FnMut(&Path),
+) -> bool {
     let dirs = match sorted_plugin_dirs(root) {
         Ok(Some(d)) => d,
         Ok(None) => {
@@ -273,7 +283,9 @@ pub fn project_plugins_digest(root: &Path, hasher: &mut Sha256) -> bool {
     for dir in dirs {
         hasher.update(b"plugin-entry\0");
         hasher.update(dir.as_os_str().as_encoded_bytes());
-        match std::fs::read(dir.join("plugin.toml")) {
+        let manifest = dir.join("plugin.toml");
+        observe(&manifest);
+        match std::fs::read(manifest) {
             Ok(b) => {
                 any = true;
                 hasher.update(b"manifest\0");

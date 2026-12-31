@@ -93,6 +93,7 @@ struct ProjectSources {
     bundle_inputs: Option<[u8; 32]>,
     bundle_input_generation: Option<(u64, u64)>,
     settings_stamps: Vec<[Option<Stamp>; 3]>,
+    plugin_stamps: Vec<(PathBuf, Option<Stamp>)>,
     plugins: ProjectPlugins,
     inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
@@ -134,6 +135,7 @@ struct PublishedBundle {
     sources: BTreeMap<SourceKey, LoadedBundle>,
 }
 struct ScopeInputs {
+    plugin_stamps: Vec<(PathBuf, Option<Stamp>)>,
     fingerprint: [u8; 32],
     bundle_inputs: [u8; 32],
     permission_preset: Option<String>,
@@ -813,6 +815,9 @@ impl ProjectScopeRefresh {
             && runtime.scope_overlay(&key).is_some()
             && state.policy.as_ref().is_none_or(|p| p.roots == all_roots)
             && permissions_unchanged
+            // A turn can follow a manifest edit before the watcher delivers it.
+            // Only stat paths found by the last scan of these trusted roots.
+            && state.plugin_stamps.iter().all(|(path, old)| Stamp::read(path) == *old)
         {
             return Ok(false);
         }
@@ -833,6 +838,7 @@ impl ProjectScopeRefresh {
             h.update(base.revision.to_le_bytes());
             ScopeInputs {
                 fingerprint: h.finalize().into(),
+                plugin_stamps: Vec::new(),
                 bundle_inputs: [0; 32],
                 permission_preset: self.permissions.as_ref().and_then(|p| p.preset.clone()),
                 plugins: BTreeMap::new(),
@@ -869,6 +875,7 @@ impl ProjectScopeRefresh {
         state.bundle_inputs = Some(inputs.bundle_inputs);
         state.bundle_input_generation = input_gen;
         state.settings_stamps = settings_stamps;
+        state.plugin_stamps = inputs.plugin_stamps;
         state.permissions_snapshot = Some(snap);
         if !explicit
             && !skill_roots_changed
@@ -1289,6 +1296,7 @@ impl ScopeInputs {
                 .map_err(inv_err)?;
             let inline = report.settings.file.bundles.inline;
             let permission_preset = report.settings.file.permission_preset;
+            let mut plugin_stamps = Vec::new();
             let plugins = if plugins_enabled {
                 report.settings.file.plugins
             } else {
@@ -1310,7 +1318,13 @@ impl ScopeInputs {
                 for r in &roots {
                     ph.update(b"root\0");
                     ph.update(r.as_os_str().as_encoded_bytes());
-                    crate::app::plugins::project_plugins_digest(r, &mut ph);
+                    crate::app::plugins::project_plugins_digest_with_manifests(
+                        r,
+                        &mut ph,
+                        |path| {
+                            plugin_stamps.push((path.to_owned(), Stamp::read(path)));
+                        },
+                    );
                 }
             }
             let p_dig: [u8; 32] = ph.finalize().into();
@@ -1334,6 +1348,7 @@ impl ScopeInputs {
                 h.update(serde_json::to_vec(order).map_err(|e| CoreError::Invalid(e.to_string()))?);
             }
             Ok(Self {
+                plugin_stamps,
                 fingerprint: h.finalize().into(),
                 bundle_inputs,
                 permission_preset,
@@ -1969,6 +1984,24 @@ async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> a
         state.lock().await.tool_priority[&canon_project]["grep"],
         ["acme/a"]
     );
+    // A manifest edit must be visible on the next bind even before a file event.
+    let plugin = canon_project.join(".hya/plugins/example");
+    std::fs::create_dir_all(&plugin)?;
+    let manifest = plugin.join("plugin.toml");
+    let disabled = r#"id = "example"
+command = ["example"]
+enabled = false
+"#;
+    std::fs::write(&manifest, disabled)?;
+    refresh.refresh_scope_explicit(&runtime, &scope).await?;
+    let before = state.lock().await.attempted;
+    let scans = refresh.scope_input_scans.load(Ordering::Relaxed);
+    refresh.refresh_scope(&runtime, &scope).await?;
+    assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), scans);
+    std::fs::write(&manifest, format!("{disabled}timeout_ms = 1234\n"))?;
+    refresh.refresh_scope(&runtime, &scope).await?;
+    assert_ne!(state.lock().await.attempted, before);
+
     std::fs::write(&project_config, "[broken")?;
     assert!(refresh.refresh_scope(&runtime, &scope).await.is_err());
     Ok(())
