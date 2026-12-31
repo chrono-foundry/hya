@@ -120,8 +120,8 @@ hya auth login grok --oauth grok-build     # Sign in with a Grok subscription
 ### Everyday CLI Commands
 
 ```sh
-hya                                        # Open Terminal TUI + WebUI (auto-starts local daemon)
-hya -c                                     # Resume the most recent session for this directory
+hya                                        # Open Terminal TUI + WebUI on the latest conversation here (auto-starts local daemon)
+hya -c                                     # Continue the most recent session here that is not archived
 hya -r                                     # Pick from active or archived sessions
 hya exec "summarize src/main.rs"           # Single headless turn (add --json for JSONL events)
 hya -p "explain this diff"                 # Shortcut for a single print-and-exit turn

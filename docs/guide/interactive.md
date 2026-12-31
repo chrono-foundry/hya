@@ -45,11 +45,15 @@ The terminal and browser share a local server. To follow the same conversation, 
 ## Starting, resuming, and switching sessions
 
 ```sh
-hya                  # Open a fresh session in the current folder
-hya -c               # Continue the most recent session in this folder (--continue)
+hya                  # Reopen this Project's latest conversation, or start its first one
+hya -c               # Continue its most recent session that is not archived (--continue)
 hya -r               # Pick any past session from an interactive list (--resume)
 hya -r hysec_01J...  # Reopen a specific session by ID
 ```
+
+Plain `hya` picks up where you left off, also after `/exit`: it unarchives the conversation it opens. A conversation waiting for your approval or answer comes first. Sessions without any message, such as an empty one created by another client, are not reopened; one whose prompts you all undid is, so **`/redo`** still works. If the Project has no conversation yet, `hya` starts a new session. Type **`/new`** when you want a fresh context.
+
+`hya -c` never reopens an archived session. `/exit` archives, so after it use plain `hya`, `hya -r` or `/resume`.
 
 Use these commands to start a separate conversation or leave the current one:
 

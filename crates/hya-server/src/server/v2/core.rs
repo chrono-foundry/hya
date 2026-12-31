@@ -319,8 +319,10 @@ fn collect_trust(
     }
     Ok((entries, trusted))
 }
-/// The newest durable root of the Project, preferring roots whose tree has a
-/// pending interaction. Loads projections only to skip ephemeral candidates.
+/// The newest saved conversation of the Project, preferring roots whose tree
+/// has a pending interaction. Loads projections only to skip roots without a
+/// message or a request, such as an empty session another client created.
+/// Undone messages count: they are hidden until the next prompt.
 async fn pick_project_default<'a>(
     st: &ServerState,
     placed: &'a [PlacedRow],
@@ -355,7 +357,11 @@ async fn pick_project_default<'a>(
     let candidates: Vec<&SessionInfo> = asked.chain(&roots).copied().collect();
     for r in candidates {
         let p = st.proj(r.session).await?;
-        if !p.session.ephemeral {
+        let s = &p.session;
+        if !s.messages.is_empty()
+            || s.revert.is_some()
+            || (waiting.contains(&r.session) && !s.ephemeral)
+        {
             return Ok(Some((r, p)));
         }
     }
@@ -505,18 +511,22 @@ pub(super) async fn hydrate_tui(
         }
     } else if !req.resume_picker && req.continue_session {
         if let Some(pid) = active_model.as_ref().map(|p| p.id) {
-            let matching = placed.iter().filter(|(_, p)| {
-                p.as_ref()
-                    .is_some_and(|p| p.parent.is_none() && !p.archived && p.project == Some(pid))
-            });
-            if let Some((r, _)) = pick_newest(matching) {
+            let (archived, open): (Vec<_>, Vec<_>) = placed
+                .iter()
+                .filter_map(|row| Some((row, row.1.as_ref()?)))
+                .filter(|(_, p)| p.parent.is_none() && p.project == Some(pid))
+                .partition(|(_, p)| p.archived);
+            if let Some((r, _)) = pick_newest(open.into_iter().map(|(row, _)| row)) {
                 let p = st.proj(r.session).await?;
                 let info = info_ctx
                     .render_one(r.session, &p, (r.started_millis, r.updated_millis))
                     .await?;
                 (init_id, init_info, init_proj) = (Some(r.session), Some(info), Some(p));
-            } else {
+            } else if archived.is_empty() {
                 init_missing = " · no earlier session in this project".into();
+            } else {
+                init_missing =
+                    " · every session of this project is archived · /resume reopens one".into();
             }
         } else {
             init_missing = if req.remote {

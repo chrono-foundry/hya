@@ -1125,6 +1125,59 @@ async fn tui_hydrate_and_tail_before_message_pagination() {
     assert!(remote.get("activeProject").is_none());
     assert!(remote.get("initialSession").is_none());
 
+    // 7. A plain start keeps to conversations: an empty session that another client created later
+    // is not one. `--continue` takes no archived session and says so.
+    let other = ok_post(
+        &app,
+        "/v2/sessions",
+        json!({"projectId": project_id, "workdir": dir_str}),
+    )
+    .await;
+    let other = id_str(&other["session"]["id"]);
+    ok_patch(
+        &app,
+        &format!("/v2/sessions/{other}"),
+        json!({"title": "made by an API client"}),
+    )
+    .await;
+    let plain = json!({"directory": dir_str, "ensureProject": true, "createEphemeralIfNone": true, "unarchiveInitial": true});
+    let start = ok_post(&app, "/v2/tui-hydrate", plain.clone()).await;
+    assert_eq!(start["initialSession"]["id"], json!(session_id));
+    for id in [&session_id, &other] {
+        ok_patch(
+            &app,
+            &format!("/v2/sessions/{id}"),
+            json!({"archived": true}),
+        )
+        .await;
+    }
+    let continued = ok_post(
+        &app,
+        "/v2/tui-hydrate",
+        json!({"directory": dir_str, "ensureProject": true, "continueSession": true}),
+    )
+    .await;
+    assert!(continued.get("initialSession").is_none(), "{continued}");
+    let missing = continued["initialSessionMissing"].as_str().unwrap();
+    assert!(missing.contains("archived"), "{missing}");
+    let start = ok_post(&app, "/v2/tui-hydrate", plain.clone()).await;
+    assert_eq!(start["initialSession"]["id"], json!(session_id));
+    assert!(start["initialSession"].get("archived").is_none(), "{start}");
+
+    // 8. Undoing every prompt leaves a conversation that `/redo` can bring back, so it reopens too.
+    let mut undone = Value::Null;
+    for _ in 0..3 {
+        undone = ok_post(
+            &app,
+            &format!("/v2/sessions/{session_id}/revert"),
+            json!({}),
+        )
+        .await;
+    }
+    assert_eq!(undone["session"]["revert"]["hiddenMessages"], json!(6));
+    let start = ok_post(&app, "/v2/tui-hydrate", plain).await;
+    assert_eq!(start["initialSession"]["id"], json!(session_id));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
