@@ -1253,7 +1253,7 @@ impl InstalledBundleRefresh {
                 .map_err(CoreError::bundle)?,
         );
         let providers = self.providers.get().and_then(Weak::upgrade);
-        let provider_pub = match &providers {
+        let mut provider_pub = match &providers {
             Some(providers) => {
                 let bundles = composition.providers();
                 providers
@@ -1386,6 +1386,8 @@ impl InstalledBundleRefresh {
             }
             if let Some(providers) = &providers {
                 let bundles = composition.providers();
+                // It holds the lock that the next line takes.
+                provider_pub = None;
                 if let Some(pub_upd) = providers
                     .prepare_bundle_publication(&bundles, &installed_at)
                     .await?
