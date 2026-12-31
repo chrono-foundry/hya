@@ -1268,7 +1268,11 @@ fn an_account_stays_with_the_first_installed_provider_of_its_protocol() -> TestR
     let lost = ["hya.oauth/chat-plan", "hya.provider/chat"]
         .map(|point| format!("{point} [acme/zeta,acme/alpha]"));
     assert_eq!(names()?, [lost, builtin.clone()].concat());
-    assert!(hya(&["bus", "inspect", "hya.provider/own"])?.contains("acme/alpha"));
+    let own = hya(&["bus", "inspect", "hya.provider/own"])?;
+    assert!(
+        own.contains("acme/alpha") && own.contains("native"),
+        "{own}"
+    );
 
     // Without the first one, the next has the names, in the running server too.
     hya(&["bundle", "remove", "-y", "acme/zeta"])?;

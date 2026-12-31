@@ -1436,7 +1436,16 @@ impl RuntimeCandidate {
             installed_at: src.installed_at,
             claims: src.provider_claims.clone(),
         });
-        nodes.extend(elect_providers(offers.collect()).1);
+        let mut served = elect_providers(offers.collect()).1;
+        for src in sources.values() {
+            let label = src.provider_label();
+            for node in served.iter_mut().filter(|n| n.provider_id == label) {
+                node.instance_id = src.bus_instance;
+                let declared = src.mount_nodes.iter().find(|m| m.point == node.point);
+                node.supports_stream = declared.is_some_and(|m| m.supports_stream);
+            }
+        }
+        nodes.extend(served);
         let (reducers, refused) = reducer_nodes(sources.values());
         nodes.extend(reducers);
         let own = catalog.core_agent_id().map(|id| format!("hya.agent/{id}"));
