@@ -55,7 +55,7 @@ pub const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
 pub const MAX_METADATA_ITEMS: usize = 128;
 const OUT: usize = MAX_CODING_OUTPUT_BYTES;
 const M_LG: &str = "display groups rows preview output text entries loaded noopLocations matches files jobs running";
-const M_SM: &str = "artifact originalBytes returnedBytes compressionStrategy truncated nextOffset classification recovered bytes hardLink count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning background jobId logPath tty service notify status pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
+const M_SM: &str = "artifact originalBytes returnedBytes compressionStrategy truncated nextOffset classification recovered bytes hardLink handle postWriteNormalized count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning background jobId logPath tty service notify status pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
 const T_DP: &str = "content stdout stderr paths matches files command";
 const T_SM: &str =
     "exit_code exit ok bytes created replaced total status still_running timed_out timeout job_id";
@@ -488,6 +488,30 @@ mod tests {
                 .unwrap()
                 .starts_with("[tool output truncated:")
         );
+    }
+
+    #[test]
+    fn small_write_and_edit_results_carry_no_truncation_flags() {
+        let filediff = json!({"file": "/w/a.txt", "patch": "+1\n", "additions": 1, "deletions": 0});
+        for (policy, output) in [
+            (
+                ToolResultPolicy::Coding,
+                json!({"title": "a.txt", "output": "Wrote 1 bytes to a.txt.", "ok": true, "bytes": 1, "created": true,
+                    "metadata": {"path": "/w/a.txt", "bytes": 1, "existed": false, "created": true, "postWriteNormalized": true, "diagnostics": {}}}),
+            ),
+            (
+                ToolResultPolicy::Coding,
+                json!({"title": "local://a.txt", "output": "Wrote 1 bytes to local://a.txt.", "ok": true, "bytes": 1,
+                    "metadata": {"path": "/w/a.txt", "bytes": 1, "existed": true, "created": false, "handle": "local://a.txt"}}),
+            ),
+            (
+                ToolResultPolicy::CodingWithDiff,
+                json!({"title": "a.txt", "output": "Replaced 1 occurrence in a.txt.", "replaced": 1, "created": false,
+                    "metadata": {"path": "/w/a.txt", "bytes": 1, "diff": "+1\n", "filediff": filediff, "postWriteNormalized": true}}),
+            ),
+        ] {
+            assert_eq!(cap_tool_output_with_policy(output.clone(), policy), output);
+        }
     }
 
     #[test]
