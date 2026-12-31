@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { CLAUDE_OAUTH_TYPE } from "./oauth";
 
 export type TransportMode = "auto" | "sdk" | "messages";
@@ -13,6 +13,7 @@ export interface BundleConfig {
 
 const DEFAULT_ANTHROPIC_HOSTS = new Set(["api.anthropic.com"]);
 const SDK_ALIASES = new Set(["claude-sdk", "anthropic-sdk"]);
+const HOST_CONFIG_SUFFIX = join(sep, "bundles", "hya", "provider-anthropic.toml");
 export const CLAUDE_OAUTH_ENDPOINT_ERROR = "Claude OAuth credentials require the default Anthropic base_url";
 
 /**
@@ -61,22 +62,21 @@ export function parseBundleConfigToml(raw: string): BundleConfig {
 }
 
 export function loadBundleConfig(env: Record<string, string | undefined> = process.env): BundleConfig {
-  const hostFile = env.HYA_BUNDLE_CONFIG_FILE?.trim() || undefined;
   const legacyPath = env.HYA_BUNDLE_CONFIG_PATH?.trim() || undefined;
-  const defaultPath = defaultBundleConfigPath(env);
-  const path = hostFile ?? legacyPath ?? defaultPath;
+  const path = bundleConfigPath(env);
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     // Hya host unconditionally exports HYA_BUNDLE_CONFIG_FILE pointing at the default user
-    // bundle config path even before the user creates that file. Only ENOENT at that default
-    // path (with no explicit HYA_BUNDLE_CONFIG_PATH override) falls back to defaults.
+    // bundle config path even before the user creates that file. The config root moves with
+    // XDG_CONFIG_HOME, HYA_HOME and the profile, but the path below it does not. Only ENOENT
+    // there (with no explicit HYA_BUNDLE_CONFIG_PATH override) falls back to defaults.
     // Missing custom HYA_BUNDLE_CONFIG_FILE paths, missing HYA_BUNDLE_CONFIG_PATH files,
     // non-ENOENT read errors, and parse errors always throw so a missing custom SDK config
     // never silently falls back to Messages.
-    const isDefaultPath = resolve(path) === resolve(defaultPath);
+    const isDefaultPath = resolve(path).endsWith(HOST_CONFIG_SUFFIX);
     if (code === "ENOENT" && isDefaultPath && legacyPath === undefined) {
       return { transport: "auto" };
     }

@@ -263,7 +263,7 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
         const initResp = await transport.request("initialize", { protocolVersion: "2025-11-25" });
         expect((initResp.result as Record<string, unknown>).serverInfo).toEqual({
           name: "hya",
-          version: "0.4.5",
+          version: "0.4.6",
         });
         mcpToolsListResult = await transport.request("tools/list");
 
@@ -814,6 +814,12 @@ test("host config file takes precedence, default-path ENOENT falls back to auto,
     const defaultPath = defaultBundleConfigPath(defaultEnv);
     expect(loadBundleConfig(defaultEnv)).toEqual({ transport: "auto" });
     expect(loadBundleConfig({ ...defaultEnv, HYA_BUNDLE_CONFIG_FILE: defaultPath })).toEqual({
+      transport: "auto",
+    });
+
+    // HYA_HOME and profiles move the config root that the host exports.
+    const moved = join(dir, "home", "config", "bundles", "hya", "provider-anthropic.toml");
+    expect(loadBundleConfig({ ...defaultEnv, HYA_BUNDLE_CONFIG_FILE: moved })).toEqual({
       transport: "auto",
     });
 
