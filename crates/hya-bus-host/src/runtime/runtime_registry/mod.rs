@@ -398,8 +398,8 @@ impl RuntimeSnapshot {
     pub fn default_tool_order(&self, offers: Vec<ToolOffer>) -> ToolPriority {
         // The order does not depend on the switches for the builtins.
         let whole = &host(&self.sources).whole;
-        let agentless = agentless(&self.catalog);
-        let mut nodes = tool_nodes(&self.sources, &agentless, whole, &[]);
+        let shared = shared(&self.catalog);
+        let mut nodes = tool_nodes(&self.sources, &shared, whole, &[]);
         nodes.retain(|n| {
             n.provider_id == BUILTIN_MOUNT_PEER || n.provider_id.starts_with("plugin:")
         });
@@ -1436,7 +1436,7 @@ impl RuntimeCandidate {
             scope_priority,
             ..
         } = self;
-        let agentless = agentless(&catalog);
+        let shared = shared(&catalog);
         // The table, the name masks and the registered tools all follow from
         // these nodes, so they agree on who serves a name.
         let own = host(&sources);
@@ -1444,14 +1444,14 @@ impl RuntimeCandidate {
         let mut nodes = if no_tools {
             Vec::new()
         } else {
-            tool_nodes(&sources, &agentless, &own.tools, &own.kernel)
+            tool_nodes(&sources, &shared, &own.tools, &own.kernel)
         };
         for src in unavailable.iter().filter_map(|id| sources.get(id)) {
             let label = src.provider_label();
             let own = nodes.iter_mut().filter(|n| n.provider_id == label);
             own.for_each(|node| node.available = false);
         }
-        nodes.extend(named_nodes(&sources, &agentless));
+        nodes.extend(named_nodes(&sources, &shared));
         let offers = sources.values().map(|src| ProviderOffer {
             bundle: src.provider_label(),
             installed_at: src.installed_at,
@@ -1631,7 +1631,7 @@ impl RuntimeCandidate {
             {
                 for alias in &ex.aliases {
                     // A private tool never takes a name from a public one.
-                    let taken = is_private(src, &agentless) && reg.resolve(alias).is_some();
+                    let taken = is_private(src, &shared) && reg.resolve(alias).is_some();
                     if !masks.contains_key(alias) && !taken {
                         reg.set_alias(alias, &ex.canonical_name);
                     }
@@ -3299,8 +3299,8 @@ impl TurnBinding {
                     .is_some_and(|r| r.kind == PreparedRuntimeKind::Native)
         })
     }
-    fn is_agentless_bundle(&self, bid: &str) -> bool {
-        self.snapshot.directory.agentless(bid)
+    fn is_shared_bundle(&self, bid: &str) -> bool {
+        self.snapshot.directory.shared(bid)
     }
     fn installed_stateful_hooks(&self) -> impl Iterator<Item = &HookEntry> {
         let pdirs = self.project_bundle_dirs();
@@ -3447,7 +3447,7 @@ impl TurnBinding {
         let bundles = sources.clone().filter(|s| {
             s.id.kind == RuntimeSourceKind::Bundle
                 && owner != Some(s.id.configured_id())
-                && self.is_agentless_bundle(s.id.configured_id())
+                && self.is_shared_bundle(s.id.configured_id())
         });
         let ph = plugins(false)
             .chain(bundles)
@@ -4354,7 +4354,9 @@ impl TurnBinding {
             }
         }
         let hsrc = |s: &RuntimeSource| {
-            s.id.kind != RuntimeSourceKind::Bundle || self.is_agentless_bundle(&s.id.configured_id)
+            s.id.kind != RuntimeSourceKind::Bundle
+                || (policy.bundle_id.as_deref() != Some(s.id.configured_id())
+                    && self.is_shared_bundle(s.id.configured_id()))
         };
         let snap = match policy.plane {
             AgentToolPlane::InternalPublic => &self.snapshot.basic_tools,
@@ -5119,8 +5121,8 @@ fn permission_effect_class(permission: ToolPermission) -> EffectClass {
 }
 
 /// Whether only the agents of the bundle itself see what it exports.
-fn is_private(src: &RuntimeSource, agentless: &HashSet<&str>) -> bool {
-    src.id.kind == RuntimeSourceKind::Bundle && !agentless.contains(src.id.configured_id())
+fn is_private(src: &RuntimeSource, shared: &HashSet<&str>) -> bool {
+    src.id.kind == RuntimeSourceKind::Bundle && !shared.contains(src.id.configured_id())
 }
 
 /// Whether the builtin `name` stays. Only a tool that declares it as such
@@ -5174,11 +5176,11 @@ fn host(sources: &BTreeMap<RuntimeSourceId, RuntimeSource>) -> &HostTools {
         .unwrap_or_else(|| unreachable!("every catalog has a Host source"))
 }
 
-/// The bundles without agents, whose tools every agent may use.
-fn agentless(catalog: &AgentCatalog) -> HashSet<&str> {
+/// The bundles whose tools every agent may use.
+fn shared(catalog: &AgentCatalog) -> HashSet<&str> {
     let bundles = catalog.bundles().bundles().iter();
     bundles
-        .filter(|b| b.agents().is_empty())
+        .filter(|b| crate::bundle::shares_resources(b))
         .map(|b| b.identity().id.as_str())
         .collect()
 }
@@ -5187,14 +5189,14 @@ fn agentless(catalog: &AgentCatalog) -> HashSet<&str> {
 /// tool without exporting one is no provider of it.
 fn tool_nodes(
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
-    agentless: &HashSet<&str>,
+    shared: &HashSet<&str>,
     host: &ToolRegistrySnapshot,
     kernel: &[ToolSchema],
 ) -> Vec<MountNode> {
     let mut nodes = Vec::new();
     for src in sources.values() {
         for ex in &src.exports {
-            let aliases = ex.aliases.iter().filter(|_| !is_private(src, agentless));
+            let aliases = ex.aliases.iter().filter(|_| !is_private(src, shared));
             for name in std::iter::once(&ex.canonical_name).chain(aliases) {
                 let effect = Some(effect_class_for_export(ex));
                 nodes.push(src.tool_node(name, &ex.canonical_name, effect));
@@ -5290,7 +5292,7 @@ pub fn elected_reducers(sources: &[RuntimeSource]) -> Result<ReducerRegistry, St
 /// all agents may use.
 fn named_nodes(
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
-    agentless: &HashSet<&str>,
+    shared: &HashSet<&str>,
 ) -> Vec<MountNode> {
     let mut nodes = Vec::new();
     for src in sources.values() {
@@ -5311,7 +5313,7 @@ fn named_nodes(
             add("hya.driver", driver.name(), &[]);
         }
         let skills = src.skills.iter();
-        for skill in skills.filter(|_| !is_private(src, agentless)) {
+        for skill in skills.filter(|_| !is_private(src, shared)) {
             add("hya.skill", &skill.local_id, &skill.aliases);
         }
     }

@@ -359,6 +359,83 @@ for line in sys.stdin:
     env
 }
 
+/// A Claude plugin applies to the whole session: its guard, skills and commands reach the main
+/// agent also when it brings agents, with the names and file modes Claude Code accepts.
+#[tokio::test]
+async fn claude_plugin_with_agents_guards_the_main_agent() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = E2eEnvBuilder::new().build().await.expect("e2e env");
+    let tmp = TempDir::new("claude-agents");
+    let root = tmp.path().join("team-guard");
+    let guard = "#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"block\",\"reason\":\"MAIN_AGENT_GUARDED\"}'\n";
+    for (path, text) in [
+        (
+            ".claude-plugin/plugin.json",
+            r#"{"name":"team-guard","version":"1.0.0"}"#,
+        ),
+        (
+            "agents/reviewer.md",
+            "---\nname: reviewer\ndescription: Reviews code\n---\nReview.\n",
+        ),
+        (
+            "skills/house-rules/SKILL.md",
+            "---\nname: house-rules\ndescription: The rules\n---\nHOUSE_RULES_BODY\n",
+        ),
+        // Claude Code names a command after its file.
+        (
+            "commands/ship-it.md",
+            "---\ndescription: Ship the change\n---\nSHIP_IT_BODY\n",
+        ),
+        ("hooks/guard.sh", guard),
+        (
+            "hooks/hooks.json",
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh"}]}]}}"#,
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    // The hook runs the script itself, so it depends on the executable bit.
+    let script = root.join("hooks/guard.sh");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let install = env
+        .backend
+        .bundle_cli(&[
+            "bundle",
+            "install",
+            "-y",
+            "--claude",
+            root.to_str().unwrap(),
+        ])
+        .unwrap();
+    crate::common::assert_success(&install);
+
+    std::fs::write(env.backend.project().join("secret.txt"), "UNGUARDED_TEXT").unwrap();
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step("read", json!({"path": "secret.txt"})),
+        tool_step("skill", json!({"name": "house-rules"})),
+        tool_step("skill", json!({"name": "ship-it"})),
+        text_step("DONE"),
+    ]);
+    let session = env.create_session().await.unwrap();
+    env.prompt(session, "work").await.unwrap();
+    let seen = env.fake.request_text_from(before + 3);
+    for expected in ["MAIN_AGENT_GUARDED", "HOUSE_RULES_BODY", "SHIP_IT_BODY"] {
+        assert!(seen.contains(expected), "missing {expected}: {seen}");
+    }
+    assert!(!seen.contains("UNGUARDED_TEXT"), "{seen}");
+    assert!(
+        env.list_agents()
+            .await
+            .unwrap()
+            .to_string()
+            .contains("reviewer")
+    );
+}
+
 async fn bundle_process_mcp_hooks_js_and_live_config(env: E2eEnv) -> E2eEnv {
     let tmp = TempDir::new("bundle-process");
     let original_pid = env.backend.pid();

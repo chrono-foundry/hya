@@ -43,7 +43,7 @@ impl Bucket {
 
 struct Active {
     index: usize,
-    agentless: bool,
+    shared: bool,
 }
 
 #[derive(Default)]
@@ -67,17 +67,17 @@ impl SnapshotDirectory {
             .bundles()
             .bundles()
             .iter()
-            .map(|b| (b.identity().id.as_str(), b.agents().is_empty()))
+            .map(|b| (b.identity().id.as_str(), crate::bundle::shares_resources(b)))
             .collect();
         let mut dir = Self::default();
         let mut rows = 0;
         for source in sources {
-            let Some(&agentless) = ids.get(source.id.as_ref()) else {
+            let Some(&shared) = ids.get(source.id.as_ref()) else {
                 continue;
             };
             let index = dir.sources.len();
             dir.active
-                .insert(Arc::clone(&source.id), Active { index, agentless });
+                .insert(Arc::clone(&source.id), Active { index, shared });
             rows += source.offers.len();
             dir.sources.push(source);
         }
@@ -104,8 +104,8 @@ impl SnapshotDirectory {
         self.active.contains_key(id)
     }
 
-    pub(super) fn agentless(&self, id: &str) -> bool {
-        self.active.get(id).is_some_and(|slot| slot.agentless)
+    pub(super) fn shared(&self, id: &str) -> bool {
+        self.active.get(id).is_some_and(|slot| slot.shared)
     }
 
     pub(super) fn apis(&self, id: &str) -> Option<SourceApis> {
