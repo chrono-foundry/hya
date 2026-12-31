@@ -27,7 +27,7 @@ Hya reserves `hya.<kind>/<target>` for standard capabilities.
 
 - `hya.provider/<protocol>` and `hya.oauth/<sign-in type>`
 - `hya.uri/<scheme>` and `hya.driver/<name>` (including `hya.driver/hya.workspace.v1`)
-- `hya.reducer/<namespace>`, `hya.rewriter/<id>`, `hya.post_write/<id>`
+- `hya.reducer/<bundle ID>`, `hya.rewriter/<id>`, `hya.post_write/<id>`
 - `hya.skill/<name>`, `hya.agent/<id>`, `hya.command/<name>`
 - `hya.events/<topic>`
 
@@ -59,7 +59,7 @@ A topology determines whether one provider handles a call, several handlers run 
 
 <div id="bus-stack" data-tab="Stack">
 
-**`ExclusiveStack`** selects one active owner. [Tools](#tools-with-several-providers), [agents, skills and commands](#agents-skills-and-commands-with-several-providers), and [model protocols](#model-protocols-with-several-providers) have their own order. Other stacks rank by scope, then by `replaces` within a scope.
+**`ExclusiveStack`** selects one active owner. [Tools](#tools-with-several-providers), [agents, skills and commands](#agents-skills-and-commands-with-several-providers), [model protocols](#model-protocols-with-several-providers), and [drivers and bundle state](#drivers-and-bundle-state-with-several-providers) have their own order. Other stacks rank by scope, then by `replaces` within a scope.
 
 `hya.tool/*`, `hya.api/*`, `hya.provider/*`, `hya.oauth/*`, `hya.uri/*`, `hya.driver/*`, `hya.reducer/*`, `<ns>/<op>`
 
@@ -143,6 +143,27 @@ The first installed bundle that provides a model protocol, such as `anthropic`, 
 - **Mounts:** Hya mounts the names that a bundle registers when it loads. A manifest does not list them in `mounts`.
 
 </details>
+
+### Drivers and bundle state with several providers
+
+These follow the order of [agents, skills and commands](#agents-skills-and-commands-with-several-providers): the first installed bundle comes first, and one that declares a replacement takes the place of the bundle it names.
+
+- **Workspace driver:** The bundle that has `hya.driver/hya.workspace.v1` serves the workspace.
+- **Command drivers:** A command such as `hya goal` runs the driver of its own bundle, also when another bundle has a driver with the same name. Only a bundle that names that bundle in `overrides`, or in `replaces` of its `hya.driver/<name>` mount, runs instead.
+- **State:** Every bundle folds its own events. Another bundle can take over that state, for example as a successor. It must declare all of this, with the same schema as the mount of the original:
+
+```yaml
+mounts:
+  exports:
+    - point: hya.reducer/acme/notes
+      topology: exclusive
+      mode: scoped
+      replaces: [acme/notes]
+      schema_version: 1
+      schema_sha256: <64 hex digits>
+```
+
+The original must mount `hya.reducer/acme/notes` with its `schema_sha256` too. If the two differ, the original keeps its state, and `hya bus conflicts` says why. A takeover folds the recorded events again and changes none of them. Sessions keep the reducer that they started with until `/reload`.
 
 ## Who can call whom
 
@@ -314,7 +335,7 @@ If a call returns `UNAVAILABLE`, check for a repeated layer or a chain longer th
 <summary>Catalog updates and reducer replay</summary>
 
 - **Turn-idle snapshot swap:** Bundle updates hot-reload live into the daemon catalog. Active sessions switch snapshots atomically at turn-idle boundaries (or `/reload`).
-- **Reducer state takeover:** `Event::Extension` replay stays isolated by `owner_bundle` unless a replacement explicitly mounts `hya.reducer/<namespace>` with matching `(schema_version, schema_sha256)`.
+- **State:** A bundle folds the `Event::Extension` records of its own ID. See [how another bundle takes over](#drivers-and-bundle-state-with-several-providers).
 
 </details>
 

@@ -466,7 +466,7 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 <details class="guide-detail">
 <summary>Reducer failures and ownership changes</summary>
 
-**Failure isolation & cross-bundle takeover:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start. By default `Event::Extension` replay stays isolated by `owner_bundle`; a replacement bundle takes over a reducer view only when it explicitly mounts `hya.reducer/<namespace>` with a matching `(schema_version, schema_sha256)` contract digest.
+**Failure isolation & cross-bundle takeover:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start. By default `Event::Extension` replay stays isolated by `owner_bundle`; a replacement bundle [takes over the state](hya-bus.md#drivers-and-bundle-state-with-several-providers) only with an explicit `hya.reducer/<bundle ID>` mount of the same schema.
 
 </details>
 

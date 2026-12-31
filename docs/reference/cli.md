@@ -826,7 +826,7 @@ Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The command
 | --- | --- |
 | `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with a conflict. |
 | `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show one mount point: its active owner, order, conflicts and candidates (tier, runtime kind, execution mode, lazy state). For a tool such as `hya.tool/read`, this is the full provider order, with unavailable providers marked. |
-| `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List mount conflicts (an agent, skill, command or model protocol name that the first installed bundle keeps, a fallback, or a frozen mount), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
+| `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List mount conflicts (an agent, skill, command, driver or model protocol name that the first installed bundle keeps, a fallback, or a frozen mount), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
 
 </div>
 

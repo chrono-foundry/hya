@@ -158,6 +158,9 @@ fn conflict_reason_text(reason: ConflictReason) -> &'static str {
         ConflictReason::UndeclaredSameTierTie => {
             "providers of the same tier without `replaces`; disable or remove all but one of them"
         }
+        ConflictReason::ReducerSchema => {
+            "the `schema_version` and `schema_sha256` of the two `hya.reducer` mounts must match; the bundle keeps its own state"
+        }
         ConflictReason::ReplacesCycle => "cyclic replaces declarations between candidates",
     }
 }
@@ -193,7 +196,12 @@ fn diagnostics_to_pb(
                     candidates: candidates.clone(),
                     fallback_owner: fallback_provider.clone().unwrap_or_default(),
                     reason: match fallback_provider {
-                        Some(owner) if !candidates.contains(owner) => conflict_reason_text(*reason),
+                        Some(owner)
+                            if !candidates.contains(owner)
+                                || *reason != ConflictReason::UndeclaredSameTierTie =>
+                        {
+                            conflict_reason_text(*reason)
+                        }
                         Some(owner) if owner == "builtin" => BUILT_IN,
                         Some(_) => FIRST_INSTALLED,
                         None => conflict_reason_text(*reason),

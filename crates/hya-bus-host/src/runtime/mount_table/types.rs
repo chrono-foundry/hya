@@ -47,7 +47,7 @@ pub struct MountNode {
     pub needs_start: bool,
     /// Optional canonical target name (e.g. canonical tool name or URI scheme).
     pub canonical_name: Option<String>,
-    /// Optional schema digest (for contracts and `hya.reducer/<ns>` takeover checks).
+    /// Optional schema digest (for contracts and the state of a bundle).
     pub contract_digest: Option<[u8; 32]>,
     /// When the provider was first installed, in milliseconds. It orders tools and names.
     pub installed_at: i64,
@@ -108,6 +108,8 @@ pub enum ConflictReason {
     UndeclaredSameTierTie,
     /// Providers formed a cycle in their `replaces` declarations.
     ReplacesCycle,
+    /// A bundle cannot take over the state of another one with a different schema.
+    ReducerSchema,
 }
 
 /// Adjudicated exclusive stack for a mount point.

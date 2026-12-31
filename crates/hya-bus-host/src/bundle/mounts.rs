@@ -158,6 +158,19 @@ pub fn validate_mounts_decl(
                 "mounts.exports `{point_str}`: schema_sha256 must be 64 hex characters"
             )));
         }
+        if let MountPoint::System {
+            kind: SystemMountKind::Reducer,
+            target,
+        } = &raw.point
+            && target != bid
+            && !(raw.replaces.contains(target)
+                && raw.schema_version.is_some()
+                && raw.schema_sha256.is_some())
+        {
+            return Err(MountValidationError::Invalid(format!(
+                "mounts.exports `{point_str}`: to take over the state of another bundle, declare `replaces: [{target}]`, `schema_version` and `schema_sha256`"
+            )));
+        }
         let mut entry = raw.clone();
         entry.replaces.sort();
         entry.replaces.dedup();
@@ -331,7 +344,7 @@ pub fn auto_project_mounts(bundle: &Bundle) -> PreparedBundleMounts {
                 point,
                 topology: MountTopology::ExclusiveStack,
                 mode: ExecutionMode::Scoped,
-                replaces: Vec::new(),
+                replaces: collect_legacy_replaces(bid, bundle_ov, None),
                 before: Vec::new(),
                 after: Vec::new(),
                 contract: None,
@@ -527,6 +540,29 @@ mod tests {
             validate_mounts_decl("acme/bad", &reserved),
             Err(MountValidationError::ReservedTool { tool }) if tool == "todo"
         ));
+
+        let takeover = |replaces: &[&str], schema_version| PreparedBundleMounts {
+            exports: vec![MountExportDecl {
+                point: MountPoint::parse("hya.reducer/acme/notes").unwrap(),
+                topology: MountTopology::ExclusiveStack,
+                mode: ExecutionMode::Scoped,
+                replaces: replaces.iter().map(|id| (*id).to_owned()).collect(),
+                before: vec![],
+                after: vec![],
+                contract: None,
+                streams: false,
+                schema_version,
+                schema_sha256: Some("a".repeat(64)),
+            }],
+        };
+        assert!(validate_mounts_decl("acme/notes", &takeover(&[], None)).is_ok());
+        assert!(validate_mounts_decl("acme/new", &takeover(&["acme/notes"], Some(1))).is_ok());
+        for bad in [
+            takeover(&["acme/other"], Some(1)),
+            takeover(&["acme/notes"], None),
+        ] {
+            assert!(validate_mounts_decl("acme/new", &bad).is_err());
+        }
 
         let bad_pipeline = PreparedBundleMounts {
             exports: vec![MountExportDecl {

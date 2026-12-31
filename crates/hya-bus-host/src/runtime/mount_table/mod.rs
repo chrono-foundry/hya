@@ -172,6 +172,25 @@ impl BusMountTable {
         Some(&node.provider_id)
     }
 
+    /// Who serves a caller that means the layer of `provider` at an exclusive
+    /// mount: `provider`, or the first one that replaces it by a declaration.
+    #[must_use]
+    pub fn replacement(&self, point: &str, provider: &str) -> Option<&str> {
+        let stack = &self.exclusive(point)?.stack;
+        let own = stack.iter().position(|n| n.provider_id == provider)?;
+        let mut replaced = vec![stack[own].provider_id.as_str()];
+        for node in stack[..own].iter().rev() {
+            if node
+                .replaces
+                .iter()
+                .any(|id| replaced.contains(&id.as_str()))
+            {
+                replaced.push(&node.provider_id);
+            }
+        }
+        replaced.pop()
+    }
+
     /// All resolved mount entries keyed by mount point.
     #[must_use]
     pub fn entries(&self) -> &BTreeMap<String, ResolvedMount> {

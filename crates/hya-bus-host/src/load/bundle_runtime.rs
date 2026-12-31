@@ -215,6 +215,10 @@ impl crate::RuntimeSourceOwner for BundleOwner {
     fn drivers(&self) -> &[Arc<dyn crate::tool::host_runtime::NativeDriver>] {
         self.native.as_ref().map_or(&[], |n| &n.drivers)
     }
+    #[cfg(all(unix, feature = "native-v3"))]
+    fn reducers(&self) -> &[Arc<dyn crate::store::StatefulReducer>] {
+        self.native.as_ref().map_or(&[], |n| &n.reducers)
+    }
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             #[cfg(all(unix, feature = "native-v3"))]
@@ -652,16 +656,15 @@ pub async fn prepare_source(
             let provider = declares_providers.then(|| ProviderPeer::Native(generation));
             let stateful = crate::load::native_v3::is_stateful(bundle, &loaded);
             let has_modes = !permission_modes.is_empty();
-            let bundle_digest = Some(bundle.digest().to_owned());
             let descriptors =
                 crate::bundle::tool_descriptor_values(bundle).map_err(CoreError::Invalid)?;
-            let (tools, hooks, reducer) = if let Some(raw) = loaded.get_if_loaded() {
+            let (tools, hooks, reducers) = if let Some(raw) = loaded.get_if_loaded() {
                 (
                     crate::tool_loader::prepare_v3_tools(bundle, &descriptors, raw)
                         .map_err(CoreError::Invalid)?,
                     host.clone()
                         .native_hooks(bundle, PeerSource::Eager(raw), has_modes)?,
-                    raw.stateful_reducer_with_digest(bundle_digest)?,
+                    raw.stateful_reducers(bundle)?,
                 )
             } else {
                 let lazy = Arc::clone(&loaded) as Arc<dyn crate::tool_loader::LazyV3Loader>;
@@ -675,11 +678,7 @@ pub async fn prepare_source(
                     .map_err(CoreError::Invalid)?,
                     host.clone()
                         .native_hooks(bundle, PeerSource::Lazy(&loaded), has_modes)?,
-                    crate::tool_loader::stateful_reducer_lazy_with_digest(
-                        &loaded.description,
-                        lazy,
-                        bundle_digest,
-                    )?,
+                    crate::tool_loader::stateful_reducers_lazy(bundle, &loaded.description, &lazy)?,
                 )
             };
             let native_apis = PeerSource::Lazy(&loaded).apis(bundle)?;
@@ -688,7 +687,7 @@ pub async fn prepare_source(
             let native_gen = Arc::new(NativeGeneration {
                 loaded,
                 services,
-                reducer,
+                reducers,
                 governor,
                 retired: AtomicBool::new(false),
                 failed: AtomicBool::new(false),

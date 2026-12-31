@@ -36,11 +36,12 @@ use crate::{
     hooks::{HookChain, HookEntry, NativeHook},
     mount_table::effect_allowed,
     mount_table::{
-        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountPoint, MountTopology,
-        ProviderClaim, ProviderOffer, ResolvedMount, ScopeTier, ToolPriority, elect_providers,
-        layered_priority,
+        BusMountTable, ConflictReason, ExecutionMode, MountDiagnostic, MountNode, MountPoint,
+        MountTopology, ProviderClaim, ProviderOffer, ResolvedMount, ScopeTier, ToolPriority,
+        elect_providers, layered_priority,
     },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
+    store::{ReducerContract, ReducerRegistry, StoreError},
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::{
@@ -1436,6 +1437,8 @@ impl RuntimeCandidate {
             claims: src.provider_claims.clone(),
         });
         nodes.extend(elect_providers(offers.collect()).1);
+        let (reducers, refused) = reducer_nodes(sources.values());
+        nodes.extend(reducers);
         let own = catalog.core_agent_id().map(|id| format!("hya.agent/{id}"));
         let commands = BUILTIN_COMMANDS.iter();
         let commands = commands.map(|c| format!("hya.command/{}", c.name));
@@ -1451,6 +1454,7 @@ impl RuntimeCandidate {
         let extra_diags: Vec<MountDiagnostic> = isolated_sources
             .iter()
             .map(IsolatedSource::to_diagnostic)
+            .chain(refused)
             .collect();
         let mount_table = if scope_priority.is_empty() {
             build_mount_table(nodes, &sources, &tool_priority)
@@ -2755,9 +2759,13 @@ impl RuntimeRegistry {
             sources,
         }
     }
+    /// The driver `<bundle>:<name>`, or that of the bundle that replaces it.
     pub fn native_driver(&self, qualified: &str) -> Option<Arc<dyn NativeDriver>> {
         let ((bundle, name), a) = (qualified.split_once(':')?, self.active());
-        let owner = &a.sources.get(&RuntimeSourceId::bundle(bundle))?.owner;
+        let point = format!("hya.driver/{name}");
+        let owner = &a
+            .provider(a.mount_table.replacement(&point, bundle)?)?
+            .owner;
         let d = Arc::clone(owner.drivers().iter().find(|d| d.name() == name)?);
         struct Bound {
             d: Arc<dyn NativeDriver>,
@@ -3022,17 +3030,13 @@ impl TurnBinding {
                 .is_none_or(|roots| roots.iter().any(|root| dir.starts_with(root)))
     }
 
-    pub fn drivers_named<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> impl Iterator<Item = (&'a str, &'a dyn NativeDriver)> {
-        self.snapshot
-            .sources
-            .iter()
-            .filter_map(move |(id, source)| {
-                let driver = source.owner.drivers().iter().find(|d| d.name() == name)?;
-                Some((id.configured_id.as_str(), driver.as_ref()))
-            })
+    /// The driver that the `hya.driver/<name>` mount names, with its bundle.
+    pub fn driver(&self, name: &str) -> Option<(&str, &dyn NativeDriver)> {
+        let table = &self.snapshot.mount_table;
+        let owner = table.owner(&format!("hya.driver/{name}"))?;
+        let drivers = self.snapshot.provider(owner)?.owner.drivers();
+        let driver = drivers.iter().find(|d| d.name() == name)?;
+        Some((owner, driver.as_ref()))
     }
 
     getters! {
@@ -5189,8 +5193,63 @@ fn tool_nodes(
     nodes
 }
 
-/// Every provider of every name of a command, and of a skill that all agents
-/// may use.
+/// Who can fold the events of each bundle. A takeover whose contract is not that
+/// of the bundle itself is refused.
+fn reducer_nodes<'a>(
+    sources: impl Iterator<Item = &'a RuntimeSource> + Clone,
+) -> (Vec<MountNode>, Vec<MountDiagnostic>) {
+    let contracts = own_contracts(sources.clone());
+    let (mut nodes, mut refused) = (Vec::new(), Vec::new());
+    for src in sources {
+        for reducer in src.owner.reducers() {
+            let namespace = reducer.target_namespace();
+            let own = contracts.get(namespace);
+            let node = src.node(format!("hya.reducer/{namespace}"), ExecutionMode::Scoped);
+            if namespace == reducer.bundle_id()
+                || own.is_some_and(|own| own.admits(reducer.contract()))
+            {
+                nodes.push(node);
+            } else if own.is_some() {
+                refused.push(MountDiagnostic::MountConflict {
+                    point: node.point,
+                    tier: node.tier,
+                    candidates: vec![namespace.to_owned(), node.provider_id],
+                    fallback_provider: Some(namespace.to_owned()),
+                    reason: ConflictReason::ReducerSchema,
+                });
+            }
+        }
+    }
+    (nodes, refused)
+}
+
+fn own_contracts<'a>(
+    sources: impl Iterator<Item = &'a RuntimeSource>,
+) -> BTreeMap<String, ReducerContract> {
+    sources
+        .flat_map(|src| src.owner.reducers())
+        .filter(|r| r.target_namespace() == r.bundle_id())
+        .map(|r| (r.bundle_id().to_owned(), r.contract()))
+        .collect()
+}
+
+/// The reducers that the mount table of `sources` elects.
+pub fn elected_reducers(sources: &[RuntimeSource]) -> Result<ReducerRegistry, StoreError> {
+    let (nodes, _) = reducer_nodes(sources.iter());
+    let table = BusMountTable::build(nodes, &ToolPriority::new());
+    let elected = sources.iter().flat_map(|src| {
+        let label = src.provider_label();
+        let (reducers, table) = (src.owner.reducers().iter(), &table);
+        reducers.filter(move |r| {
+            let point = format!("hya.reducer/{}", r.target_namespace());
+            table.owner(&point) == Some(label.as_str())
+        })
+    });
+    ReducerRegistry::new_with_contracts(elected.cloned().collect(), &own_contracts(sources.iter()))
+}
+
+/// Every provider of every name of a command, of a driver, and of a skill that
+/// all agents may use.
 fn named_nodes(
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
     agentless: &HashSet<&str>,
@@ -5207,6 +5266,9 @@ fn named_nodes(
         };
         for command in &src.commands {
             add("hya.command", &command.name, &command.aliases);
+        }
+        for driver in src.owner.drivers() {
+            add("hya.driver", driver.name(), &[]);
         }
         let skills = src.skills.iter();
         for skill in skills.filter(|_| !is_private(src, agentless)) {
@@ -5231,12 +5293,14 @@ fn tool_masks(table: &BusMountTable, host: &HostTools) -> SMap {
 
 /// The mounts that follow from what a source registers. A declaration in its
 /// manifest only adds to them.
-const REGISTERED: [&str; 5] = [
+const REGISTERED: [&str; 7] = [
     "hya.tool/",
     "hya.skill/",
     "hya.command/",
     "hya.provider/",
     "hya.oauth/",
+    "hya.driver/",
+    "hya.reducer/",
 ];
 
 fn build_mount_table(
@@ -6432,6 +6496,79 @@ mod tests {
         assert_eq!(v.runs("shell").as_deref(), Some("bash"));
         assert!(v.listed("bash") && !v.listed("shell"));
         assert!(v.layers("shell").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_command_runs_the_driver_of_its_bundle_until_another_replaces_it() {
+        struct Named(&'static str, &'static str);
+        impl NativeDriver for Named {
+            fn name(&self) -> &str {
+                self.1
+            }
+            fn run<'a>(
+                &'a self,
+                _: DriverRequest,
+                _: tokio_util::sync::CancellationToken,
+            ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
+                Box::pin(async {
+                    Ok(DriverReport {
+                        stdout: self.0.into(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+        struct Owner(Vec<Arc<dyn NativeDriver>>);
+        impl RuntimeSourceOwner for Owner {
+            fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
+                &self.0
+            }
+        }
+        let reg = registry();
+        let add = |id: &'static str, time, over: Option<&str>| {
+            let owner = Arc::new(Owner(vec![Arc::new(Named(id, "run"))]));
+            let source = RuntimeSource::new(RuntimeSourceId::bundle(id), [0; 32], owner, vec![])
+                .with_installed_at(time)
+                .with_overrides(over.map(str::to_owned));
+            reg.refresh(|c| c.upsert_sources(vec![source])).unwrap();
+        };
+        let runs = async |bundle: &str| {
+            let request = DriverRequest {
+                session: SessionId::new(),
+                agent: None,
+                model: None,
+                workdir: PathBuf::new(),
+                args: Value::Null,
+            };
+            let driver = reg.native_driver(&format!("{bundle}:run"))?;
+            Some(
+                driver
+                    .run(request, Default::default())
+                    .await
+                    .unwrap()
+                    .stdout,
+            )
+        };
+        let named = || {
+            let turn = reg.bind_turn(Path::new(".")).unwrap();
+            turn.driver("run").map(|(owner, _)| owner.to_owned())
+        };
+        assert_eq!(named(), None);
+        add("acme/first", 1, None);
+        add("acme/second", 2, None);
+        assert_eq!(named().as_deref(), Some("acme/first"));
+        assert_eq!(runs("acme/first").await.as_deref(), Some("acme/first"));
+        assert_eq!(runs("acme/second").await.as_deref(), Some("acme/second"));
+        assert_eq!(runs("acme/none").await, None);
+        assert_eq!(reg.mount_table().conflicts().count(), 1);
+
+        // Of two that replace the same one, the first installed one serves.
+        add("acme/third", 3, Some("acme/second"));
+        add("acme/fourth", 4, Some("acme/second"));
+        assert_eq!(runs("acme/second").await.as_deref(), Some("acme/third"));
+        assert_eq!(runs("acme/fourth").await.as_deref(), Some("acme/fourth"));
+        assert_eq!(runs("acme/first").await.as_deref(), Some("acme/first"));
+        assert_eq!(named().as_deref(), Some("acme/first"));
     }
 
     #[test]

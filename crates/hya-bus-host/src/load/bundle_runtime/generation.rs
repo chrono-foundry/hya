@@ -8,7 +8,7 @@ use crate::load::StreamGovernor;
 pub struct NativeGeneration {
     pub loaded: Arc<crate::load::native_rpc::LazyLoaded>,
     pub services: Vec<Arc<crate::load::native_v3::Service>>,
-    pub reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
+    pub reducers: Vec<Arc<dyn crate::store::StatefulReducer>>,
     pub governor: Option<Arc<dyn StreamGovernor>>,
     pub(super) retired: AtomicBool,
     pub(super) failed: AtomicBool,

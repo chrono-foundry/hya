@@ -1,5 +1,6 @@
 //! Interfaces retained by a published source for its entire lifetime.
 use super::{chat_params::ChatParamsHook, tool_hooks::HostToolHook};
+use crate::store::StatefulReducer;
 use crate::tool::{
     ToolRegistry, ToolRegistrySnapshot,
     host_runtime::{HostError, NativeDriver},
@@ -37,6 +38,10 @@ pub trait RuntimeSourceOwner: Send + Sync {
         Vec::new()
     }
     fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
+        &[]
+    }
+    /// One for each bundle whose events this source can fold.
+    fn reducers(&self) -> &[Arc<dyn StatefulReducer>] {
         &[]
     }
     fn shutdown(&self) -> BoxFuture<'_, ()> {

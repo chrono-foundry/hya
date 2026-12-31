@@ -48,9 +48,15 @@ pub(super) fn order_tools(
 
 /// Whether [`order_names`] orders the providers of `point`.
 pub(super) fn is_name(point: &str) -> bool {
-    ["hya.agent/", "hya.skill/", "hya.command/"]
-        .iter()
-        .any(|kind| point.starts_with(kind))
+    [
+        "hya.agent/",
+        "hya.skill/",
+        "hya.command/",
+        "hya.driver/",
+        "hya.reducer/",
+    ]
+    .iter()
+    .any(|kind| point.starts_with(kind))
 }
 
 /// Whether [`order_providers`] orders the providers of `point`.
@@ -94,11 +100,11 @@ fn active(point: &str, stack: Vec<MountNode>) -> ResolvedExclusiveStack {
     }
 }
 
-/// Order the providers of an agent, skill or command, highest first: by `ScopeTier`,
-/// then the first installed, where one that replaces another of its tier takes
-/// the place above it. A provider that lost to one of its own tier without a
-/// declaration is a conflict, but one that installing another bundle cannot
-/// turn against the first.
+/// Order the providers of an agent, skill, command, driver or the state of a
+/// bundle, highest first: by `ScopeTier`, then the first installed, where one
+/// that replaces another of its tier takes the place above it. A provider that
+/// lost to one of its own tier without a declaration is a conflict, but one that
+/// installing another bundle cannot turn against the first.
 pub(super) fn order_names(
     point: &str,
     nodes: Vec<MountNode>,

@@ -153,11 +153,11 @@ macro_rules! apply_reducers {
             let mut overrides = Vec::new();
             let mut any_dirty = false;
             for reducer in reducers {
-                let owner = reducer.bundle_id();
+                let owner = reducer.target_namespace();
                 if failed.contains(owner) {
                     continue;
                 }
-                let generation = match states.generations.remove_entry(reducer.bundle_id()) {
+                let generation = match states.generations.remove_entry(owner) {
                     Some((key, generation)) => Ok((Some(key), generation)),
                     None => reducer
                         .$create(session)$(.$wait)?
@@ -232,7 +232,7 @@ impl States {
         batch: ReducerBatch,
         overrides: &mut Vec<(PartId, String)>,
     ) -> Result<bool, StoreError> {
-        let owner = reducer.bundle_id();
+        let owner = reducer.target_namespace();
         if batch.state.handle != generation.lease.handle {
             replace_shared(
                 &mut generation.lease,

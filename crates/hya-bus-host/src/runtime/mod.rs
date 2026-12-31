@@ -30,7 +30,7 @@ pub use runtime_registry::{
     CatalogPublisher, IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
     RuntimeRefreshError, RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport,
     RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema,
-    ToolOffer, TurnBinding,
+    ToolOffer, TurnBinding, elected_reducers,
 };
 pub use sidecar::*;
 pub use source::{PushService, RuntimeSourceOwner};

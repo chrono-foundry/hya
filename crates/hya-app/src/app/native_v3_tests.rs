@@ -804,6 +804,91 @@ async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
 }
 
 // A cold descriptor cache loads the peer eagerly, so there is no deferred START.
+// The library is that of the host peer, so both count the ticks of a bundle.
+#[tokio::test]
+async fn a_declared_reducer_takes_over_the_state_of_another_bundle() {
+    use super::native_test_support::{HOST_PEER_COPY as COPY, mounted_host_peer};
+
+    let f = Fixture::build_without_direct_load().await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = test_registry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(test_registry::source(path))
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone());
+    let runtime = f.engine.runtime_registry();
+    let state = |sha: &str, more: &str| {
+        let sha = sha.repeat(64);
+        format!(
+            "    - {{ point: hya.reducer/{ID}, topology: exclusive, mode: scoped, schema_version: 1, schema_sha256: {sha}{more} }}\n"
+        )
+    };
+    let tick = |bundle: &'static str| {
+        let commits = f.host.ports().commits;
+        async move {
+            let published = commits.publish_extension(f.root, bundle, "tick", Value::Null);
+            published.await.unwrap();
+        }
+    };
+    // Who folds the events of the host peer, and the conflicts about them.
+    let folds = || {
+        f.store.unpin_session_reducers(&[f.root]);
+        let current = f.store.current_reducer_registry();
+        let folder = current.shared().owners()[ID].bundle_id().to_owned();
+        let table = runtime.mount_table();
+        let point = format!("hya.reducer/{ID}");
+        assert_eq!(table.owner(&point), Some(folder.as_str()));
+        assert!(table.conflicts().filter(|d| d.point() == point).count() < 2);
+        (folder, table.conflicts().any(|d| d.point() == point))
+    };
+
+    install_host_peer(&registry, &mounted_host_peer(false, &state("a", "")), 1).await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    tick(ID).await;
+
+    // Another schema: the peer keeps its state, and the copy still has its own.
+    let replaces = format!(", replaces: [{ID}]");
+    install_host_peer(
+        &registry,
+        &mounted_host_peer(true, &state("b", &replaces)),
+        2,
+    )
+    .await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    assert_eq!(refresh.bundle_errors(), BTreeMap::new());
+    assert_eq!(folds(), (ID.to_owned(), true));
+    tick(COPY).await;
+    let before = f.store.read_projection(f.root).await.unwrap();
+    assert_eq!(before.extensions[ID]["count"], 1);
+    assert_eq!(before.extensions[COPY]["count"], 1);
+
+    // The same schema: the copy folds the whole history again.
+    registry.uninstall(COPY).await.unwrap();
+    install_host_peer(
+        &registry,
+        &mounted_host_peer(true, &state("a", &replaces)),
+        3,
+    )
+    .await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    assert_eq!(folds(), (COPY.to_owned(), false));
+    tick(ID).await;
+    let after = f.store.read_projection(f.root).await.unwrap();
+    assert_eq!(after.extensions[ID]["count"], 2);
+    assert_eq!(after.extensions[COPY]["count"], 1);
+
+    // The peer has its state back when the copy is gone.
+    registry
+        .set_bundle_enabled("default", COPY, false)
+        .await
+        .unwrap();
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    assert_eq!(folds(), (ID.to_owned(), false));
+    let back = f.store.read_projection(f.root).await.unwrap();
+    assert_eq!(back.extensions[ID]["count"], 2);
+}
+
 async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
     let bundle = catalog.runtime_bundle();
     if Negotiated::cached(bundle, false).unwrap().is_none() {
@@ -1112,7 +1197,7 @@ async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
     );
     let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
     assert!(native.loaded.get_if_loaded().is_none());
-    let reducer = native.reducer.clone().unwrap();
+    let reducer = native.reducers[0].clone();
 
     let (lazy, r, root) = (Arc::clone(&native.loaded), Arc::clone(&reducer), f.root);
     std::thread::Builder::new()

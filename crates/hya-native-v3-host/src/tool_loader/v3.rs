@@ -51,10 +51,7 @@ pub use completions::ToolBatchMetrics;
 #[cfg(unix)]
 pub use conduit::{Conduit, ConduitEnd, ConduitItem, Conduits, raw as conduit_raw};
 #[cfg(unix)]
-pub use exports::{
-    NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducer_lazy,
-    stateful_reducer_lazy_with_digest,
-};
+pub use exports::{NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducers_lazy};
 #[cfg(unix)]
 pub use generation::TEARDOWN_DEADLINE;
 #[cfg(unix)]

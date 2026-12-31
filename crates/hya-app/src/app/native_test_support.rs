@@ -1,6 +1,7 @@
 //! Shared native examples used by codec, CLI and host integration tests.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 use crate::bundle::{BundleSource, PreparedCatalog, SourceFile};
+use hya_domain::domain::bus_mount::MountPoint;
 use std::sync::OnceLock;
 
 #[path = "../../../../tests/fixtures/native_library.rs"]
@@ -70,10 +71,35 @@ pub(super) fn prepare_host_peer(revision: u8) -> PreparedCatalog {
             vec![
                 SourceFile::new(
                     "bundle.yaml",
-                    br#"kind: Bundle
+                    r#"kind: Bundle
 schema_version: 2
 identity: { id: test/host-peer, version: 1.0.0, publisher: test }
-runtime:
+@@permission_modes:
+  - { id: careful, title: Careful, description: Approves reads }
+default_agent: build
+agents:
+  - path: agents/build.md
+  - path: agents/worker.md
+"#
+                    .replace("@@", HOST_PEER_RUNTIME),
+                ),
+                SourceFile::new("native/libhost-peer.so", library),
+                SourceFile::new("approve.json", "{}"),
+                SourceFile::new("observe.json", "{}"),
+                SourceFile::new(
+                    "agents/build.md",
+                    format!("---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse tools. Fixture revision {revision}.\n"),
+                ),
+                SourceFile::new(
+                    "agents/worker.md",
+                    b"---\nid: worker\nrole: subagent\n---\nHandle delegated task.\n".as_slice(),
+                ),
+            ],
+        ))
+        .unwrap()
+}
+
+const HOST_PEER_RUNTIME: &str = r#"runtime:
   kind: native
   abi_version: 3
   required_interfaces:
@@ -95,29 +121,54 @@ resources:
     - { id: permission.approve, path: approve.json }
     - { id: interaction.requested, path: observe.json }
     - { id: interaction.resolved, path: observe.json }
-permission_modes:
-  - { id: careful, title: Careful, description: Approves reads }
-default_agent: build
-agents:
-  - path: agents/build.md
-  - path: agents/worker.md
-"#
-                    .as_slice(),
-                ),
-                SourceFile::new("native/libhost-peer.so", library),
-                SourceFile::new("approve.json", "{}"),
-                SourceFile::new("observe.json", "{}"),
-                SourceFile::new(
-                    "agents/build.md",
-                    format!("---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse tools. Fixture revision {revision}.\n"),
-                ),
-                SourceFile::new(
-                    "agents/worker.md",
-                    b"---\nid: worker\nrole: subagent\n---\nHandle delegated task.\n".as_slice(),
-                ),
-            ],
-        ))
-        .unwrap()
+"#;
+
+pub(super) const HOST_PEER_COPY: &str = "test/host-copy";
+
+/// The host peer (`copy: false`) or the same library under the ID
+/// [`HOST_PEER_COPY`], with the `mounts` that it needs and `reducers`.
+pub(super) fn mounted_host_peer(copy: bool, reducers: &str) -> PreparedCatalog {
+    let (own, mut library) = ("test/host-peer", host_peer_library_bytes().to_vec());
+    let id = if copy { HOST_PEER_COPY } else { own };
+    if copy {
+        let starts: Vec<_> = (0..library.len())
+            .filter(|at| library[*at..].starts_with(own.as_bytes()))
+            .collect();
+        for at in starts {
+            library[at..at + id.len()].copy_from_slice(id.as_bytes());
+        }
+    }
+    let own_hook = format!("{id}:custom");
+    let hooks = "tool.execute.before tool.execute.after tool.visibility compaction.before compaction.after session.start session.end command.execute.before message.user.before turn.admit experimental.text.complete chat.params model.fallback permission.ask permission.approve event turn.stop session.close.before run.headless session.restore runtime.restored session.idle session.error provider.attempt interaction.requested interaction.resolved provider.select_account";
+    let exports: String = hooks
+        .split(' ')
+        .chain([own_hook.as_str()])
+        .map(|hook| {
+            let point = MountPoint::parse(&format!("hya.hook/{hook}")).unwrap();
+            let topology = point.default_topology().as_str();
+            format!("    - {{ point: {point}, topology: {topology}, mode: scoped }}\n")
+        })
+        .collect();
+    let (_, service) = id.split_once('/').unwrap();
+    let manifest = format!(
+        "kind: Bundle
+schema_version: 2
+identity: {{ id: {id}, version: 1.0.0, publisher: test }}
+{HOST_PEER_RUNTIME}mounts:
+  exports:
+{exports}    - {{ point: hya.api/{service}, topology: exclusive, mode: scoped }}
+{reducers}"
+    );
+    crate::bundle::prepare::prepare_package(BundleSource::new(
+        service,
+        vec![
+            SourceFile::new("bundle.yaml", manifest),
+            SourceFile::new("native/libhost-peer.so", library),
+            SourceFile::new("approve.json", "{}"),
+            SourceFile::new("observe.json", "{}"),
+        ],
+    ))
+    .unwrap()
 }
 
 /// The host peer's agent without its library, for turns that must not wait

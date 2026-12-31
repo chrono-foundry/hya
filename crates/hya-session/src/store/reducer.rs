@@ -46,6 +46,14 @@ pub struct ReducerContract {
     pub schema_sha256: Option<[u8; 32]>,
 }
 
+impl ReducerContract {
+    /// Whether a reducer of another bundle with the contract `next` can take over.
+    #[must_use]
+    pub fn admits(self, next: Self) -> bool {
+        self.schema_sha256.is_some() && self == next
+    }
+}
+
 /// Synchronous and async reducer interface injected into the store by the native loader.
 ///
 /// Calls may run concurrently on independent chains. Apply must keep its base
@@ -211,6 +219,16 @@ impl ReducerRegistry {
         self.inner.signature()
     }
 
+    /// Whether both have the same reducers for the same namespaces.
+    #[must_use]
+    pub fn same_reducers(&self, other: &Self) -> bool {
+        let (a, b) = (self.inner.owners(), other.inner.owners());
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|((x, a), (y, b))| x == y && Arc::ptr_eq(a, b))
+    }
+
     /// Whether two handles point to the same underlying registry instance.
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -264,16 +282,12 @@ impl Registry {
                 )));
             }
             if target != owner {
-                let candidate = reducer.contract();
                 let Some(expected) = expected_contracts.get(target) else {
                     return Err(StoreError::Reducer(format!(
                         "cross-bundle reducer takeover by {owner:?} for namespace {target:?} requires an explicit contract"
                     )));
                 };
-                if candidate.schema_version != expected.schema_version
-                    || expected.schema_sha256.is_none()
-                    || candidate.schema_sha256 != expected.schema_sha256
-                {
+                if !expected.admits(reducer.contract()) {
                     return Err(StoreError::Reducer(format!(
                         "cross-bundle reducer takeover by {owner:?} for namespace {target:?} failed (schema_version, schema_sha256) contract check"
                     )));
