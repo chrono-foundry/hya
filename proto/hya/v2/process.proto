@@ -230,6 +230,9 @@ message HydrateTuiRequest {
   // When true, unarchive `initial_session` if it was selected as an
   // archived prior session to resume.
   bool unarchive_initial = 11;
+  // The most sessions to return in `sessions` (0 defaults to 500, the maximum).
+  // A client that sets it lists the others with `Session.List`.
+  uint32 session_limit = 12;
 }
 
 // One-round-trip TUI startup hydration snapshot.
@@ -260,7 +263,7 @@ message HydrateTuiResponse {
   repeated CatalogDiagnostic command_diagnostics = 10;
   // Skill catalog diagnostics for the active scope.
   repeated CatalogDiagnostic skill_diagnostics = 11;
-  // Non-archived sessions list.
+  // The most recently updated non-archived sessions, at most `session_limit`.
   repeated SessionInfo sessions = 12;
   // Selected or newly created initial session, if any.
   SessionInfo initial_session = 13;
