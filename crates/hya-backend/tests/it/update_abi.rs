@@ -1220,7 +1220,7 @@ fn real_binary_release(
                 "capabilities": ["update_freeze", "tui_web_build_id"]
             },
             "store_schema": {
-                "version": 8,
+                "version": hya_backend::store::SessionStore::compiled_schema_version(),
                 "min_online_handoff_from_version": 8,
                 "migration_class": "online_additive"
             },
@@ -1382,6 +1382,53 @@ async fn live_prebuilt_hot_update_retains_lease_and_rolls_back_zero_downtime() {
     assert!(
         hya_backend::install_layout::is_lease_held(&rel_v1.join(".lease")),
         "rolled-back daemon must hold LOCK_SH lease on releases/<v1>"
+    );
+
+    // 5. A release with an older database schema can't take the server over: the rollback says
+    // what to do before it changes anything, and works once the server is stopped.
+    let manifest = rel_v2.join("release-manifest.json");
+    let mut older: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    older["store_schema"]["version"] = json!(8);
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&manifest, older.to_string()).unwrap();
+    let rollback = || {
+        env.hya(&installed_hya)
+            .args(["update", "--rollback", "--prefix"])
+            .arg(&env.prefix)
+            .output()
+            .unwrap()
+    };
+    let refused = rollback();
+    let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        !refused.status.success()
+            && error.contains("supports only version 8")
+            && error.contains(&format!(
+                "Nothing was changed. Stop the server with `hya --db {} server stop`",
+                db.display()
+            ))
+            && error.contains("`hya update --rollback` again with the same options"),
+        "{error}"
+    );
+    assert_eq!(
+        env.prefix.join("lib/hya/current").canonicalize().unwrap(),
+        rel_v1
+    );
+    let disc4: serde_json::Value =
+        serde_json::from_slice(&fs::read(format!("{}.server.json", db.display())).unwrap())
+            .unwrap();
+    assert_eq!(disc4["pid"].as_i64().unwrap(), pid3);
+    succeeded(
+        env.hya(&installed_hya)
+            .args(["server", "stop"])
+            .output()
+            .unwrap(),
+    );
+    succeeded(rollback());
+    assert_eq!(
+        env.prefix.join("lib/hya/current").canonicalize().unwrap(),
+        rel_v2
     );
 }
 
