@@ -4669,9 +4669,10 @@ impl CompiledResourceView {
     }
     /// The name of the tool that runs commands.
     pub fn command_tool(&self) -> Option<&str> {
-        let mut tools = self.tools.iter();
-        let (name, _) = tools.find(|(_, t)| t.permission == ToolPermission::Command)?;
-        Some(name)
+        let runs = |(_, t): &(&String, &ResolvedTool)| t.permission == ToolPermission::Command;
+        let mut names = self.tools.iter().filter(runs).map(|(name, _)| &**name);
+        let first = names.clone().next();
+        names.find(|name| contract(name).is_some()).or(first)
     }
     pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
         self.tools.get(n).cloned()

@@ -145,7 +145,10 @@ fn shell_rule(res: &CompiledResourceView, tools: &[ToolSchema]) -> Option<String
         let name = s.name.as_str();
         Some((name, res.resolve_tool(name)?))
     });
-    let offered: Vec<_> = offered.collect();
+    // The names that hya knows come before those that only a bundle has.
+    let (known, others): (Vec<_>, Vec<_>) =
+        offered.partition(|(name, _)| hya_bus_host::builtin_contracts::contract(name).is_some());
+    let offered = [known, others].concat();
     let mut runs = offered.iter();
     let (shell, _) = runs.find(|(_, t)| t.permission == ToolPermission::Command)?;
     use TargetAction::{Edit, Grep, Read, Write};
