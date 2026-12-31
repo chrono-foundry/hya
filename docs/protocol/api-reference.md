@@ -4359,7 +4359,7 @@ A pending revert of a session.
 | Field | Type | Description |
 |---|---|---|
 | `message_id` (1) | `string` | The reverted user message (the first hidden message). |
-| `text` (2) | `string` | Text of that user message, e.g. to put it back in the composer. |
+| `text` (2) | `string` | Text of that user message, e.g. to put it back in the composer. For a `!` command, `!` and the command. |
 | `hidden_messages` (3) | `uint32` | Number of hidden messages (the reverted message and every later one). |
 | `files` (4) | `repeated RevertedFile` | Files the revert restored, each as the revert left it. |
 
@@ -4493,7 +4493,7 @@ clears the existing roots. The same validation as for creation applies.
 | Field | Type | Description |
 |---|---|---|
 | `session` (1) | `SessionInfo` | Projection summary of the forked session. |
-| `prompt_text` (2) | `string` | Text of the user message the fork was cut before (`message_id`), e.g. to prefill the composer; empty for a head or `until_seq` fork. |
+| `prompt_text` (2) | `string` | Text of the user message the fork was cut before (`message_id`), e.g. to prefill the composer; empty for a head or `until_seq` fork. For a `!` command, `!` and the command. |
 
 ### `CompactSessionRequest`
 

@@ -13,6 +13,10 @@ use crate::engine::hooks::{
     NativeCommandBeforeInput as CmdIn, NativeCommandBeforeOutcome as CmdOut,
 };
 
+/// Text of the user message that stands for a `!` command. The command is the
+/// input of the first tool call of the reply.
+pub const SHELL_NOTE: &str = "The following tool was executed by the user";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimedUserTool {
     pub tool: ToolName,
@@ -89,13 +93,7 @@ impl SessionEngine {
             });
         }
         let note = MessageId::new();
-        let evs = text_message_events(
-            s,
-            note,
-            Role::User,
-            "The following tool was executed by the user".into(),
-            None,
-        );
+        let evs = text_message_events(s, note, Role::User, SHELL_NOTE.into(), None);
         self.emit_batch_for_actor(None, s, evs).await?;
         let err_slot = Arc::new(Mutex::new(None));
         let mut req = TurnRequestContext::new(cancel, &[], None, None, None)

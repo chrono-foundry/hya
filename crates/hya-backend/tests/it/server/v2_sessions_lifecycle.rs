@@ -1485,6 +1485,23 @@ async fn revert_hides_turns_restores_files_commits_and_maps_errors() {
             .is_none()
     );
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "three");
+
+    // A `!` command comes back as it was typed, not as the note it is stored as.
+    let shell = json!({"shell": {"command": "sh test.sh"}});
+    let turn = start_turn(&app, &session, shell).await;
+    let _ = wait_turn(&app, &session, &turn).await;
+    let msgs = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await["messages"].clone();
+    let note = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|m| m["role"] == "ROLE_USER")
+        .unwrap();
+    let fork_uri = format!("/v2/sessions/{session}/fork");
+    let fork = ok_post(&app, &fork_uri, json!({"messageId": note["id"]})).await;
+    assert_eq!(fork["promptText"], "!sh test.sh");
+    let rev = ok_post(&app, &rev_uri, json!({})).await;
+    assert_eq!(rev["session"]["revert"]["text"], "!sh test.sh");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

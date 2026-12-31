@@ -1,6 +1,6 @@
 //! Projection fields shared by session queries and stream events.
 //! Add volatile fields such as busy state and descendant costs after cache lookup.
-use super::session_content::{is_temp_chat, message_text};
+use super::session_content::{is_temp_chat, typed_prompt};
 use hya_api::{json::to_struct, protobuf::Timestamp, v2 as pb};
 use hya_domain::domain::{CostTotal, FileRestore, FileState, Projection, SessionKind};
 use serde_json::Value as J;
@@ -52,11 +52,7 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
     });
     let revert = s.revert.as_ref().map(|r| pb::SessionRevert {
         message_id: r.message.to_string(),
-        text: r
-            .hidden
-            .first()
-            .map(|m| message_text(&m.parts))
-            .unwrap_or_default(),
+        text: typed_prompt(&r.hidden),
         hidden_messages: u32::try_from(r.hidden.len()).unwrap_or(u32::MAX),
         files: r.files.iter().map(|f| reverted_file(f, false)).collect(),
     });
