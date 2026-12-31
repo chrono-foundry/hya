@@ -249,6 +249,66 @@ fn tier1_validates_all_files_and_watches_live_settings() -> TestResult {
         assert_eq!(http_json(url, "GET", "/v2/config", None)?.1, live);
         std::fs::write(path, saved)?;
     }
+    // New sessions use the default model of the running configuration.
+    // Without a usable setting, that is the automatic choice, as after a restart.
+    for (id, chosen, expected) in [
+        ("mock", "", "other"),
+        ("mock", "default_model = 'mock/test-model'\n", "test-model"),
+        ("mock", "default_model = 'mock/typo'\n", "other"),
+        ("mock", "default_model = 'test-model'\n", "test-model"),
+        ("mock", "", "other"),
+        ("renamed", "", "other"),
+    ] {
+        std::fs::write(
+            dir.join("models.toml"),
+            format!(
+                "schema_version = 1\n[providers.{id}]\nkind = 'openai'\nbase_url = 'http://127.0.0.1:1'\nmodels = ['test-model', 'other']\n"
+            ),
+        )?;
+        std::fs::write(
+            dir.join("config.toml"),
+            format!("schema_version = 3\n{chosen}"),
+        )?;
+        assert_eq!(reload()?.0, 200);
+        let new = json!({"workdir": scratch.0});
+        let (status, created) = http_json(url, "POST", "/v2/sessions", Some(&new))?;
+        assert_eq!(status, 200, "{created}");
+        assert_eq!(
+            created["session"]["model"],
+            json!({"providerId": id, "modelId": expected}),
+            "{created}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_explicit_model_is_never_replaced_by_a_live_one() -> TestResult {
+    let scratch = Scratch::new("hya-hr-explicit")?;
+    let mut daemons = Daemons(Vec::new());
+    let dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("models.toml"),
+        "schema_version = 1\n[providers.gw]\nkind = 'openai'\nbase_url = 'http://127.0.0.1:1'\nmodels = ['live']\n",
+    )?;
+    let args = ["start", "--model", "hya/offline", "--json"];
+    let started = run(&scratch, &scratch.db(), &args)?;
+    assert_success("server start", &started);
+    let info = json_out(&started)?;
+    daemons.0.push(pid_of(&info)?);
+    let url = info["url"].as_str().ok_or("no url")?;
+    for _ in 0..2 {
+        let new = json!({"workdir": scratch.0});
+        let (_, created) = http_json(url, "POST", "/v2/sessions", Some(&new))?;
+        let model = &created["session"]["model"];
+        assert_eq!(model["modelId"], "offline", "{created}");
+        // Nor does a new setting replace it.
+        let config = "schema_version = 3\ndefault_model = 'gw/live'\n";
+        std::fs::write(dir.join("config.toml"), config)?;
+        let (status, _) = http_json(url, "POST", "/v2/server:reload", Some(&json!({})))?;
+        assert_eq!(status, 200);
+    }
     Ok(())
 }
 

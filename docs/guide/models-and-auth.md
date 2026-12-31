@@ -19,7 +19,7 @@ A **provider** defines where requests go. An **account** supplies credentials fo
 | Refresh the provider's model list | Press **`r`**. |
 | Replace a key | Check the provider name, then press **`k`**. |
 | Test a model | Press **Enter** on the provider, highlight a model, then press **`t`**. |
-| Switch the current session | Return to chat and run `/model`. |
+| Switch the current session | Return to chat and run `/model`. Models of a provider you just added work without a reload. |
 
 A test sends a short request and may incur charges. A successful response confirms basic inference. Tool support depends on the model and endpoint.
 
@@ -49,7 +49,7 @@ Hya gives a custom provider a name based on its host. For example, `https://api.
 printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin
 ```
 
-This saves the key for the named provider. To keep two keys, add the second as a separate account with `--new` and a distinct label. For an environment reference that stays in the configuration, see [Declarative accounts](#declarative-accounts).
+This saves the key and adds the built-in provider to `models.toml` if it is missing. Add any other provider with `hya provider add`, which also takes `--api-key-stdin`. To keep two keys, add the second as a separate account with `--new` and a distinct label. For an environment reference that stays in the configuration, see [Declarative accounts](#declarative-accounts).
 
 </div>
 

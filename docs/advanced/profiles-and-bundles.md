@@ -360,7 +360,7 @@ Hya starts stdio plugin adapters in their own sessions without a controlling ter
 
 Install, upgrade, remove, enable, and disable operations refresh running daemons without interrupting active turns. After manually editing project bundle files, run `hya bundle refresh`, `hya server reload`, or `/reload`.
 
-Active sessions and their new subagents keep the current generation of native tools, hooks, `ProjectionReducer` implementations, and TUI extensions. Use `/new`, interrupt and restart the session, or enter `/reload` to pick up changes. See [Online hot-reload and zero-interruption upgrades](daemon-and-relay.md#online-hot-reload-and-zero-interruption-upgrades).
+Active sessions and their new subagents keep the current generation of native tools, hooks, `ProjectionReducer` implementations, and TUI extensions. Use `/new`, interrupt and restart the session, or enter `/reload` to pick up changes. An idle session also moves when you pick a model that only the current generation can serve. See [Online hot-reload and zero-interruption upgrades](daemon-and-relay.md#online-hot-reload-and-zero-interruption-upgrades).
 
 User-scope installs, upgrades, and removals refresh the default-database servers in the active configuration directory. Custom database paths and other config directories are outside that scope.
 

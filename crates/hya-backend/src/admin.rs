@@ -31,7 +31,7 @@ mod login_menu;
 mod providers;
 
 pub(crate) use providers::cmd_provider;
-use providers::{load_catalog, sync_running_backend};
+use providers::{check_provider_id, load_catalog, sync_running_backend};
 
 fn cwd_or(p: Option<PathBuf>) -> std::io::Result<PathBuf> {
     p.map_or_else(std::env::current_dir, Ok)
@@ -176,10 +176,31 @@ pub(crate) fn cmd_models(
     Ok(())
 }
 
-pub(crate) fn cmd_model_default(model: Option<String>, json: bool) -> Result<()> {
+pub(crate) async fn cmd_model_default(
+    db: &str,
+    model: Option<String>,
+    json: bool,
+    flags: &crate::app::RuntimeFlags,
+) -> Result<()> {
     let cfg = active_config_path();
     let val = match model {
-        None => config::parse()?.and_then(|p| p.default_model().map(str::to_owned)),
+        None => {
+            let configured = config::parse()?.and_then(|p| p.default_model().map(str::to_owned));
+            let effective = match std::env::var("HYA_MODEL") {
+                Ok(m) => m,
+                Err(_) => load_catalog(db, None, false, true, flags)
+                    .await?
+                    .default_model()
+                    .to_string(),
+            };
+            if json {
+                return print_json(
+                    &jobj! { "default_model": effective, "configured": configured, "config": cfg.display().to_string() },
+                );
+            }
+            println!("{effective}");
+            return Ok(());
+        }
         Some(v) => {
             let t = v.trim();
             let (base, eff) = t.split_once('#').map_or((t, None), |(b, e)| (b, Some(e)));
@@ -197,17 +218,13 @@ pub(crate) fn cmd_model_default(model: Option<String>, json: bool) -> Result<()>
                     .with_context(|| format!("invalid reasoning effort `{e}` in `{t}`"))?;
             }
             config::set_default_model(&cfg, t).map_err(anyhow::Error::msg)?;
-            if !json {
-                println!("Set default_model to `{t}` in {}", cfg.display());
-                return Ok(());
-            }
-            Some(t.to_owned())
+            t.to_owned()
         }
     };
     if json {
         print_json(&jobj! { "default_model": val, "config": cfg.display().to_string() })?;
     } else {
-        println!("{}", val.as_deref().unwrap_or("(not set)"));
+        println!("Set default_model to `{val}` in {}", cfg.display());
     }
     Ok(())
 }
@@ -237,6 +254,13 @@ impl SessionRow {
                 .map_or_else(String::new, |ms| format!("  archived_ms={ms}"))
         )
     }
+}
+
+/// Whether the database of a profile exists. The first session creates it.
+fn profile_db_exists(db: &str) -> Result<bool> {
+    Path::new(db)
+        .try_exists()
+        .with_context(|| format!("check {db}"))
 }
 
 /// The rows `hya session list` shows from one database, newest first.
@@ -313,10 +337,7 @@ pub(crate) async fn cmd_session_list_all_profiles(
 ) -> Result<()> {
     let mut rows = Vec::new();
     for (profile, db) in config::state::profile_dbs()? {
-        if !Path::new(&db)
-            .try_exists()
-            .with_context(|| format!("check {db}"))?
-        {
+        if !profile_db_exists(&db)? {
             continue;
         }
         let found = session_rows(&db, all, archived)
@@ -331,19 +352,23 @@ pub(crate) async fn cmd_session_list_all_profiles(
     print_session_rows(&rows, json, archived, "any profile")
 }
 
-pub(crate) async fn cmd_session(db: String, cmd: SessionCommand) -> Result<()> {
+/// `named` is set if the user chose the database with `--db`.
+pub(crate) async fn cmd_session(db: String, named: bool, cmd: SessionCommand) -> Result<()> {
     match cmd {
         SessionCommand::List {
             all,
             archived,
             all_profiles: _,
             json,
-        } => print_session_rows(
-            &session_rows(&db, all, archived).await?,
-            json,
-            archived,
-            &db,
-        )?,
+        } => {
+            // A missing database that the user named is an error.
+            let rows = if named || profile_db_exists(&db)? {
+                session_rows(&db, all, archived).await?
+            } else {
+                Vec::new()
+            };
+            print_session_rows(&rows, json, archived, &db)?;
+        }
         SessionCommand::Archive { ref id } | SessionCommand::Unarchive { ref id } => {
             let archived = matches!(cmd, SessionCommand::Archive { .. });
             let session: SessionId = id
@@ -808,6 +833,12 @@ async fn offline_grants(db: &str, session: SessionId) -> Result<Vec<Value>> {
     }).await?)
 }
 
+fn models_file_invalid(cfg: &Path) -> bool {
+    config::load_existing_layers(cfg, &[]).is_ok_and(|report| {
+        config::validate_models_file(&config::models_path_from_report(cfg, &report)).is_err()
+    })
+}
+
 pub(crate) async fn cmd_doctor(
     db: Result<String>,
     flags: &crate::app::RuntimeFlags,
@@ -832,8 +863,12 @@ pub(crate) async fn cmd_doctor(
         ),
         Err(e) => (
             false,
-            format!("{}: {e}", cfg.display()),
-            Some("fix TOML syntax or schema errors in config.toml"),
+            format!("{}: {e:#}", cfg.display()),
+            Some(if models_file_invalid(&cfg) {
+                "fix TOML syntax or schema errors in models.toml"
+            } else {
+                "fix TOML syntax or schema errors in config.toml"
+            }),
         ),
     };
     let c_auth = match auth::auth_dir() {
@@ -1237,6 +1272,43 @@ pub(crate) async fn cmd_acp_login(
     .await
 }
 
+/// Make a saved key usable: a key alone activates nothing. Declares a missing
+/// built-in provider, and says what is missing for any other.
+async fn declare_login_provider(id: &str, flags: &crate::app::RuntimeFlags) -> Result<()> {
+    let models = config::active_models_path()?;
+    match config::provider_entry(id)? {
+        Some((true, _)) => return Ok(()),
+        Some((false, _)) => {
+            eprintln!(
+                "warning: `{id}` is disabled in {}, so its key is not used yet. Set `enabled = true` there",
+                models.display()
+            );
+            return Ok(());
+        }
+        None => {}
+    }
+    if !config::declare_preset_provider(&active_config_path(), id)? {
+        eprintln!(
+            "warning: `{id}` has no entry in {} and is not a built-in provider name, so its key is not used yet. `hya provider add --name {id}` adds the provider",
+            models.display()
+        );
+        return Ok(());
+    }
+    println!("Added provider `{id}` to {}", models.display());
+    let kinds = flags
+        .load_provider_kinds(&crate::app::bundle_registry::installed())
+        .await?;
+    if let Some((kind, ..)) = config::provider_preset(id)
+        && kinds.protocol(kind).is_none()
+    {
+        eprintln!(
+            "warning: `{id}` is not usable yet: {}",
+            config::unknown_kind(kind, &kinds)
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn cmd_auth(
     cmd: AuthCommand,
     db: &str,
@@ -1258,10 +1330,7 @@ pub(crate) async fn cmd_auth(
             api_key_stdin,
             ..
         } => {
-            ensure!(
-                crate::provider::valid_provider_id(&provider),
-                "invalid provider id `{provider}`: use letters, digits, `-`, or `_`"
-            );
+            check_provider_id(&provider).map_err(anyhow::Error::msg)?;
             if let Some(ref lbl) = label {
                 auth::validate_account_label(lbl)?;
             }
@@ -1299,6 +1368,7 @@ pub(crate) async fn cmd_auth(
                     "Saved auth token for provider '{provider}' as account {acc}, now active."
                 ),
             }
+            declare_login_provider(&provider, flags).await?;
             sync_if(provider).await?;
         }
         AuthCommand::Login {

@@ -136,6 +136,7 @@ pub fn plan_migration(ctx: &MigrationContext, opts: &MigrationOptions) -> Result
             discoveries.push((kind, adapter(kind).inspect(ctx, opts.scope)?));
         }
     }
+    codex::declare_openai(ctx, &mut discoveries);
     apply::build_plan(ctx, opts, discoveries)
 }
 

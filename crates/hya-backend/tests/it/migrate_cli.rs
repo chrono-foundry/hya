@@ -1378,3 +1378,73 @@ fn migrate_preflight_path_traversal_symlink_and_encoding_safety() -> Result<()> 
 
     Ok(())
 }
+
+#[test]
+fn a_codex_api_key_comes_with_its_provider() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    fx.write(&fx.home.join(".codex/config.toml"), "model = \"gpt-5\"\n")?;
+    let auth = fx.home.join(".codex/auth.json");
+    fx.write(&auth, r#"{ "OPENAI_API_KEY": "sk-codex" }"#)?;
+    fx.run_ok_json(&["migrate", "--json"])?;
+    let path = fx.hya_home.join("config/models.toml");
+    let models = fs::read_to_string(&path)?;
+    assert!(
+        models.contains("[providers.openai]")
+            && models.contains("base_url = \"https://api.openai.com/v1\"")
+            && !models.contains("sk-codex"),
+        "{models}"
+    );
+    let cfg = fs::read_to_string(fx.hya_home.join("config/config.toml"))?;
+    assert!(cfg.contains("default_model = \"openai/gpt-5\""), "{cfg}");
+    let key = || hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "openai");
+    assert_eq!(key()?.as_deref(), Some("sk-codex"));
+
+    // An entry the user already has is no conflict, not even with --force.
+    let own = models.replace("kind = \"openai\"", "kind = \"openai-response\"");
+    fx.write(&path, &own)?;
+    fx.write(&auth, r#"{ "OPENAI_API_KEY": "sk-new" }"#)?;
+    fx.run_ok_json(&["migrate", "--force", "--json"])?;
+    assert_eq!(fs::read_to_string(&path)?, own);
+    assert_eq!(key()?.as_deref(), Some("sk-new"));
+    Ok(())
+}
+
+#[test]
+fn a_codex_key_never_gets_the_preset_when_another_endpoint_is_configured() -> Result<()> {
+    let setup = |codex: &str, pi: Option<&str>| -> Result<(serde_json::Value, String)> {
+        let fx = EnvFixture::new()?;
+        fx.write(&fx.home.join(".codex/config.toml"), codex)?;
+        fx.write(
+            &fx.home.join(".codex/auth.json"),
+            r#"{ "OPENAI_API_KEY": "sk-codex" }"#,
+        )?;
+        if let Some(pi) = pi {
+            fx.write(&fx.home.join(".pi/agent/models.json"), pi)?;
+        }
+        let (report, ..) = fx.run_ok_json(&["migrate", "--json"])?;
+        let models = fs::read_to_string(fx.hya_home.join("config/models.toml"));
+        Ok((report, models.unwrap_or_default()))
+    };
+    // Codex sends the key to its own `openai_base_url`, over the Responses API.
+    let (_, models) = setup("openai_base_url = \"http://127.0.0.1:9/v1\"\n", None)?;
+    assert!(
+        models.contains("base_url = \"http://127.0.0.1:9/v1\"")
+            && models.contains("kind = \"openai-response\"")
+            && !models.contains("api.openai.com"),
+        "{models}"
+    );
+    let (report, models) = setup("openai_base_url = \"ftp://proxy/v1\"\n", None)?;
+    assert!(!models.contains("[providers.openai]"), "{models}");
+    assert!(report.to_string().contains("openai_base_url"), "{report}");
+
+    // The definition of a source that is applied later comes before the preset.
+    let pi = r#"{ "providers": { "openai": { "baseUrl": "http://127.0.0.1:8/v1",
+        "api": "openai-completions", "models": [{ "id": "q" }] } } }"#;
+    let (_, models) = setup("", Some(pi))?;
+    assert!(
+        models.contains("base_url = \"http://127.0.0.1:8/v1\"") && models.contains("\"q\""),
+        "{models}"
+    );
+    assert!(!models.contains("api.openai.com"), "{models}");
+    Ok(())
+}

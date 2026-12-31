@@ -164,27 +164,47 @@ impl ProviderCatalogSnapshot {
         }
         providers.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
         providers.dedup_by(|a, b| a.provider_id == b.provider_id);
-        let default_model = requested_default
-            .and_then(|req| {
-                let s = req.as_str();
-                if let Some(m) = models.iter().find(|m| {
-                    s.strip_prefix(m.provider_id.as_str())
-                        .and_then(|r| r.strip_prefix('/'))
-                        == Some(m.model_id.as_str())
-                }) {
-                    return Some(m.model_ref());
-                }
-                let mut bare = models.iter().filter(|m| m.model_id == s);
-                let m = bare.next()?;
-                bare.next().is_none().then(|| m.model_ref())
-            })
-            .or_else(|| models.first().map(ProviderModel::model_ref))
-            .unwrap_or_else(|| ModelRef::new("hya/offline"));
-        Self {
+        let mut snapshot = Self {
             models: Arc::from(models),
             providers: Arc::from(providers),
-            default_model,
+            default_model: ModelRef::new("hya/offline"),
             notice,
-        }
+        };
+        snapshot.default_model = snapshot.default_for(requested_default.as_ref());
+        snapshot
+    }
+
+    /// The model `requested` names in this catalog, by its full or an unambiguous
+    /// bare ID, else the automatic default.
+    #[must_use]
+    pub fn default_for(&self, requested: Option<&ModelRef>) -> ModelRef {
+        let find = |s: &str| {
+            if let Some(m) = self.models.iter().find(|m| {
+                s.strip_prefix(m.provider_id.as_str())
+                    .and_then(|r| r.strip_prefix('/'))
+                    == Some(m.model_id.as_str())
+            }) {
+                return Some(m.model_ref());
+            }
+            let mut bare = self.models.iter().filter(|m| m.model_id == s);
+            let m = bare.next()?;
+            bare.next().is_none().then(|| m.model_ref())
+        };
+        requested
+            .and_then(|req| {
+                let s = req.as_str();
+                find(s).or_else(|| {
+                    let (base, effort) = s.rsplit_once('#')?;
+                    Some(ModelRef::new(format!("{}#{effort}", find(base)?)))
+                })
+            })
+            // Models that the user declared come before merely discovered ones, so
+            // fetching a model list does not change the default.
+            .or_else(|| {
+                let declared = |m: &&ProviderModel| m.source != ModelCatalogSource::Discovered;
+                let first = self.models.iter().find(declared).or(self.models.first())?;
+                Some(first.model_ref())
+            })
+            .unwrap_or_else(|| ModelRef::new("hya/offline"))
     }
 }

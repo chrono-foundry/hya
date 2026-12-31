@@ -542,6 +542,7 @@ impl SessionEngine {
             return Ok(b);
         }
         let p = self.store.read_projection_core(s).await?;
+        self.rebind_for_session_model(s, &p).await?;
         let w = session_workdir(s, &p)?;
         let opts = BindOpts::new(BundleBind::Turn, true, true);
         let b = self.bind_projected(s, &p, &w, None, opts).await?;

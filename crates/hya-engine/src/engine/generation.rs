@@ -70,6 +70,8 @@ pub struct RuntimeConfigUpdate {
     pub code_tool: Option<Option<(String, bool)>>,
     /// Replacement model category registry.
     pub model_categories: Option<Arc<CategoryRegistry>>,
+    /// Replacement `default_model` setting. `Some(None)` leaves the choice to Hya.
+    pub default_model: Option<Option<ModelRef>>,
     /// Replacement process-level hook chain.
     pub base_hooks: Option<Arc<HookChain>>,
 }
@@ -145,6 +147,9 @@ generation! {
         pub(crate) bundle_session_idle: Duration,
         pub(crate) code_tool: Option<CodeTool>,
         pub(crate) model_categories: Arc<CategoryRegistry>,
+        /// The `default_model` setting. `None` if the default does not follow the
+        /// configuration, such as after an explicit choice at startup.
+        pub(crate) default_model: Option<Option<ModelRef>>,
         pub(crate) known_bundle_tools: Arc<BTreeSet<String>>,
         pub(crate) base_hooks: Arc<HookChain>,
     }

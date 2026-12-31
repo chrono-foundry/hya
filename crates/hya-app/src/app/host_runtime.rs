@@ -10,7 +10,7 @@ use crate::tool::host_runtime::{
     HostError, HostRuntimeContext, NativeDriver, TurnStartRequest, TurnStatus, ports,
 };
 use futures::future::BoxFuture;
-use hya_domain::domain::{Event, OwnerRunId, SessionId};
+use hya_domain::domain::{Event, ModelRef, OwnerRunId, SessionId};
 use hya_engine::storage::HostStorage;
 #[cfg(test)]
 use std::collections::BTreeSet;
@@ -171,6 +171,12 @@ impl AppHostRuntime {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| unavail("session engine is not attached"))
+    }
+    /// The model for a request that names none.
+    pub(super) fn default_model(&self) -> ModelRef {
+        let startup = &self.default_agent.model;
+        self.engine()
+            .map_or_else(|_| startup.clone(), |e| e.default_model(startup))
     }
     pub(super) fn on_host<F: Future>(&self, future: F) -> HostContextFuture<F> {
         let obs = self

@@ -614,3 +614,125 @@ fn guided_login_validates_each_step_and_keeps_existing_providers() -> TestResult
     assert!(secrets.contains("sk-guided") && secrets.contains("sk-second"));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_with_yes_takes_the_suggested_name() -> TestResult {
+    let s = Scratch::new("hya-provider-add-yes")?;
+    let srv = FakeModels::start("sk-test").await?;
+    let args = |base| {
+        let fixed = ["--protocol", "openai", "--api-key", "sk-test", "-y"];
+        [["add", "--base-url", base].as_slice(), &fixed].concat()
+    };
+    for _ in 0..2 {
+        let added = provider(&s, &args(&srv.base), "")?;
+        assert_success("add -y", &added);
+        assert!(combined_text(&added).contains("Saved provider `local`"));
+    }
+    // The suggestion never replaces a provider at another address.
+    let other = FakeModels::start("sk-test").await?;
+    let taken = provider(&s, &args(&other.base), "")?;
+    assert!(!taken.status.success());
+    let text = combined_text(&taken);
+    assert!(
+        text.contains("`local` already exists") && text.contains("--name"),
+        "{text}"
+    );
+    assert!(config(&s.0).contains(&srv.base));
+    // A trailing slash does not make another address.
+    let slash = config(&s.0).replace(&srv.base, &format!("{}/", srv.base));
+    let path = s.0.join("config/hya/models.toml");
+    fs::write(&path, &slash)?;
+    assert_success("add -y again", &provider(&s, &args(&srv.base), "")?);
+    // Nor does it replace a disabled provider, which would stay unusable.
+    let off = slash.replace("[providers.local]", "[providers.local]\nenabled = false");
+    fs::write(&path, &off)?;
+    let taken = provider(&s, &args(&other.base), "")?;
+    assert!(!taken.status.success());
+    assert!(combined_text(&taken).contains("disabled"));
+    assert_eq!(config(&s.0), off);
+    Ok(())
+}
+
+#[test]
+fn a_saved_key_declares_a_built_in_provider_and_warns_about_others() -> TestResult {
+    let s = Scratch::new("hya-login-preset")?;
+    let login = |id: &str| {
+        let args = ["auth", "login", id, "--api-key-stdin"];
+        with_input(&mut hya(&s), &args, "sk-test\n")
+    };
+    let known = login("openrouter")?;
+    assert_success("login openrouter", &known);
+    assert!(combined_text(&known).contains("Added provider `openrouter`"));
+    let models = config(&s.0);
+    assert!(
+        models.contains("[providers.openrouter]")
+            && models.contains("base_url = \"https://openrouter.ai/api/v1\"")
+            && !models.contains("sk-test"),
+        "{models}"
+    );
+    // An entry the user already has stays as it is.
+    let custom = models.replace("https://openrouter.ai/api/v1", "http://127.0.0.1:9/v1");
+    fs::write(s.0.join("config/hya/models.toml"), &custom)?;
+    assert_success("login again", &login("openrouter")?);
+    assert_eq!(config(&s.0), custom);
+    let listed = String::from_utf8(provider(&s, &["list"], "")?.stdout)?;
+    assert!(
+        listed.contains("openrouter  openai") && !listed.contains("Saved credentials without"),
+        "{listed}"
+    );
+
+    let unknown = login("foo")?;
+    assert_success("login foo", &unknown);
+    let err = String::from_utf8(unknown.stderr)?;
+    assert!(
+        err.contains("`foo`") && err.contains("not a built-in") && err.contains("provider add"),
+        "{err}"
+    );
+    assert_eq!(config(&s.0), custom);
+    let off = custom.replace(
+        "[providers.openrouter]",
+        "[providers.openrouter]\nenabled = false",
+    );
+    fs::write(s.0.join("config/hya/models.toml"), &off)?;
+    let disabled = login("openrouter")?;
+    assert_success("login disabled", &disabled);
+    let err = String::from_utf8(disabled.stderr)?;
+    assert!(
+        err.contains("is disabled") && err.contains("enabled = true"),
+        "{err}"
+    );
+    assert_eq!(config(&s.0), off);
+    assert!(!login("hya")?.status.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_model_is_a_declared_one_and_is_reported() -> TestResult {
+    let s = Scratch::new("hya-model-default")?;
+    let srv = FakeModels::start("sk-test").await?;
+    let default = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let out = hya(&s).args(["model", "default"]).args(args).output()?;
+        assert_success("model default", &out);
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    assert_eq!(default(&[])?, "hya/offline\n");
+    fs::write(
+        s.0.join("config/hya/models.toml"),
+        format!(
+            "schema_version = 1\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{}\"\napi_key = \"sk-test\"\nmodels = [\"beta\"]\n",
+            srv.base
+        ),
+    )?;
+    assert_eq!(default(&[])?, "gw/beta\n");
+    // Discovery adds `alpha`, which sorts first but was never declared.
+    let list = hya(&s).args(["model", "list", "--refresh"]).output()?;
+    assert!(combined_text(&list).contains("gw/alpha"));
+    assert_eq!(default(&[])?, "gw/beta\n");
+    let report: serde_json::Value = serde_json::from_str(&default(&["--json"])?)?;
+    assert_eq!(report["default_model"], "gw/beta", "{report}");
+    assert_eq!(report["configured"], "hya/offline", "{report}");
+
+    assert!(default(&["gw/alpha#high"])?.contains("Set default_model"));
+    assert_eq!(default(&[])?, "gw/alpha#high\n");
+    Ok(())
+}

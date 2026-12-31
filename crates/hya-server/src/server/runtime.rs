@@ -177,6 +177,11 @@ impl ServerState {
         self.default_agent.current()
     }
 
+    /// The model of a new session whose agent names none.
+    pub(crate) fn default_model(&self) -> ModelRef {
+        self.engine.default_model(&self.agent.model)
+    }
+
     /// Set the default for future sessions; existing sessions retain their stored agent.
     pub fn set_default_agent(&self, agent: Option<String>) {
         self.default_agent.set(agent);
@@ -217,8 +222,9 @@ impl ServerState {
         if !*loading.borrow() {
             return;
         }
+        let default = self.default_model();
         let model = match model.trim() {
-            "" => self.agent.model.as_str(),
+            "" => default.as_str(),
             model => model,
         };
         let model = ModelRef::new(model.split_once('#').map_or(model, |(id, _)| id));

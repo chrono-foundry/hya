@@ -85,6 +85,7 @@ impl AppHostRuntime {
         };
         let mut base = self.default_agent.clone();
         base.workdir = wd.to_path_buf();
+        base.model = e.default_model(&base.model);
         let mut spec = e
             .agent_spec_for_binding(b, &base, def.stable_id)
             .map_err(map_core)?;

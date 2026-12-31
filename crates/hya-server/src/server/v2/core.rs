@@ -856,7 +856,7 @@ pub(super) async fn acp_session_defaults(
     let model = (!req.model.trim().is_empty()).then(|| ModelRef::new(req.model.trim()));
     let (_, model) = st
         .session_defaults()
-        .resolve_agent_model(&binding, None, model)?;
+        .resolve_agent_model(&st.engine, &binding, None, model)?;
     let permission_mode = st
         .engine
         .binding_permission(&binding)

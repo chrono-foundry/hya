@@ -63,7 +63,7 @@ hya config show --effective
 
 ### Live server reload
 
-The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. Running turns keep their pinned settings. Changes to `default_agent` apply to new sessions.
+The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. Running turns keep their pinned settings. Changes to `default_agent` and `default_model` apply to new sessions, unless `--model` or `HYA_MODEL` chose the model when the server started.
 
 <details class="guide-detail">
 <summary>Manual reload, errors and API responses</summary>
@@ -102,7 +102,7 @@ reasoning = "medium"
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `schema_version` | `u32` | **Required (`3`)** | Base configuration schema version. |
-| `default_model` | `string` | First live model, else `hya/offline` | Default `provider/model` (`#effort` suffix or `@role` allowed) when no agent pin or `--model` applies. |
+| `default_model` | `string` | Automatic, else `hya/offline` | Default `provider/model` (`#effort` suffix or `@role` allowed) when no agent pin or `--model` applies. If it is unset or unavailable, Hya takes the first available model declared in `models.toml` in alphabetical order, then the first discovered one. |
 | `default_agent` | `string` | `hya-main` (or `hya-bare` under `--bare`) | Default root agent ID for new sessions. |
 | `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). An [unsupported level](../guide/models-and-auth.md#unsupported-effort-levels) is lowered with a warning. |
 | `profile` | `string` | `"default"` | Default standalone profile when `--profile` and `$HYA_PROFILE` are unset. |
@@ -569,7 +569,7 @@ For guided setup before editing this file, see [Connect a model](../getting-star
 
 ### Built-in provider presets
 
-When `<id>` matches a preset below, `kind`, `base_url`, and environment variable lookup work out of the box without declaring a table unless you want custom overrides:
+When `<id>` matches a preset below, `kind`, `base_url`, and environment variable lookup have defaults, and an empty `[providers.<id>]` table is enough. `/key`, `hya auth login <id>`, and `hya provider add` write the table for you:
 
 | Preset ID | Protocol `kind` | Default `base_url` | Auto-detected env vars |
 | --- | --- | --- | --- |

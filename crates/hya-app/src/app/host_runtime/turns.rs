@@ -128,7 +128,7 @@ impl AppHostRuntime {
         let model = req
             .model
             .or_else(|| pm.as_ref().and_then(|m| m.model.clone()))
-            .unwrap_or_else(|| self.default_agent.model.clone());
+            .unwrap_or_else(|| self.default_model());
         let agent = match req.parent {
             Some(parent) => self.agent_named_by(parent, &req.agent).await?,
             None => req.agent,
@@ -324,7 +324,7 @@ impl AppHostRuntime {
             let model = req
                 .model
                 .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
-                .unwrap_or_else(|| self.default_agent.model.clone());
+                .unwrap_or_else(|| self.default_model());
             let sys = req
                 .system_override
                 .unwrap_or_else(|| self.default_agent.system_prompt.clone());

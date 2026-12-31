@@ -149,8 +149,10 @@ impl ServerReloader {
         let settings = report.settings;
         let cats = settings.categories()?;
         let mode = settings.code_mode();
+        let explicit_model = flags.model.is_some() || std::env::var("HYA_MODEL").is_ok();
         let update = crate::engine::RuntimeConfigUpdate {
             base_hooks: None,
+            default_model: (!explicit_model).then(|| settings.default_model()),
             model_fallbacks: Some(hya_app::app::runtime::category_model_fallbacks(&cats)),
             model_categories: Some(Arc::new(cats)),
             global_reasoning: Some(settings.reasoning()),

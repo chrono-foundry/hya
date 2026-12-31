@@ -57,6 +57,25 @@ fn validate_and_doctor_report_a_broken_config_or_unknown_profile() -> anyhow::Re
 }
 
 #[test]
+fn doctor_names_the_configuration_file_that_is_broken() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let hint = || -> anyhow::Result<String> {
+        let doctor = run(home.path(), &["doctor", "--json"])?;
+        let report: Value = serde_json::from_slice(&doctor.stdout)?;
+        Ok(report.to_string())
+    };
+    write(home.path(), "config/config.toml", "schema_version = 3\n")?;
+    write(home.path(), "config/models.toml", "[providers.ollama]\n")?;
+    let text = hint()?;
+    assert!(text.contains("schema errors in models.toml"), "{text}");
+    assert!(text.contains("requires schema_version = 1"), "{text}");
+    write(home.path(), "config/config.toml", "default_model = [")?;
+    let text = hint()?;
+    assert!(text.contains("schema errors in config.toml"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn schema_outputs_all_published_ids_and_writes_files() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     assert_eq!(

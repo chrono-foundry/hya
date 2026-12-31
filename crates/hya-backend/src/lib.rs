@@ -546,7 +546,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         }
         Some(Command::Model { command }) => match command {
             cli_args::ModelCommand::Default { model, json } => {
-                admin::cmd_model_default(model, json)
+                admin::cmd_model_default(&db()?, model, json, &rt_flags()).await
             }
             cli_args::ModelCommand::List {
                 provider,
@@ -570,7 +570,8 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             admin::cmd_session_list_all_profiles(all, archived, json).await
         }
         Some(Command::Session { command }) => {
-            admin::cmd_session(resolve_default_db(cli.db.as_deref())?, command).await
+            let named = cli.db.is_some();
+            admin::cmd_session(resolve_default_db(cli.db.as_deref())?, named, command).await
         }
         Some(Command::Agent { command }) => admin::cmd_agent(command, &rt_flags()).await,
         Some(Command::Bus { command }) => bus_cli::cmd_bus(command, &db()?).await,

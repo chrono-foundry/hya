@@ -101,7 +101,7 @@ fn provider_auth_label(id: &str, inline_api_key: bool, json: bool) -> Result<&'s
     Ok(if json { a } else { b })
 }
 
-fn check_provider_id(id: &str) -> Result<(), String> {
+pub(super) fn check_provider_id(id: &str) -> Result<(), String> {
     if crate::provider::valid_provider_id(id) && id != "hya" {
         Ok(())
     } else {
@@ -280,10 +280,37 @@ pub(crate) async fn cmd_provider(
                 Some(id) => id,
                 None => {
                     let sug = suggested_id(&base_url);
-                    let id = ask_until(&format!("Provider name [{sug}]: "), "--name", |a| {
-                        let id = if a.is_empty() { sug.clone() } else { a };
-                        check_provider_id(&id).map(|()| id)
-                    })?;
+                    let question = format!("Provider name [{sug}]: ");
+                    // `--yes` takes the suggestion, unless a script pipes a name in.
+                    let given = if args.yes && !io::stdin().is_terminal() {
+                        ask(&question, false)?.filter(|a| !a.is_empty())
+                    } else {
+                        None
+                    };
+                    let id = if let Some(id) = given {
+                        check_provider_id(&id).map_err(anyhow::Error::msg)?;
+                        id
+                    } else if args.yes {
+                        // Many addresses share a suggestion, such as `local`.
+                        match config::provider_entry(&sug)? {
+                            Some((false, _)) => anyhow::bail!(
+                                "provider `{sug}` already exists, but is disabled; set `enabled = true` in {}, or pass another --name",
+                                config::active_models_path()?.display()
+                            ),
+                            Some((true, url)) if url.trim_end_matches('/') != base_url => {
+                                anyhow::bail!(
+                                    "provider `{sug}` already exists for {url}; pass --name {sug} to replace it, or another --name"
+                                )
+                            }
+                            _ => {}
+                        }
+                        sug
+                    } else {
+                        ask_until(&question, "--name", |a| {
+                            let id = if a.is_empty() { sug.clone() } else { a };
+                            check_provider_id(&id).map(|()| id)
+                        })?
+                    };
                     confirm_rep(&id, args.yes)?;
                     id
                 }

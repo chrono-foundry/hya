@@ -191,6 +191,94 @@ async fn on_demand_routing_drives_real_turns_until_session_rebind() {
 }
 
 #[tokio::test]
+async fn an_idle_session_moves_only_for_a_model_its_providers_lack() {
+    use super::engine::fixture::TestTurn as _;
+    use crate::provider::{Provider, ResolvedRoute};
+    use crate::provider_test_support::{FakeProvider, FakeStep};
+    use hya_domain::domain::{FinishReason, ModelRef};
+
+    struct Only(Vec<&'static str>, Arc<dyn Provider>);
+    impl ModelRouting for Only {
+        fn route(&self, model: &ModelRef) -> Option<Arc<ResolvedRoute>> {
+            let known = self.0.contains(&model.as_str());
+            known.then(|| ResolvedRoute::for_model(self.1.clone(), model))?
+        }
+    }
+    let provider = || {
+        Arc::new(FakeProvider::scripted(vec![
+            FakeStep::Text("done".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]))
+    };
+    let (v1, v2) = (provider(), provider());
+    let (engine, _, _) = make_engine(Arc::new(Only(vec!["hya/offline"], v1.clone()))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut sessions = Vec::new();
+    for _ in 0..4 {
+        sessions.push(engine.create(create_spec(None, dir.path())).await.unwrap());
+    }
+    let [kept, stored, busy, turn] = sessions[..] else {
+        unreachable!()
+    };
+    let child = engine
+        .create(create_spec(Some(kept), dir.path()))
+        .await
+        .unwrap();
+    let old = engine.current_generation_id();
+    engine.publish_provider_catalog(
+        Arc::new(Only(vec!["hya/offline", "gw/new"], v2.clone())),
+        Arc::new(ProviderCatalogSnapshot::build([], [], None)),
+    );
+    let new = engine.current_generation_id();
+    let generation = |s| engine.session_generation_info(s).runtime_generation;
+    let agent = super::engine::fixture::agent("main", "hya/offline", dir.path().into());
+    let run = async |s| {
+        engine.admit_ok(s, "hello".into()).await;
+        engine
+            .run_turn(s, &agent, CancellationToken::new())
+            .await
+            .unwrap()
+    };
+
+    // The pinned providers still serve this model: nothing changes.
+    let offline = ModelRef::new("hya/offline");
+    assert!(!engine.rebind_for_model(kept, &offline).await.unwrap());
+    assert_eq!(run(kept).await, FinishReason::Stop);
+    assert_eq!((v1.requests().len(), v2.requests().len()), (1, 0));
+    // Neither does a model nobody serves, nor a child, which shares its root's pin.
+    let (missing, added) = (ModelRef::new("gw/missing"), ModelRef::new("gw/new"));
+    assert!(!engine.rebind_for_model(kept, &missing).await.unwrap());
+    assert!(!engine.rebind_for_model(child, &added).await.unwrap());
+    assert_eq!(generation(kept), old);
+
+    // A stored model moves the session when its next turn starts.
+    engine.switch_model(stored, added.clone()).await.unwrap();
+    assert_eq!(generation(stored), old);
+    assert_eq!(run(stored).await, FinishReason::Stop);
+    assert_eq!(generation(stored), new);
+    assert_eq!((v1.requests().len(), v2.requests().len()), (1, 1));
+
+    // A running turn keeps its providers and is not marked for a reload.
+    let lease = engine
+        .begin_turn(busy, &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    // Nor does one that holds the session without binding a turn, as compaction does.
+    assert!(!engine.rebind_for_model(busy, &added).await.unwrap());
+    engine.prepare_turn_runtime(&lease).await.unwrap();
+    assert!(!engine.rebind_for_model(busy, &added).await.unwrap());
+    assert_eq!(generation(busy), old);
+    drop(lease);
+    assert!(!engine.session_generation_info(busy).reload_pending);
+
+    // An effort suffix is not part of the model.
+    let high = ModelRef::new("gw/new#high");
+    assert!(engine.rebind_for_model(turn, &high).await.unwrap());
+    assert_eq!(generation(turn), new);
+}
+
+#[tokio::test]
 async fn live_upgrade_isolates_running_session_and_subagents_and_drops_on_rebind() {
     let dir = tempfile::tempdir().unwrap();
     let router_v1: Arc<dyn ModelRouting> = Arc::new(ProviderRouter::new());

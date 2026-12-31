@@ -698,7 +698,7 @@ Start with [Connect a model](../getting-started/connect-a-model.md) for a guided
 | Command | Description |
 | --- | --- |
 | `hya auth login` | Choose an enabled bundle’s sign-in method or **Custom API** by number or name. Bundle methods can open a browser, check an external session, or ask for a key directly. Custom setup asks for a protocol, base URL, and masked API key, then saves a new provider. See [terminal setup](../guide/models-and-auth.md#sign-in-from-your-terminal). |
-| `hya auth login <PROVIDER> [--api-key-stdin]` | Save an API key for `<PROVIDER>` in `auth.json` (`0600`). Prompts with hidden echo on a TTY, or reads `stdin` with `--api-key-stdin`. |
+| `hya auth login <PROVIDER> [--api-key-stdin]` | Save an API key for `<PROVIDER>` in `auth.json` (`0600`). Prompts with hidden echo on a TTY, or reads `stdin` with `--api-key-stdin`. A [built-in provider](configuration.md#built-in-provider-presets) missing from `models.toml` is added there. For any other missing name, a warning points to `hya provider add`, because a key alone does not define an endpoint. A disabled entry stays disabled, with a warning. |
 
 </div>
 
@@ -730,7 +730,7 @@ Logout with `claude-plan` clears local credentials only. Hya warns if it cannot 
 
 | Command | Description |
 | --- | --- |
-| `hya provider add [--name <ID>] [--base-url <URL>] [--protocol <KIND>] [--api-key <KEY> \| --api-key-stdin] [--proxy <URL>] [-y]` | Interactive or scripted wizard to add a provider to `models.toml`, discover models, and sync a running daemon. With `--protocol <KIND>` for a process provider declaring `endpoint: "none"`, omit `--base-url`. If it supports subscription sign-in, a key is optional. `--proxy` (`http://` or `https://`) sends the provider's requests through that proxy and saves it as `proxy`. |
+| `hya provider add [--name <ID>] [--base-url <URL>] [--protocol <KIND>] [--api-key <KEY> \| --api-key-stdin] [--proxy <URL>] [-y]` | Interactive or scripted wizard to add a provider to `models.toml`, discover models, and sync a running daemon. With `--protocol <KIND>` for a process provider declaring `endpoint: "none"`, omit `--base-url`. If it supports subscription sign-in, a key is optional. `--proxy` (`http://` or `https://`) sends the provider's requests through that proxy and saves it as `proxy`. `-y` replaces an existing provider without asking. Without `--name`, it also takes the name suggested from the URL's host, and fails if that name belongs to another endpoint or a disabled provider. Hya still asks for other missing values: in a script, pass `--base-url`, `--protocol` and a key (`--api-key ""` for none). |
 | `hya provider list [--refresh] [--json]` | List configured providers with protocol, base URL, auth status, and model count. |
 | `hya provider remove <ID> [-y]` | Remove a provider from `models.toml`, delete its saved credentials, and clear its model cache. |
 
@@ -739,14 +739,14 @@ Logout with `claude-plan` clears local credentials only. Hya warns if it cannot 
 | Command | Description |
 | --- | --- |
 | `hya model list [<PROVIDER>] [--refresh] [--json]` | List available `provider/model` IDs (`--refresh` re-fetches remote catalogs). |
-| `hya model default [<MODEL>] [--json]` | Print or set `default_model` in `config.toml` (`provider/model` or `provider/model#effort`). |
+| `hya model default [<MODEL>] [--json]` | Print the default model new sessions use, or set `default_model` in `config.toml` (`provider/model` or `provider/model#effort`). When the configured value is unset or unavailable, the printed model is the automatic choice described under [`default_model`](configuration.md#top-level-keys). `--json` adds the value from the configuration as `configured`. |
 | `hya agent list [--json]` | List selectable agents and roles from the active catalog. |
 
 ### `hya session`
 
 | Command | Description |
 | --- | --- |
-| `hya session list [--all \| --archived] [--all-profiles] [--json]` | List the active profile's sessions (or those on `--db`) newest-first. `--all` includes subagents and archived sessions; `--archived` shows only archived sessions. `--all-profiles` lists every profile's database instead, read-only, with a `profile` column and JSON key; it skips profiles that have no database yet and cannot be combined with `--db`. |
+| `hya session list [--all \| --archived] [--all-profiles] [--json]` | List the active profile's sessions (or those on `--db`) newest-first. `--all` includes subagents and archived sessions; `--archived` shows only archived sessions. Before the first session creates the profile's database, the list is empty; a `--db` file that does not exist is an error. `--all-profiles` lists every profile's database instead, read-only, with a `profile` column and JSON key; it skips profiles that have no database yet and cannot be combined with `--db`. |
 | `hya session archive <ID>` | Archive a root session (routes through the running daemon when active). |
 | `hya session unarchive <ID>` | Unarchive a root session. |
 | `hya session events <ID>` | Dump a session's complete durable event log as JSONL (read-only; never locks `--db`). |

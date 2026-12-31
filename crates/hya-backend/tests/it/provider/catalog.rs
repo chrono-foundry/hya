@@ -311,6 +311,29 @@ fn catalog_snapshot_provider_and_core_unit_contracts() {
             "requested={requested}"
         );
     }
+
+    // 5. Without a usable default a declared model wins over a discovered one. An
+    // effort suffix is kept and does not hide the model it belongs to.
+    for (requested, expected) in [
+        ("hya/offline", "openai/gpt"),
+        ("openai/alpha#high", "openai/alpha#high"),
+        ("alpha#low", "openai/alpha#low"),
+        ("openai/missing#high", "openai/gpt"),
+    ] {
+        let snap = ProviderCatalogSnapshot::build(
+            vec![
+                model("openai", "alpha", ModelCatalogSource::Discovered),
+                model("openai", "gpt", ModelCatalogSource::Overridden),
+            ],
+            Vec::new(),
+            Some(ModelRef::new(requested)),
+        );
+        assert_eq!(
+            snap.default_model(),
+            &ModelRef::new(expected),
+            "{requested}"
+        );
+    }
 }
 
 #[test]
