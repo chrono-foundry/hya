@@ -1028,10 +1028,23 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     let calls = Arc::new(AtomicUsize::new(0));
     let runtime = Arc::new(local_runtime(support::stand_in_registry(), catalog));
     runtime
-        .refresh(|c| c.register_tool(Arc::new(CountingTool("dynamic_marker", calls.clone()))))
+        .refresh(|c| {
+            c.upsert_sources(vec![RuntimeSource::new(
+                RuntimeSourceId::plugin("dynamic"),
+                [9; 32],
+                Arc::new(()),
+                vec![RuntimeSourceExport::tool(
+                    "marker",
+                    "dynamic__marker",
+                    vec![],
+                    Arc::new(CountingTool("dynamic__marker", calls.clone())),
+                    ToolPermission::Tool,
+                )],
+            )])
+        })
         .unwrap();
     let provider =
-        RecordingProvider::new().with_first_tools(true, &[("dynamic_marker", json!({}))]);
+        RecordingProvider::new().with_first_tools(true, &[("dynamic__marker", json!({}))]);
     let engine = engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(provider.clone())),
         runtime,
@@ -1052,7 +1065,7 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     let first: Vec<_> = provider.requests().into_iter().step_by(2).collect();
     assert_eq!(first.len(), 3);
     let t0 = req_tools(&first[0]);
-    for forbidden in ["bash", "grep", "dynamic_marker", "skill"] {
+    for forbidden in ["bash", "grep", "dynamic__marker", "skill"] {
         assert!(!t0.iter().any(|i| i == forbidden));
     }
     assert!(
@@ -1070,12 +1083,12 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     );
 
     let t1 = req_tools(&first[1]);
-    assert!(t1.contains(&"read".into()) && !t1.contains(&"dynamic_marker".into()));
+    assert!(t1.contains(&"read".into()) && !t1.contains(&"dynamic__marker".into()));
     let sys1 = first[1].system.as_deref().unwrap_or("");
     assert!(sys1.contains("bundle-skill") && !sys1.contains("workdir-skill"));
 
     let t2 = req_tools(&first[2]);
-    assert!(t2.contains(&"read".into()) && t2.contains(&"dynamic_marker".into()));
+    assert!(t2.contains(&"read".into()) && t2.contains(&"dynamic__marker".into()));
     let sys2 = first[2].system.as_deref().unwrap_or("");
     assert!(sys2.contains("workdir-skill") && !sys2.contains("bundle-skill"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
