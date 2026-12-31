@@ -62,7 +62,6 @@ type CMap = BTreeMap<String, Cand>;
 /// An agent's own names, with the ID and the name of what each refers to.
 type AliasMap = BTreeMap<String, (String, String)>;
 type SharedSkillDiscover = Arc<dyn Fn(Option<&Path>, &[PathBuf]) -> SkillDiscovery + Send + Sync>;
-type ConfigureTools = Arc<dyn Fn(&ToolRegistry) -> RefRes<()> + Send + Sync>;
 type ModelCfg = Arc<AgentModelConfiguration>;
 type SelectedEntry = Arc<(AgentResourcePolicy, [CMap; 3], [BTreeSet<String>; 3])>;
 struct SessionEntry {
@@ -282,7 +281,6 @@ impl ScopeOverlay {
 pub struct RuntimeCandidate {
     catalog: Arc<AgentCatalog>,
     discover_skills: Option<SharedSkillDiscover>,
-    configure_tools: Option<ConfigureTools>,
     skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
     isolated_sources: Vec<IsolatedSource>,
@@ -298,7 +296,6 @@ pub struct RuntimeSnapshot {
     /// What a restricted agent sees: the tools of hya itself and the native
     /// ones that replace them, without exports.
     basic_tools: ToolRegistrySnapshot,
-    configure_tools: Option<ConfigureTools>,
     tools: ToolRegistrySnapshot,
     skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
@@ -382,7 +379,6 @@ impl RuntimeSnapshot {
         RuntimeCandidate {
             catalog,
             discover_skills: None,
-            configure_tools: None,
             skills: BTreeMap::new(),
             sources: BTreeMap::from([(host.id.clone(), host)]),
             isolated_sources: Vec::new(),
@@ -1155,7 +1151,6 @@ impl RuntimeCandidate {
         Self {
             catalog: Arc::clone(&s.catalog),
             discover_skills: None,
-            configure_tools: s.configure_tools.clone(),
             skills: s.skills.clone(),
             sources: s.sources.clone(),
             isolated_sources: s.isolated_sources.as_ref().clone(),
@@ -1326,7 +1321,6 @@ impl RuntimeCandidate {
         let Self {
             catalog,
             skills,
-            configure_tools,
             mut sources,
             isolated_sources,
             schemes,
@@ -1501,9 +1495,6 @@ impl RuntimeCandidate {
                     }
                 }
             }
-            if let Some(cfg) = &configure_tools {
-                cfg(reg)?;
-            }
             Ok(())
         };
         // The Host comes first, so that a free alias stays with it.
@@ -1535,7 +1526,6 @@ impl RuntimeCandidate {
             generation,
             catalog,
             basic_tools,
-            configure_tools,
             tools,
             skills,
             sources,
@@ -2109,18 +2099,6 @@ impl RuntimeRegistry {
     ) -> Self {
         (self.discover_skills, self.builtin_skills) = (Arc::new(discover), Arc::new(builtin));
         self
-    }
-    pub fn with_tool_configuration(
-        self,
-        configure: impl Fn(&ToolRegistry) -> RefRes<()> + Send + Sync + 'static,
-    ) -> RefRes<Self> {
-        let current = self.active();
-        let mut candidate = RuntimeCandidate::from_snapshot(&current);
-        candidate.configure_tools = Some(Arc::new(configure));
-        let snap = candidate.into_snapshot(current.generation)?;
-        self.publisher.validate(&snap)?;
-        self.publisher.publish(Arc::new(snap));
-        Ok(self)
     }
     pub fn discover_skills(&self, w: Option<&Path>, rs: &[PathBuf]) -> SkillDiscovery {
         (self.discover_skills)(w, rs)
@@ -6040,6 +6018,8 @@ mod tests {
     #[test]
     fn a_restricted_agent_keeps_the_builtins_and_sees_no_export() {
         let reg = registry();
+        reg.refresh(|c| c.register_tool(Arc::new(StubTool("own__x"))))
+            .unwrap();
         let alpha = plugin("alpha", "alpha__x", &["bash", "shell", "look"]);
         reg.refresh(|c| c.upsert_sources(vec![alpha])).unwrap();
         let binding = reg.bind_turn(Path::new(".")).unwrap();
@@ -6048,7 +6028,7 @@ mod tests {
         // The selection of the full plane is cached under its view.
         policy.resource_view = Arc::default();
         let compiled = binding.compile_agent_resources(&policy).unwrap();
-        for name in ["read", "bash", "shell"] {
+        for name in ["read", "bash", "shell", "own__x"] {
             assert!(compiled.resolve_tool(name).is_some(), "{name}");
         }
         for name in ["look", "alpha__x"] {

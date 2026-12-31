@@ -4,6 +4,7 @@
 #[cfg(all(unix, feature = "native-v3"))]
 #[macro_use]
 mod macros;
+pub mod builtin;
 pub mod bundle_runtime;
 pub mod bus_bridge;
 pub mod files;

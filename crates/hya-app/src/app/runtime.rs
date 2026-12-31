@@ -12,8 +12,8 @@ use std::{
     sync::Arc,
 };
 
+use super::bare_tool_registry;
 use super::defaults::catalog_from_prepared;
-use super::defaults::tools::bare_tool_registry;
 pub use super::options::RuntimeFlags;
 use super::tasks::spawn_service;
 use crate::app::agent_model_config::AgentModelConfigFiles;
@@ -198,15 +198,16 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     let tools = settings
         .take_base_tools()
         .unwrap_or_else(bare_tool_registry);
-    let rt_reg = RuntimeRegistry::new(tools, catalog_from_prepared(&[])?)
-        .with_skill_discovery(skill_catalog::discover, Vec::new);
     #[cfg(feature = "code-mode")]
-    let rt_reg = if code_tool.is_some() {
-        super::code_mode::configure(rt_reg, &settings)?
-    } else {
-        rt_reg
-    };
-    let runtime = Arc::new(rt_reg.with_pure_skills(options.pure));
+    if code_tool.is_some() {
+        let config = super::code_mode::config(&settings)?;
+        hya_bus_host::load::builtin::add_code_tool(&tools, config)?;
+    }
+    let runtime = Arc::new(
+        RuntimeRegistry::new(tools, catalog_from_prepared(&[])?)
+            .with_skill_discovery(skill_catalog::discover, Vec::new)
+            .with_pure_skills(options.pure),
+    );
     let reconciler = Arc::new(
         RuntimeReconciler::new(runtime.clone(), config::resolve_mcp_secrets)
             .with_io_tasks(lifecycle.io_tasks.clone()),

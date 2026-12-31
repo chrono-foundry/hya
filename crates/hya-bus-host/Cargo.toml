@@ -34,6 +34,9 @@ runtime = [
     "dep:tokio-util",
     "dep:tracing",
 ]
+# What the live bus is built with.
+builtins = ["runtime", "dep:hya-builtins"]
+code-mode = ["runtime", "dep:hya-code-mode"]
 native-v3 = ["runtime", "dep:hya-native-v3-host", "dep:hya-native-v3-wire"]
 
 [dependencies]
@@ -44,6 +47,8 @@ base64.workspace = true
 futures = { workspace = true, optional = true }
 hashlink = { version = "0.10", optional = true }
 hex = "0.4"
+hya-builtins = { workspace = true, optional = true }
+hya-code-mode = { workspace = true, optional = true }
 hya-domain.workspace = true
 hya-model = { workspace = true, optional = true }
 hya-native-v3-host = { workspace = true, optional = true }

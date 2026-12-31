@@ -14,18 +14,3 @@ pub(super) fn catalog_from_prepared(
         BundleCatalog::from_verified_catalogs(prepared)?,
     ))?))
 }
-
-// Selecting built-in tools must not add them to catalog-only clients.
-pub(super) mod tools {
-    /// Default tools for this build, before adding any runtime sources.
-    pub fn bare_tool_registry() -> crate::tool::ToolRegistry {
-        #[cfg(feature = "builtins")]
-        {
-            hya_builtins::tools::standard_registry()
-        }
-        #[cfg(not(feature = "builtins"))]
-        {
-            crate::tool::ToolRegistry::default()
-        }
-    }
-}

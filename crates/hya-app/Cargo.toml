@@ -26,8 +26,8 @@ workspace = true
 
 [features]
 default = ["builtins", "native-v3", "code-mode"]
-builtins = ["dep:hya-builtins"]
-code-mode = ["dep:hya-code-mode"]
+builtins = ["hya-bus-host/builtins"]
+code-mode = ["hya-bus-host/code-mode"]
 native-v3 = ["hya-bus-host/native-v3", "dep:hya-native-v3-wire"]
 
 [dependencies]
@@ -43,10 +43,8 @@ hex = "0.4"
 hya-bundle-package.workspace = true
 hya-bus-host = { workspace = true, features = ["runtime"] }
 hya-domain.workspace = true
-hya-builtins = { workspace = true, optional = true }
 hya-engine = { workspace = true }
 hya-session.workspace = true
-hya-code-mode = { workspace = true, optional = true }
 hya-providers.workspace = true
 hya-tool-runtime.workspace = true
 hya-version = { workspace = true }

@@ -254,10 +254,10 @@ fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
     }
 }
 
-// The backend is the executable: it cleans up plugin processes that an earlier
-// run left and re-exports the interfaces.
+// The backend is the executable: it cleans up processes that an earlier run left
+// and re-exports the interfaces. Tests may run the built-in tools directly.
 #[test]
-fn only_the_bus_loads_plugins_and_native_bundles() {
+fn only_the_bus_depends_on_what_provides_tools() {
     for path in tracked_files().iter().filter(|p| {
         p.starts_with("crates/")
             && p.ends_with("/Cargo.toml")
@@ -269,8 +269,13 @@ fn only_the_bus_loads_plugins_and_native_bundles() {
             )
     }) {
         let manifest = toml_file(path);
-        for table in ["dependencies", "dev-dependencies"] {
-            for name in ["hya-plugin-host", "hya-native-v3-host"] {
+        let loaders = ["hya-plugin-host", "hya-native-v3-host"];
+        let tools = ["hya-builtins", "hya-code-mode"];
+        for (table, names) in [
+            ("dependencies", [loaders, tools].concat()),
+            ("dev-dependencies", loaders.to_vec()),
+        ] {
+            for name in names {
                 assert!(
                     get(&manifest, &format!("{table}.{name}")).is_none(),
                     "{path} must reach {name} through hya-bus-host"
@@ -444,7 +449,10 @@ fn release_layout_is_independent_of_daemon_and_database() {
 #[test]
 fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
     for (package, allowed) in [
-        ("hya-bus-host", &["native-v3", "runtime"][..]),
+        (
+            "hya-bus-host",
+            &["builtins", "code-mode", "native-v3", "runtime"][..],
+        ),
         (
             "hya-app",
             &["default", "builtins", "code-mode", "native-v3"][..],

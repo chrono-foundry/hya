@@ -148,7 +148,7 @@ impl CodeMode {
     #[cfg(feature = "code-mode")]
     #[must_use]
     pub fn tool(repl: bool) -> &'static str {
-        hya_code_mode::code_mode::tool_name(repl)
+        hya_bus_host::load::builtin::code_tool_name(repl)
     }
 
     /// Startup and reload must agree on whether to expose the code tool.
