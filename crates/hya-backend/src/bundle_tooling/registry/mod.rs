@@ -13,7 +13,7 @@ use crate::bundle_trust::{AdvisoryList, OfficialPolicy};
 use anyhow::{Context as _, bail, ensure};
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::future::BoxFuture;
-use futures::stream::{self, StreamExt as _};
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use reqwest::{StatusCode, Url, header};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -1650,6 +1650,68 @@ pub(crate) async fn find_profile(
     }
     bail!("profile {name:?} not found")
 }
+/// A profile pins the releases made for the newest hya. When this host is too old
+/// for one of them, uses the newest release of that bundle it can run instead, as
+/// installing the bundle by its ID does. Other problems keep the pin, so the
+/// resolution reports them.
+pub(crate) async fn profile_roots(
+    clients: &[RegistryClient],
+    profile: &RegistryProfile,
+    target: &ArtifactTarget,
+    from_source: bool,
+) -> anyhow::Result<Vec<BundleSpec>> {
+    let specs: Vec<BundleSpec> = profile
+        .bundles
+        .iter()
+        .map(|s| s.parse())
+        .collect::<anyhow::Result<_>>()?;
+    stream::iter(specs)
+        .map(|spec| async move {
+            let Some(pin) = &spec.version else {
+                return Ok(spec);
+            };
+            let Ok((_, man)) = find_bundle_version(clients, &spec.id, Some(pin)).await else {
+                return Ok(spec);
+            };
+            let Some(reason) = host_mismatch(&man, pin, target)? else {
+                return Ok(spec);
+            };
+            let Ok((ver, _)) = select_for_install(&man, None, target, from_source) else {
+                return Ok(spec);
+            };
+            eprintln!(
+                "notice: skipping {}@{pin} from profile {} ({reason}); using {}, the newest release for hya {}",
+                spec.id, profile.name, ver.version, target.hya_version
+            );
+            Ok(BundleSpec {
+                version: Some(ver.version.parse()?),
+                id: spec.id,
+            })
+        })
+        .buffered(MANIFEST_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
+/// Why this version of hya can't run release `pin` of `man`, if that is the problem.
+fn host_mismatch(
+    man: &RegistryBundleManifest,
+    pin: &Version,
+    target: &ArtifactTarget,
+) -> anyhow::Result<Option<String>> {
+    for rel in &man.versions {
+        if rel.version.parse::<Version>()? == *pin
+            && let Some(req) = &rel.hya_version_req
+            && !VersionReq::parse(req)?.matches(&target.hya_version)
+        {
+            return Ok(Some(format!("needs hya {req}")));
+        }
+    }
+    Ok(match select(man, Some(pin), target) {
+        Err(e) if e.is::<crate::bundle::MissingNativeV3Interface>() => Some(e.to_string()),
+        _ => None,
+    })
+}
 fn is_bundle_not_found(error: &anyhow::Error) -> bool {
     error.chain().count() == 1
         && matches!(error.downcast_ref(), Some(RegistryError::BundleNotFound(_)))
@@ -2157,6 +2219,112 @@ mod tests {
             err.to_string().contains("cyclic registry dependency"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn profile_pins_fall_back_to_the_newest_release_for_this_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("v2/bundles/acme")).unwrap();
+        let ver = |v: &str, req: &str| {
+            serde_json::json!({
+                "version": v,
+                "hya_version_req": req,
+                "requires": [],
+                "runtime_kind": "static",
+                "artifacts": [{
+                    "target": "any",
+                    "filename": "pkg.hyabundle",
+                    "download_url": "v2/artifacts/pkg.hyabundle",
+                    "sha256": "0".repeat(64),
+                    "size_bytes": 1,
+                }]
+            })
+        };
+        for (name, versions) in [
+            (
+                "newer",
+                vec![
+                    ver("1.0.0", ">=0.1.0"),
+                    ver("1.1.0", ">=0.1.0"),
+                    ver("1.2.0", ">=999.0.0"),
+                ],
+            ),
+            (
+                "fine",
+                vec![ver("1.0.0", ">=0.1.0"), ver("1.1.0", ">=0.1.0")],
+            ),
+            ("none", vec![ver("1.0.0", ">=999.0.0")]),
+        ] {
+            std::fs::write(
+                root.join(format!("v2/bundles/acme/{name}.json")),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 2,
+                    "id": format!("acme/{name}"),
+                    "publisher": "acme",
+                    "trust_tier": "local",
+                    "versions": versions,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let clients = [RegistryClient::new(RegistryEntry {
+            name: "local".into(),
+            url: Url::from_directory_path(root).unwrap().into(),
+        })
+        .unwrap()];
+        let target = ArtifactTarget::current().unwrap();
+        let profile = RegistryProfile {
+            schema_version: 2,
+            name: "default".into(),
+            bundles: [
+                "acme/newer@1.2.0",
+                "acme/fine@1.0.0",
+                "acme/none@1.0.0",
+                "acme/gone@1.0.0",
+            ]
+            .map(Into::into)
+            .into(),
+            extra: Map::new(),
+        };
+        let roots = profile_roots(&clients, &profile, &target, false)
+            .await
+            .unwrap();
+        let specs: Vec<_> = roots
+            .iter()
+            .map(|r| format!("{}@{}", r.id, r.version.as_ref().unwrap()))
+            .collect();
+        // Only a pin this host can't run moves, and only to a release it can run.
+        assert_eq!(
+            specs,
+            [
+                "acme/newer@1.1.0",
+                "acme/fine@1.0.0",
+                "acme/none@1.0.0",
+                "acme/gone@1.0.0"
+            ]
+        );
+        resolve_selected(
+            &clients,
+            &roots[..2],
+            &target,
+            false,
+            &ResolveOptions::default(),
+        )
+        .await
+        .unwrap();
+        // A version the user asked for stays strict.
+        let strict = resolve_selected(
+            &clients,
+            &["acme/newer@1.2.0".parse().unwrap()],
+            &target,
+            false,
+            &ResolveOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(strict.to_string(), "no compatible release of acme/newer");
     }
 
     #[tokio::test]

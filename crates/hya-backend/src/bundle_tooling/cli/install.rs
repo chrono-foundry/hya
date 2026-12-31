@@ -28,7 +28,7 @@ use crate::bundle_tooling::project_install::{
 use crate::bundle_tooling::registry::{
     ArtifactTarget, BundleSpec, PrerequisiteProvider, ProviderSource, RegistryClient,
     RegistryConfig, RegistryEntry, RegistryError, ResolveOptions, SelectedBundle, find_bundle,
-    find_profile, parse_sha256, pin_roots, resolve_selected, select,
+    find_profile, parse_sha256, pin_roots, profile_roots, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
 use crate::cli_io::print_json;
@@ -1686,9 +1686,7 @@ pub(super) async fn install_targets(
         let origin = clients.remove(pos);
         req_off |= origin.is_official();
         clients.insert(0, origin);
-        for spec in prof.bundles {
-            roots.push(spec.parse()?);
-        }
+        roots.extend(profile_roots(&clients, &prof, &target, t.from_source).await?);
     }
     if let Some(src) = t.claude {
         let staged = stage_claude_source(&src).await?;
