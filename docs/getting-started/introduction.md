@@ -2,11 +2,17 @@
 
 Learn how Hya runs a session, where it stores your work, and how to choose a model.
 
+<div class="qs-start">
+
+[Start the 5-minute quickstart →](quickstart.md)
+
+</div>
+
 ## Get started
 
 1. **[Installation](installation.md)** — Install on Linux, macOS, or Windows (WSL 2). For AI agents, use the [Markdown installation guide](../../public/install.md).
 2. **[Connect a model](connect-a-model.md)** — Connect a provider or local server and verify your first response.
-3. **[5-Minute Quickstart](quickstart.md)** — Open Hya in a project, edit files with `@file`, approve prompts, and `/undo` changes.
+3. **[5-Minute Quickstart](quickstart.md)** — Fix a shipping mistake in a practice shop, check all five orders and review the edit.
 
 <a id="local-first-and-private-by-design"></a>
 
