@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createModeSwitcher, createProjectTrust, createResumer, createRevertController, createStructureController, createTurnRunner } from "../src/app/controller"
@@ -191,6 +191,68 @@ describe("Sub-controllers: TurnRunner, ModeSwitcher, Revert, Resumer, Trust, Str
     await runner.submit("echo hi", { shell: true })
     expect(store.state.status).toBeTruthy()
     await runner.cancel()
+  })
+
+  test("bypass stays with its Project and is never saved, while other modes become the default", async () => {
+    const row = (id: string, projectId?: string) => ({ id, agent: "hya-main", workdir: "/workspace", ...(projectId ? { projectId } : {}) })
+    const backend = new FakeBackend({ sessions: [row("a1", "prj_a"), row("a2", "prj_a"), row("a3", "prj_a"), row("b1", "prj_b"), row("b2", "prj_b"), row("t1"), row("t2")] })
+    const client = new HyaClient("http://127.0.0.1:9999", backend.directory, backend.fetcher)
+    const store = createAppStore(), saved: string[] = [], rows = await client.listSessions()
+    const ms = createModeSwitcher({ client, store, preferredMode: "accept_edits", saveMode: (m) => saved.push(m) })
+    const created = async (id: string) => { store.set("selected", rows.find((r) => r.id === id)!); await ms.applyPending(); return canonicalMode(store.state.selected?.permissionMode ?? "") }
+
+    store.set("selected", rows.find((r) => r.id === "a1")!)
+    await ms.request("bypass", { confirmed: true })
+    expect(canonicalMode(store.state.selected?.permissionMode ?? "")).toBe("bypass")
+    expect(saved).toEqual([])
+    expect(await created("a2")).toBe("bypass")
+    expect(await created("b1")).toBe("accept_edits")
+    // Leaving bypass out of B also ends it for A: the choice in effect is now accept_edits.
+    expect(await created("a3")).toBe("accept_edits")
+
+    await ms.request("bypass", { confirmed: true })
+    await ms.request("plan")
+    expect(saved).toEqual(["plan"])
+    expect(await created("b2")).toBe("plan")
+
+    // A temporary session has no Project, so nothing follows it either.
+    store.set("selected", rows.find((r) => r.id === "t1")!)
+    await ms.request("bypass", { confirmed: true })
+    expect(await created("t2")).toBe("plan")
+  })
+
+  test("bypass chosen while no session is open applies only to a new session of the active Project", async () => {
+    const row = (id: string, projectId?: string) => ({ id, agent: "hya-main", workdir: "/workspace", ...(projectId ? { projectId } : {}) })
+    for (const [id, projectId, active, preferredMode, want] of [
+      ["a1", "prj_a", "prj_a", undefined, "bypass"],
+      ["b1", "prj_b", "prj_a", undefined, "default"],
+      ["b2", "prj_b", "prj_a", "plan", "plan"],
+      ["t1", undefined, undefined, undefined, "bypass"],
+    ] as const) {
+      const backend = new FakeBackend({ sessions: [row(id, projectId)] })
+      const client = new HyaClient("http://127.0.0.1:9999", backend.directory, backend.fetcher)
+      const store = createAppStore(), [created] = await client.listSessions()
+      store.set("activeProjectId", active)
+      const ms = createModeSwitcher({ client, store, ...(preferredMode ? { preferredMode } : {}) })
+      await ms.request("bypass", { confirmed: true })
+      store.set("selected", created)
+      await ms.applyPending()
+      expect([id, canonicalMode(store.state.selected?.permissionMode || "default")]).toEqual([id, want])
+      expect(store.state.pendingMode).toBeUndefined()
+    }
+  })
+
+  test("a bypass saved by an older release is ignored, a declared one is kept", () => {
+    const dir = tempDir(), path = join(dir, "tui.toml"), preferencesPath = join(dir, "tui-state.json")
+    for (const old of ["bypass", "yolo"]) {
+      writeFileSync(preferencesPath, JSON.stringify({ permissionMode: old, vim: true }))
+      const sc = createStructureController({ store: createAppStore(), path, preferencesPath })
+      expect(sc.preferredPermissionMode()).toBeUndefined()
+    }
+    writeFileSync(path, 'version = 2\npermission_mode = "bypass"\n')
+    expect(createStructureController({ store: createAppStore(), path, preferencesPath }).preferredPermissionMode()).toBe("bypass")
+    writeFileSync(preferencesPath, JSON.stringify({ permissionMode: "accept_edits" }))
+    expect(createStructureController({ store: createAppStore(), path, preferencesPath }).preferredPermissionMode()).toBe("accept_edits")
   })
 
   test("createModeSwitcher, createRevertController, createResumer, createProjectTrust, and createStructureController", async () => {

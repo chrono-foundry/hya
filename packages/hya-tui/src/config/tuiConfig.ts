@@ -168,6 +168,8 @@ export function loadPreferences(path: string): LoadedPreferences {
     else if (k === "paneLayout") { const l = parsePaneLayout(raw[k]); if (l) prefs[k] = l }
     else if (ok(raw[k])) prefs[k] = raw[k]
   }
+  // Releases up to 0.68 saved a chosen bypass as the default of every new session. Only tui.toml may declare that.
+  if (["bypass", "yolo"].includes(prefs.permissionMode as string)) delete prefs.permissionMode
   return { preferences: prefs as TuiPreferences, ...(warning ? { warning } : {}) }
 }
 export function loadPaneLayout(path: string): PaneLayout {

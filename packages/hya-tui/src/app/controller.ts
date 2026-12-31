@@ -962,12 +962,13 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
 export type TurnRunner = ReturnType<typeof createTurnRunner>
 
 export function createModeSwitcher({ store, client, preferredMode, saveMode }: { store: AppStore; client: Pick<HyaClient, "updateSession" | "listInteractions">; preferredMode?: string; saveMode?: (m: string) => void }) {
-  let bypassConfirmed = false, pending: Promise<void> = Promise.resolve(), remembered = preferredMode
+  // bypassProject: where bypass was chosen, "" outside a Project. The choice is neither saved nor carried into another Project; only a declared mode (tui.toml) covers every session.
+  let bypassConfirmed = false, pending: Promise<void> = Promise.resolve(), remembered = preferredMode, bypassProject: string | undefined
   if (remembered && !store.state.selected) store.set("pendingMode", remembered)
-  const remember = (m: string) => { if (remembered === m) return undefined; remembered = m; try { saveMode?.(m); return undefined } catch (e) { return String(e) } }
+  const remember = (m: string) => { const bypass = canonicalMode(m) === "bypass"; store.set("pendingMode", undefined); bypassProject = bypass ? store.state.selected?.projectId ?? "" : undefined; if (bypass || remembered === m) return undefined; remembered = m; try { saveMode?.(m); return undefined } catch (e) { return String(e) } }
   const current = () => effectiveMode(store.state), label = (m: string) => modeDisplay(m, store.state.permissionModes).text
   async function apply(mode: string) {
-    const sel = store.state.selected; if (!sel) { store.set("pendingMode", mode); store.set("status", `Permission mode → ${label(mode)} · applies when the session is created`); return }
+    const sel = store.state.selected; if (!sel) { bypassProject = canonicalMode(mode) === "bypass" ? store.state.activeProjectId ?? "" : undefined; store.set("pendingMode", mode); store.set("status", `Permission mode → ${label(mode)} · applies when the session is created`); return }
     // applyPermissionMode posts the change as a transcript notice; the status adds only a failure to save the default.
     try { const info = await client.updateSession(sel.id, { permissionMode: mode }); if (store.state.selected?.id !== sel.id) return; const applied = info.permissionMode || mode; store.applyPermissionMode(applied); const err = remember(applied); if (err) store.set("status", `Permission mode → ${label(applied)} · default could not be saved: ${err}`); await store.refreshInteractions(client.listInteractions) }
     catch (e) { store.set("status", `Permission mode failed: ${String(e)}`) }
@@ -979,10 +980,10 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
     return d.type === "confirm" ? (store.set("modeConfirm", d.confirm), Promise.resolve()) : (pending = apply(d.mode))
   }
   return {
-    setPreferredMode: (m: string | undefined) => { remembered = m; if (!store.state.selected) store.set("pendingMode", m) },
+    setPreferredMode: (m: string | undefined) => { remembered = m; bypassProject = undefined; if (!store.state.selected) store.set("pendingMode", m) },
     current, cycle: () => { void request(nextMode(current(), modeCycle(store.state.permissionModes))) }, request,
     key(ev: KeyLike): boolean { const c = store.state.modeConfirm; if (!c) return false; const out = confirmKey(ev, c, modeCycle(store.state.permissionModes)); store.set("modeConfirm", undefined); if (out.type === "confirm") { bypassConfirmed = true; pending = apply(c.target); return true }; if (out.type === "advance") { void request(out.mode); return true }; store.set("status", `Permission mode unchanged · ${label(c.from)}`); return out.type === "cancel" },
-    async applyPending() { const mode = store.state.pendingMode ?? remembered; if (!mode || !store.state.selected) return; store.set("pendingMode", undefined); if (canonicalMode(mode) === canonicalMode(store.state.selected.permissionMode || defaultMode)) { const err = remember(mode); if (err) store.set("status", `Permission mode ${label(mode)} · default could not be saved: ${err}`); return }; await apply(mode) },
+    async applyPending() { const sel = store.state.selected; if (!sel) return; const chosen = store.state.pendingMode ?? (bypassProject ? "bypass" : undefined), mode = (bypassProject === undefined || bypassProject === (sel.projectId ?? "") ? chosen : undefined) ?? remembered; store.set("pendingMode", undefined); if (!mode) return; if (canonicalMode(mode) === canonicalMode(sel.permissionMode || defaultMode)) { const err = remember(mode); if (err) store.set("status", `Permission mode ${label(mode)} · default could not be saved: ${err}`); return }; await apply(mode) },
     idle: () => pending,
   }
 }
