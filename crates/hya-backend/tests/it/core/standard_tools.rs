@@ -60,8 +60,8 @@ fn allow_all_rules() -> PermissionPolicy {
 // ---------------------------------------------------------------------------
 
 fn builtin_exposes_all_seven_standard_primitives_with_expected_policies() {
-    let tools = hya_builtins::tools::builtin();
-    let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    let tools = super::bare_tools();
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     assert_eq!(
         names,
         vec![
@@ -77,7 +77,7 @@ fn builtin_exposes_all_seven_standard_primitives_with_expected_policies() {
     assert_eq!(builtin("bash").result_policy(), ToolResultPolicy::Coding);
     assert_eq!(builtin("grep").result_policy(), ToolResultPolicy::Coding);
 
-    let prompt = kernel::prompt::system_prompt(Path::new("/workspace"));
+    let prompt = super::bare_prompt(Path::new("/workspace"));
     for name in &names {
         assert!(
             prompt.contains(&format!("- {name}: ")),

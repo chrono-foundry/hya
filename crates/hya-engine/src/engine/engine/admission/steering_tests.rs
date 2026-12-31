@@ -1570,7 +1570,7 @@ async fn a_call_that_cannot_run_returns_its_error_at_once() {
 }
 
 /// A `bash` call slow to stop: after its turn is cancelled it runs 100 ms
-/// more. As `bash`, its body is not raced against the cancellation.
+/// more. It stops itself, so its body is not raced against the cancellation.
 #[derive(Default)]
 struct SlowStop {
     entered: Notify,
@@ -1588,6 +1588,9 @@ impl Tool for SlowStop {
             input_schema: json!({"type":"object"}),
             output_schema: None,
         }
+    }
+    fn stops_itself(&self) -> bool {
+        true
     }
     fn execute<'a>(
         &'a self,

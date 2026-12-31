@@ -968,7 +968,7 @@ mod tests {
             fn new(preempt: CancellationToken) -> Self {
                 Self {
                     preempt,
-                    offered: crate::tool::standard::kernel_tools(),
+                    offered: crate::tool::kernel::kernel_tools(),
                     opens: VecDeque::new(),
                     before_rounds: VecDeque::new(),
                     requests: 0,

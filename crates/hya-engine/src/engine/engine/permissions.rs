@@ -486,9 +486,7 @@ impl SessionEngine {
                 Some(Invocation::tool(n, Mode::Ask).with_operation(operation(n)))
             }
             (Action::Mcp, Resource::Command(n)) => Some(Invocation::mcp(n)),
-            (Action::Bash, Resource::Command(c)) => {
-                Some(Invocation::command(tool.unwrap_or("bash"), c))
-            }
+            (Action::Bash, Resource::Command(c)) => tool.map(|t| Invocation::command(t, c)),
             _ => tool.map(|n| {
                 Invocation::tool(n, Mode::Ask).with_resource(action.clone(), resource.clone())
             }),

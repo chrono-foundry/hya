@@ -321,10 +321,7 @@ pub(super) async fn execute_body(
     exec: &ExecutionContext,
     slot: Option<OwnedSemaphorePermit>,
 ) -> Result<Value, ToolError> {
-    let body = resolved.tool.execute(ctx, input);
-    if resolved.tool.name() == "bash" {
-        return with_shell_job_context(jobs.clone(), body).await;
-    }
+    let body = with_shell_job_context(jobs.clone(), resolved.tool.execute(ctx, input));
     let mutations = TaskTracker::new();
     let stager = ctx
         .session
@@ -367,7 +364,11 @@ pub(super) async fn execute_body(
         }),
     };
     let run = th::CONTEXT.scope(meta, track(mutations.clone(), body));
-    let r = tokio::select! { biased; () = ctx.cancel.cancelled() => Err(ToolError::Cancelled), r = run => r };
+    let r = if resolved.tool.stops_itself() {
+        run.await
+    } else {
+        tokio::select! { biased; () = ctx.cancel.cancelled() => Err(ToolError::Cancelled), r = run => r }
+    };
     mutations.close();
     mutations.wait().await;
     r

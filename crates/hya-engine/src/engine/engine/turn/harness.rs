@@ -145,13 +145,11 @@ impl SessionEngine {
         drop(proj);
         let tools = self.offered_tools(&tc, &model).await;
         let system = messages::system_prompt(
-            &tc.agent,
+            &tc,
             &workdir,
             prompt_context.instructions.as_deref(),
             prompt_context.initial.as_deref(),
             &tools,
-            tc.binding.tools(),
-            self.action_mode.is_some(),
         );
         let prompt = RoundPrompt::new(
             tc.binding.generation(),
@@ -355,9 +353,9 @@ impl SessionEngine {
         let code_tool = gen_.code_tool.as_ref();
         if self.action_mode.is_some() {
             // This per-run subset must never enter the normal shared cache.
-            return kernel::tools::action_schemas(messages::filtered_tool_schemas(
-                res, &vis, code_tool, m,
-            ));
+            let schemas = messages::filtered_tool_schemas(res, &vis, code_tool, m);
+            let narrow = |s: ToolSchema| res.resolve_tool(s.name.as_str())?.action_schema(s);
+            return schemas.into_iter().filter_map(narrow).collect();
         }
         let build = || {
             let mut tools = messages::filtered_tool_schemas(res, &vis, code_tool, m);
@@ -1060,15 +1058,8 @@ impl EngineHarness<'_> {
             initial: init.map(str::to_owned),
             instructions: self.prompt.context.instructions.clone(),
         };
-        let sys = messages::system_prompt(
-            &self.tc.agent,
-            wd,
-            context.instructions.as_deref(),
-            init,
-            &tools,
-            self.tc.binding.tools(),
-            self.tc.engine.action_mode.is_some(),
-        );
+        let sys =
+            messages::system_prompt(&self.tc, wd, context.instructions.as_deref(), init, &tools);
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(
             gen_id,
@@ -1549,7 +1540,10 @@ impl Harness for EngineHarness<'_> {
             // Actions owns a lossless JSON/table view of successful commands.
             // Only select excerpts when the model can also request a reread.
             self.s.preview = (self.tc.engine.action_mode.is_none()
-                && req.tools.iter().any(|tool| tool.name.as_str() == "read"))
+                && req.tools.iter().any(|tool| {
+                    let tool = self.tc.resources.resolve_tool(tool.name.as_str());
+                    tool.is_some_and(|t| t.contract.uri == Some(crate::tool::UriAccess::Read))
+                }))
             .then(|| {
                 let window =
                     self.routes.resolve(&self.model).as_deref().map(|route| {

@@ -64,14 +64,13 @@ struct OwnedArtifact {
 }
 
 struct BashArtifactGuard {
-    bash: bool,
+    command: bool,
     artifact: Option<OwnedArtifact>,
 }
 
 impl BashArtifactGuard {
-    async fn capture(tool: &str, output: Option<&Value>, wd: &Path) -> Self {
-        let bash = matches!(tool, "bash" | "shell");
-        let out = output.filter(|_| bash);
+    async fn capture(command: bool, output: Option<&Value>, wd: &Path) -> Self {
+        let out = output.filter(|_| command);
         let output_path = out
             .and_then(|o| o["metadata"]["outputPath"].as_str())
             .map(str::to_owned);
@@ -85,7 +84,7 @@ impl BashArtifactGuard {
             }
             None => None,
         };
-        Self { bash, artifact }
+        Self { command, artifact }
     }
 
     fn retained_by(&self, o: &Value) -> bool {
@@ -95,7 +94,7 @@ impl BashArtifactGuard {
     }
 
     fn remove_unowned_path(&self, o: &mut Value) {
-        if self.bash
+        if self.command
             && !self.retained_by(o)
             && let Some(Value::Object(m)) = o.get_mut("metadata")
         {
@@ -2074,13 +2073,17 @@ impl OwnedGate {
                                         &execution,
                                         slot,
                                     ));
-                                    let r = match (resolved.tool.name(), ctx.preview.as_ref()) {
-                                        ("bash", Some(model)) => {
+                                    let r = match ctx.preview.as_ref() {
+                                        Some(model)
+                                            if resolved.permission
+                                                == crate::tool::ToolPermission::Command => {
                                             crate::core_kernel::output_cap::BASH_PREVIEW
                                                 .scope(model.preview.clone(), body)
                                                 .await
                                         }
-                                        ("read", Some(model)) => {
+                                        Some(model)
+                                            if resolved.contract.uri == Some(crate::tool::UriAccess::Read) =>
+                                        {
                                             crate::core_kernel::output_cap::RECENT_ARTIFACTS
                                                 .scope(model.recent.clone(), body)
                                                 .await
@@ -2131,6 +2134,9 @@ impl OwnedGate {
             };
             return Ok(Progress::Parked(Box::new((call, prep, def))));
         }
+        let command = tool
+            .as_ref()
+            .is_ok_and(|(r, _)| r.permission == crate::tool::ToolPermission::Command);
         let result = match tool {
             Err(e) if !cancel.is_cancelled() => Err(e),
             _ => result,
@@ -2141,8 +2147,7 @@ impl OwnedGate {
         if ran_mutating {
             env.fs_gen.fetch_add(1, Ordering::Relaxed);
         }
-        let artifact =
-            BashArtifactGuard::capture(call.name.as_str(), result.as_ref().ok(), ctx.wd()).await;
+        let artifact = BashArtifactGuard::capture(command, result.as_ref().ok(), ctx.wd()).await;
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let may_notify =
             !(ctx.own_call || ends_turn || notices != Notices::Allowed || defer_notices);

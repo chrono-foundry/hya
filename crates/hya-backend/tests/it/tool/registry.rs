@@ -228,8 +228,8 @@ fn origin_protected_and_override_records_follow_the_entry() {
     );
     assert!(frozen.is_protected("peek"));
     assert!(!frozen.is_protected("run"));
-    // Kernel-reserved names and the standard `read` are protected unregistered.
-    for always in ["read", "todo", "rewrite"] {
+    // The names of the kernel are protected unregistered.
+    for always in ["todo", "rewrite"] {
         assert!(frozen.is_protected(always), "{always}");
     }
 

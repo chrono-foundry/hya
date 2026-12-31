@@ -14,7 +14,7 @@ async fn replay_bare_request_views() {
     let db =
         std::env::var("HYA_BARE_REPLAY_DB").expect("set HYA_BARE_REPLAY_DB to the SQLite path");
     let store = SessionStore::connect_read_only(&db).await.unwrap();
-    let tools = hya_builtins::tools::builtin();
+    let tools = super::bare_tools();
     let mut equal = 0;
     let mut unequal = 0;
     for info in store.list_sessions().await.unwrap() {
@@ -35,7 +35,7 @@ async fn replay_bare_request_views() {
         {
             continue;
         }
-        let system = kernel::prompt::system_prompt(Path::new(workdir));
+        let system = super::bare_prompt(Path::new(workdir));
         for envelope in &log {
             let Event::StepStarted {
                 view: Some(recorded),
@@ -52,7 +52,7 @@ async fn replay_bare_request_views() {
             let request = kernel::request::request(
                 &view,
                 &system,
-                tools.iter().map(|tool| tool.schema()).collect(),
+                tools.clone(),
                 model,
                 agent,
                 &AttachmentData::new(),

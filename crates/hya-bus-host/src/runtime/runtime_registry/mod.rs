@@ -10,14 +10,14 @@ use arc_swap::ArcSwap;
 
 use crate::bundle::{
     BUILTIN_MOUNT_PEER, BundleCatalog, BundleCatalogEntry, BundleError as BE, ExportKind,
-    PreparedResource, PreparedRuntimeKind, ResourceView,
+    PROTECTED_TOOL_ALIASES, PreparedResource, PreparedRuntimeKind, ResourceView,
 };
 use crate::provider::ReasoningEffort;
 use crate::tool::{
     DuplicateName, NamedTool, PermissionGate, PostWriteNormalizer, PostWritePlane, ResolvedTool,
-    SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery, SkillPlane, Tool, ToolCtx, ToolError,
-    ToolNamespace, ToolPermission, ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy,
-    ToolViewFlags, ToolViewInject,
+    SkillCatalogEntry, SkillCatalogOrigin, SkillDiscovery, SkillPlane, TargetAction, Tool, ToolCtx,
+    ToolError, ToolNamespace, ToolPermission, ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy,
+    ToolViewFlags, ToolViewInject, UriAccess,
     effects::EffectSelector,
     handle::{
         DynamicUriHandler, SchemeBinding, SchemeDispatch, SchemeHandler, SchemeReadTool,
@@ -637,7 +637,7 @@ pub enum RuntimeRefreshError {
     },
 }
 
-use super::builtin_contracts::bound;
+use super::builtin_contracts::{URI_READER, bound, contract};
 pub use super::source::RuntimeSourceOwner;
 
 impl RuntimeSourceId {
@@ -837,7 +837,7 @@ impl RuntimeSource {
     /// The source of the tools of hya itself.
     fn host(tools: ToolRegistrySnapshot) -> Self {
         let id = RuntimeSourceId::new(RuntimeSourceKind::Host, BUILTIN_MOUNT_PEER);
-        let kernel = crate::tool::standard::kernel_tools();
+        let kernel = crate::tool::kernel::kernel_tools();
         let owner = HostTools { tools, kernel };
         Self::new(id, [0; 32], Arc::new(owner), Vec::new()).with_scope_tier(ScopeTier::Builtin)
     }
@@ -1801,10 +1801,12 @@ impl RuntimeCandidate {
         }
         let is_protected = |name: &str| {
             let kept = self.sources.iter().filter(|(id, _)| !replaced.contains(id));
-            kept.map(|(_, s)| s).chain(incoming).any(|s| {
-                let native = s.owner.native_tools();
-                native.is_some_and(|nt| nt.is_protected(name))
-            })
+            let mut sources = kept.map(|(_, s)| s).chain(incoming);
+            PROTECTED_TOOL_ALIASES.contains(&name)
+                || sources.any(|s| {
+                    let native = s.owner.native_tools();
+                    native.is_some_and(|nt| nt.is_protected(name))
+                })
         };
         for src in incoming {
             let (lbl, mut aliases) = (src.provider_label(), BTreeSet::new());
@@ -2996,6 +2998,10 @@ impl TurnBinding {
     pub fn kernel_tools(&self) -> &[ToolSchema] {
         self.snapshot.kernel_tools()
     }
+    /// The tools of hya itself, whichever of them serve this agent.
+    pub fn host_tools(&self) -> &ToolRegistrySnapshot {
+        self.snapshot.host_tools()
+    }
     pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
         self.snapshot.tools.resolve(n).map(bound)
     }
@@ -3435,7 +3441,7 @@ impl TurnBinding {
             Some((_, slot)) => slot.clone(),
             None => ref_slot(name).to_owned(),
         };
-        let mut skill_facade = ids[0].contains("harness:tool/skill");
+        let mut skill_facade = ids[0].iter().any(|id| loads_skills(id));
         if !skill_facade
             && pm1
                 .values()
@@ -3544,25 +3550,25 @@ impl TurnBinding {
         }
         // A view without file read gets a `read` that serves only the
         // registered URI schemes.
-        let uri_read = |pm0: &SMap, tools: &BTreeMap<String, ResolvedTool>| match by_kind[0]
-            .get("harness:tool/read")
-        {
-            Some(Cand {
-                kind: CandKind::Tool(res, _),
-                ..
-            }) if !self.snapshot.uri_schemes.is_empty()
-                && !pm0.values().any(|id| id == "harness:tool/read")
-                && !tools.contains_key("read") =>
-            {
-                Some(res)
-            }
-            _ => None,
-        };
+        let reader = format!("harness:tool/{URI_READER}");
+        let uri_read =
+            |pm0: &SMap, tools: &BTreeMap<String, ResolvedTool>| match by_kind[0].get(&reader) {
+                Some(Cand {
+                    kind: CandKind::Tool(res, _),
+                    ..
+                }) if !self.snapshot.uri_schemes.is_empty()
+                    && !pm0.values().any(|id| *id == reader)
+                    && !tools.contains_key(URI_READER) =>
+                {
+                    Some(res)
+                }
+                _ => None,
+            };
         let own_uri_read = uri_read(&pm0, &tools).is_some();
         if let Some(n) = policy
             .advertise
             .iter()
-            .find(|n| !tools.contains_key(*n) && !(own_uri_read && *n == "read"))
+            .find(|n| !tools.contains_key(*n) && !(own_uri_read && *n == URI_READER))
         {
             return Err(invalid(
                 bid,
@@ -3660,7 +3666,7 @@ impl TurnBinding {
                     }
                 }
             }
-            if refused.contains("harness:tool/skill") {
+            if refused.iter().any(|id| loads_skills(id)) {
                 skill_facade = false;
                 skills.retain(|e| by_kind[1][&pm1[&e.name]].local);
             }
@@ -3727,10 +3733,15 @@ impl TurnBinding {
         let schemes = self.scheme_dispatch(&tools);
         let wrap = |r: &mut ResolvedTool| {
             if let Some(d) = &schemes {
-                r.tool = match r.tool.name() {
-                    "read" => Arc::new(SchemeReadTool::new(Arc::clone(&r.tool), d.clone())),
-                    "write" => Arc::new(SchemeWriteTool::new(Arc::clone(&r.tool), d.clone())),
-                    _ => return,
+                let (tool, contract) = (Arc::clone(&r.tool), Arc::clone(&r.contract));
+                r.tool = match contract.uri {
+                    Some(UriAccess::Read) => {
+                        Arc::new(SchemeReadTool::new(tool, contract, d.clone()))
+                    }
+                    Some(UriAccess::Write) => {
+                        Arc::new(SchemeWriteTool::new(tool, contract, d.clone()))
+                    }
+                    None => return,
                 };
             }
         };
@@ -3764,7 +3775,7 @@ impl TurnBinding {
             schemas.push(ur.schema());
             let mut r = res.clone();
             r.tool = ur;
-            tools.insert("read".into(), bound(r));
+            tools.insert(URI_READER.into(), bound(r));
         }
         Ok(Arc::new(CompiledResourceView {
             tools,
@@ -4385,7 +4396,7 @@ impl TurnBinding {
         }
         // Harness skills are served by the skill tool. Without it the
         // wildcard selects only the agent's own skills.
-        if !sel[0].contains("harness:tool/skill") {
+        if !sel[0].iter().any(|id| loads_skills(id)) {
             sel[1].retain(|id| !wildcard_harness_skills.contains(id));
         }
         if !policy.spawn_rights {
@@ -4484,6 +4495,12 @@ impl CompiledResourceView {
     }
     pub fn has_tool_permission(&self, p: ToolPermission) -> bool {
         self.tools.values().any(|r| r.permission == p)
+    }
+    /// The name of the tool that runs commands.
+    pub fn command_tool(&self) -> Option<&str> {
+        let mut tools = self.tools.iter();
+        let (name, _) = tools.find(|(_, t)| t.permission == ToolPermission::Command)?;
+        Some(name)
     }
     pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
         self.tools.get(n).cloned()
@@ -4602,7 +4619,7 @@ impl UriReadTool {
 }
 impl Tool for UriReadTool {
     fn name(&self) -> &str {
-        "read"
+        URI_READER
     }
     fn result_policy(&self) -> ToolResultPolicy {
         self.0.result_policy()
@@ -4613,7 +4630,7 @@ impl Tool for UriReadTool {
             let _ = write!(desc, "\n- `{sc}://`: {about}");
         }
         ToolSchema {
-            name: ToolName::new("read"),
+            name: ToolName::new(URI_READER),
             description: desc,
             output_schema: None,
             input_schema: json!({
@@ -4872,15 +4889,6 @@ fn snap_permission_modes(snap: &RuntimeSnapshot) -> Vec<PublishedPermissionMode>
         })
         .collect()
 }
-fn builtin_effect_class(name: &str) -> EffectClass {
-    match name {
-        "read" | "grep" | "skill" => EffectClass::ReadOnly,
-        "write" | "edit" => EffectClass::WorkspaceWrite,
-        "job" => EffectClass::SessionControl,
-        _ => EffectClass::ProcessExec,
-    }
-}
-
 fn effect_class_for_export(ex: &RuntimeSourceExport) -> EffectClass {
     if let Some(sel) = &ex.effects {
         return sel.effect_class;
@@ -4963,12 +4971,12 @@ fn tool_nodes(
         if src.id.kind == RuntimeSourceKind::Host {
             for (name, tool) in native.canonical_tools() {
                 let effect = if tool.permission == ToolPermission::ReadOnly {
-                    EffectClass::ReadOnly
+                    Some(EffectClass::ReadOnly)
                 } else {
-                    builtin_effect_class(&name)
+                    src.tool_effect_class(&name)
                 };
                 for slot in std::iter::once(&name).chain(&native.aliases_for_canonical(&name)) {
-                    nodes.push(src.tool_node(slot, &name, Some(effect)));
+                    nodes.push(src.tool_node(slot, &name, effect));
                 }
             }
             continue;
@@ -5191,6 +5199,11 @@ fn skill_index<'a>(
 /// `resource_view.allow` entry that selects every skill in the agent's plane.
 const ALL_SKILLS: &str = "harness:skill/*";
 /// The name in the reference to a harness tool.
+/// Whether the tool with this harness id loads skills.
+fn loads_skills(id: &str) -> bool {
+    let contract = harness_name(id).and_then(contract);
+    contract.is_some_and(|c| c.action() == Some(TargetAction::Skill))
+}
 fn harness_name(r: &str) -> Option<&str> {
     r.strip_prefix("harness:tool/")
         .or_else(|| r.strip_prefix("harness:mcp/"))

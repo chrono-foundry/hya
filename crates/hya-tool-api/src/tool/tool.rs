@@ -103,6 +103,14 @@ pub struct ResolvedTool {
     code_only: bool,
     namespace: Option<Arc<crate::tool::ToolNamespace>>,
     pub contract: Arc<ToolContract>,
+    action_form: Option<ActionForm>,
+}
+/// The narrow form in which `hya exec --actions` offers a tool.
+#[derive(Clone, Copy)]
+pub struct ActionForm {
+    pub description: &'static str,
+    /// The only arguments of the form. Each is a required string.
+    pub fields: &'static [&'static str],
 }
 #[derive(Clone, Default)]
 struct ToolRegistryInner {
@@ -113,6 +121,8 @@ struct ToolRegistryInner {
     bundle_origins: HashMap<String, &'static str>,
     prompt_lines: HashMap<String, String>,
     view_flags: HashMap<String, ToolViewFlags>,
+    /// The lines that open the tool list of the system prompt.
+    lead_lines: Vec<(String, String)>,
     file_operations_rules: Vec<(Vec<String>, String)>,
     protected: BTreeSet<String>,
     overrides: HashMap<String, String>,
@@ -242,6 +252,11 @@ pub trait Tool: Send + Sync {
     fn notices(&self, _: &Value) -> Notices {
         Notices::Allowed
     }
+    /// Whether a call ends its own work when `ToolCtx::cancel` fires. Then the
+    /// host waits for its result instead of dropping it.
+    fn stops_itself(&self) -> bool {
+        false
+    }
     /// Make the provider ready to take a call, and hand it nothing of one.
     ///
     /// This is the boundary for falling back to another provider of the same
@@ -292,6 +307,9 @@ impl Tool for NamedTool {
     fn notices(&self, o: &Value) -> Notices {
         self.inner.notices(o)
     }
+    fn stops_itself(&self) -> bool {
+        self.inner.stops_itself()
+    }
     fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> {
         self.inner.ready()
     }
@@ -325,9 +343,10 @@ impl ResolvedTool {
             code_only: false,
             namespace: None,
             contract: Arc::default(),
+            action_form: None,
         }
     }
-    withers! { with_contract(c: Arc<ToolContract>) => contract; with_code_only(c: bool) => code_only; with_namespace(ns: Option<Arc<crate::tool::ToolNamespace>>) => namespace; }
+    withers! { with_contract(c: Arc<ToolContract>) => contract; with_action_form(f: Option<ActionForm>) => action_form; with_code_only(c: bool) => code_only; with_namespace(ns: Option<Arc<crate::tool::ToolNamespace>>) => namespace; }
     getters! {
         pub fn has_declared_effects -> bool: |s| s.effects.is_some();
         pub fn is_code_only -> bool: |s| s.code_only;
@@ -432,6 +451,20 @@ impl ResolvedTool {
             None => inv.with_operation(Some(action.action())),
         })
     }
+    /// `schema`, which offers this tool, in its narrow form.
+    pub fn action_schema(&self, mut schema: ToolSchema) -> Option<ToolSchema> {
+        let ActionForm {
+            description,
+            fields,
+        } = self.action_form?;
+        let props = schema.input_schema.get_mut("properties")?.as_object_mut()?;
+        props.retain(|k, _| fields.contains(&k.as_str()));
+        for field in props.values_mut() {
+            field.as_object_mut()?.remove("description");
+        }
+        schema.description = description.into();
+        Some(schema)
+    }
     /// The files that a patch in `input` edits.
     pub fn patched<'a>(&self, input: &'a Value) -> Vec<&'a str> {
         let target = self.contract.target.as_ref();
@@ -493,6 +526,7 @@ impl ToolRegistry {
             && a.bundle_origins == b.bundle_origins
             && a.prompt_lines == b.prompt_lines
             && a.view_flags == b.view_flags
+            && a.lead_lines == b.lead_lines
             && a.file_operations_rules == b.file_operations_rules
             && a.protected == b.protected
             && a.overrides == b.overrides
@@ -578,6 +612,7 @@ impl ToolRegistry {
             i.view_flags.remove(name);
             i.protected.remove(name);
             i.overrides.remove(name);
+            i.lead_lines.retain(|(t, _)| t != name);
             for (t, _) in &mut i.file_operations_rules {
                 t.retain(|x| x != name);
             }
@@ -669,6 +704,12 @@ impl ToolRegistry {
     pub fn set_overrides(&self, c: &str, t: &str) {
         self.write().overrides.insert(c.into(), t.into());
     }
+    /// Describe `name` at the top of the tool list of the system prompt, after
+    /// the earlier such lines, whichever provider serves it.
+    #[doc(hidden)]
+    pub fn add_lead_line(&self, name: &str, line: &str) {
+        self.write().lead_lines.push((name.into(), line.into()));
+    }
     #[doc(hidden)]
     pub fn add_file_operations_rule(&self, t: Vec<String>, s: &str) {
         self.write().file_operations_rules.push((t, s.into()));
@@ -699,11 +740,14 @@ impl ToolRegistrySnapshot {
     pub fn prompt_line(&self, c: &str) -> Option<&str> {
         self.inner.prompt_lines.get(c).map(String::as_str)
     }
+    pub fn lead_lines(&self) -> &[(String, String)] {
+        &self.inner.lead_lines
+    }
     pub fn view_flags(&self, c: &str) -> ToolViewFlags {
         self.inner.view_flags.get(c).copied().unwrap_or_default()
     }
     pub fn is_protected(&self, n: &str) -> bool {
-        is_reserved_kernel_tool(n) || n == "read" || self.inner.protected.contains(n)
+        is_reserved_kernel_tool(n) || self.inner.protected.contains(n)
     }
     pub fn file_operations_rule(&self, offered: impl Fn(&str) -> bool) -> Option<&str> {
         self.inner

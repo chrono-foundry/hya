@@ -1,15 +1,25 @@
 //! What a tool tells the kernel about its calls, so that nothing has to know
 //! the tool by its name.
-use crate::tool::{Action, Resource, path::patch_input_paths};
+use crate::tool::{Action, Resource, glob_match, path::patch_input_paths};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ToolContract {
     pub target: Option<ToolTarget>,
+    /// Whether it takes URIs of the registered schemes for a file.
+    pub uri: Option<UriAccess>,
+    /// Glob patterns of the only models that get the tool, if limited.
+    pub models: Option<Vec<String>>,
     /// `metadata.display.groups` of a result lists the files it read.
     pub reports_matches: bool,
     /// A call with `op: "input"` types its `text` into the terminal of a job.
     pub terminal_input: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UriAccess {
+    Read,
+    Write,
 }
 
 /// The resource that a call works on.
@@ -111,5 +121,10 @@ impl ToolTarget {
 impl ToolContract {
     pub fn action(&self) -> Option<TargetAction> {
         self.target.as_ref()?.action
+    }
+    /// Whether the model `id`, without its vendor and effort, gets the tool.
+    pub fn serves_model(&self, id: &str) -> bool {
+        let models = self.models.as_ref();
+        models.is_none_or(|m| m.iter().any(|pattern| glob_match(pattern, id)))
     }
 }

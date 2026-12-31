@@ -39,6 +39,7 @@ pub mod handle;
 pub mod host_runtime;
 pub mod interaction;
 pub mod jobs;
+pub mod kernel;
 pub mod namespace;
 pub mod nested;
 pub mod output_cap;
@@ -50,7 +51,6 @@ pub mod project_scope;
 pub mod rewrite;
 mod scheme;
 mod session_permission_mode;
-pub mod standard;
 mod uri;
 pub use session_permission_mode::SessionPermissionMode;
 pub use uri::{ArtifactId, ArtifactMeta, ArtifactStore};
@@ -60,7 +60,7 @@ pub mod tool;
 #[doc(hidden)]
 pub mod tool_host;
 
-pub use contract::{TargetAction, TargetSource, ToolContract, ToolTarget};
+pub use contract::{TargetAction, TargetSource, ToolContract, ToolTarget, UriAccess};
 pub use hya_domain::domain::tool_error::ToolError;
 pub use interaction::{
     InteractionError, InteractionPlane, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption,

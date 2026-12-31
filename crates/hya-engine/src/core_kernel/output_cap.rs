@@ -45,17 +45,12 @@ impl ModelResults {
             })
             .filter_map(|p| {
                 let Part::Tool {
-                    name,
                     state: ToolPartState::Completed { output, .. },
                     ..
                 } = p
                 else {
                     return None;
                 };
-                if !matches!(name.as_str(), "bash" | "shell") && !name.as_str().starts_with("mcp__")
-                {
-                    return None;
-                }
                 let meta = output.get("metadata")?;
                 if !matches!(
                     meta.get("compressionStrategy").and_then(Value::as_str),

@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 use super::capture::{MAX_OUT, Output, private_tempdir};
-use crate::tool::standard::DEFAULT_TIMEOUT_SECS;
+use super::standard::DEFAULT_TIMEOUT_SECS;
 const HEAD_OUT: u64 = 10_000;
 const TAIL_OUT: u64 = MAX_OUT - HEAD_OUT;
 /// Foreground output kept on disk; a command that writes more is stopped.

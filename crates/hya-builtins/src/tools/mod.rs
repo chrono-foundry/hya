@@ -21,11 +21,11 @@ mod process_identity;
 mod pty;
 mod read;
 #[cfg(unix)]
+pub mod standard;
 pub mod tool_owner;
 
-use crate::tool::is_reserved_kernel_tool as is_reserved;
-use crate::tool::standard::{BASH, JOB, SKILL, StandardTool};
 pub use bash::with_bash_max_capture;
+use standard::StandardTool;
 
 use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking};
 use crate::tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
@@ -75,6 +75,10 @@ impl Tool for Registered {
     fn result_policy(&self) -> ToolResultPolicy {
         self.0.result_policy()
     }
+    /// A cancelled command still reports what it printed.
+    fn stops_itself(&self) -> bool {
+        matches!(self.0, StandardTool::Bash)
+    }
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -90,10 +94,6 @@ impl Tool for Registered {
                 StandardTool::Grep => grep::exec(ctx, input).await,
                 StandardTool::Job => job::exec(ctx, input).await,
                 StandardTool::Skill => exec_skill(ctx, input).await,
-                StandardTool::Todo | StandardTool::Rewrite => Err(ToolError::Other(format!(
-                    "{} runs only inside the kernel loop",
-                    this.name()
-                ))),
             }
         })
     }
@@ -102,7 +102,7 @@ impl Tool for Registered {
 #[must_use]
 pub fn builtin() -> Vec<Arc<dyn Tool>> {
     use StandardTool::*;
-    [Read, Write, Edit, Bash, Grep, Job, Todo, Rewrite]
+    [Read, Write, Edit, Bash, Grep, Job]
         .into_iter()
         .map(|t| Arc::new(Registered(t)) as Arc<dyn Tool>)
         .collect()
@@ -123,9 +123,7 @@ pub fn skill_tool() -> Arc<dyn Tool> {
 pub fn standard_registry() -> ToolRegistry {
     let reg = ToolRegistry::default();
     for t in builtin().into_iter().chain([skill_tool()]) {
-        if !is_reserved(t.name()) {
-            register_standard_tool(&reg, t);
-        }
+        register_standard_tool(&reg, t);
     }
     reg
 }
@@ -133,21 +131,22 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
     fn p(i: &Value) -> Option<&str> {
         i.get("path").and_then(Value::as_str)
     }
-    let (perm, eff): (ToolPermission, EffectsFn) = match tool.name() {
-        "read" => (
+    let standard = StandardTool::named(tool.name());
+    let (perm, eff): (ToolPermission, EffectsFn) = match standard {
+        StandardTool::Read => (
             ToolPermission::ReadOnly,
             Arc::new(|i, w| ToolCallEffects::read_only().with_path(w, p(i), true, false)),
         ),
-        "grep" => (
+        StandardTool::Grep => (
             ToolPermission::ReadOnly,
             Arc::new(crate::tool::effects::grep_effects),
         ),
-        SKILL => (
+        StandardTool::Skill => (
             ToolPermission::ReadOnly,
             Arc::new(|_, _| ToolCallEffects::read_only()),
         ),
-        "write" | "edit" => {
-            let ex = tool.name() == "edit";
+        StandardTool::Write | StandardTool::Edit => {
+            let ex = matches!(standard, StandardTool::Edit);
             (
                 ToolPermission::Tool,
                 Arc::new(move |i, w| {
@@ -156,11 +155,11 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
                 }),
             )
         }
-        BASH => (
+        StandardTool::Bash => (
             ToolPermission::Command,
             Arc::new(crate::tool::effects::bash_effects),
         ),
-        JOB => (
+        StandardTool::Job => (
             ToolPermission::ReadOnly,
             Arc::new(|i, _| {
                 let op = i.get("op").and_then(Value::as_str);
@@ -173,21 +172,25 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
                 }
             }),
         ),
-        n => unreachable!("no effects declaration for standard tool {n}"),
     };
-    let alias = (tool.name() == BASH).then_some(("shell", AliasVisibility::Hidden));
-    let control = tool.name() == JOB;
-    let resolved = ResolvedTool::new(tool, perm).with_effects(eff);
-    registry.register_resolved_builtin(
-        if control {
-            resolved.with_execution_control()
-        } else {
-            resolved
-        },
-        alias,
-        "hya/bare",
-        None,
-    );
+    let alias =
+        matches!(standard, StandardTool::Bash).then_some(("shell", AliasVisibility::Hidden));
+    let mut resolved = ResolvedTool::new(tool, perm)
+        .with_effects(eff)
+        .with_action_form(standard.action_form());
+    let mut prompt = None;
+    match standard {
+        StandardTool::Job => resolved = resolved.with_execution_control(),
+        StandardTool::Skill => prompt = Some(standard.prompt_line()),
+        _ => {}
+    }
+    registry.register_resolved_builtin(resolved, alias, "hya/bare", prompt);
+    if prompt.is_none() {
+        registry.add_lead_line(standard.name(), standard.prompt_line());
+    }
+    if matches!(standard, StandardTool::Read) {
+        registry.set_protected(standard.name());
+    }
 }
 async fn resolve_mut_target(ctx: &ToolCtx, path: &str) -> Result<(PathBuf, bool), ToolError> {
     let (file, is_handle) = match path.split_once("://") {

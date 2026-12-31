@@ -1,5 +1,6 @@
 //! Connect path-like tool invocations to registered scheme handlers.
 use super::{
+    ToolContract,
     tool::{Tool, ToolCtx, ToolError, ToolResultPolicy},
     uri::{HandleError, SchemeBinding, SchemeRegistry},
 };
@@ -48,15 +49,13 @@ impl SchemeDispatch {
 }
 
 async fn try_scheme_dispatch(
+    contract: &ToolContract,
     d: &SchemeDispatch,
     ctx: &ToolCtx,
     input: &Value,
     writing: bool,
 ) -> Option<Result<Value, ToolError>> {
-    let text = input
-        .get("path")
-        .and_then(Value::as_str)
-        .or_else(|| input.get("filePath").and_then(Value::as_str))?;
+    let text = contract.target.as_ref()?.named(input)?;
     let (scheme, _) = text.split_once("://")?;
     if SchemeRegistry::is_internal_scheme(scheme) {
         return None;
@@ -75,15 +74,15 @@ async fn try_scheme_dispatch(
 
 macro_rules! scheme_tool {
     ($($n:ident => $w:expr;)*) => {$(
-        pub struct $n { inner: Arc<dyn Tool>, dispatch: SchemeDispatch }
-        impl $n { pub fn new(inner: Arc<dyn Tool>, dispatch: SchemeDispatch) -> Self { Self { inner, dispatch } } }
+        pub struct $n { inner: Arc<dyn Tool>, contract: Arc<ToolContract>, dispatch: SchemeDispatch }
+        impl $n { pub fn new(inner: Arc<dyn Tool>, contract: Arc<ToolContract>, dispatch: SchemeDispatch) -> Self { Self { inner, contract, dispatch } } }
         impl Tool for $n {
             fn name(&self) -> &str { self.inner.name() }
             fn schema(&self) -> ToolSchema { self.inner.schema() }
             fn result_policy(&self) -> ToolResultPolicy { self.inner.result_policy() }
             fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> { self.inner.ready() }
             fn execute<'a>(&'a self, ctx: &'a ToolCtx, input: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
-                Box::pin(async move { match try_scheme_dispatch(&self.dispatch, ctx, &input, $w).await { Some(r) => r, None => self.inner.execute(ctx, input).await } })
+                Box::pin(async move { match try_scheme_dispatch(&self.contract, &self.dispatch, ctx, &input, $w).await { Some(r) => r, None => self.inner.execute(ctx, input).await } })
             }
         }
     )*};

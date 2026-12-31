@@ -2,11 +2,16 @@
 //! mount point: whichever provider serves `edit`, the kernel treats it as an
 //! edit, and no bundle escapes the rules for `bash` by replacing it.
 use crate::tool::TargetSource;
-use crate::tool::{Action, ResolvedTool, TargetAction, ToolContract, ToolPermission, ToolTarget};
+use crate::tool::{
+    Action, ResolvedTool, TargetAction, ToolContract, ToolPermission, ToolTarget, UriAccess,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
 };
+
+/// The built-in tool that also serves the URIs of an agent without file access.
+pub const URI_READER: &str = "read";
 
 static CONTRACTS: LazyLock<BTreeMap<&str, Arc<ToolContract>>> = LazyLock::new(|| {
     use TargetAction::{Edit, Glob, Grep, Read, Skill, WebFetch, WebSearch, Write};
@@ -20,18 +25,30 @@ static CONTRACTS: LazyLock<BTreeMap<&str, Arc<ToolContract>>> = LazyLock::new(||
     };
     let contracts = [
         (
-            "read",
-            target(ToolTarget::fields(["path", "filePath"], Some(Read))),
+            URI_READER,
+            ToolContract {
+                uri: Some(UriAccess::Read),
+                ..target(ToolTarget::fields(["path", "filePath"], Some(Read)))
+            },
         ),
         (
             "write",
-            target(ToolTarget::fields(["path", "file_path"], Some(Write))),
+            ToolContract {
+                uri: Some(UriAccess::Write),
+                ..target(ToolTarget::fields(["path", "file_path"], Some(Write)))
+            },
         ),
         (
             "edit",
             target(ToolTarget::fields(["path", "file_path"], Some(Edit))),
         ),
-        ("apply_patch", target(patch)),
+        (
+            "apply_patch",
+            ToolContract {
+                models: Some(vec!["gpt*".into(), "*codex*".into()]),
+                ..target(patch)
+            },
+        ),
         (
             "grep",
             ToolContract {

@@ -862,20 +862,11 @@ async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
     let registry = hya_builtins::tools::standard_registry();
     for tool in hya_builtins::tools::builtin() {
         let name = tool.name();
-        if [
-            hya_backend::core_kernel::kernel::tools::REWRITE,
-            hya_backend::core_kernel::kernel::tools::TODO,
-        ]
-        .contains(&name)
-        {
-            assert!(registry.get(name).is_none(), "{name}");
-        } else {
-            assert_eq!(
-                registry.builtin_bundle_origin(name),
-                Some("hya/bare"),
-                "{name}"
-            );
-        }
+        let origin = registry.builtin_bundle_origin(name);
+        assert_eq!(origin, Some("hya/bare"), "{name}");
+    }
+    for name in hya_backend::tool::RESERVED_KERNEL_TOOLS {
+        assert!(registry.get(name).is_none(), "{name}");
     }
 
     // 2. `apply_patch` offered to GPT-family models only; `websearch` offered for every provider.

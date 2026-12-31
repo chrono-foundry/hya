@@ -1,15 +1,12 @@
-//! Names, input contracts and model-facing declarations of standard tools.
+//! What the model is told about the built-in tools.
 use crate::tool::tool::obj_schema;
-use crate::tool::{ToolError, ToolResultPolicy};
+use crate::tool::{ToolResultPolicy, tool::ActionForm};
 use hya_domain::domain::ToolSchema;
-pub use hya_domain::domain::context::TODO_TOOL as TODO;
-use serde_json::{Value, json};
+use serde_json::json;
 
-pub const REWRITE: &str = "rewrite";
-pub const BASH: &str = "bash";
-pub const JOB: &str = "job";
-pub const SKILL: &str = "skill";
-pub const SKILL_PROMPT: &str = "load a skill's instructions";
+const BASH: &str = "bash";
+const JOB: &str = "job";
+const SKILL: &str = "skill";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_WAIT_SECS: u64 = 300;
 pub const MAX_WAIT_SECS: u64 = 3_600;
@@ -23,13 +20,22 @@ pub enum StandardTool {
     Bash,
     Grep,
     Job,
-    Todo,
-    Rewrite,
     Skill,
 }
 
 impl StandardTool {
-    pub fn name(&self) -> &str {
+    /// The built-in tool called `name`.
+    ///
+    /// # Panics
+    /// If there is none.
+    pub fn named(name: &str) -> Self {
+        use StandardTool::*;
+        [Read, Write, Edit, Bash, Grep, Job, Skill]
+            .into_iter()
+            .find(|t| t.name() == name)
+            .unwrap_or_else(|| unreachable!("`{name}` is not a built-in tool"))
+    }
+    pub fn name(&self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::Write => "write",
@@ -37,8 +43,6 @@ impl StandardTool {
             Self::Bash => BASH,
             Self::Grep => "grep",
             Self::Job => JOB,
-            Self::Todo => TODO,
-            Self::Rewrite => REWRITE,
             Self::Skill => SKILL,
         }
     }
@@ -50,6 +54,38 @@ impl StandardTool {
             }
             _ => ToolResultPolicy::Default,
         }
+    }
+    /// Its line in the tool list of the system prompt.
+    pub fn prompt_line(&self) -> &'static str {
+        match self {
+            Self::Read => "read a text file, directory listing, or image",
+            Self::Write => "create a new file or replace an entire file",
+            Self::Edit => "make targeted in-place edits to an existing file",
+            Self::Bash => "run a shell command",
+            Self::Grep => "search file contents by literal text or regex",
+            Self::Job => {
+                "list, wait for, stop, or type into background jobs started with `bash` `background: true`"
+            }
+            Self::Skill => "load a skill's instructions",
+        }
+    }
+    /// The narrow form that `hya exec --actions` offers.
+    pub fn action_form(&self) -> Option<ActionForm> {
+        let (description, fields): (_, &[_]) = match self {
+            Self::Bash => (
+                "Run one foreground command. Issue independent reads as separate calls in the same response.",
+                &["command"],
+            ),
+            Self::Write => (
+                "Create or replace a file with the exact text requested.",
+                &["path", "content"],
+            ),
+            _ => return None,
+        };
+        Some(ActionForm {
+            description,
+            fields,
+        })
     }
     pub fn schema(&self) -> ToolSchema {
         let closed = |n, d, p, r: &[&str]| {
@@ -103,23 +139,6 @@ impl StandardTool {
                 json!({"pattern": {"type": "string", "description": "Literal text when literal: true; otherwise Rust regex (no look-around or backreferences)."}, "path": {"type": "string", "description": "File or directory to search; defaults to the working directory"}, "glob": {"type": "string", "maxLength": 4096, "description": "File path filter (e.g. **/*.rs); prefix with ! to exclude"}, "ignoreCase": {"type": "boolean", "description": "Match without regard to letter case"}, "literal": {"type": "boolean", "description": "Treat the pattern as literal text"}, "context": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines around each match (0-5, default 0)"}, "limit": {"type": "integer", "minimum": 1, "description": "Maximum matched lines to return (1-200, default 50)"}}),
                 &["pattern"],
             ),
-            Self::Todo => {
-                let id = json!({"type": "string", "description": "Item id from the todo list"});
-                let content = json!({"type": "string", "pattern": r"\S"});
-                let status = json!({"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]});
-                closed(
-                    TODO,
-                    "Record checkable completion criteria (observable end states, e.g. \"report.json exists and validates\") and verified facts needed after earlier context is folded. Survives rewrites verbatim. Update statuses as they change and leave accurate items as written. Add takes content and optional status (pending by default). Edit and status take id and content, status, or both. Remove takes id. Operations apply atomically in order and return the full list with ids; pass empty ops to read it. Examples: {\"ops\":[{\"op\":\"add\",\"content\":\"report.json exists and validates\"}]}, {\"ops\":[{\"op\":\"status\",\"id\":\"#1\",\"status\":\"completed\"}]}, {\"ops\":[{\"op\":\"remove\",\"id\":\"#1\"}]}.",
-                    json!({"ops": {"type": "array", "items": {"type": "object", "oneOf": [{"properties": {"op": {"const": "add"}, "content": content, "status": status}, "required": ["op", "content"], "additionalProperties": false}, {"properties": {"op": {"enum": ["edit", "status"]}, "id": id, "content": content, "status": status}, "required": ["op", "id"], "anyOf": [{"required": ["content"]}, {"required": ["status"]}], "additionalProperties": false}, {"properties": {"op": {"const": "remove"}, "id": id}, "required": ["op", "id"], "additionalProperties": false}]}}}),
-                    &["ops"],
-                )
-            }
-            Self::Rewrite => obj_schema(
-                REWRITE,
-                "Fold earlier steps before this call behind a compaction marker while keeping prior user messages, your todo list, and your summary (as your own text, not an observation).",
-                json!({"summary": {"type": "string", "description": "What a later step needs to resume"}}),
-                &["summary"],
-            ),
             Self::Skill => obj_schema(
                 SKILL,
                 "Load a specialized skill listed in the system prompt.",
@@ -129,83 +148,6 @@ impl StandardTool {
         }
     }
 }
-/// The tools that the kernel runs itself, in the order the model sees them.
-pub fn kernel_tools() -> Vec<ToolSchema> {
-    vec![rewrite_schema(), todo_schema()]
-}
-pub fn rewrite_schema() -> ToolSchema {
-    StandardTool::Rewrite.schema()
-}
-pub fn todo_schema() -> ToolSchema {
-    StandardTool::Todo.schema()
-}
-
-fn action_fields(name: &str) -> Option<(&'static str, &'static [&'static str])> {
-    match name {
-        BASH => Some((
-            "Run one foreground command. Issue independent reads as separate calls in the same response.",
-            &["command"],
-        )),
-        "write" => Some((
-            "Create or replace a file with the exact text requested.",
-            &["path", "content"],
-        )),
-        _ => None,
-    }
-}
-
-// Intersect the normal visibility decision with the two standard schemas.
-// Never restore a hidden tool or reinterpret a plugin's own parameters.
-pub fn action_schemas(tools: Vec<ToolSchema>) -> Vec<ToolSchema> {
-    tools
-        .into_iter()
-        .filter_map(|mut schema| {
-            let (description, fields) = action_fields(schema.name.as_str())?;
-            if ![StandardTool::Bash, StandardTool::Write].iter().any(|t| {
-                t.name() == schema.name.as_str() && t.schema().input_schema == schema.input_schema
-            }) {
-                return None;
-            }
-            let props = schema.input_schema.get_mut("properties")?.as_object_mut()?;
-            props.retain(|k, _| fields.contains(&k.as_str()));
-            for field in props.values_mut() {
-                field.as_object_mut()?.remove("description");
-            }
-            schema.description = description.into();
-            Some(schema)
-        })
-        .collect()
-}
-
-pub fn check_action(offered: &[ToolSchema], name: &str, input: &Value) -> Result<(), ToolError> {
-    let Some((_, fields)) =
-        action_fields(name).filter(|_| offered.iter().any(|s| s.name.as_str() == name))
-    else {
-        return Err(ToolError::Input(format!("unavailable action: {name}")));
-    };
-    if !input.as_object().is_some_and(|m| {
-        m.len() == fields.len()
-            && fields
-                .iter()
-                .all(|f| m.get(*f).is_some_and(Value::is_string))
-    }) {
-        return Err(ToolError::Input(format!(
-            "{name} requires only these string fields: {}",
-            fields.join(", ")
-        )));
-    }
-    Ok(())
-}
-
-pub fn check_rewrite_input(input: &Value) -> Result<(), ToolError> {
-    if !matches!(input.get("summary"), Some(Value::String(_))) {
-        return Err(ToolError::Input(
-            "`summary` is required and must be a string".into(),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -235,66 +177,5 @@ mod tests {
             item["properties"],
             json!({"old": fields["old"], "new": fields["new"]})
         );
-    }
-
-    #[test]
-    fn actions_preserve_visibility_and_only_project_standard_tools() {
-        let mut changed = StandardTool::Write.schema();
-        changed.input_schema["properties"]["content"]["type"] = json!("number");
-        let mut alias = StandardTool::Bash.schema();
-        alias.name = "shell".into();
-        let projected = action_schemas(vec![
-            StandardTool::Read.schema(),
-            StandardTool::Todo.schema(),
-            changed,
-            alias,
-            StandardTool::Bash.schema(),
-        ]);
-        assert_eq!(projected.len(), 1);
-        assert_eq!(projected[0].name.as_str(), "bash");
-        assert_eq!(
-            projected[0].input_schema["properties"],
-            json!({"command":{"type":"string"}})
-        );
-        let cmd = json!({"command":"echo hello"});
-        assert!(check_action(&projected, "bash", &cmd).is_ok());
-        assert!(check_action(&projected, "shell", &cmd).is_err());
-        assert!(check_action(&projected, "write", &json!({"path":"a","content":"b"})).is_err());
-        assert!(check_action(&[], "bash", &cmd).is_err());
-    }
-
-    #[test]
-    fn actions_reject_unadvertised_options_types_and_missing_parameters() {
-        let tools = action_schemas(vec![
-            StandardTool::Bash.schema(),
-            StandardTool::Write.schema(),
-        ]);
-        assert_eq!(tools.len(), 2);
-        assert_eq!(
-            tools[1].input_schema["properties"]
-                .as_object()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert!(check_action(&tools, "write", &json!({"path":"a","content":"b"})).is_ok());
-        for (name, args) in [
-            ("bash", json!({"command":"id","background":true})),
-            ("bash", json!({"command":"id","cwd":"elsewhere"})),
-            ("bash", json!({"command":["id"]})),
-            ("write", json!({"path":"a"})),
-            ("write", json!({"path":"a","content":null})),
-            ("write", json!({"path":"a","content":"b","append":true})),
-            ("edit", json!({})),
-            ("skill", json!({"name":"example"})),
-        ] {
-            assert!(check_action(&tools, name, &args).is_err());
-        }
-    }
-
-    #[test]
-    fn rewrite_requires_a_summary() {
-        assert!(check_rewrite_input(&json!({"summary": "done"})).is_ok());
-        assert!(check_rewrite_input(&json!({})).is_err());
     }
 }

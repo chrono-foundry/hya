@@ -1201,16 +1201,12 @@ impl ActionViews {
             };
             for part in parts {
                 let P::Tool {
-                    name,
                     state: TS::Completed { output, .. },
                     ..
                 } = part
                 else {
                     continue;
                 };
-                if name.as_str() != crate::tool::standard::BASH {
-                    continue;
-                }
                 let Some(text) = action_capture(output) else {
                     continue;
                 };
@@ -1870,7 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn action_json_is_scoped_to_rendered_bash_output_and_prefix() {
+    fn action_json_is_scoped_to_rendered_command_output_and_prefix() {
         let session = SessionId::new();
         let message = MessageId::new();
         let mut p = Projection::default();
@@ -1878,7 +1874,8 @@ mod tests {
             &mut p,
             crate::events::started(session, message, Role::Assistant),
         );
-        for name in ["bash", "write"] {
+        let plain = json!({"output": "[ 1, 2 ]"});
+        for (name, output) in [("shell", capture("[ 1, 2 ]")), ("write", plain.clone())] {
             let (part, call) = (PartId::new(), ToolCallId::new());
             apply_ev(
                 &mut p,
@@ -1899,7 +1896,7 @@ mod tests {
                     message,
                     part,
                     call,
-                    output: capture("[ 1, 2 ]"),
+                    output,
                     time_ms: 1,
                     authorization: None,
                 },
@@ -1913,7 +1910,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(parts.len(), 2);
-        for (part, expected) in parts.iter().zip(["[1,2]", "[ 1, 2 ]"]) {
+        for (part, expected) in parts.iter().zip([capture("[1,2]"), plain]) {
             let P::Tool {
                 state: TS::Completed { input, output, .. },
                 ..
@@ -1922,7 +1919,7 @@ mod tests {
                 unreachable!()
             };
             assert_eq!(input["command"], "a  b");
-            assert_eq!(output, &capture(expected));
+            assert_eq!(output, &expected);
         }
         cache.update_profile(&a, &p, &m, &att, Some(&[]), Some(ActionView::Json));
         assert_eq!(cache.unchanged_prefix(), 1);

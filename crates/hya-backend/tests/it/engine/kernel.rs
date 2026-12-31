@@ -100,10 +100,7 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
         model,
         session,
         dir,
-        tools: hya_builtins::tools::builtin()
-            .into_iter()
-            .filter(|tool| !hya_backend::tool::is_reserved_kernel_tool(tool.name()))
-            .collect(),
+        tools: hya_builtins::tools::builtin(),
     }
 }
 

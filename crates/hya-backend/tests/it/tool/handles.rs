@@ -465,8 +465,13 @@ async fn scheme_registry_and_read_write_dispatch() {
         })
     };
     let (inner_read, inner_write) = (inner("read"), inner("write"));
-    let read = SchemeReadTool::new(inner_read.clone(), dispatch.clone());
-    let write = SchemeWriteTool::new(inner_write.clone(), dispatch);
+    use hya_backend::engine::builtin_contracts::contract;
+    let read = SchemeReadTool::new(
+        inner_read.clone(),
+        contract("read").unwrap(),
+        dispatch.clone(),
+    );
+    let write = SchemeWriteTool::new(inner_write.clone(), contract("write").unwrap(), dispatch);
 
     let dir = tempdir("scheme-dispatch");
     let _guard = TempDirGuard::new(&dir);

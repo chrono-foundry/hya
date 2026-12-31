@@ -130,6 +130,7 @@ fn runtime() -> RuntimeRegistry {
     for name in ["glob", "grep", "read"] {
         tools.register(Arc::new(Named(name))).unwrap();
     }
+    tools.set_protected("read");
     // Bundles without agents, so that every session sees their tools.
     let bundles = ["acme/a", "acme/b", "acme/c"].map(|id| bundle(id, "grep", ""));
     let bundles: Vec<_> = bundles.iter().collect();
