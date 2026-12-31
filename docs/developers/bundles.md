@@ -180,7 +180,7 @@ my-bundle/
 | `kind` / `schema_version` | Required: `kind: Bundle` and `schema_version: 2`. |
 | `identity` | Required `{ id: "<publisher>/<name>", version: "<semver>", publisher: "<name>" }`. |
 | `namespace` | Optional tool/schema prefix (defaults to `<name>`; cannot be `mcp`, `harness`, `builtin`, or `plugin`). |
-| `requires` / `overrides` | Prerequisite `<publisher>/<name>` bundle IDs, or the bundle ID whose tools/commands this bundle replaces (e.g. `overrides: hya/bare`; `todo` and `rewrite` are reserved). |
+| `requires` / `overrides` | Prerequisite `<publisher>/<name>` bundle IDs, or the bundle ID whose tools, agents and skills this bundle replaces (e.g. `overrides: hya/bare`; `todo` and `rewrite` are reserved). |
 | `default_agent` | Optional ID of a non-private `role: main` agent in this bundle to make the default primary agent. |
 | `profile` | Optional `{ name, description?, default_agent?, config? }` for a dedicated [configuration profile](../advanced/profiles-and-bundles.md#set-up-a-profile-from-a-bundle). The name uses ASCII letters, digits, dots, underscores or hyphens. It must be nonempty, cannot start with a dot, cannot contain `..`, and cannot be `default`. The optional default agent is a non-private main agent of this bundle. `config` is a map of TOML-compatible values written under the bundle ID. |
 

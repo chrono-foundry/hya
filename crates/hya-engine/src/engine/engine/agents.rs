@@ -78,13 +78,14 @@ pub(super) fn agent_with_bound_skills(eff: AgentSpec, res: &CompiledResourceView
     append_section(eff, res.skills_prompt_section().as_deref())
 }
 pub(super) fn agent_roster(b: &TurnBinding, caller: &str) -> Result<Arc<[AgentDef]>, CoreError> {
+    let catalog = b.agent_catalog();
     Ok(b.spawnable_agents(caller)
         .map_err(CoreError::bundle)?
         .iter()
         .map(|a| {
             let authored = a.model_policy.reasoning.clone();
             AgentDef {
-                name: a.stable_id.to_string(),
+                name: catalog.spawn_name(caller, a).to_string(),
                 description: a.description.map(str::to_string),
                 category: a.model_policy.category.clone(),
                 mode: a.selector_mode().to_string(),

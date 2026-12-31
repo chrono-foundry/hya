@@ -150,6 +150,8 @@ fn candidate_pb(node: &MountNode, role: Role) -> pb::BusMountCandidate {
     }
 }
 
+const FIRST_INSTALLED: &str = "several bundles provide this name and none `replaces` the others; the first installed one has it";
+
 fn conflict_reason_text(reason: ConflictReason) -> &'static str {
     match reason {
         ConflictReason::UndeclaredSameTierTie => {
@@ -189,7 +191,11 @@ fn diagnostics_to_pb(
                     tier: pb_tier(*tier),
                     candidates: candidates.clone(),
                     fallback_owner: fallback_provider.clone().unwrap_or_default(),
-                    reason: conflict_reason_text(*reason).to_owned(),
+                    reason: match fallback_provider {
+                        Some(owner) if candidates.contains(owner) => FIRST_INSTALLED,
+                        _ => conflict_reason_text(*reason),
+                    }
+                    .to_owned(),
                 });
             }
             MountDiagnostic::ReplacesCycle {
@@ -372,11 +378,8 @@ fn mount_to_pb(
         .filter(|d| d.point == point)
         .map(|d| format!("{}: {}", d.code, d.message))
         .collect();
-    let conflict_reason = conflicts
-        .iter()
-        .find(|c| c.point == point)
-        .map(|c| c.reason.clone())
-        .unwrap_or_default();
+    let conflict = conflicts.iter().find(|c| c.point == point);
+    let conflict_reason = conflict.map(|c| c.reason.clone()).unwrap_or_default();
 
     match resolved {
         ResolvedMount::Exclusive(stack) => {
@@ -393,23 +396,22 @@ fn mount_to_pb(
                 };
                 candidates.push(candidate_pb(node, role));
             }
+            let active_owner = stack
+                .active()
+                .map(|n| n.provider_id.clone())
+                .unwrap_or_default();
+            let tied = conflict.map_or(&[][..], |c| &c.candidates);
+            let losers = tied.iter().filter(|id| **id != active_owner);
             pb::BusMountEntry {
                 point: point.to_owned(),
                 domain,
                 kind,
                 topology: pb_topology(MountTopology::ExclusiveStack),
                 status: pb_status(stack.status),
-                active_owner: stack
-                    .active()
-                    .map(|n| n.provider_id.clone())
-                    .unwrap_or_default(),
+                conflicting_providers: losers.cloned().collect(),
+                active_owner,
                 candidates,
                 pipeline_order: Vec::new(),
-                conflicting_providers: stack
-                    .conflicted
-                    .iter()
-                    .map(|n| n.provider_id.clone())
-                    .collect(),
                 conflict_reason,
                 diagnostics: point_diags,
                 ..Default::default()
@@ -1105,6 +1107,13 @@ mod tests {
 
     #[test]
     fn converts_exclusive_conflict_and_pipeline_entries_to_proto() {
+        let agent = |id: &str, installed_at| {
+            let stack = MountTopology::ExclusiveStack;
+            let mode = ExecutionMode::Pure;
+            let mut node = MountNode::new("hya.agent/scout", id, stack, mode, ScopeTier::Global);
+            node.installed_at = installed_at;
+            node
+        };
         let nodes = vec![
             MountNode::new(
                 "hya.uri/read",
@@ -1134,6 +1143,8 @@ mod tests {
                 ExecutionMode::Scoped,
                 ScopeTier::Global,
             ),
+            agent("acme/a", 2),
+            agent("acme/b", 1),
             MountNode::new(
                 "hya.events/turn",
                 "acme/observer",
@@ -1144,10 +1155,13 @@ mod tests {
         ];
         let table = BusMountTable::build(nodes, &BTreeMap::new());
         let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].point, "hya.uri/read");
-        assert_eq!(conflicts[0].fallback_owner, "builtin");
-        assert_eq!(conflicts[0].status, pb::BusMountStatus::Fallback as i32);
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(conflicts[1].point, "hya.uri/read");
+        assert_eq!(conflicts[1].fallback_owner, "builtin");
+        assert_eq!(conflicts[1].status, pb::BusMountStatus::Fallback as i32);
+        assert_eq!(conflicts[0].point, "hya.agent/scout");
+        assert_eq!(conflicts[0].fallback_owner, "acme/b");
+        assert_eq!(conflicts[0].candidates, ["acme/b", "acme/a"]);
 
         let orders = ToolOrders::new(&table, BTreeMap::new());
         let read_entry = entry_to_pb(
@@ -1160,6 +1174,12 @@ mod tests {
         assert_eq!(read_entry.kind, "uri");
         assert_eq!(read_entry.active_owner, "builtin");
         assert_eq!(read_entry.conflicting_providers, vec!["acme/a", "acme/b"]);
+
+        let scout = table.get("hya.agent/scout").unwrap();
+        let scout = entry_to_pb(scout, &conflicts, &diags, &orders);
+        assert_eq!(scout.active_owner, "acme/b");
+        assert_eq!(scout.conflicting_providers, ["acme/a"]);
+        assert!(scout.conflict_reason.contains("first installed"));
 
         let hook_entry = entry_to_pb(
             table.get("hya.hook/tool.execute.before").unwrap(),

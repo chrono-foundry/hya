@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hya_domain::domain::bundle::{Bundle, CliCommand, PreparedNativeCapability};
+use hya_domain::domain::bundle::{Bundle, CliCommand, PreparedNativeCapability, PreparedResource};
 use hya_domain::domain::bus_mount::{
     CapabilitySpecDecl, ExecutionMode, MountExportDecl, MountPoint, MountTopology,
     PreparedBundleMounts, SystemMountKind,
@@ -198,6 +198,16 @@ fn canonical_api_service(id: &str) -> &str {
     id.split_once('/').map_or(id, |(_, name)| name)
 }
 
+/// The skills that every agent may use. Those of a bundle with agents are only
+/// for these agents.
+fn public_skills(bundle: &Bundle) -> &[PreparedResource] {
+    if bundle.agents().is_empty() {
+        bundle.skills()
+    } else {
+        &[]
+    }
+}
+
 fn collect_cli_drivers(cmds: &[CliCommand], out: &mut BTreeSet<String>) {
     for cmd in cmds {
         if let Some(driver) = &cmd.driver {
@@ -332,13 +342,13 @@ pub fn auto_project_mounts(bundle: &Bundle) -> PreparedBundleMounts {
         }
     }
 
-    for skill in bundle.skills() {
+    for skill in public_skills(bundle) {
         if let Ok(point) = MountPoint::system(SystemMountKind::Skill, &skill.local_id) {
             insert_export(MountExportDecl {
                 point,
                 topology: MountTopology::ExclusiveStack,
                 mode: ExecutionMode::Pure,
-                replaces: Vec::new(),
+                replaces: collect_legacy_replaces(bid, bundle_ov, skill.overrides.as_deref()),
                 before: Vec::new(),
                 after: Vec::new(),
                 contract: None,
@@ -372,7 +382,7 @@ pub fn auto_project_mounts(bundle: &Bundle) -> PreparedBundleMounts {
                 point,
                 topology: MountTopology::ExclusiveStack,
                 mode: ExecutionMode::Pure,
-                replaces: Vec::new(),
+                replaces: collect_legacy_replaces(bid, bundle_ov, None),
                 before: Vec::new(),
                 after: Vec::new(),
                 contract: None,
@@ -458,7 +468,7 @@ pub fn validate_explicit_mounts_completeness(bundle: &Bundle) -> Result<(), Moun
     for hook in bundle.hooks() {
         require(format!("hya.hook/{}", hook.local_id));
     }
-    for skill in bundle.skills() {
+    for skill in public_skills(bundle) {
         require(format!("hya.skill/{}", skill.local_id));
     }
     for cmd in bundle.commands() {
@@ -499,9 +509,7 @@ pub fn validate_explicit_mounts_completeness(bundle: &Bundle) -> Result<(), Moun
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_domain::domain::bundle::{
-        BundleIdentity, BundleToolPlane, PreparedResource, PreparedSchema,
-    };
+    use hya_domain::domain::bundle::{BundleIdentity, BundleToolPlane, PreparedSchema};
 
     fn dummy_resource(bid: &str, kind: &str, id: &str, ov: Option<&str>) -> PreparedResource {
         PreparedResource {

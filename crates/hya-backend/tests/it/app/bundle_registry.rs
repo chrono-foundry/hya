@@ -7,7 +7,7 @@ use hya_backend::app::bundle_registry::{
     BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
 };
 use hya_backend::bundle::prepare::prepare_package;
-use hya_backend::bundle::{BundleError, BundleSource, SourceFile};
+use hya_backend::bundle::{BundleSource, SourceFile};
 use sqlx::{Connection, SqliteConnection};
 
 fn temp_db() -> String {
@@ -216,7 +216,7 @@ async fn install_plan_idempotency_conflict_upgrade_and_downgrade_lifecycle() {
 }
 
 #[tokio::test]
-async fn namespace_conflicts_duplicate_agents_and_distinct_namespaces() {
+async fn namespace_conflicts_and_distinct_namespaces() {
     let registry = BundleRegistry::connect(&temp_db()).await.unwrap();
     let deny = NamespaceInstallPolicy::DenyConflicts;
     let overwrite = NamespaceInstallPolicy::OverwriteConflicts;
@@ -229,14 +229,6 @@ async fn namespace_conflicts_duplicate_agents_and_distinct_namespaces() {
         [1; 32],
     );
     registry.install(&[], deny, first).await.unwrap();
-
-    // Duplicate stable agent ID from a different bundle fails without mutating incumbent.
-    let dup_agent = agent_candidate("hya/dup", "acme-lead", Some("other"), "1.0.0", [2; 32]);
-    assert!(matches!(
-        registry.install(&[], deny, dup_agent).await,
-        Err(BundleRegistryError::Bundle(BundleError::DuplicateStableAgentId { ref stable_id }))
-            if stable_id == "acme-lead"
-    ));
 
     // Cross-bundle namespace collision fails under DenyConflicts, displaces incumbent under Overwrite.
     let rival = agent_candidate("hya/rival", "rival-lead", Some("acme"), "1.0.0", [3; 32]);

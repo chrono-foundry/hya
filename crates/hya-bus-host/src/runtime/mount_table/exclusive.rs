@@ -1,7 +1,7 @@
 //! Deterministic `ExclusiveStack` adjudication.
 //!
-//! The providers of a tool always have one order, see [`order_tools`]. Every
-//! other mount uses:
+//! The providers of a tool always have one order, see [`order_tools`], and so
+//! have those of the names in [`order_names`]. Every other mount uses:
 //! 1. `ScopeTier` (`Session > Project > Profile > Global > Builtin`)
 //! 2. Intra-tier `replaces` DAG
 //!
@@ -41,6 +41,86 @@ pub(super) fn order_tools(
         } else {
             MountStatus::Active
         },
+        conflicted: Vec::new(),
+        stack,
+    }
+}
+
+/// Whether [`order_names`] orders the providers of `point`.
+pub(super) fn is_name(point: &str) -> bool {
+    ["hya.agent/", "hya.skill/"]
+        .iter()
+        .any(|kind| point.starts_with(kind))
+}
+
+/// Order the providers of an agent or a skill, highest first: by `ScopeTier`,
+/// then the first installed, where one that replaces another of its tier takes
+/// the place above it. A provider that lost to one of its own tier without a
+/// declaration is a conflict, but one that installing another bundle cannot
+/// turn against the first.
+pub(super) fn order_names(
+    point: &str,
+    nodes: Vec<MountNode>,
+    diagnostics: &mut Vec<MountDiagnostic>,
+) -> ResolvedExclusiveStack {
+    let mut rest = dedupe_by_provider(nodes);
+    rest.sort_by_cached_key(|node| {
+        let id = node.provider_id.clone();
+        (Reverse(node.tier), node.installed_at, id)
+    });
+    let replaces = |over: &MountNode, node: &MountNode| {
+        over.tier == node.tier
+            && over.provider_id != node.provider_id
+            && over.replaces.contains(&node.provider_id)
+    };
+    let replaced: Vec<_> = rest
+        .iter()
+        .filter(|node| rest.iter().any(|over| replaces(over, node)))
+        .map(|node| node.provider_id.clone())
+        .collect();
+    let mut stack: Vec<MountNode> = Vec::with_capacity(rest.len());
+    while !rest.is_empty() {
+        // From the first installed one up to the one that nothing replaces.
+        let mut path = vec![0];
+        let next = loop {
+            let at = path[path.len() - 1];
+            match rest.iter().position(|over| replaces(over, &rest[at])) {
+                None => break at,
+                Some(over) => match path.iter().position(|seen| *seen == over) {
+                    None => path.push(over),
+                    Some(start) => {
+                        let mut cycle = path.split_off(start);
+                        cycle.sort_unstable();
+                        let members = cycle.iter().map(|at| rest[*at].provider_id.clone());
+                        diagnostics.push(MountDiagnostic::ReplacesCycle {
+                            point: point.to_owned(),
+                            cycle_members: members.collect(),
+                        });
+                        break cycle[0];
+                    }
+                },
+            }
+        };
+        stack.push(rest.remove(next));
+    }
+    let tier = stack[0].tier;
+    let rivals: Vec<_> = stack
+        .iter()
+        .filter(|node| node.tier == tier && !replaced.contains(&node.provider_id))
+        .map(|node| node.provider_id.clone())
+        .collect();
+    if let [owner, _, ..] = rivals.as_slice() {
+        diagnostics.push(MountDiagnostic::MountConflict {
+            point: point.to_owned(),
+            tier,
+            fallback_provider: Some(owner.clone()),
+            candidates: rivals,
+            reason: ConflictReason::UndeclaredSameTierTie,
+        });
+    }
+    ResolvedExclusiveStack {
+        point: point.to_owned(),
+        status: MountStatus::Active,
         conflicted: Vec::new(),
         stack,
     }

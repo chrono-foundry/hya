@@ -6,6 +6,7 @@
 pub(super) mod support;
 
 mod agent_model_control;
+mod bundle_names;
 mod bundle_registry;
 mod config_minimal_edit;
 mod config_schema;

@@ -80,6 +80,9 @@ impl BusMountTable {
                             let order = priority.get(tool).map_or(&[][..], Vec::as_slice);
                             exclusive::order_tools(&point, matching, order)
                         }
+                        None if exclusive::is_name(&point) => {
+                            exclusive::order_names(&point, matching, &mut diagnostics)
+                        }
                         None => exclusive::resolve(&point, matching, &mut diagnostics),
                     };
                     ResolvedMount::Exclusive(stack)
@@ -161,6 +164,15 @@ impl BusMountTable {
     #[must_use]
     pub fn entries(&self) -> &BTreeMap<String, ResolvedMount> {
         &self.entries
+    }
+
+    /// Each agent and skill with several providers, and the one that it names.
+    pub(crate) fn shared_names(&self) -> impl Iterator<Item = (String, &str)> {
+        self.entries.iter().filter_map(|(point, mount)| {
+            let stack = mount.exclusive().filter(|stack| stack.stack.len() > 1)?;
+            let owner = stack.active()?;
+            exclusive::is_name(point).then(|| (point.clone(), owner.provider_id.as_str()))
+        })
     }
 
     /// All adjudication diagnostics.
@@ -365,6 +377,63 @@ mod tests {
                 "global/a",
                 "global/b",
             ]
+        );
+    }
+
+    #[test]
+    fn agents_and_skills_stay_with_the_first_installed() {
+        let node = |id: &str, tier, installed_at, replaces: &[&str]| {
+            let mut node = tool_node("hya.agent/scout", id, tier);
+            node.installed_at = installed_at;
+            node.replaces = replaces.iter().map(|id| (*id).to_owned()).collect();
+            node
+        };
+        let build = |nodes| {
+            let table = BusMountTable::build(nodes, &ToolPriority::new());
+            let stack = table.exclusive("hya.agent/scout").expect("stack exists");
+            let ids = stack.stack.iter().map(|n| n.provider_id.clone());
+            let lost = table.conflicts().map(|d| match d {
+                MountDiagnostic::MountConflict { candidates, .. } => candidates.join(" "),
+                other => format!("{other:?}"),
+            });
+            (
+                ids.collect::<Vec<_>>().join(" "),
+                lost.collect::<Vec<_>>().join("; "),
+            )
+        };
+        use ScopeTier::{Global, Project};
+        // The later one is listed as a conflict. Copied bundles have no time.
+        let both = vec![node("a", Global, 2, &[]), node("z", Global, 1, &[])];
+        assert_eq!(build(both), ("z a".into(), "z a".into()));
+        let copied = vec![node("z", Project, 0, &[]), node("a", Project, 0, &[])];
+        assert_eq!(build(copied), ("a z".into(), "a z".into()));
+        // A declaration or a higher tier decides without a conflict.
+        let declared = vec![node("a", Global, 2, &["z"]), node("z", Global, 1, &[])];
+        assert_eq!(build(declared), ("a z".into(), String::new()));
+        let tiers = vec![node("a", Project, 2, &[]), node("z", Global, 1, &["a"])];
+        assert_eq!(build(tiers), ("a z".into(), String::new()));
+        // Two that replace the same one still compete.
+        let rivals = vec![
+            node("a", Global, 3, &["z"]),
+            node("b", Global, 2, &["z"]),
+            node("z", Global, 1, &[]),
+        ];
+        assert_eq!(build(rivals), ("b a z".into(), "b a".into()));
+        // The one that replaces the owner gets the name, not the next one.
+        let heir = vec![
+            node("a", Global, 3, &["z"]),
+            node("b", Global, 2, &[]),
+            node("z", Global, 1, &[]),
+        ];
+        assert_eq!(build(heir), ("a z b".into(), "a b".into()));
+        let cycle = vec![node("a", Global, 2, &["z"]), node("z", Global, 1, &["a"])];
+        assert_eq!(
+            build(cycle),
+            (
+                "z a".into(),
+                "ReplacesCycle { point: \"hya.agent/scout\", cycle_members: [\"z\", \"a\"] }"
+                    .into()
+            )
         );
     }
 

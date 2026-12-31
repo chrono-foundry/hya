@@ -143,10 +143,11 @@ pub(super) async fn project_harness(
     state: &Path,
     roots: &[&Path],
 ) -> (ProjectHarness, Arc<ProjectScopeRefresh>) {
-    let runtime = Arc::new(RuntimeRegistry::new(
-        ToolRegistry::default(),
-        builtin_agent_catalog().expect("built-in catalog"),
-    ));
+    let catalog = builtin_agent_catalog().expect("built-in catalog");
+    let runtime = Arc::new(
+        RuntimeRegistry::new(ToolRegistry::default(), catalog)
+            .with_skill_discovery(crate::engine::support::discover_local_skills, Vec::new),
+    );
     let config = state.join("config.toml");
     for root in roots {
         config::set_project_trust(&config, root, config::ProjectTrust::All)

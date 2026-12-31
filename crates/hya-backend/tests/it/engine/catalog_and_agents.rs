@@ -544,20 +544,6 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
             agent_id: "hya-bare".into(),
         }
     );
-    // `hya-main` is a bundle agent: a second claimer is a duplicate id.
-    let mut impostor = prep_agent("hya-main");
-    impostor.role = AgentRole::Child;
-    assert_eq!(
-        BundleCatalog::from_prepared(&[
-            core_agents_bundle(),
-            make_bundle("acme/impostor", impostor, vec![])
-        ])
-        .unwrap_err(),
-        BundleError::DuplicateStableAgentId {
-            stable_id: "hya-main".into(),
-        }
-    );
-
     let empty = catalog_from_bundles(&[]);
     assert!(
         !empty
@@ -2404,6 +2390,7 @@ fn agent_model_preferences_snapshot_and_resolution_precedence() {
     let mk = |policy| AgentDefinition {
         private: false,
         stable_id: "general",
+        name: "general",
         description: None,
         role: AgentRole::Child,
         color: None,

@@ -285,6 +285,82 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
     fx.built.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_child_runs_as_the_agent_that_its_parent_means() {
+    use hya_backend::bundle::{AgentRole, BundleCatalog};
+    use hya_native_v3_wire::domain::Event;
+    let mut fx = fixture().await;
+    let agent = |id: &str, can_spawn: &[&str]| {
+        let mut agent = crate::fixtures::prepared_agent(id, AgentRole::Main);
+        agent.can_spawn = can_spawn.iter().copied().map(AgentName::new).collect();
+        agent
+    };
+    let bundle = |id: &str, agent| {
+        crate::fixtures::agent_bundle(id.to_owned(), "1.0.0", format!("digest-{id}"), agent)
+    };
+    let mut second = bundle("acme/second", agent("helper", &[]));
+    second.agents.push(agent("lead", &["helper"]));
+    let bundles = [bundle("acme/first", agent("helper", &[])), second];
+    let bundles = BundleCatalog::from_prepared(&bundles).unwrap();
+    let catalog = hya_backend::engine::AgentCatalog::new(Arc::new(bundles)).unwrap();
+    let engine = fx.built.engine();
+    let registry = engine.runtime_registry();
+    registry.publish_catalog(Arc::new(catalog)).unwrap();
+    let workdir = fx._workdir.path().to_string_lossy().into_owned();
+    let model = ModelRef::new("hya/offline");
+    let create = |parent, agent: &str| {
+        crate::fixtures::project(
+            parent,
+            AgentName::new(agent),
+            model.clone(),
+            workdir.clone(),
+        )
+    };
+    let own = "bundle:acme/second/agent/helper";
+    for (parent, helper) in [("lead", own), ("helper", "helper")] {
+        let root = engine.create(create(None, parent)).await.unwrap();
+        // The host starts the child.
+        let request = TurnSpawnRequest {
+            parent: Some(root),
+            agent: AgentName::new("helper"),
+            model: None,
+            workdir: None,
+            title: None,
+            prompt: "go".into(),
+            metadata: None,
+        };
+        let cancel = CancellationToken::new();
+        let outcome = fx.host.spawn_session_and_run(request, cancel).await;
+        // The bundle creates the child itself, as `hya/multi-agent` does.
+        let child = SessionId::new();
+        let created = Event::SessionCreated {
+            session: child,
+            parent: Some(root),
+            agent: AgentName::new("helper"),
+            model: model.clone(),
+            workdir: workdir.clone(),
+            project: None,
+            kind: Default::default(),
+        };
+        fx.host
+            .append_events(child, None, vec![created])
+            .await
+            .unwrap();
+        let lease = fence(fx.host.as_ref(), child, root).await;
+        let request = TurnStartRequest {
+            agent: Some(AgentName::new("helper")),
+            ..prompted(child, Some(as_claim(&lease)), TurnStart::Always)
+        };
+        let cancel = CancellationToken::new();
+        fx.host.run_turn(request, cancel).await.unwrap();
+        for session in [outcome.unwrap().session, child] {
+            let meta = fx.host.session_metadata(session).await.unwrap().unwrap();
+            assert_eq!(meta.agent, Some(AgentName::new(helper)), "from {parent}");
+        }
+    }
+    fx.built.shutdown().await.unwrap();
+}
+
 type ProbeLog = Arc<std::sync::Mutex<Vec<(&'static str, hya_native_v3_wire::domain::Envelope)>>>;
 type ProbeBus =
     Arc<std::sync::Mutex<tokio::sync::broadcast::Receiver<hya_native_v3_wire::domain::Envelope>>>;

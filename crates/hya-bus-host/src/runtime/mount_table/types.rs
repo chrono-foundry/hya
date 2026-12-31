@@ -49,7 +49,7 @@ pub struct MountNode {
     pub canonical_name: Option<String>,
     /// Optional schema digest (for contracts and `hya.reducer/<ns>` takeover checks).
     pub contract_digest: Option<[u8; 32]>,
-    /// When the provider was first installed, in milliseconds. It orders `hya.tool/*`.
+    /// When the provider was first installed, in milliseconds. It orders tools, agents and skills.
     pub installed_at: i64,
     /// Whether the provider can be called. One that cannot keeps its place in
     /// the stack of a tool, but the next one serves.

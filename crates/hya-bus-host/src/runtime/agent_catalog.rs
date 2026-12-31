@@ -1,10 +1,16 @@
 use crate::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
 use crate::bundle::{AgentRole, BundleCatalog, BundleError as E, ModelPolicy, SPAWN_ANY_AGENT};
 use hya_domain::domain::{AgentName, ModelRef};
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 const ID_DOMAIN: &[u8] = b"hya.core.agent-catalog.semantic-identity/v1";
 type R<T> = Result<T, E>;
+/// The bundle of an agent and its `can_spawn` list.
+type SpawnScope<'a> = (&'a str, &'a [AgentName]);
 
 /// Model assignments declared for the core and each bundle, before runtime binding.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -20,7 +26,12 @@ pub enum AgentOrigin<'a> {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentDefinition<'a> {
+    /// The one reference that names just this agent: its `name`, or
+    /// `bundle:<bundle>/agent/<name>` if the name means another one.
     pub stable_id: &'a str,
+    /// The id in its own bundle. Settings and permission rules use it, so they
+    /// apply to every agent of that name.
+    pub name: &'a str,
     pub private: bool,
     pub description: Option<&'a str>,
     pub role: AgentRole,
@@ -77,6 +88,22 @@ impl AgentCatalog {
     pub fn bundles(&self) -> &Arc<BundleCatalog> {
         &self.bundles
     }
+    /// This catalog, where `owner` gives the bundle that an agent id names.
+    pub(crate) fn with_agent_owners<'a>(
+        self: Arc<Self>,
+        owner: impl Fn(&str) -> Option<&'a str>,
+    ) -> Arc<Self> {
+        match self.bundles.with_agent_owners(owner) {
+            Some(bundles) => Arc::new(Self {
+                bundles: Arc::new(bundles),
+            }),
+            None => self,
+        }
+    }
+    /// The agent of hya itself, unless a bundle declares the default one.
+    pub(crate) fn core_agent_id(&self) -> Option<&'static str> {
+        self.has_core().then_some(BARE_AGENT_ID)
+    }
     pub fn semantic_identity_v1(&self) -> Option<Vec<u8>> {
         let bid = match self.bundles.semantic_identity_v1() {
             Some(id) => id,
@@ -96,14 +123,16 @@ impl AgentCatalog {
         Some(out)
     }
     pub fn resolve(&self, r: &str) -> Option<AgentDefinition<'_>> {
-        let (a, origin) = if r == BARE_AGENT_ID && self.has_core() {
-            (core_agent(), AgentOrigin::Builtin)
+        let (stable_id, a, origin) = if r == BARE_AGENT_ID && self.has_core() {
+            (BARE_AGENT_ID, core_agent(), AgentOrigin::Builtin)
         } else {
             let (bundle_id, a) = self.bundles.resolve_agent_entry(r)?;
-            (a, AgentOrigin::Bundle { bundle_id })
+            let stable_id = self.bundles.agent_ref(r)?;
+            (stable_id, a, AgentOrigin::Bundle { bundle_id })
         };
         Some(AgentDefinition {
-            stable_id: a.id.as_str(),
+            stable_id,
+            name: a.id.as_str(),
             private: a.private,
             description: a.description.as_deref(),
             role: a.role,
@@ -118,17 +147,15 @@ impl AgentCatalog {
         self.resolve(r)
             .ok_or_else(|| E::UnknownAgentId { agent_id: r.into() })
     }
+    /// Every agent that has its name.
     pub fn all(&self) -> Vec<AgentDefinition<'_>> {
-        let ids = self.has_core().then_some(BARE_AGENT_ID).into_iter().chain(
-            self.bundles
-                .bundles()
-                .iter()
-                .flat_map(|b| b.agents())
-                .map(|a| a.id.as_str()),
-        );
-        let mut out: Vec<_> = ids.filter_map(|id| self.resolve(id)).collect();
-        out.sort_unstable_by(|a, b| a.stable_id.cmp(b.stable_id));
-        out
+        let agents = self.bundles.bundles().iter().flat_map(|b| b.agents());
+        let ids: BTreeSet<_> = self
+            .core_agent_id()
+            .into_iter()
+            .chain(agents.map(|a| a.id.as_str()))
+            .collect();
+        ids.into_iter().filter_map(|id| self.resolve(id)).collect()
     }
     pub fn selectable(&self) -> Vec<AgentDefinition<'_>> {
         self.all().into_iter().filter(|a| !a.private).collect()
@@ -142,20 +169,41 @@ impl AgentCatalog {
     pub fn spawnable(&self, c: &str) -> R<Vec<AgentDefinition<'_>>> {
         Ok(match self.spawn_scope(c)? {
             None => self.selectable(),
-            Some(xs) => xs.iter().filter_map(|t| self.resolve(t.as_str())).collect(),
+            Some((bundle, xs)) => xs
+                .iter()
+                .filter_map(|t| self.listed(bundle, t.as_str()))
+                .collect(),
         })
+    }
+    /// The name under which `c` spawns `target`.
+    pub fn spawn_name<'a>(&self, c: &str, target: &AgentDefinition<'a>) -> &'a str {
+        let scope = self.spawn_scope(c).ok().flatten();
+        let named = self.named_by(scope, target.name);
+        match named.filter(|agent| agent.stable_id == target.stable_id) {
+            Some(_) => target.name,
+            None => target.stable_id,
+        }
     }
     /// Whether `c` names `r` in its `can_spawn` list; `["*"]` names no agent.
     pub fn names_in_can_spawn(&self, c: &str, r: &str) -> bool {
-        let (Ok(Some(xs)), Some(t)) = (self.spawn_scope(c), self.resolve(r)) else {
+        let (Ok(Some(scope)), Some(t)) = (self.spawn_scope(c), self.resolve(r)) else {
             return false;
         };
-        xs.iter().any(|i| i.as_str() == t.stable_id)
+        self.lists(scope, &t)
+    }
+    /// The agent that the name `r` means to the agent `c`: `c` itself, one
+    /// that it lists in `can_spawn`, or else the one that has the name.
+    pub fn resolve_from(&self, c: &str, r: &str) -> Option<AgentDefinition<'_>> {
+        let caller = self.resolve(c).filter(|caller| caller.name == r);
+        caller.or_else(|| self.named_by(self.spawn_scope(c).ok().flatten(), r))
     }
     fn resolve_run(&self, c: &str, r: &str, deny_priv: bool) -> R<AgentDefinition<'_>> {
-        let (scope, t) = (self.spawn_scope(c)?, self.require(r)?);
+        let scope = self.spawn_scope(c)?;
+        let t = self
+            .named_by(scope, r)
+            .ok_or_else(|| E::UnknownAgentId { agent_id: r.into() })?;
         let ok = match scope {
-            Some(xs) => xs.iter().any(|i| i.as_str() == t.stable_id),
+            Some(scope) => self.lists(scope, &t),
             None => !deny_priv || !t.private,
         };
         ok.then_some(t).ok_or_else(|| E::AgentSpawnNotAllowed {
@@ -163,17 +211,32 @@ impl AgentCatalog {
             agent_id: r.into(),
         })
     }
-    fn spawn_scope(&self, c: &str) -> R<Option<&[AgentName]>> {
+    fn named_by(&self, scope: Option<SpawnScope<'_>>, r: &str) -> Option<AgentDefinition<'_>> {
+        match scope {
+            Some((bundle, xs)) if xs.iter().any(|t| t.as_str() == r) => self.listed(bundle, r),
+            _ => self.resolve(r),
+        }
+    }
+    fn lists(&self, (bundle, xs): SpawnScope<'_>, t: &AgentDefinition<'_>) -> bool {
+        let mut listed = xs.iter().filter_map(|x| self.listed(bundle, x.as_str()));
+        listed.any(|x| x.stable_id == t.stable_id)
+    }
+    /// An entry of a `can_spawn` list means an agent of the same bundle first,
+    /// so that no other bundle can take its place.
+    fn listed(&self, bundle: &str, id: &str) -> Option<AgentDefinition<'_>> {
+        self.resolve(self.bundles.agent_of(bundle, id).unwrap_or(id))
+    }
+    fn spawn_scope(&self, c: &str) -> R<Option<SpawnScope<'_>>> {
         if c == BARE_AGENT_ID && self.has_core() {
             return Ok(None);
         }
-        let (_, a) = self
+        let (bundle, a) = self
             .bundles
             .resolve_agent_entry(c)
             .ok_or_else(|| E::UnknownAgentId { agent_id: c.into() })?;
         Ok(match a.can_spawn.as_slice() {
             [only] if only.as_str() == SPAWN_ANY_AGENT => None,
-            listed => Some(listed),
+            listed => Some((bundle, listed)),
         })
     }
 }

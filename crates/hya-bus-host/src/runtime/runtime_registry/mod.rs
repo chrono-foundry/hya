@@ -10,7 +10,7 @@ use arc_swap::ArcSwap;
 
 use crate::bundle::{
     BUILTIN_MOUNT_PEER, BundleCatalog, BundleCatalogEntry, BundleError as BE, ExportKind,
-    PROTECTED_TOOL_ALIASES, PreparedResource, PreparedRuntimeKind, ResourceView,
+    PROTECTED_TOOL_ALIASES, PreparedResource, PreparedRuntimeKind, ResourceView, agent_ref_name,
 };
 use crate::provider::ReasoningEffort;
 use crate::tool::{
@@ -806,23 +806,22 @@ impl RuntimeSource {
             }
         }
     }
-    /// This source's layer of the tool `name`, which its manifest need not declare.
-    fn tool_node(&self, name: &str, canonical: &str, effect: Option<EffectClass>) -> MountNode {
-        let point = format!("hya.tool/{name}");
+    /// This source at `point`, as its manifest declares it if it does.
+    fn node(&self, point: String, mode: ExecutionMode) -> MountNode {
         let declared = self.mount_nodes.iter().find(|m| m.point == point);
         let mut node = declared.cloned().unwrap_or_else(|| {
-            MountNode::new(
-                point,
-                String::new(),
-                MountTopology::ExclusiveStack,
-                ExecutionMode::Scoped,
-                self.scope_tier,
-            )
+            let (id, tier) = (String::new(), self.scope_tier);
+            MountNode::new(point, id, MountTopology::ExclusiveStack, mode, tier)
         });
         node.provider_id = self.provider_label();
         node.instance_id = self.bus_instance;
         node.tier = self.scope_tier;
         node.installed_at = self.installed_at;
+        node
+    }
+    /// This source's layer of the tool `name`, which its manifest need not declare.
+    fn tool_node(&self, name: &str, canonical: &str, effect: Option<EffectClass>) -> MountNode {
+        let mut node = self.node(format!("hya.tool/{name}"), ExecutionMode::Scoped);
         node.canonical_name = Some(canonical.to_owned());
         node.effect_class = node.effect_class.or(effect);
         node
@@ -924,18 +923,6 @@ impl RuntimeSource {
                         ),
                     ));
                 }
-            }
-        }
-        for sk in &self.skills {
-            let point = format!("hya.skill/{}", sk.local_id);
-            if !declared.contains(point.as_str()) {
-                return Err((
-                    point.clone(),
-                    format!(
-                        "source {}: skill `{}` is missing explicit mount `{point}`",
-                        self.id, sk.local_id
-                    ),
-                ));
             }
         }
         for cmd in &self.commands {
@@ -1369,6 +1356,16 @@ impl RuntimeCandidate {
             let own = nodes.iter_mut().filter(|n| n.provider_id == label);
             own.for_each(|node| node.available = false);
         }
+        nodes.extend(skill_nodes(&sources, &agentless));
+        nodes.extend(catalog.core_agent_id().map(|id| {
+            MountNode::new(
+                format!("hya.agent/{id}"),
+                BUILTIN_MOUNT_PEER,
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Pure,
+                ScopeTier::Builtin,
+            )
+        }));
         let extra_diags: Vec<MountDiagnostic> = isolated_sources
             .iter()
             .map(IsolatedSource::to_diagnostic)
@@ -1381,6 +1378,12 @@ impl RuntimeCandidate {
         }
         .with_extra_diagnostics(extra_diags);
         let mount_table = Arc::new(mount_table);
+        // An agent id names the agent of the bundle that the table elects.
+        let owner = |id: &str| {
+            let stack = mount_table.exclusive(&format!("hya.agent/{id}"))?;
+            stack.active().map(|node| node.provider_id.as_str())
+        };
+        let elected = Arc::clone(&catalog).with_agent_owners(owner);
         let gen_num = generation.get();
         for src in sources.values_mut() {
             let ctx = crate::hooks::HookMountContext {
@@ -1551,7 +1554,7 @@ impl RuntimeCandidate {
             tool_priority: Arc::new(tool_priority),
             unavailable: Arc::new(unavailable),
             generation,
-            catalog,
+            catalog: elected,
             basic_tools,
             tools,
             skills,
@@ -3009,7 +3012,7 @@ impl TurnBinding {
         self.place.permission.as_deref()
     }
     pub fn agent_model_preference(&self, id: &str) -> Option<&ModelRef> {
-        self.agent_model_preferences.get(id)
+        self.agent_model_preferences.get(agent_ref_name(id))
     }
     pub fn session_agent_model(&self, id: &str) -> Option<&ModelRef> {
         self.session_agent_models.as_ref()?.get(id)
@@ -3067,6 +3070,15 @@ impl TurnBinding {
             .catalog
             .resolve(id)
             .map(|d| self.overlay_model(d))
+    }
+    /// The agent that the name `r` means to the agent `c`.
+    pub fn resolve_agent_from(&self, c: Option<&str>, r: &str) -> Option<AgentDefinition<'_>> {
+        let catalog = &self.snapshot.catalog;
+        let def = match c {
+            Some(c) => catalog.resolve_from(c, r),
+            None => catalog.resolve(r),
+        };
+        def.map(|d| self.overlay_model(d))
     }
     pub fn resolve_spawn(&self, c: &str, r: &str) -> BRes<AgentDefinition<'_>> {
         Ok(self.overlay_model(self.snapshot.catalog.resolve_spawn(c, r)?))
@@ -3141,11 +3153,7 @@ impl TurnBinding {
     pub fn agent_model_file_origin(&self, id: &str) -> Option<AgentOrigin<'_>> {
         let d = self.snapshot.catalog.resolve(id)?;
         Some(
-            if self
-                .agent_model_configuration
-                .builtin
-                .contains_key(d.stable_id)
-            {
+            if self.agent_model_configuration.builtin.contains_key(d.name) {
                 AgentOrigin::Builtin
             } else {
                 d.origin
@@ -3159,7 +3167,7 @@ impl TurnBinding {
         bundles
             .dirs
             .contains_key(bid)
-            .then(|| bundles.efforts.get(bid).and_then(|m| m.get(id)).copied())
+            .then(|| bundles.efforts.get(bid)?.get(def.name).copied())
     }
     fn is_native_bundle(&self, bid: &str) -> bool {
         self.bundle_catalog().bundles().iter().any(|b| {
@@ -3192,8 +3200,8 @@ impl TurnBinding {
             &self.agent_model_configuration,
         );
         match self.agent_model_file_origin(id)? {
-            AgentOrigin::Builtin => cfg.builtin.get(def.stable_id),
-            AgentOrigin::Bundle { bundle_id } => cfg.bundles.get(bundle_id)?.get(def.stable_id),
+            AgentOrigin::Builtin => cfg.builtin.get(def.name),
+            AgentOrigin::Bundle { bundle_id } => cfg.bundles.get(bundle_id)?.get(def.name),
         }
     }
     pub fn bundle_hook_entries(&self, bid: &str) -> &[HookEntry] {
@@ -4282,34 +4290,52 @@ impl TurnBinding {
                 .and_modify(|c| (c.more, c.masked) = (more, masked));
         }
         if policy.plane == AgentToolPlane::Full {
+            // The agent's own skill has its name, then one on disk, then the
+            // one that the mount table elects. The others have only their id.
+            let own: BTreeSet<_> = by_kind[1]
+                .values()
+                .flat_map(|c| std::iter::once(&c.short).chain(&c.aliases))
+                .cloned()
+                .collect();
+            let disk: BTreeSet<_> = self.skills().iter().map(|e| e.name.as_str()).collect();
+            let mut insert =
+                |name: &str, id: String, aliases, masked, entry: &SkillCatalogEntry| {
+                    let kind = CandKind::Skill(entry.clone());
+                    Cand::insert(
+                        &mut by_kind[1],
+                        name.to_owned(),
+                        id.clone(),
+                        aliases,
+                        false,
+                        kind,
+                    );
+                    by_kind[1].entry(id).and_modify(|c| c.masked = masked);
+                };
             for e in self.skills() {
-                Cand::insert(
-                    &mut by_kind[1],
-                    e.name.clone(),
-                    format!("harness:skill/{}", e.name),
-                    Vec::new(),
-                    false,
-                    CandKind::Skill(e.clone()),
-                );
+                let id = format!("harness:skill/{}", e.name);
+                insert(&e.name, id, Vec::new(), own.contains(&e.name), e);
             }
-            for s in srcs.values() {
-                let al = s.id.kind == RuntimeSourceKind::Bundle
-                    && self.is_agentless_bundle(&s.id.configured_id);
-                if s.id.kind == RuntimeSourceKind::Plugin || al {
-                    for sk in s
-                        .skills
-                        .iter()
-                        .filter(|sk| al || !sk.stable_id.starts_with("bundle:"))
-                    {
-                        Cand::insert(
-                            &mut by_kind[1],
-                            sk.local_id.clone(),
-                            sk.stable_id.clone(),
-                            sk.aliases.clone(),
-                            false,
-                            CandKind::Skill(sk.entry.clone()),
-                        );
-                    }
+            for s in srcs.values().filter(|s| hsrc(s)) {
+                let label = s.provider_label();
+                let serves = |name: &str| {
+                    let table = &self.snapshot.mount_table;
+                    let elected = table.exclusive(&format!("hya.skill/{name}"));
+                    !own.contains(name)
+                        && !disk.contains(name)
+                        && elected
+                            .and_then(|stack| stack.active())
+                            .is_some_and(|n| n.provider_id == label)
+                };
+                for sk in &s.skills {
+                    let aliases = sk.aliases.iter().filter(|a| serves(a)).cloned().collect();
+                    let masked = !serves(&sk.local_id);
+                    insert(
+                        &sk.local_id,
+                        sk.stable_id.clone(),
+                        aliases,
+                        masked,
+                        &sk.entry,
+                    );
                 }
             }
             for ex in srcs
@@ -4519,6 +4545,10 @@ impl TurnBinding {
         if !self.snapshot.masks.is_empty() {
             enc!(e; 10 => map(&self.snapshot.masks, |e: &mut Enc, tool: &String| e.str(tool)));
         }
+        let shared: BTreeMap<String, &str> = self.snapshot.mount_table.shared_names().collect();
+        if !shared.is_empty() {
+            enc!(e; 11 => map(&shared, |e: &mut Enc, owner: &&str| e.str(owner)));
+        }
         Some(Sha256::digest(e.0).into())
     }
 }
@@ -4619,7 +4649,11 @@ impl Cand {
     /// Every name the agent sees this under.
     fn names(&self) -> impl Iterator<Item = &String> {
         let names = std::iter::once(&self.short).chain(&self.more);
-        names.filter(|n| !self.masked || ref_slot(&self.qual) != n.as_str())
+        let own = self
+            .qual
+            .rsplit_once("/skill/")
+            .map_or(&*self.qual, |(_, n)| n);
+        names.filter(move |n| !self.masked || ref_slot(own) != n.as_str())
     }
     /// The tool `res` of this candidate under the name it has at `slot`.
     fn named(&self, res: &ResolvedTool, slot: &str) -> ResolvedTool {
@@ -5080,6 +5114,26 @@ fn tool_nodes(
     nodes
 }
 
+/// Every provider of every name of a skill that all agents may use.
+fn skill_nodes(
+    sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
+    agentless: &HashSet<&str>,
+) -> Vec<MountNode> {
+    let mut nodes = Vec::new();
+    for src in sources.values().filter(|src| !is_private(src, agentless)) {
+        for skill in &src.skills {
+            let point = |name: &str| format!("hya.skill/{name}");
+            let node = src.node(point(&skill.local_id), ExecutionMode::Pure);
+            nodes.extend(skill.aliases.iter().map(|alias| MountNode {
+                point: point(alias),
+                ..node.clone()
+            }));
+            nodes.push(node);
+        }
+    }
+    nodes
+}
+
 /// The tool that serves each name with more than one provider. A builtin that is
 /// turned off still counts as one, so its name goes to the provider below.
 fn tool_masks(table: &BusMountTable, host: &HostTools) -> SMap {
@@ -5104,11 +5158,12 @@ fn build_mount_table(
         for decl in src
             .mount_nodes
             .iter()
-            .filter(|m| !m.point.starts_with("hya.tool/"))
+            .filter(|m| !m.point.starts_with("hya.tool/") && !m.point.starts_with("hya.skill/"))
         {
             declared_points.insert(decl.point.clone());
             let mut node = decl.clone();
             node.tier = src.scope_tier;
+            node.installed_at = src.installed_at;
             if node.provider_id.is_empty() {
                 node.provider_id = provider.clone();
             }
@@ -5343,7 +5398,7 @@ fn resolve_ref(
                 plane: policy.plane.as_str().into(),
             });
         }
-        if by_kind[k].get(r).is_some_and(|c| !c.masked) {
+        if by_kind[k].get(r).is_some_and(|c| k == 1 || !c.masked) {
             return Ok((k, r.into()));
         }
         // `harness:tool/<name>` also means the tool that answers to the name
@@ -5512,7 +5567,9 @@ fn assign_kind(
         }
     }
     let mut reserved: BTreeSet<String> = BTreeSet::new();
-    for c in cands.values() {
+    // A skill of another bundle gives way to a name that this agent chose.
+    let yields = |c: &Cand| k == 1 && !c.local;
+    for c in cands.values().filter(|c| !yields(c)) {
         reserved.extend(c.names().cloned());
         reserved.insert(c.qual.clone());
         if c.local {
@@ -5552,7 +5609,7 @@ fn assign_kind(
             c.qual.clone()
         };
         // Its own name means the tool that serves it.
-        if c.masked {
+        if c.masked && k != 1 {
             continue;
         }
         if public
@@ -5567,8 +5624,12 @@ fn assign_kind(
             return Err(unknown_ref(bid, KIND[k], canon));
         }
         if reserved.contains(alias)
-            || cands.values().any(|c| c.aliases.iter().any(|a| a == alias))
-            || public.get(alias).is_some_and(|id| id != canon)
+            || cands
+                .values()
+                .any(|c| !yields(c) && c.aliases.contains(alias))
+            || public
+                .get(alias)
+                .is_some_and(|id| id != canon && !yields(&cands[id]))
         {
             return Err(BE::AliasCollision {
                 bundle_id: bid.into(),
@@ -5590,7 +5651,7 @@ fn assign_kind(
     for id in sel.iter().filter(|id| !explicit.contains(id)) {
         for a in &get(id)?.aliases {
             if let Some(e) = public.get(a) {
-                if e != id {
+                if e != id && !yields(get(id)?) {
                     return Err(BE::AliasCollision {
                         bundle_id: bid.into(),
                         name: a.clone(),

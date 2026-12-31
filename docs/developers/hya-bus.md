@@ -59,14 +59,14 @@ A topology determines whether one provider handles a call, several handlers run 
 
 <div id="bus-stack" data-tab="Stack">
 
-**`ExclusiveStack`** selects one active owner. [Tools have their own priority order](#tools-with-several-providers). Other stacks rank by scope, then by `replaces` within a scope.
+**`ExclusiveStack`** selects one active owner. [Tools](#tools-with-several-providers) and [agents and skills](#agents-and-skills-with-several-providers) have their own order. Other stacks rank by scope, then by `replaces` within a scope.
 
 `hya.tool/*`, `hya.api/*`, `hya.provider/*`, `hya.oauth/*`, `hya.uri/*`, `hya.driver/*`, `hya.reducer/*`, `<ns>/<op>`
 
 <details class="guide-detail">
 <summary>Ties, fallback and frozen mounts</summary>
 
-Each non-tool mount ranks by `ScopeTier` (`Session > Project > Profile > Global > Builtin`), then by `replaces` within a tier. Undeclared ties in the top tier **never** pick a winner by name or install time: the host reports a `MountConflict` and falls back to the highest conflict-free layer below. Without one, the mount freezes as `Conflict` and calls that name no provider return `FAILED_PRECONDITION`. To resolve a conflict, declare `replaces`, or disable or remove all but one of the bundles.
+Each other mount ranks by `ScopeTier` (`Session > Project > Profile > Global > Builtin`), then by `replaces` within a tier. Undeclared ties in the top tier **never** pick a winner by name or install time: the host reports a `MountConflict` and falls back to the highest conflict-free layer below. Without one, the mount freezes as `Conflict` and calls that name no provider return `FAILED_PRECONDITION`. To resolve a conflict, declare `replaces`, or disable or remove all but one of the bundles.
 
 </details>
 
@@ -111,6 +111,20 @@ hya bus priority read
 Bundles can provide a tool with the same name without a conflict. Their order is that of a [fully trusted Project](../reference/configuration.md#the-order-of-a-project), then the user's own order, then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. An update keeps the place of a bundle. Removing it and installing it again makes it the newest. `replaces` has no effect on tools.
 
 Use `/bus` or `hya bus inspect hya.tool/read` to see active and unavailable providers. `hya bus conflicts` also lists tools with multiple providers.
+
+</details>
+
+### Agents and skills with several providers
+
+A project bundle comes before a global one. In the same scope, the first installed bundle keeps the name, so installing another bundle never changes what an existing name means. A bundle that names it in `overrides`, or in `replaces` of its mount, takes its place.
+
+<details class="guide-detail">
+<summary>What the other bundles can still do</summary>
+
+`hya bus conflicts` lists the bundles that lost a name to an earlier one. Everything else they provide works as usual, and `bundle:<bundle>/agent/<id>` and `bundle:<bundle>/skill/<name>` always mean the one of that bundle. A bundle that you copied into `.hya/bundles` by hand has no install time and comes before the others of its scope, by ID.
+
+- **Agents:** An ID in `can_spawn` means the agent of the same bundle first. A replacement elsewhere does not change it. An agent always runs with the tool plane and `deny` list of its own bundle. Settings and permission rules for an agent ID apply to every agent with that ID.
+- **Skills:** An agent's own skill comes first, then one on disk, then the bundle that has the name. The skills of a bundle with agents are only for these agents and have no mount.
 
 </details>
 
@@ -351,7 +365,7 @@ mounts:
 
 Explicit `mounts` declarations replace legacy `ExtensionRegistry (7)` dependencies (now deprecated with `removed_after = "0.70.0"`). Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically by the host so existing `v0.6.0` archives continue to load without recompilation.
 
-Bundles that declare explicit `mounts` do not fall back to implicit auto-projection: `mounts.exports` must list the canonical mount point for every declared capability (`hya.tool/<name>`, `hya.hook/<id>`, `hya.skill/<id>`, `hya.command/<id>`, `hya.agent/<id>`, `hya.uri/<scheme>`, `hya.driver/<driver>`, `hya.rewriter/<name>`, `hya.post_write/<name>`, and `hya.api/<service>` derived from the bundle identity basename when APIs are declared), as well as any runtime mount or contract offer emitted by the bundle. Tool `aliases` belong to their already-mounted canonical `hya.tool/<name>` and do not need separate entries in `mounts.exports`. Incomplete explicit `mounts` are rejected at package preparation and install time. A hook point that the bundle itself declares for others to implement (`<bundle-id>:<point>`) is not an export and needs no mount.
+Bundles that declare explicit `mounts` do not fall back to implicit auto-projection: `mounts.exports` must list the canonical mount point for every declared capability (`hya.tool/<name>`, `hya.hook/<id>`, `hya.skill/<id>` for a bundle without agents, `hya.command/<id>`, `hya.agent/<id>`, `hya.uri/<scheme>`, `hya.driver/<driver>`, `hya.rewriter/<name>`, `hya.post_write/<name>`, and `hya.api/<service>` derived from the bundle identity basename when APIs are declared), as well as any runtime mount or contract offer emitted by the bundle. Tool `aliases` belong to their already-mounted canonical `hya.tool/<name>` and do not need separate entries in `mounts.exports`. Incomplete explicit `mounts` are rejected at package preparation and install time. A hook point that the bundle itself declares for others to implement (`<bundle-id>:<point>`) is not an export and needs no mount.
 
 </details>
 

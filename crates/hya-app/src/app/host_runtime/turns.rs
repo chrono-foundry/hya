@@ -129,12 +129,16 @@ impl AppHostRuntime {
             .model
             .or_else(|| pm.as_ref().and_then(|m| m.model.clone()))
             .unwrap_or_else(|| self.default_agent.model.clone());
+        let agent = match req.parent {
+            Some(parent) => self.agent_named_by(parent, &req.agent).await?,
+            None => req.agent,
+        };
         let child = engine
             .create_with_options(
                 None,
                 CreateSession {
                     parent: req.parent,
-                    agent: req.agent.clone(),
+                    agent: agent.clone(),
                     model: model.clone(),
                     workdir: wd.to_string_lossy().into_owned(),
                     project: None,
@@ -168,7 +172,7 @@ impl AppHostRuntime {
             .await
             .map_err(map_core)?;
         engine
-            .capture_session_bundle_hooks(child, &b, req.agent.as_str())
+            .capture_session_bundle_hooks(child, &b, agent.as_str())
             .await;
         engine
             .admit_user_prompt_with_id_and_binding(
@@ -177,12 +181,12 @@ impl AppHostRuntime {
                 prompt,
                 req.prompt,
                 &b,
-                req.agent.as_str(),
+                agent.as_str(),
             )
             .await
             .map_err(map_core)?;
         let spec = AgentSpec {
-            name: req.agent,
+            name: agent,
             model,
             system_prompt: self.default_agent.system_prompt.clone(),
             workdir: wd,
@@ -238,14 +242,16 @@ impl AppHostRuntime {
         if let Some(named) = &req.agent
             && let Some(own) = meta.as_ref().and_then(|m| m.agent.as_ref())
             && named != own
+            && named.as_str() != crate::bundle::agent_ref_name(own.as_str())
         {
             return Err(bad(format!(
                 "session `{session}` runs as agent `{own}`, not `{named}`"
             )));
         }
-        let agent = req
-            .agent
-            .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
+        let agent = meta
+            .as_ref()
+            .and_then(|m| m.agent.clone())
+            .or(req.agent)
             .unwrap_or_else(|| self.default_agent.name.clone());
         let (fenced, has_adm) = (req.actor_claim.is_some(), admission.is_some());
         let lease = match req.start {

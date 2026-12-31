@@ -799,7 +799,7 @@ impl TurnNestedTools {
             .map_err(core_err)?
             .plane()
             .for_tool_call(self.message, Arc::new(call))
-            .assert(Action::Task, Resource::Agent(sid.clone()))
+            .assert(Action::Task, Resource::Agent(def.name.to_owned()))
             .await?;
         self.validate().await.map_err(core_err)?;
         let parent_proj = self

@@ -357,13 +357,16 @@ pub struct BundleCatalogEntry {
     bundle: Arc<Bundle>,
     verified: Option<(String, TrustTier)>,
 }
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BundleCatalog {
     bundles: Vec<Arc<Bundle>>,
     verified: BTreeMap<String, (String, TrustTier)>,
     official: BTreeSet<String>,
     full_tool_plane: BTreeSet<String>,
+    /// Every agent by its `bundle:<bundle>/agent/<id>`.
     agents: BTreeMap<String, (usize, usize)>,
+    /// The agent that each id names, of those that have it.
+    agent_names: BTreeMap<String, (usize, usize)>,
     resources: BTreeMap<(ExportKind, String), (usize, usize)>,
     local_resources: BTreeMap<(String, ExportKind, String), String>,
     semantic_identity_v1: Option<Vec<u8>>,
@@ -600,6 +603,54 @@ impl BundleCatalogEntry {
     }
 }
 
+/// The id of the agent that `r` names, without its bundle.
+pub fn agent_ref_name(r: &str) -> &str {
+    r.strip_prefix("bundle:")
+        .and_then(|r| r.split_once("/agent/"))
+        .map_or(r, |(_, id)| id)
+}
+
+/// What an agent id means, for the mount table.
+#[cfg(feature = "runtime")]
+impl BundleCatalog {
+    /// The one reference that names just this agent: its id, or its
+    /// `bundle:<bundle>/agent/<id>` if the id names another one.
+    pub(crate) fn agent_ref(&self, r: &str) -> Option<&str> {
+        let (reference, entry) = match self.agent_names.get_key_value(r) {
+            Some((id, _)) => return Some(id),
+            None => self.agents.get_key_value(r)?,
+        };
+        let id = self.bundles[entry.0].agents()[entry.1].id.as_str();
+        let named = self.agent_names.get_key_value(id)?;
+        Some(if named.1 == entry { named.0 } else { reference })
+    }
+    /// The agent `id` of the bundle itself, whichever agent the id names.
+    pub(crate) fn agent_of(&self, bundle: &str, id: &str) -> Option<&str> {
+        self.agent_ref(&format!("bundle:{bundle}/agent/{id}"))
+    }
+    /// The catalog in which `owner` gives the bundle that an agent id names, or
+    /// none if this one is that. Until then it is the first in the catalog.
+    pub(crate) fn with_agent_owners<'a>(
+        &self,
+        owner: impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<Self> {
+        let moved: Vec<_> = self
+            .agent_names
+            .iter()
+            .filter_map(|(id, now)| {
+                let entry = self
+                    .agents
+                    .get(&format!("bundle:{}/agent/{id}", owner(id)?))?;
+                (entry != now).then(|| (id.clone(), *entry))
+            })
+            .collect();
+        (!moved.is_empty()).then(|| {
+            let mut catalog = self.clone();
+            catalog.agent_names.extend(moved);
+            catalog
+        })
+    }
+}
 impl BundleCatalog {
     pub fn from_prepared(bundles: &[Bundle]) -> Res<Self> {
         Self::from_shared(bundles.iter().cloned().map(Arc::new).collect())
@@ -632,7 +683,7 @@ impl BundleCatalog {
         self.resolve_agent_entry(r).map(|(_, a)| a)
     }
     pub fn resolve_agent_entry(&self, r: &str) -> Option<(&str, &PreparedAgent)> {
-        let &(bi, ai) = self.agents.get(r)?;
+        let &(bi, ai) = self.agent_names.get(r).or_else(|| self.agents.get(r))?;
         let b = self.bundles.get(bi)?;
         Some((b.identity().id.as_str(), b.agents().get(ai)?))
     }
@@ -667,12 +718,11 @@ impl BundleCatalog {
         ))
     }
     fn from_shared(bundles: Vec<Arc<Bundle>>) -> Res<Self> {
-        let (mut c, mut bids, mut aids, mut def_b) = (
+        let (mut c, mut bids, mut def_b) = (
             Self {
                 bundles,
                 ..Default::default()
             },
-            BTreeSet::new(),
             BTreeSet::new(),
             None::<&str>,
         );
@@ -693,16 +743,10 @@ impl BundleCatalog {
                 def_b = Some(bid);
             }
             for (ai, a) in b.agents().iter().enumerate() {
-                if !aids.insert(a.id.as_str()) {
-                    return Err(BundleError::DuplicateStableAgentId {
-                        stable_id: a.id.as_str().into(),
-                    });
-                }
-                for r in [a.id.as_str().into(), format!("bundle:{bid}/agent/{}", a.id)] {
-                    if c.agents.insert(r.clone(), (bi, ai)).is_some() {
-                        return Err(BundleError::ns(bid, r));
-                    }
-                }
+                let entry = (bi, ai);
+                c.agent_names.entry(a.id.as_str().into()).or_insert(entry);
+                c.agents
+                    .insert(format!("bundle:{bid}/agent/{}", a.id), entry);
             }
             for k in ALL_KINDS {
                 for (ri, r) in b.resources(k).iter().enumerate() {
@@ -725,6 +769,10 @@ impl BundleCatalog {
             for h in b.hooks() {
                 validate_hook_local_id(bid, &h.local_id)?;
             }
+        }
+        let both = c.agent_names.keys().find_map(|n| c.agents.get_key_value(n));
+        if let Some((name, &(bundle, _))) = both {
+            return Err(BundleError::ns(&c.bundles[bundle].identity().id, name));
         }
         Ok(c)
     }

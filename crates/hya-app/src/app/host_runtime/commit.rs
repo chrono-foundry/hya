@@ -37,6 +37,19 @@ impl AppHostRuntime {
         }
     }
 
+    /// A bundle that starts a child names its agent as the parent knows it.
+    async fn name_child_agent(&self, event: &mut Event) -> Result<(), HostError> {
+        if let Event::SessionCreated {
+            parent: Some(parent),
+            agent,
+            ..
+        } = event
+        {
+            *agent = self.agent_named_by(*parent, agent).await?;
+        }
+        Ok(())
+    }
+
     async fn publish_and_close_archived(&self, appended: &[Envelope]) {
         let engine = self.engine().ok();
         if let Some(e) = &engine {
@@ -76,7 +89,10 @@ impl ports::SessionCommit for AppHostRuntime {
             let mut events = events;
             if let Ok(engine) = self.engine() {
                 let router = engine.provider_router_for_session(Some(session));
-                for event in &mut events { Self::price_side_call(router.as_ref(), event); }
+                for event in &mut events {
+                    Self::price_side_call(router.as_ref(), event);
+                    self.name_child_agent(event).await?;
+                }
             }
             let app = self.storage.append_events(session, claim, events).await?;
             self.publish_and_close_archived(&app).await;
@@ -89,6 +105,7 @@ impl ports::SessionCommit for AppHostRuntime {
                 for (sid, event) in &mut batch.events {
                     let router = engine.provider_router_for_session(Some(*sid));
                     Self::price_side_call(router.as_ref(), event);
+                    self.name_child_agent(event).await?;
                 }
             }
             let app = self.storage.append_batch(batch).await?;

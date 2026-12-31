@@ -70,6 +70,8 @@ Hya looks for `<name>/SKILL.md` in the immediate subdirectories of each location
 | 6 | `~/.agents/skills/` |
 | 7 | Built-in fallback skills |
 
+A skill from any of these locations comes before one that a bundle provides under the same name. When several bundles provide it, a project bundle comes first, then [the first installed one](../developers/hya-bus.md#agents-and-skills-with-several-providers).
+
 If two skills in the same location declare the same name, or a file has invalid frontmatter, check the warnings in `/skills`. Fix the file and run `/reload-skills`.
 
 </details>
