@@ -1658,7 +1658,7 @@ Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_o
 |---|---|---|
 | `directory` (1) | `string` | Directory scope (absolute). Ignored when `session` is set. |
 | `session` (2) | `string` | Inspect the snapshot bound to this session. Wins over `directory`. |
-| `kind` (3) | `string` | Optional filter by mount kind (for example `tool`, `api`, `hook`, `contract`). |
+| `kind` (3) | `string` | Optional filter by mount kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`, `events` or `contract`) or by domain as in `BusMountEntry` (for example `hya.tool`). Any other value is an invalid argument. |
 | `conflicts_only` (4) | `bool` | When true, return only mount points with conflicts or fallback conflicts. |
 
 ### `ListMountsResponse`

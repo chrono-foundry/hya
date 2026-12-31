@@ -11,7 +11,9 @@ use hya_api::error::Code;
 use hya_api::protobuf::Value as PbValue;
 use hya_api::v2 as pb;
 use hya_domain::domain::SessionId;
-use hya_domain::domain::bus_mount::{ExecutionMode, MountPoint, MountTopology, ScopeTier};
+use hya_domain::domain::bus_mount::{
+    ExecutionMode, MountPoint, MountTopology, ScopeTier, SystemMountKind,
+};
 use hya_domain::domain::effects::EffectClass;
 use serde_json::Value;
 
@@ -568,6 +570,35 @@ impl ScopedTable {
     }
 }
 
+/// Which mounts a listing keeps: all, those of a kind, or those of a domain.
+struct KindFilter(String);
+
+impl KindFilter {
+    /// Take a kind such as `tool`, or a domain as listings show it, such as `hya.tool`.
+    fn parse(raw: &str, table: &BusMountTable) -> Result<Self, V2Error> {
+        let raw = raw.trim().to_ascii_lowercase();
+        let kind = raw.strip_prefix("hya.").unwrap_or(&raw);
+        if raw.is_empty() || raw == "contract" || SystemMountKind::parse(kind).is_some() {
+            return Ok(Self(kind.to_owned()));
+        }
+        if table
+            .entries()
+            .keys()
+            .any(|point| point_domain_and_kind(point).0 == raw)
+        {
+            return Ok(Self(raw));
+        }
+        let known = SystemMountKind::ALL.map(SystemMountKind::as_str).join(", ");
+        Err(V2Error::invalid_argument(format!(
+            "unknown mount kind `{raw}`; use {known}, contract, or the namespace of an extension contract"
+        )))
+    }
+
+    fn keeps(&self, entry: &pb::BusMountEntry) -> bool {
+        self.0.is_empty() || entry.kind == self.0 || entry.domain == self.0
+    }
+}
+
 // --- Inspection RPCs ---
 
 ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse {
@@ -575,13 +606,13 @@ ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse 
     let table = &scoped.table;
     let (conflicts, diagnostics) = scoped.diagnostics(&st);
     let orders = scoped.orders(&st);
-    let kind_filter = req.kind.trim().to_ascii_lowercase();
+    let kind_filter = KindFilter::parse(&req.kind, table)?;
     let mounts: Vec<pb::BusMountEntry> = table
         .entries()
         .values()
         .map(|resolved| entry_to_pb(resolved, &conflicts, &diagnostics, &orders))
         .filter(|entry| {
-            if !kind_filter.is_empty() && entry.kind != kind_filter {
+            if !kind_filter.keeps(entry) {
                 return false;
             }
             if req.conflicts_only
@@ -1220,6 +1251,34 @@ mod tests {
         assert_eq!(runtime_kind_of(&node), "native");
         node.instance_id = crate::engine::mount_table::PROCESS_INSTANCE_BIT | 7;
         assert_eq!(runtime_kind_of(&node), "process");
+    }
+
+    #[test]
+    fn a_kind_filter_takes_a_kind_or_a_shown_domain_and_nothing_else() {
+        let mut contract = api_node("acme/verify");
+        contract.point = "loop.eval/verify".into();
+        let table = api_table(vec![api_node("acme/files"), contract]);
+        let kept = |raw: &str| -> Result<Vec<String>, String> {
+            let filter = KindFilter::parse(raw, &table).map_err(|e| e.message)?;
+            let entries = table.entries().values().map(|m| mount_to_pb(m, &[], &[]));
+            Ok(entries
+                .filter(|e| filter.keeps(e))
+                .map(|e| e.point)
+                .collect())
+        };
+        let (api, loop_) = ("hya.api/files".to_owned(), "loop.eval/verify".to_owned());
+        assert_eq!(kept("").unwrap(), [api.clone(), loop_.clone()]);
+        for raw in ["api", "hya.api", " API "] {
+            assert_eq!(kept(raw).unwrap(), std::slice::from_ref(&api), "{raw}");
+        }
+        for raw in ["contract", "loop.eval"] {
+            assert_eq!(kept(raw).unwrap(), std::slice::from_ref(&loop_), "{raw}");
+        }
+        assert!(kept("tool").unwrap().is_empty());
+        for raw in ["nosuch", "hya.nosuch"] {
+            let error = kept(raw).unwrap_err();
+            assert!(error.contains("tool, hook, api"), "{error}");
+        }
     }
 
     fn api_node(provider: &str) -> MountNode {

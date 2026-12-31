@@ -235,7 +235,10 @@ message ListMountsRequest {
   string directory = 1;
   // Inspect the snapshot bound to this session. Wins over `directory`.
   string session = 2;
-  // Optional filter by mount kind (for example `tool`, `api`, `hook`, `contract`).
+  // Optional filter by mount kind (`tool`, `hook`, `api`, `provider`, `oauth`,
+  // `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`,
+  // `command`, `events` or `contract`) or by domain as in `BusMountEntry`
+  // (for example `hya.tool`). Any other value is an invalid argument.
   string kind = 3;
   // When true, return only mount points with conflicts or fallback conflicts.
   bool conflicts_only = 4;
