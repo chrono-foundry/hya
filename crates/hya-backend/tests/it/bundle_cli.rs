@@ -630,6 +630,27 @@ async fn bundle_live_daemon_activation_enable_disable_and_unreadable_isolation()
     Ok(())
 }
 
+#[test]
+fn enable_and_disable_reject_ids_that_name_no_installed_bundle() -> TestResult {
+    let scratch = Scratch::new("hya-bundle-unknown-id")?;
+    let root = &scratch.0;
+    for action in ["disable", "enable"] {
+        for (id, expected) in [
+            ("nonsense", "expected `<publisher>/<name>`"),
+            ("acme/", "expected `<publisher>/<name>`"),
+            ("acme/not-there", "acme/not-there"),
+        ] {
+            let out = run(root, &[action, id])?;
+            let err = String::from_utf8(out.stderr)?;
+            assert!(
+                !out.status.success() && err.contains(expected),
+                "{action} {id}: {err}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn bundle_list_succeeds_under_concurrent_wal_writer_when_notices_are_empty() -> TestResult {
     use sqlx::Connection as _;

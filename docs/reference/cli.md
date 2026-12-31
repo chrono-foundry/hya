@@ -786,7 +786,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | --- | --- |
 | `hya bundle upgrade <BUNDLE_ID \| --all> [--registry <NAME>] [-y]` | Upgrade one or all user-installed bundles to compatible newer releases. `hya bundle update` is an alias with the same arguments. Both check for [retired official bundles](../getting-started/installation.md#retired-official-bundles). |
 | `hya bundle remove [--scope user\|project] [-y] <BUNDLE_ID>` | Remove a bundle. User-scope removal deletes its declared profile file only when the contents match what the manifest generates and no other installed user bundle declares that profile. Preserve the profile state directory. |
-| `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable an installed bundle in the active configuration profile (`--profile <NAME>` picks another) without removing it. |
+| `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable an installed bundle in the active configuration profile (`--profile <NAME>` picks another) without removing it. The ID must name an installed bundle or a bundle of the current project. |
 | `hya bundle refresh` | Reload edited project bundles and bundle TOML configs in the running daemon. |
 
 </div>
