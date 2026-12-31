@@ -1,6 +1,6 @@
 use crate::provider::{
-    CompletionRequest, Decoder, MaxTokensField, ModelCompat, Protocol, ProviderError,
-    ReasoningEffort, ReasoningField, ReasoningReplayPolicy,
+    CORE_PROTOCOL, CORE_PROTOCOL_ALIASES, CompletionRequest, Decoder, MaxTokensField, ModelCompat,
+    Protocol, ProviderError, ReasoningEffort, ReasoningField, ReasoningReplayPolicy,
     media::image_url,
     wire::{
         ToolAsm, ToolImages, assistant_clusters, tool_input, tool_result_view, user_parts,
@@ -20,10 +20,10 @@ pub struct OpenAiChatProtocol;
 
 impl Protocol for OpenAiChatProtocol {
     fn kind(&self) -> &str {
-        "openai"
+        CORE_PROTOCOL
     }
     fn aliases(&self) -> &[&str] {
-        &["openai-compatible", "openai-completion"]
+        &CORE_PROTOCOL_ALIASES
     }
     fn description(&self) -> &str {
         "OpenAI Chat Completions (<base>/chat/completions)"

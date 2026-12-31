@@ -26,16 +26,12 @@ impl PreparedProviderPublication<'_> {
 impl ProviderManager {
     pub(crate) async fn prepare_bundle_publication(
         &self,
-        bundles: BTreeMap<String, Arc<BundleKinds>>,
+        bundles: &BTreeMap<String, Arc<BundleKinds>>,
+        installed_at: &BTreeMap<String, i64>,
     ) -> Result<Option<PreparedProviderPublication<'_>>, CoreError> {
         let mut guard = self.state.lock.lock().await;
-        let Some(kinds) = self
-            .state
-            .kinds
-            .load()
-            .replacement(&bundles)
-            .map_err(|e| CoreError::Invalid(e.to_string()))?
-        else {
+        let current = self.state.kinds.load();
+        let Some(kinds) = current.replacement(bundles, installed_at) else {
             return Ok(None);
         };
         let r = self

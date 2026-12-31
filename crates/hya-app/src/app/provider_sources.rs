@@ -5,7 +5,8 @@ use crate::app::bundle_runtime::{ProcessProviderHost, ProviderPeer};
 #[cfg(all(unix, feature = "native-v3"))]
 use crate::app::native_generation::{Negotiated, model_provider};
 use crate::bundle::Bundle;
-use crate::provider::{KindConflict, process::ProcessProviderKind};
+use crate::engine::mount_table::{ProviderClaim, ProviderOffer, elect_providers};
+use crate::provider::process::ProcessProviderKind;
 use std::{collections::BTreeMap, sync::Arc};
 
 fn process_kinds(host: &Arc<ProcessProviderHost>) -> Vec<Arc<ProcessProviderKind>> {
@@ -98,32 +99,44 @@ impl StartupProviders {
 }
 
 impl ProviderKinds {
+    /// The kinds of `bundles`, or `None` when these are them.
     pub(crate) fn replacement(
         &self,
         bundles: &BTreeMap<String, Arc<BundleKinds>>,
-    ) -> Result<Option<Self>, KindConflict> {
-        if bundles.len() == self.leases.len()
+        installed_at: &BTreeMap<String, i64>,
+    ) -> Option<Self> {
+        let same = bundles.len() == self.leases.len()
             && bundles.iter().all(|(id, source)| {
-                self.leases
-                    .get(id)
-                    .is_some_and(|old| Arc::ptr_eq(old, &source.lease()))
-            })
-        {
-            return Ok(None);
-        }
-        Self::from_bundles(bundles).map(Some)
+                self.leases.get(id).is_some_and(|(time, old)| {
+                    *time == time_of(installed_at, id) && Arc::ptr_eq(old, &source.lease())
+                })
+            });
+        (!same).then(|| Self::from_bundles(bundles, installed_at))
     }
 
     pub(crate) fn from_bundles(
         bundles: &BTreeMap<String, Arc<BundleKinds>>,
-    ) -> Result<Self, KindConflict> {
+        installed_at: &BTreeMap<String, i64>,
+    ) -> Self {
         let mut kinds = Self::core();
-        for (id, source) in bundles {
-            source.mount(&mut kinds, id)?;
-            kinds.leases.insert(id.clone(), source.lease());
+        let offers = bundles.iter().map(|(id, source)| ProviderOffer {
+            bundle: id.clone(),
+            installed_at: time_of(installed_at, id),
+            claims: source.claims(),
+        });
+        for (id, claim) in elect_providers(offers.collect()).0 {
+            bundles[&id].mount(&mut kinds, &id, claim);
         }
-        Ok(kinds)
+        for (id, source) in bundles {
+            let lease = (time_of(installed_at, id), source.lease());
+            kinds.leases.insert(id.clone(), lease);
+        }
+        kinds
     }
+}
+
+fn time_of(installed_at: &BTreeMap<String, i64>, id: &str) -> i64 {
+    installed_at.get(id).copied().unwrap_or_default()
 }
 
 impl BundleKinds {
@@ -193,20 +206,45 @@ impl BundleKinds {
         }
     }
 
-    fn mount(&self, kinds: &mut ProviderKinds, id: &str) -> Result<(), KindConflict> {
+    /// The names that the bundle wants for its providers.
+    pub(crate) fn claims(&self) -> Vec<ProviderClaim> {
         match self {
             #[cfg(all(unix, feature = "native-v3"))]
-            BundleKinds::Native { kinds: native, .. } => {
-                for k in native {
-                    kinds.register_host(id, k.entry.clone(), &k.aliases, Arc::clone(&k.codec))?;
+            Self::Native { kinds, .. } => kinds
+                .iter()
+                .map(|k| ProviderClaim {
+                    protocol: k.entry.protocol.kind().to_owned(),
+                    aliases: k.aliases.clone(),
+                    oauth: k.entry.auth_flow.as_ref().map(|f| f.oauth_type().into()),
+                })
+                .collect(),
+            Self::Process { kinds, .. } => kinds
+                .iter()
+                .map(|k| ProviderClaim {
+                    protocol: k.kind().to_owned(),
+                    aliases: k.aliases().to_vec(),
+                    oauth: k.auth_flow().map(|f| f.oauth_type().into()),
+                })
+                .collect(),
+        }
+    }
+
+    /// Register the provider that `claim` came from, under the names it got.
+    fn mount(&self, kinds: &mut ProviderKinds, id: &str, claim: ProviderClaim) {
+        match self {
+            #[cfg(all(unix, feature = "native-v3"))]
+            Self::Native { kinds: native, .. } => {
+                let same =
+                    |k: &&model_provider::NativeKind| k.entry.protocol.kind() == claim.protocol;
+                if let Some(k) = native.iter().find(same) {
+                    kinds.register_host(id, k.entry.clone(), Arc::clone(&k.codec), claim);
                 }
             }
-            BundleKinds::Process { kinds: pk, .. } => {
-                for k in pk {
-                    kinds.register_process(id, k)?;
+            Self::Process { kinds: process, .. } => {
+                if let Some(k) = process.iter().find(|k| k.kind() == claim.protocol) {
+                    kinds.register_process(id, k, claim);
                 }
             }
         }
-        Ok(())
     }
 }

@@ -143,7 +143,8 @@ pub(super) async fn load_from_file(
             }
         }
     }
-    let mut kinds = ProviderKinds::from_bundles(&bundles)?;
+    let snapshot = active.preloaded.as_ref().map(|p| &p.loaded.installed_at);
+    let mut kinds = ProviderKinds::from_bundles(&bundles, snapshot.unwrap_or(&BTreeMap::new()));
     for (id, e) in failed {
         eprintln!("hya: provider bundle {id} not loaded: {e:#}");
         kinds.mark_unavailable(&id, format!("{e:#}"));

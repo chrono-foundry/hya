@@ -11,6 +11,7 @@
 pub mod effect_guard;
 pub mod exclusive;
 pub mod pipeline;
+mod providers;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -18,6 +19,7 @@ use std::collections::BTreeMap;
 use hya_domain::domain::effects::EffectClass;
 
 pub use effect_guard::{EffectSelection, effect_allowed, select_within_ceiling};
+pub use providers::{ProviderClaim, ProviderOffer, elect_providers};
 pub use types::{
     ConflictReason, EffectCeiling, ExecutionMode, MountDiagnostic, MountNode, MountPoint,
     MountStatus, MountTopology, ResolvedExclusiveStack, ResolvedFanOut, ResolvedMount,
@@ -79,6 +81,9 @@ impl BusMountTable {
                         Some(tool) => {
                             let order = priority.get(tool).map_or(&[][..], Vec::as_slice);
                             exclusive::order_tools(&point, matching, order)
+                        }
+                        None if exclusive::is_provider(&point) => {
+                            exclusive::order_providers(&point, matching, &mut diagnostics)
                         }
                         None if exclusive::is_name(&point) => {
                             exclusive::order_names(&point, matching, &mut diagnostics)
@@ -444,6 +449,75 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn a_protocol_stays_with_the_first_that_takes_its_name() {
+        let claim = |protocol: &str, aliases: &[&str], oauth: Option<&str>| ProviderClaim {
+            protocol: protocol.to_owned(),
+            aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+            oauth: oauth.map(str::to_owned),
+        };
+        let offer = |bundle: &str, installed_at, claims| ProviderOffer {
+            bundle: bundle.to_owned(),
+            installed_at,
+            claims,
+        };
+        let (elected, mut nodes) = elect_providers(vec![
+            // Its first protocol is taken, so its new alias has no protocol.
+            offer(
+                "a",
+                3,
+                vec![
+                    claim("chat", &["talk"], Some("chat-login")),
+                    claim("own", &["c1", "own-1"], Some("chat-login")),
+                ],
+            ),
+            offer("b", 2, vec![claim("c1", &[], None)]),
+            offer("z", 1, vec![claim("chat", &["c1"], Some("chat-login"))]),
+            offer(
+                "core-like",
+                0,
+                vec![claim("openai-completion", &["x"], None)],
+            ),
+        ]);
+        let expected = [
+            ("z", claim("chat", &["c1"], Some("chat-login"))),
+            ("a", claim("own", &["own-1"], None)),
+        ];
+        assert_eq!(elected, expected.map(|(id, claim)| (id.to_owned(), claim)));
+        for node in &mut nodes {
+            node.replaces = ["a", "b", "z", "builtin"].map(str::to_owned).to_vec();
+        }
+        let table = BusMountTable::build(nodes, &ToolPriority::new());
+        let lost: Vec<_> = table
+            .conflicts()
+            .map(|d| match d {
+                MountDiagnostic::MountConflict {
+                    point, candidates, ..
+                } => format!("{point}: {}", candidates.join(" ")),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            lost,
+            [
+                "hya.oauth/chat-login: z a",
+                "hya.provider/c1: z b a",
+                "hya.provider/chat: z a",
+                "hya.provider/openai-completion: builtin core-like",
+            ]
+        );
+        for (owner, claim) in &elected {
+            let names = claim.aliases.iter().chain([&claim.protocol]);
+            let points = names.map(|name| format!("hya.provider/{name}"));
+            let oauth = claim.oauth.iter().map(|kind| format!("hya.oauth/{kind}"));
+            for point in points.chain(oauth) {
+                assert_eq!(table.owner(&point), Some(owner.as_str()), "{point}");
+            }
+        }
+        assert_eq!(table.owner("hya.provider/openai"), Some("builtin"));
+        assert_eq!(table.owner("hya.provider/talk"), None);
     }
 
     #[test]

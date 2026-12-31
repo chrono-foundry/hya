@@ -25,7 +25,7 @@ Hya reserves `hya.<kind>/<target>` for standard capabilities.
 <details class="guide-detail">
 <summary>Providers, drivers, resources and event topics</summary>
 
-- `hya.provider/<kind>` and `hya.oauth/<kind>`
+- `hya.provider/<protocol>` and `hya.oauth/<sign-in type>`
 - `hya.uri/<scheme>` and `hya.driver/<name>` (including `hya.driver/hya.workspace.v1`)
 - `hya.reducer/<namespace>`, `hya.rewriter/<id>`, `hya.post_write/<id>`
 - `hya.skill/<name>`, `hya.agent/<id>`, `hya.command/<name>`
@@ -59,7 +59,7 @@ A topology determines whether one provider handles a call, several handlers run 
 
 <div id="bus-stack" data-tab="Stack">
 
-**`ExclusiveStack`** selects one active owner. [Tools](#tools-with-several-providers) and [agents, skills and commands](#agents-skills-and-commands-with-several-providers) have their own order. Other stacks rank by scope, then by `replaces` within a scope.
+**`ExclusiveStack`** selects one active owner. [Tools](#tools-with-several-providers), [agents, skills and commands](#agents-skills-and-commands-with-several-providers), and [model protocols](#model-protocols-with-several-providers) have their own order. Other stacks rank by scope, then by `replaces` within a scope.
 
 `hya.tool/*`, `hya.api/*`, `hya.provider/*`, `hya.oauth/*`, `hya.uri/*`, `hya.driver/*`, `hya.reducer/*`, `<ns>/<op>`
 
@@ -126,6 +126,21 @@ A project bundle comes before a global one. In the same scope, the first install
 - **Agents:** An ID in `can_spawn` means the agent of the same bundle first. A replacement elsewhere does not change it. An agent always runs with the tool plane and `deny` list of its own bundle. Settings and permission rules for an agent ID apply to every agent with that ID.
 - **Commands:** A command file of the project or the user comes before those of bundles. The commands of hya itself, such as `/help`, come last.
 - **Skills:** An agent's own skill comes first, then one on disk, then the bundle that has the name. The skills of a bundle with agents are only for these agents and have no mount.
+
+</details>
+
+### Model protocols with several providers
+
+The first installed bundle that provides a model protocol, such as `anthropic`, keeps it. An account in `models.toml` names a protocol, so its requests and credentials go only to that bundle. Neither `overrides` nor `replaces` changes this. To use another bundle for the protocol, remove or disable the first one.
+
+**Failed load:** If the first bundle fails to load when Hya starts, the next one that provides the protocol serves the existing accounts and gets their credentials.
+
+<details class="guide-detail">
+<summary>Aliases, sign-in and the protocol of Hya</summary>
+
+- **What follows the protocol:** The bundle that has a protocol also provides its aliases and its sign-in. An alias or sign-in type that an earlier installed protocol uses is left out. `hya bus conflicts` lists every name that a bundle did not get.
+- **Built in:** Hya itself provides `openai`, `openai-compatible` and `openai-completion`. No bundle can replace them.
+- **Mounts:** Hya mounts the names that a bundle registers when it loads. A manifest does not list them in `mounts`.
 
 </details>
 

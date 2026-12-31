@@ -513,6 +513,8 @@ Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runt
 
 Two bundles can provide a tool with the same name. This never blocks an install. The order of a [fully trusted Project](../reference/configuration.md#the-order-of-a-project) comes first, then the user's order in [`tool-priority.toml`](../reference/configuration.md#tool-provider-order-tool-prioritytoml), then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. `replaces` has no effect on tools. The next provider serves only while a higher one cannot be called. A call, alias or `allow` entry that names a provider, such as `harness:tool/acme__search`, never falls back to another one. A tool that comes first for several names is offered under each of them.
 
+For other names, see [agents, skills and commands](hya-bus.md#agents-skills-and-commands-with-several-providers) and [model protocols](hya-bus.md#model-protocols-with-several-providers).
+
 </details>
 
 <details class="guide-detail">

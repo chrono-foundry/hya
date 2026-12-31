@@ -53,6 +53,47 @@ pub(super) fn is_name(point: &str) -> bool {
         .any(|kind| point.starts_with(kind))
 }
 
+/// Whether [`order_providers`] orders the providers of `point`.
+pub(super) fn is_provider(point: &str) -> bool {
+    point.starts_with("hya.provider/") || point.starts_with("hya.oauth/")
+}
+
+/// Order the providers of a model protocol or its sign-in as
+/// [`super::elect_providers`] does. Every one but the first is a conflict.
+pub(super) fn order_providers(
+    point: &str,
+    nodes: Vec<MountNode>,
+    diagnostics: &mut Vec<MountDiagnostic>,
+) -> ResolvedExclusiveStack {
+    let mut stack = dedupe_by_provider(nodes);
+    stack.sort_by_cached_key(|node| (node.tier, node.installed_at, node.provider_id.clone()));
+    if stack.len() > 1 {
+        let ids = stack.iter().map(|node| node.provider_id.clone());
+        diagnostics.push(first_keeps(point, stack[0].tier, ids.collect()));
+    }
+    active(point, stack)
+}
+
+/// The conflict of several `candidates`, where the first has the name.
+fn first_keeps(point: &str, tier: ScopeTier, candidates: Vec<String>) -> MountDiagnostic {
+    MountDiagnostic::MountConflict {
+        point: point.to_owned(),
+        tier,
+        fallback_provider: candidates.first().cloned(),
+        candidates,
+        reason: ConflictReason::UndeclaredSameTierTie,
+    }
+}
+
+fn active(point: &str, stack: Vec<MountNode>) -> ResolvedExclusiveStack {
+    ResolvedExclusiveStack {
+        point: point.to_owned(),
+        status: MountStatus::Active,
+        conflicted: Vec::new(),
+        stack,
+    }
+}
+
 /// Order the providers of an agent, skill or command, highest first: by `ScopeTier`,
 /// then the first installed, where one that replaces another of its tier takes
 /// the place above it. A provider that lost to one of its own tier without a
@@ -109,21 +150,10 @@ pub(super) fn order_names(
         .filter(|node| node.tier == tier && !replaced.contains(&node.provider_id))
         .map(|node| node.provider_id.clone())
         .collect();
-    if let [owner, _, ..] = rivals.as_slice() {
-        diagnostics.push(MountDiagnostic::MountConflict {
-            point: point.to_owned(),
-            tier,
-            fallback_provider: Some(owner.clone()),
-            candidates: rivals,
-            reason: ConflictReason::UndeclaredSameTierTie,
-        });
+    if rivals.len() > 1 {
+        diagnostics.push(first_keeps(point, tier, rivals));
     }
-    ResolvedExclusiveStack {
-        point: point.to_owned(),
-        status: MountStatus::Active,
-        conflicted: Vec::new(),
-        stack,
-    }
+    active(point, stack)
 }
 
 pub(super) fn resolve(

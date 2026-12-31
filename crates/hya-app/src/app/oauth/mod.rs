@@ -485,15 +485,13 @@ mod tests {
 
     fn login_fixture(dir: &Path, provider: &str) -> (ProviderKinds, OAuthLoginOptions) {
         let mut kinds = ProviderKinds::core();
-        kinds
-            .register(
-                "test",
-                ProviderKindEntry {
-                    protocol: Arc::new(DummyFlow),
-                    auth_flow: Some(Arc::new(DummyFlow)),
-                },
-            )
-            .unwrap();
+        kinds.register(
+            "test",
+            ProviderKindEntry {
+                protocol: Arc::new(DummyFlow),
+                auth_flow: Some(Arc::new(DummyFlow)),
+            },
+        );
         let opts = OAuthLoginOptions {
             provider: provider.into(),
             oauth_type: DummyFlow.oauth_type().into(),
@@ -581,15 +579,13 @@ mod tests {
             )),
             concurrent,
         });
-        kinds
-            .register(
-                "test",
-                ProviderKindEntry {
-                    protocol: Arc::new(DummyFlow),
-                    auth_flow: Some(flow.clone()),
-                },
-            )
-            .unwrap();
+        kinds.register(
+            "test",
+            ProviderKindEntry {
+                protocol: Arc::new(DummyFlow),
+                auth_flow: Some(flow.clone()),
+            },
+        );
         opts.oauth_type = flow.oauth_type().into();
         assert_eq!(login(opts.clone(), &kinds).await.unwrap().account, 1);
         (kinds, opts, flow)
@@ -818,15 +814,13 @@ base_url = "https://configured.invalid/v1"
         let dir = tempfile::tempdir().unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut kinds = ProviderKinds::core();
-        kinds
-            .register(
-                "test",
-                ProviderKindEntry {
-                    protocol: Arc::new(DummyFlow),
-                    auth_flow: Some(Arc::new(SpyFlow(Arc::clone(&seen)))),
-                },
-            )
-            .unwrap();
+        kinds.register(
+            "test",
+            ProviderKindEntry {
+                protocol: Arc::new(DummyFlow),
+                auth_flow: Some(Arc::new(SpyFlow(Arc::clone(&seen)))),
+            },
+        );
         let models_path = dir.path().join("models.toml");
         let proxy = "http://127.0.0.1:9";
 

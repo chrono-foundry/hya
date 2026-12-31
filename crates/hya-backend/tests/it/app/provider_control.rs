@@ -150,15 +150,13 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
 
 fn full_kinds() -> Arc<hya_backend::app::provider_kinds::ProviderKinds> {
     let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
-    kinds
-        .register(
-            "fixture/anthropic",
-            hya_backend::provider::ProviderKindEntry {
-                protocol: crate::provider_test_support::stub_protocol("anthropic"),
-                auth_flow: None,
-            },
-        )
-        .unwrap();
+    kinds.register(
+        "fixture/anthropic",
+        hya_backend::provider::ProviderKindEntry {
+            protocol: crate::provider_test_support::stub_protocol("anthropic"),
+            auth_flow: None,
+        },
+    );
     Arc::new(kinds)
 }
 
@@ -285,15 +283,13 @@ async fn provider_list_carries_registered_kinds_without_aliases() {
         ),
         ("anthropic", None),
     ] {
-        kinds
-            .register(
-                "test/bundle",
-                hya_backend::provider::ProviderKindEntry {
-                    protocol: crate::provider_test_support::stub_protocol(label),
-                    auth_flow,
-                },
-            )
-            .unwrap();
+        kinds.register(
+            "test/bundle",
+            hya_backend::provider::ProviderKindEntry {
+                protocol: crate::provider_test_support::stub_protocol(label),
+                auth_flow,
+            },
+        );
     }
     let (offline, _) = hya_backend::app::offline_router(None);
     let (app, _) = app_with_kinds(offline, Arc::new(kinds)).await;
@@ -1495,15 +1491,13 @@ async fn provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be
     let _lock = env_lock().await;
     let env = env("types", None);
     let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
-    kinds
-        .register(
-            "test/bundle",
-            hya_backend::provider::ProviderKindEntry {
-                protocol: crate::provider_test_support::stub_protocol("acme-wire"),
-                auth_flow: Some(Arc::new(NoLoginFlow)),
-            },
-        )
-        .unwrap();
+    kinds.register(
+        "test/bundle",
+        hya_backend::provider::ProviderKindEntry {
+            protocol: crate::provider_test_support::stub_protocol("acme-wire"),
+            auth_flow: Some(Arc::new(NoLoginFlow)),
+        },
+    );
     let (offline, _) = hya_backend::app::offline_router(None);
     let (app, _) = app_with_kinds(offline, Arc::new(kinds)).await;
 

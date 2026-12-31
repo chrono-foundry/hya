@@ -686,15 +686,13 @@ async fn probe_account_uses_real_provider_protocol_auth_headers_not_generic_bear
         .unwrap();
 
     let mut kinds = crate::app::provider_registry::ProviderKinds::core();
-    kinds
-        .register(
-            "test",
-            ProviderKindEntry {
-                protocol: Arc::new(AnthropicLikeProtocol),
-                auth_flow: None,
-            },
-        )
-        .unwrap();
+    kinds.register(
+        "test",
+        ProviderKindEntry {
+            protocol: Arc::new(AnthropicLikeProtocol),
+            auth_flow: None,
+        },
+    );
 
     let store = SessionStore::connect_memory().await.unwrap();
     let agent = crate::fixtures::agent("build", "fake", dir.path().to_path_buf());

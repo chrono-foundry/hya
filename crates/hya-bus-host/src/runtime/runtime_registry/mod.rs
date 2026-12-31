@@ -37,7 +37,8 @@ use crate::{
     mount_table::effect_allowed,
     mount_table::{
         BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountPoint, MountTopology,
-        ResolvedMount, ScopeTier, ToolPriority, layered_priority,
+        ProviderClaim, ProviderOffer, ResolvedMount, ScopeTier, ToolPriority, elect_providers,
+        layered_priority,
     },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
@@ -277,6 +278,7 @@ pub struct RuntimeSource {
     uri_handlers: Vec<(String, Arc<dyn DynamicUriHandler>)>,
     stateful: bool,
     commands: Vec<BundleCommandTemplate>,
+    provider_claims: Vec<ProviderClaim>,
     apis: Option<Arc<SourceApis>>,
     permission_modes: Vec<RuntimePermissionMode>,
     scope_tier: ScopeTier,
@@ -824,6 +826,7 @@ impl RuntimeSource {
     setters!(
         with_bus_instance(bus_instance: u64),
         with_commands(commands: Vec<BundleCommandTemplate>),
+        with_provider_claims(provider_claims: Vec<ProviderClaim>),
         with_stateful(stateful: bool),
         with_skills(skills: Vec<RuntimeSourceSkill>),
         with_schemas(schemas: Vec<SourceSchema>),
@@ -949,6 +952,7 @@ impl RuntimeSource {
             mount_nodes: Vec::new(),
             explicit_mounts: false,
             overrides: None,
+            provider_claims: Vec::new(),
             installed_at: 0,
             available: Arc::new(AtomicBool::new(true)),
         }
@@ -1374,6 +1378,7 @@ impl RuntimeCandidate {
                         && a.explicit_mounts == b.explicit_mounts
                         && a.stateful == b.stateful
                         && a.commands == b.commands
+                        && a.provider_claims == b.provider_claims
                         && (id.kind == RuntimeSourceKind::Host || Arc::ptr_eq(&a.owner, &b.owner))
                         && a.resources == b.resources
                         && a.permission_modes == b.permission_modes
@@ -1425,6 +1430,12 @@ impl RuntimeCandidate {
             own.for_each(|node| node.available = false);
         }
         nodes.extend(named_nodes(&sources, &agentless));
+        let offers = sources.values().map(|src| ProviderOffer {
+            bundle: src.provider_label(),
+            installed_at: src.installed_at,
+            claims: src.provider_claims.clone(),
+        });
+        nodes.extend(elect_providers(offers.collect()).1);
         let own = catalog.core_agent_id().map(|id| format!("hya.agent/{id}"));
         let commands = BUILTIN_COMMANDS.iter();
         let commands = commands.map(|c| format!("hya.command/{}", c.name));
@@ -5220,7 +5231,13 @@ fn tool_masks(table: &BusMountTable, host: &HostTools) -> SMap {
 
 /// The mounts that follow from what a source registers. A declaration in its
 /// manifest only adds to them.
-const REGISTERED: [&str; 3] = ["hya.tool/", "hya.skill/", "hya.command/"];
+const REGISTERED: [&str; 5] = [
+    "hya.tool/",
+    "hya.skill/",
+    "hya.command/",
+    "hya.provider/",
+    "hya.oauth/",
+];
 
 fn build_mount_table(
     mut nodes: Vec<MountNode>,

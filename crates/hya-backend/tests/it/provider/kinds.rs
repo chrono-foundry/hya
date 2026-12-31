@@ -1,4 +1,4 @@
-//! Provider kind registration: labels, aliases, and OAuth types are unique.
+//! Provider kind registration: labels, aliases, and OAuth types.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -47,7 +47,7 @@ fn entry(label: &str, flow: Option<&'static str>) -> ProviderKindEntry {
 }
 
 #[test]
-fn provider_kinds_reject_duplicate_label_alias_and_oauth_type() {
+fn provider_kinds_find_a_protocol_by_label_alias_and_oauth_type() {
     let mut kinds = ProviderKinds::core();
     assert_eq!(
         kinds.labels().collect::<Vec<_>>(),
@@ -56,33 +56,11 @@ fn provider_kinds_reject_duplicate_label_alias_and_oauth_type() {
     assert!(kinds.protocol("openai-compatible").is_some());
     assert!(kinds.protocol("anthropic").is_none());
 
-    kinds
-        .register("hya/provider-x", entry("x", Some("x-oauth")))
-        .unwrap();
+    kinds.register("hya/provider-x", entry("x", Some("x-oauth")));
     assert!(kinds.supports_oauth("x"));
     assert!(!kinds.supports_oauth("openai"));
     assert_eq!(kinds.auth_flow("x-oauth").unwrap().oauth_type(), "x-oauth");
     assert!(kinds.auth_flow("y-oauth").is_none());
 
-    let label = kinds.register("hya/other", entry("x", None)).unwrap_err();
-    assert_eq!(
-        label.to_string(),
-        "provider kind `x` from hya/other is already registered by hya/provider-x"
-    );
-    let alias = kinds
-        .register("hya/other", entry("openai-completion", None))
-        .unwrap_err();
-    assert_eq!(
-        (alias.name.as_str(), alias.existing.as_str()),
-        ("openai-completion", "core")
-    );
-    let flow = kinds
-        .register("hya/other", entry("y", Some("x-oauth")))
-        .unwrap_err();
-    assert_eq!(
-        (flow.what, flow.name.as_str(), flow.existing.as_str()),
-        ("OAuth type", "x-oauth", "hya/provider-x")
-    );
-    // A rejected entry registers nothing.
-    assert!(kinds.protocol("y").is_none());
+    assert_eq!(kinds.source("x"), Some("hya/provider-x"));
 }

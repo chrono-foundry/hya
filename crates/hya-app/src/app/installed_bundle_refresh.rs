@@ -12,7 +12,6 @@ use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver, Bund
 #[cfg(all(unix, feature = "native-v3"))]
 use crate::app::bundle_runtime::NativeGeneration;
 use crate::app::bundle_runtime::{BundleRuntimeParts, CachedBundleSource};
-use crate::app::provider_registry::ProviderKinds;
 use crate::app::provider_sources::{BundleKinds, StartupProviders};
 use crate::app::{ProviderManager, lock_unpoison};
 use crate::bundle::installed::{BundleProfileOverrides, VerifiedRegistrySnapshot};
@@ -30,7 +29,7 @@ pub(crate) struct PreloadedRegistry {
     target: Target,
     profile: String,
     registry: Arc<dyn RegistryRead>,
-    loaded: Arc<VerifiedRegistrySnapshot>,
+    pub(super) loaded: Arc<VerifiedRegistrySnapshot>,
 }
 
 impl PreloadedRegistry {
@@ -685,6 +684,13 @@ impl SourceCacheState {
 }
 
 impl Composition {
+    fn providers(&self) -> BTreeMap<String, Arc<BundleKinds>> {
+        let sources = self.sources.iter();
+        sources
+            .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
+            .collect()
+    }
+
     pub(crate) fn runtime_sources(
         &self,
         installed_at: &BTreeMap<String, i64>,
@@ -695,7 +701,9 @@ impl Composition {
                 // Not part of the cached source: a bundle can be installed anew
                 // with the same content.
                 let time = installed_at.get(id).copied().unwrap_or_default();
-                cached.bundle.source.clone().with_installed_at(time)
+                let claims = cached.providers.as_ref().map(|p| p.claims());
+                let source = cached.bundle.source.clone().with_installed_at(time);
+                source.with_provider_claims(claims.unwrap_or_default())
             })
             .collect()
     }
@@ -1018,25 +1026,6 @@ impl InstalledBundleRefresh {
                 .filter_map(|k| Some((k.0.clone(), c.entries[k].0.bundle.native.clone()?)))
                 .collect()
         };
-        let previous_providers: BTreeMap<String, Arc<BundleKinds>> = {
-            let c = self.sources.lock();
-            c.base
-                .iter()
-                .filter_map(|k| Some((k.0.clone(), c.entries[k].0.providers.clone()?)))
-                .collect()
-        };
-        let mut provider_candidates: BTreeMap<String, Arc<BundleKinds>> = installed
-            .iter()
-            .filter_map(|c| {
-                let bundle = c.bundle();
-                let id = &bundle.identity().id;
-                let ok = profile_overrides.allows_bundle(&self.profile, bundle)
-                    && self.builtin_selection.is_enabled(id);
-                ok.then(|| previous_providers.get(id).cloned())
-                    .flatten()
-                    .map(|p| (id.clone(), p))
-            })
-            .collect();
         let mut watched = Vec::new();
         let mut slots = Vec::with_capacity(installed.len());
         for catalog in installed {
@@ -1094,49 +1083,21 @@ impl InstalledBundleRefresh {
             match (active, comp) {
                 (None, _) => resolved.push(Slot::Skip(cat)),
                 (Some(id), Some(Ok(c))) => {
-                    let provs = c.sources.values().find_map(|s| s.providers.as_ref());
-                    let valid = if let Some(next) = provs
-                        && !provider_candidates
-                            .get(&id)
-                            .is_some_and(|o| Arc::ptr_eq(o, next))
-                    {
-                        let mut upd = provider_candidates.clone();
-                        upd.insert(id.clone(), Arc::clone(next));
-                        ProviderKinds::from_bundles(&upd)
-                            .map(|_| Some(upd))
-                            .map_err(|e| CoreError::Invalid(e.to_string()))
-                    } else {
-                        Ok(None)
-                    };
-                    match valid {
-                        Ok(upd) => {
-                            #[cfg(all(unix, feature = "native-v3"))]
-                            let to_start = c
-                                .sources
-                                .values()
-                                .filter_map(|s| {
-                                    let n = s.bundle.native.as_ref()?;
-                                    let is_new = !previous_native
-                                        .get(&id)
-                                        .is_some_and(|o| Arc::ptr_eq(o, n));
-                                    (is_new && !n.services.is_empty()).then(|| Arc::clone(n))
-                                })
-                                .collect();
-                            if let Some(u) = upd {
-                                provider_candidates = u;
-                            } else if provs.is_none() {
-                                provider_candidates.remove(&id);
-                            }
-                            #[cfg(all(unix, feature = "native-v3"))]
-                            resolved.push(Slot::Ok(cat, id, c, to_start));
-                            #[cfg(not(all(unix, feature = "native-v3")))]
-                            resolved.push(Slot::Ok(cat, id, c));
-                        }
-                        Err(e) => {
-                            errors.push((id.clone(), e.to_string()));
-                            resolved.push(Slot::Fail(id));
-                        }
-                    }
+                    #[cfg(all(unix, feature = "native-v3"))]
+                    let to_start = c
+                        .sources
+                        .values()
+                        .filter_map(|s| {
+                            let n = s.bundle.native.as_ref()?;
+                            let is_new =
+                                !previous_native.get(&id).is_some_and(|o| Arc::ptr_eq(o, n));
+                            (is_new && !n.services.is_empty()).then(|| Arc::clone(n))
+                        })
+                        .collect();
+                    #[cfg(all(unix, feature = "native-v3"))]
+                    resolved.push(Slot::Ok(cat, id, c, to_start));
+                    #[cfg(not(all(unix, feature = "native-v3")))]
+                    resolved.push(Slot::Ok(cat, id, c));
                 }
                 (Some(id), Some(Err(e))) => {
                     errors.push((id.clone(), e.to_string()));
@@ -1304,12 +1265,10 @@ impl InstalledBundleRefresh {
         let providers = self.providers.get().and_then(Weak::upgrade);
         let provider_pub = match &providers {
             Some(providers) => {
-                let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
-                    .sources
-                    .iter()
-                    .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
-                    .collect();
-                providers.prepare_bundle_publication(bundles).await?
+                let bundles = composition.providers();
+                providers
+                    .prepare_bundle_publication(&bundles, &installed_at)
+                    .await?
             }
             None => None,
         };
@@ -1443,12 +1402,11 @@ impl InstalledBundleRefresh {
                 errors.push((iso.provider_id, iso.reason));
             }
             if let Some(providers) = &providers {
-                let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
-                    .sources
-                    .iter()
-                    .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
-                    .collect();
-                if let Some(pub_upd) = providers.prepare_bundle_publication(bundles).await? {
+                let bundles = composition.providers();
+                if let Some(pub_upd) = providers
+                    .prepare_bundle_publication(&bundles, &installed_at)
+                    .await?
+                {
                     pub_upd.publish();
                     routes_published = true;
                 }

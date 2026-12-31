@@ -313,9 +313,10 @@ assets:
         bundle.identity().id.clone(),
         Arc::new(super::provider_sources::BundleKinds::process(bundle, host)),
     );
-    assert!(kinds.replacement(&rewrapped).unwrap().is_none());
+    let times = BTreeMap::new();
+    assert!(kinds.replacement(&rewrapped, &times).is_none());
     rewrapped.remove(&bundle.identity().id);
-    let reduced = kinds.replacement(&rewrapped).unwrap().unwrap();
+    let reduced = kinds.replacement(&rewrapped, &times).unwrap();
     assert!(reduced.process_provider("mock-proc").is_none());
     drop(rewrapped);
     drop(startup);

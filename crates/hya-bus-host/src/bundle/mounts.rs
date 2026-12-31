@@ -410,23 +410,6 @@ pub fn auto_project_mounts(bundle: &Bundle) -> PreparedBundleMounts {
         });
     }
 
-    if has_native_cap(PreparedNativeCapability::Providers)
-        && let Ok(point) = MountPoint::system(SystemMountKind::Provider, bundle.namespace())
-    {
-        insert_export(MountExportDecl {
-            point,
-            topology: MountTopology::ExclusiveStack,
-            mode: ExecutionMode::Scoped,
-            replaces: collect_legacy_replaces(bid, bundle_ov, None),
-            before: Vec::new(),
-            after: Vec::new(),
-            contract: None,
-            streams: false,
-            schema_version: None,
-            schema_sha256: None,
-        });
-    }
-
     PreparedBundleMounts {
         exports: exports.into_values().collect(),
     }

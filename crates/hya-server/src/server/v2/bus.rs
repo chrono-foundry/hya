@@ -150,7 +150,8 @@ fn candidate_pb(node: &MountNode, role: Role) -> pb::BusMountCandidate {
     }
 }
 
-const FIRST_INSTALLED: &str = "several bundles provide this name and none `replaces` the others; the first installed one has it";
+const FIRST_INSTALLED: &str = "several bundles provide this name; the first installed one keeps it";
+const BUILT_IN: &str = "hya provides this name itself; no bundle can replace it";
 
 fn conflict_reason_text(reason: ConflictReason) -> &'static str {
     match reason {
@@ -192,8 +193,10 @@ fn diagnostics_to_pb(
                     candidates: candidates.clone(),
                     fallback_owner: fallback_provider.clone().unwrap_or_default(),
                     reason: match fallback_provider {
-                        Some(owner) if candidates.contains(owner) => FIRST_INSTALLED,
-                        _ => conflict_reason_text(*reason),
+                        Some(owner) if !candidates.contains(owner) => conflict_reason_text(*reason),
+                        Some(owner) if owner == "builtin" => BUILT_IN,
+                        Some(_) => FIRST_INSTALLED,
+                        None => conflict_reason_text(*reason),
                     }
                     .to_owned(),
                 });

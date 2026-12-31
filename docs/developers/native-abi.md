@@ -836,7 +836,7 @@ when the input was truncated. `OBSERVE` rows on these points receive only `actio
 
 <div id="abi-provider" data-tab="Provider">
 
-**Provider wire codecs (`provider.Protocol`):** Declare `capabilities: [providers]` and register a `ProtocolRegistration` (e.g. `kind = "acme-messages"`). The host owns HTTP, TLS, credentials, and raw SSE framing; your bundle implements stateful `Encode` (reusing unchanged prompt/history `body_slices` across turns), lossless-conduit `OpenDecoder` / `DecodeRead` (emitting normalized model events per upstream read and flushing at `eof`), `CatalogRequest` / `CatalogParse`, and optional `CompactRequest` / `CompactReply`. Users then select your `kind` in `models.toml`:
+**Provider wire codecs (`provider.Protocol`):** Declare `capabilities: [providers]` and register a `ProtocolRegistration` (e.g. `kind = "acme-messages"`). The host owns HTTP, TLS, credentials, and raw SSE framing; your bundle implements stateful `Encode` (reusing unchanged prompt/history `body_slices` across turns), lossless-conduit `OpenDecoder` / `DecodeRead` (emitting normalized model events per upstream read and flushing at `eof`), `CatalogRequest` / `CatalogParse`, and optional `CompactRequest` / `CompactReply`. A protocol belongs to the [first installed bundle](hya-bus.md#model-protocols-with-several-providers) that provides it. Users then select your `kind` in `models.toml`:
 
 ```toml
 schema_version = 1

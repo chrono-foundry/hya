@@ -29,7 +29,7 @@ pub use {
     },
     dev::DevProvider,
     http::HttpProvider,
-    kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds},
+    kinds::{OAuthKind, ProviderKindEntry, ProviderKinds},
     oauth::{
         OAuthCredential, OAuthHttpClient, OAuthHttpResponse, OAuthLoginRequest, ProviderAuthFlow,
         ReqwestOAuthHttpClient,
