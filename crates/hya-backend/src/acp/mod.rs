@@ -367,9 +367,15 @@ struct Config(
 );
 impl Config {
     async fn read(sdk: &Sdk, s: &pb::SessionInfo) -> Result<Self> {
-        let modes = ok(sdk.list_session_permission_modes(&s.id).await)?.modes;
-        let models = usable_models(sdk).await?;
-        let mut c = Self(modes, models, String::new(), String::new(), String::new());
+        let modes = async { ok(sdk.list_session_permission_modes(&s.id).await) };
+        let (modes, models) = tokio::try_join!(modes, usable_models(sdk))?;
+        let mut c = Self(
+            modes.modes,
+            models,
+            String::new(),
+            String::new(),
+            String::new(),
+        );
         c.follow(s);
         Ok(c)
     }
@@ -1878,13 +1884,14 @@ impl Agent {
                 return Err(inv("cwd must match the session workdir"));
             }
             validate_peers(&servers)?;
-            let mut cfg = Config::read(&sdk, &info).await?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
-            let raw = paginate(
-                |p| async move { sr.list_session_commands(ir, &p).await },
-                |r| (r.commands, r.page),
-            )
-            .await?;
+            let (mut cfg, raw) = tokio::try_join!(
+                Config::read(sr, &info),
+                paginate(
+                    |p| async move { sr.list_session_commands(ir, &p).await },
+                    |r| (r.commands, r.page),
+                )
+            )?;
             let (mut cmds, mut names) = (Vec::new(), Vec::new());
             for c in raw {
                 if c.name == recovery::COMMAND
@@ -3775,11 +3782,13 @@ impl<'a> Output<'a> {
                 if !reconn {
                     self.drain_turn(&mut live).await?;
                 }
-                self.replay().await?;
                 // A side call or descendant may have recorded cost after the latest
                 // context update. Refresh from the projection, not the event stream.
+                // The turn is over, so its cost does not depend on the replay.
+                let (session, replayed) = tokio::join!(sdk.get_session(&sid), self.replay());
+                replayed?;
                 if let Some(mut usage) = self.14.take()
-                    && let Ok(session) = sdk.get_session(&sid).await
+                    && let Ok(session) = session
                 {
                     let cost = session.total_cost.map(|c| Cost::new(c.amount, "USD"));
                     if usage.cost != cost {
