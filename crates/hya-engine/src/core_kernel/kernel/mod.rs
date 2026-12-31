@@ -148,7 +148,11 @@ pub trait Harness: ToolGate {
     fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError>;
     fn reclaim_request(&mut self, request: CompletionRequest);
     fn failed<'a>(&'a mut self, failure: &'a Failure) -> Res<'a, bool>;
-    fn collected<'a>(&'a mut self, round: &'a Round) -> Res<'a>;
+    fn collected<'a>(
+        &'a mut self,
+        round: &'a Round,
+        offered: &'a [hya_domain::domain::ToolSchema],
+    ) -> Res<'a>;
     fn before_end<'a>(&'a mut self) -> Res<'a, bool>;
     fn done(&self) -> bool;
     fn served_price(&mut self, _model: &ModelRef) -> Option<crate::provider::ModelCost> {
@@ -613,7 +617,7 @@ pub async fn drive(
                 step += 1;
             }
         };
-        harness.collected(&round).await?;
+        harness.collected(&round, &req.tools).await?;
         // A refusal or error the provider already sent ends the turn; a steer never masks it.
         let ended = matches!(round.finish, FR::Refusal | FR::Error);
         if !cancel.is_cancelled() && !ended && (preempted(pre) || round.preempted) {
@@ -1159,7 +1163,11 @@ mod tests {
                 let retry = !self.failed_gives_up;
                 Box::pin(async move { Ok(retry) })
             }
-            fn collected<'a>(&'a mut self, _: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
+            fn collected<'a>(
+                &'a mut self,
+                _: &'a Round,
+                _: &'a [ToolSchema],
+            ) -> BoxFuture<'a, Result<(), CoreError>> {
                 Box::pin(async { Ok(()) })
             }
             fn before_end<'a>(&'a mut self) -> BoxFuture<'a, Result<bool, CoreError>> {

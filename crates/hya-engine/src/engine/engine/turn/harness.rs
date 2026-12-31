@@ -1776,7 +1776,11 @@ impl Harness for EngineHarness<'_> {
         })
     }
 
-    fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
+    fn collected<'a>(
+        &'a mut self,
+        round: &'a Round,
+        offered: &'a [ToolSchema],
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             self.s.stream_permit = None;
             self.record_opened_effort().await?;
@@ -1803,7 +1807,7 @@ impl Harness for EngineHarness<'_> {
             }
             if self.ran_known_tool.as_deref() == Some(&false) {
                 let known = round.tool_calls.iter().any(|c| {
-                    kernel::tools::is_offered(self.offered_tools(), &c.name)
+                    kernel::tools::is_offered(offered, &c.name)
                         || self.tc.resources.resolve_tool(&c.name).is_some()
                 });
                 if let Some(ran) = self.ran_known_tool.as_deref_mut() {
