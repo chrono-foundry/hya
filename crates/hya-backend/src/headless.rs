@@ -1067,7 +1067,7 @@ async fn cmd_exec(
         let focused =
             actions.map(|mode| engine.for_actions(mode == crate::cli_args::ActionOutput::Tables));
         let eng = focused.as_ref().unwrap_or(&engine);
-        let mut jp = (output != ExecOutput::Transcript).then(|| {
+        let jp = (output != ExecOutput::Transcript).then(|| {
             let ts = (output == ExecOutput::TreeJson).then(|| rt.built.store().clone());
             let (tx, rx) = oneshot::channel();
             let js = JsonStream::new(std::io::stdout(), session, ts, before);
@@ -1119,31 +1119,32 @@ async fn cmd_exec(
             sigs.guard_drain(&es, false, || rt.built.drain_turns(cause))
                 .await;
         }
-        if let Some((task, tx)) = jp.take() {
-            let st = rt.built.store().clone();
-            sigs.guard_drain(&es, stopped, || async move {
-                let _ = tx.send(());
-                task.await
-                    .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))??
-                    .finish(&st)
-                    .await
-            })
-            .await?;
-        } else if turn.is_ok() {
+        if jp.is_none() && turn.is_ok() {
             let proj = sigs
                 .guard_drain(&es, stopped, || eng.read_projection_shared(session))
                 .await?;
             print!("{}", run_reply(&proj, &earlier));
             let _ = std::io::stdout().flush();
         }
-        Ok::<_, anyhow::Error>((turn, stop))
+        Ok::<_, anyhow::Error>((turn, stop, jp))
     }
     .await;
-    let stopped = body.as_ref().ok().is_some_and(|(_, s)| s.is_some());
+    let stopped = body.as_ref().ok().is_some_and(|(_, s, _)| s.is_some());
     let shut = sigs.guard_drain(&es, stopped, || rt.shutdown()).await;
     sigs.guard_drain(&es, stopped, shutdown_background_jobs)
         .await;
-    let (turn, stop) = body?;
+    let (turn, stop, jp) = body?;
+    // The shutdown can still commit events of this run, such as an agent going idle.
+    if let Some((task, tx)) = jp {
+        sigs.guard_drain(&es, stopped, || async {
+            let _ = tx.send(());
+            task.await
+                .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))??
+                .finish(&es)
+                .await
+        })
+        .await?;
+    }
     shut?;
     exit_if_stopped(stop);
     ensure!(
