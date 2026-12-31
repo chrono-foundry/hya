@@ -1450,7 +1450,7 @@ async fn retention_respects_busy_runs_dropped_claims_and_late_writes() -> anyhow
 #[tokio::test]
 async fn base_tools_are_selected_per_application_and_survive_catalog_refresh() -> anyhow::Result<()>
 {
-    use hya_tool_runtime::tool::{Tool, ToolCtx, ToolError, ToolRegistry};
+    use hya_tool_api::tool::{Tool, ToolCtx, ToolError, ToolRegistry};
 
     struct Custom;
     impl Tool for Custom {

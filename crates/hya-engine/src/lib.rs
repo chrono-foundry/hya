@@ -18,7 +18,7 @@ pub(crate) mod store {
     pub use hya_session::store::*;
     pub use hya_store::store::{ExitDrainReport, SessionStore, WriteQueueConfig};
 }
-pub(crate) use hya_tool_runtime::tool;
+pub(crate) use hya_tool_api::tool;
 
 #[cfg(test)]
 #[path = "../../../tests/fixtures/fake_provider.rs"]

@@ -5,7 +5,7 @@ pub mod tool_loader;
 
 pub(crate) use hya_domain::domain::bundle;
 pub(crate) use hya_session::store;
-pub(crate) use hya_tool_runtime::tool;
+pub(crate) use hya_tool_api::tool;
 pub(crate) use hya_version as version;
 
 #[cfg(test)]

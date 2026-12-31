@@ -4,6 +4,6 @@
 use hya_app::app;
 use hya_engine::{core_kernel, engine, permission};
 use hya_install_layout as install_layout;
-use hya_tool_runtime::tool;
+use hya_tool_api::tool;
 use hya_version as version;
 pub mod server;

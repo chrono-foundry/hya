@@ -9,7 +9,7 @@ use hya_bus_host::tool_loader;
 use hya_engine::{core_kernel, engine, jobs, permission};
 use hya_providers::provider;
 use hya_session::store;
-use hya_tool_runtime::tool;
+use hya_tool_api::tool;
 use hya_version as version;
 
 #[cfg(test)]

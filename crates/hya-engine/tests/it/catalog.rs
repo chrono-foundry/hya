@@ -2,7 +2,7 @@
 use super::*;
 use hya_domain::domain::ToolSchema;
 use hya_engine::engine::{CatalogPublisher, RuntimeRefreshError, RuntimeSnapshot};
-use hya_tool_runtime::tool::{Tool, ToolCtx, ToolError};
+use hya_tool_api::tool::{Tool, ToolCtx, ToolError};
 use std::sync::RwLock;
 
 pub struct LocalCatalog(RwLock<Arc<RuntimeSnapshot>>);

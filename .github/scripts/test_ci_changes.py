@@ -117,7 +117,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-domain/src/domain/event.rs",
             "crates/hya-backend/src/frontend.rs",
             "crates/hya-plugin-wire/src/messages.rs",
-            "crates/hya-tool-runtime/src/tool/permission/mod.rs",
+            "crates/hya-tool-api/src/tool/permission/mod.rs",
             "crates/hya-engine/src/permission/policy.rs",
             "tests/fixtures/hook-wire.json",
             "packages/hya-plugin-protocol/src/stdio.ts",
@@ -157,8 +157,8 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-app/src/app/native_v3.rs",
             "crates/hya-app/src/app/host_runtime.rs",
             "crates/hya-app/src/app/host_runtime/turns.rs",
-            "crates/hya-tool-runtime/src/tool/host_runtime.rs",
-            "crates/hya-tool-runtime/src/tool/host_runtime/ports.rs",
+            "crates/hya-tool-api/src/tool/host_runtime.rs",
+            "crates/hya-tool-api/src/tool/host_runtime/ports.rs",
             ".github/scripts/abi-v3-matrix.sh",
             ".github/scripts/abi-v3-source.py",
             "crates/hya-backend/src/bundle_tooling/registry/source_build/sdk.rs",
@@ -768,8 +768,8 @@ class WorkflowTests(unittest.TestCase):
             "crates/hya-bundle-registry/bundle_migrations/0005_listing_cache.sql": {"hya-bundle-registry"},
             "crates/hya-providers/src/provider/registry.json": {"hya-providers"},
             "crates/hya-code-mode/src/code_mode/bridge.js": {"hya-code-mode"},
-            "crates/hya-tool-runtime/src/tool/host_runtime/ports.rs": {
-                "hya-tool-runtime", "hya-engine", "hya-native-v3-host", "hya-app", "hya-backend", "hya-bus-host",
+            "crates/hya-tool-api/src/tool/host_runtime/ports.rs": {
+                "hya-tool-api", "hya-engine", "hya-native-v3-host", "hya-app", "hya-backend", "hya-bus-host",
             },
             "crates/hya-native-v3-transport/src/conduit.rs": {
                 "hya-native-v3-transport", "hya-native-v3-host", "hya-abi-v3-conformance",

@@ -16,7 +16,7 @@ workspace = true
 async-trait = { workspace = true }
 futures = { workspace = true }
 hya-domain.workspace = true
-hya-tool-runtime.workspace = true
+hya-tool-api.workspace = true
 oxc_allocator = { workspace = true }
 oxc_ast = { workspace = true }
 oxc_ast_visit = { workspace = true }

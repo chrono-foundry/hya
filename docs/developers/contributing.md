@@ -80,7 +80,7 @@ Start with [the change map](#where-should-my-change-go) if you know what you wan
 | `crates/hya-model` | Host (`base`) | Model requests, provider interfaces, routing and shared catalog values. |
 | `crates/hya-session` | Host (`base`) | Session log, projection, replay, storage contracts, predecessor lookup and handoff pins. |
 | `crates/hya-plugin-wire` | Host (`contracts`) | Process plugin protocol shared by the plugin host and provider adapters. |
-| `crates/hya-tool-runtime` | Host (`contracts`) | Interfaces between tools, the bus and the engine: `Tool`, `ToolCtx`, the tool registry, the permission vocabulary, project scopes, deadlines and host capabilities. |
+| `crates/hya-tool-api` | Host (`contracts`) | Interfaces between tools, the bus and the engine: `Tool`, `ToolCtx`, the tool registry, the permission vocabulary, project scopes, deadlines and host capabilities. |
 | `crates/hya-bundle-package` | Host (`package`) | Prepare, inspect and package `.hyabundle` archives. |
 | `crates/hya-bus-host` | Host (`catalog`) | Bundle manifests, selection and verified profile snapshots. With the `runtime` feature, the live hya-bus: the loading of built-in tools, bundles, plugins and MCP servers, mounted tools, agents and hooks, generation leases, bundle API dispatch and the session capability directory. |
 | `crates/hya-engine` | Host (`engine`) | Kernel, permission rules with shell analysis, background jobs, session orchestration, guarded writes, runtime binding and turn lifecycle. |
@@ -233,7 +233,7 @@ Add `features = ["builtins"]` to either entry to include the standard tool
 executors without enabling native bundles or scripts. Combine any subset of the
 three features. To replace the base tool set on one application, set
 `runtime.settings = runtime.settings.with_base_tools(registry)` before
-`PreparedServer::build`. Supply a `hya_tool_runtime::tool::ToolRegistry`,
+`PreparedServer::build`. Supply a `hya_tool_api::tool::ToolRegistry`,
 including an empty one if needed. Refresh keeps this choice. Additional sources
 are independent. An empty base registry alone does not isolate the process.
 
@@ -288,8 +288,8 @@ actual filesystem tools.
 | How built-in tools, bundles, plugins or MCP servers are loaded | `crates/hya-bus-host/src/load`. The built-in tools and Code Mode enter the bus in `builtin.rs`. A bundle reaches the application through its `HostServices` trait, implemented in `crates/hya-app/src/app/bundle_host.rs`. |
 | Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine`, `crates/hya-bus-host/src/runtime` and `crates/hya-app/src/app` |
 | Permission rules, permission modes, or shell command analysis | `crates/hya-engine/src/permission` |
-| Background jobs | `crates/hya-engine/src/jobs.rs`. Tools reach them through `JobRegistry` in `crates/hya-tool-runtime/src/tool/jobs.rs`. |
-| `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-runtime/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
+| Background jobs | `crates/hya-engine/src/jobs.rs`. Tools reach them through `JobRegistry` in `crates/hya-tool-api/src/tool/jobs.rs`. |
+| `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tool-api/src/tool` and `crates/hya-native-v3-host/src/tool_loader` |
 | SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-providers/src/provider/route.rs` |
 | Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-model/src/provider`, `crates/hya-providers/src/provider` and `crates/hya-code-mode/src` |
@@ -312,7 +312,7 @@ supervised library checks. Both depend on `hya-native-v3-transport` and
 can be built separately. The CLI calls the verification runner directly.
 
 For host operations, define the narrow capability in
-`crates/hya-tool-runtime/src/tool/host_runtime/ports.rs`. Implement it under
+`crates/hya-tool-api/src/tool/host_runtime/ports.rs`. Implement it under
 `crates/hya-app/src/app/host_runtime/` and pass only the required ports to
 the matching RPC handler under `crates/hya-native-v3-host/src/tool_loader/v3/host_services/`.
 The full host retains a weak engine reference. Choose the existing execution
@@ -329,7 +329,7 @@ correct Tokio runtime, including inside an event observer.
 adapter `HostPorts::from_runtime` accepts partial hosts at the compatibility
 boundary. The offline CLI overrides only `OfflineCatalogRead` on `NoHost`.
 For Rust implementations of `list_interactions` and `respond_interaction`,
-use `PendingInteraction` and `InteractionResponse` from `hya_tool_runtime::tool::host_runtime`.
+use `PendingInteraction` and `InteractionResponse` from `hya_tool_api::tool::host_runtime`.
 The loader converts generated v3 messages at the RPC boundary. The SDK and
 native ABI signatures are unchanged.
 

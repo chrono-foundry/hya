@@ -240,7 +240,7 @@ impl Gen {
         let mut g = Self::default();
         let mut paths = vec![
             root.join("crates/hya-plugin-wire/src/messages.rs"),
-            root.join("crates/hya-tool-runtime/src/tool/permission/types.rs"),
+            root.join("crates/hya-tool-api/src/tool/permission/types.rs"),
         ];
         paths.extend(crate::workspace::files_with_ext(
             &root.join("crates/hya-domain/src/domain"),

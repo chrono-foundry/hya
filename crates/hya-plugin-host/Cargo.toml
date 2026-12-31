@@ -18,7 +18,7 @@ eventsource-stream = { workspace = true }
 futures = { workspace = true }
 hya-domain.workspace = true
 hya-plugin-wire.workspace = true
-hya-tool-runtime.workspace = true
+hya-tool-api.workspace = true
 hya-version = { workspace = true }
 libc = { workspace = true }
 reqwest = { workspace = true }

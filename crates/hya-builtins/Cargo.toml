@@ -17,7 +17,7 @@ base64 = { workspace = true }
 futures = { workspace = true }
 gif = { version = "0.14", default-features = false, features = ["std"] }
 hya-domain.workspace = true
-hya-tool-runtime.workspace = true
+hya-tool-api.workspace = true
 image-webp = "0.2"
 libc = { workspace = true }
 memchr = { workspace = true }

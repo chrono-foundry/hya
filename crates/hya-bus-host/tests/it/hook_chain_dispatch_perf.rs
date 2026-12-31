@@ -14,8 +14,8 @@ use hya_bus_host::hooks::{HookChain, HookEntry, HookPoint, NativeHook, ScopedHoo
 use hya_bus_host::mount_table::{ExecutionMode, MountNode, MountTopology, ScopeTier};
 use hya_bus_host::{AgentCatalog, BARE_AGENT_ID, RuntimeRegistry, RuntimeSource, RuntimeSourceId};
 use hya_domain::domain::{Envelope, Event, EventSeq, MessageId, PartId, SessionId};
-use hya_tool_runtime::tool::ToolRegistry;
-use hya_tool_runtime::tool::host_runtime::HostError;
+use hya_tool_api::tool::ToolRegistry;
+use hya_tool_api::tool::host_runtime::HostError;
 use serde_json::Value;
 
 struct CountingAlloc;

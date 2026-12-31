@@ -24,7 +24,7 @@ hya-domain.workspace = true
 hya-bus-host = { workspace = true, features = ["runtime"] }
 hya-session.workspace = true
 hya-model.workspace = true
-hya-tool-runtime.workspace = true
+hya-tool-api.workspace = true
 libc = { workspace = true }
 regex = { workspace = true }
 rustix = { version = "1", features = ["fs"] }

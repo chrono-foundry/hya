@@ -5,7 +5,7 @@ use std::{
 };
 
 use futures::future::BoxFuture;
-use hya_tool_runtime::tool::{
+use hya_tool_api::tool::{
     Action, ApprovedOutside, Invocation, PermissionError, PermissionGate, Resource, ScanFilter,
 };
 

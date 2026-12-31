@@ -35,7 +35,7 @@ hya-engine = { workspace = true }
 hya-install-layout.workspace = true
 hya-relay-host = { workspace = true, optional = true }
 hya-session.workspace = true
-hya-tool-runtime.workspace = true
+hya-tool-api.workspace = true
 hya-version = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

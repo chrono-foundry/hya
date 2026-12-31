@@ -17,7 +17,7 @@ pub use hya_plugin_host::plugin;
 #[cfg(feature = "runtime")]
 use hya_session::store;
 #[cfg(feature = "runtime")]
-use hya_tool_runtime::tool;
+use hya_tool_api::tool;
 use hya_version as version;
 #[cfg(feature = "runtime")]
 pub use runtime::*;

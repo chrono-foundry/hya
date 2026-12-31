@@ -46,7 +46,7 @@ hya-domain.workspace = true
 hya-engine = { workspace = true }
 hya-session.workspace = true
 hya-providers.workspace = true
-hya-tool-runtime.workspace = true
+hya-tool-api.workspace = true
 hya-version = { workspace = true }
 libc = { workspace = true }
 notify = "8.2"

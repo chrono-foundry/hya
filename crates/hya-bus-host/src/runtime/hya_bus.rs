@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::bundle_apis::SourceApis;
 use futures::future::BoxFuture;
 use hya_domain::domain::{Event, SessionId};
-use hya_tool_runtime::tool::call_chain::{CallChain, ChainRefused};
+use hya_tool_api::tool::call_chain::{CallChain, ChainRefused};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_OFFERS: usize = 64;

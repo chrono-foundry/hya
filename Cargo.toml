@@ -43,7 +43,7 @@ hya-server = { path = "crates/hya-server" }
 hya-store = { path = "crates/hya-store" }
 hya-install-layout = { path = "crates/hya-install-layout" }
 hya-model = { path = "crates/hya-model" }
-hya-tool-runtime = { path = "crates/hya-tool-runtime" }
+hya-tool-api = { path = "crates/hya-tool-api" }
 hya-code-mode = { path = "crates/hya-code-mode" }
 hya-plugin-wire = { path = "crates/hya-plugin-wire" }
 hya-plugin-host = { path = "crates/hya-plugin-host" }

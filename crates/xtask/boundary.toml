@@ -56,7 +56,7 @@ repo_tooling = ["crates/xtask", "crates/hya-e2e"]
 # Each group contains peers that can be compiled independently of one another.
 [rings.host]
 base = ["crates/hya-model", "crates/hya-session", "crates/hya-version"]
-contracts = ["crates/hya-plugin-wire", "crates/hya-tool-runtime"]
+contracts = ["crates/hya-plugin-wire", "crates/hya-tool-api"]
 package = ["crates/hya-bundle-package"]
 catalog = ["crates/hya-bus-host"]
 engine = ["crates/hya-engine"]

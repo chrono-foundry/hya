@@ -59,7 +59,7 @@ CONSUMERS = {
     "crates/hya-native-v3-transport/src/*": ("hya-native-v3-host", "hya-abi-v3-conformance"),
     "crates/hya-native-v3-host/src/*": ("hya-bus-host", "hya-app", "hya-backend"),
     "crates/hya-abi-v3-conformance/src/*": ("hya-backend",),
-    "crates/hya-tool-runtime/src/tool/host_runtime*": ("hya-native-v3-host", "hya-app", "hya-backend", "hya-engine", "hya-bus-host"),
+    "crates/hya-tool-api/src/tool/host_runtime*": ("hya-native-v3-host", "hya-app", "hya-backend", "hya-engine", "hya-bus-host"),
     "crates/hya-native-v3-wire/src/codec*": ("hya-abi-v3-conformance", "hya-native-v3-host", "hya-native-v3-transport"),
     "packages/hya-tui/src/operations.json": ("hya-backend",),
     "tests/fixtures/benchmark.rs": ("hya-backend", "hya-e2e"),

@@ -62,7 +62,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-bundle-package",
         "hya-builtins",
         "hya-model",
-        "hya-tool-runtime",
+        "hya-tool-api",
         "hya-bundle-registry",
         "hya-bundle-trust",
         "hya-code-mode",
@@ -182,7 +182,7 @@ fn core_crates_do_not_build_the_native_transport() {
         "hya-bundle-package",
         "hya-builtins",
         "hya-model",
-        "hya-tool-runtime",
+        "hya-tool-api",
         "hya-code-mode",
         "hya-plugin-host",
         "hya-plugin-wire",
@@ -219,7 +219,7 @@ fn core_crates_do_not_build_the_native_transport() {
 fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
     for package in [
         "hya-model",
-        "hya-tool-runtime",
+        "hya-tool-api",
         "hya-engine",
         "hya-bus-host",
         "hya-native-v3-host",
@@ -279,6 +279,31 @@ fn only_the_bus_depends_on_what_provides_tools() {
                 assert!(
                     get(&manifest, &format!("{table}.{name}")).is_none(),
                     "{path} must reach {name} through hya-bus-host"
+                );
+            }
+        }
+    }
+}
+
+// The bottom crate holds the interfaces of tools; the engine holds the rules and
+// the job registry behind them.
+#[test]
+fn the_tool_api_holds_only_interfaces() {
+    for path in tracked_files() {
+        assert!(!path.starts_with("crates/hya-tool-runtime/"), "{path}");
+        if path.starts_with("crates/") && path.ends_with("/Cargo.toml") {
+            assert_eq!(
+                get(&toml_file(path), "dependencies.brush-parser").is_some(),
+                path == "crates/hya-engine/Cargo.toml",
+                "only the engine analyzes shell commands: {path}"
+            );
+        }
+        if path.starts_with("crates/hya-tool-api/src/") {
+            let source = read(path);
+            for name in ["PermissionPolicy", "PermissionPlane", "JobHub"] {
+                assert!(
+                    !source.contains(&format!("struct {name}")),
+                    "{path} must leave {name} to the engine"
                 );
             }
         }
@@ -418,7 +443,7 @@ fn package_registry_does_not_load_packages_or_open_a_session_store() {
                     | "hya-native-v3-transport"
                     | "hya-session"
                     | "hya-store"
-                    | "hya-tool-runtime"
+                    | "hya-tool-api"
                     | "hya-model"
                     | "hya-providers"
                     | "hya-plugin-host"
@@ -679,7 +704,7 @@ fn native_host_and_conformance_are_assembled_outside_the_engine() {
             &[
                 "hya-native-v3-wire",
                 "hya-native-v3-transport",
-                "hya-tool-runtime",
+                "hya-tool-api",
             ][..],
         ),
         (

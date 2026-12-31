@@ -28,7 +28,7 @@ runtime = [
     "dep:hya-model",
     "dep:hya-plugin-host",
     "dep:hya-session",
-    "dep:hya-tool-runtime",
+    "dep:hya-tool-api",
     "dep:libc",
     "dep:tokio",
     "dep:tokio-util",
@@ -55,7 +55,7 @@ hya-native-v3-host = { workspace = true, optional = true }
 hya-native-v3-wire = { workspace = true, optional = true, features = ["bundle-runtime"] }
 hya-plugin-host = { workspace = true, optional = true }
 hya-session = { workspace = true, optional = true }
-hya-tool-runtime = { workspace = true, optional = true }
+hya-tool-api = { workspace = true, optional = true }
 hya-version.workspace = true
 libc = { workspace = true, optional = true }
 ring.workspace = true
