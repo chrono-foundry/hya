@@ -67,6 +67,23 @@ async fn sessions_archive_and_unarchive_round_trip_and_reject_child_or_unknown()
     Ok(())
 }
 
+#[test]
+fn a_list_before_the_first_session_is_empty() -> TestResult {
+    let scratch = Scratch::new("hya-sessions-none")?;
+    let list = |extra: &[&str]| scratch.hya().args(["session", "list"]).args(extra).output();
+    let out = list(&[])?;
+    assert_success("list", &out);
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.starts_with("no sessions found in "), "{text}");
+    for extra in [&["--json"][..], &["--json", "--all-profiles"]] {
+        let out = list(extra)?;
+        assert_success("list json", &out);
+        assert_eq!(String::from_utf8(out.stdout)?, "[]\n");
+    }
+    assert!(!scratch.0.join("state/hya/sessions.db").exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn session_list_all_profiles_reads_every_profile_database_read_only() -> TestResult {
     let scratch = Scratch::new("hya-sessions-all-profiles")?;

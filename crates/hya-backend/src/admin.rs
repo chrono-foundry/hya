@@ -256,6 +256,13 @@ impl SessionRow {
     }
 }
 
+/// Whether the database of a profile exists. The first session creates it.
+fn profile_db_exists(db: &str) -> Result<bool> {
+    Path::new(db)
+        .try_exists()
+        .with_context(|| format!("check {db}"))
+}
+
 /// The rows `hya session list` shows from one database, newest first.
 async fn session_rows(db: &str, all: bool, archived: bool) -> Result<Vec<SessionRow>> {
     let store = open_ro_store(db).await?;
@@ -330,10 +337,7 @@ pub(crate) async fn cmd_session_list_all_profiles(
 ) -> Result<()> {
     let mut rows = Vec::new();
     for (profile, db) in config::state::profile_dbs()? {
-        if !Path::new(&db)
-            .try_exists()
-            .with_context(|| format!("check {db}"))?
-        {
+        if !profile_db_exists(&db)? {
             continue;
         }
         let found = session_rows(&db, all, archived)
@@ -348,19 +352,23 @@ pub(crate) async fn cmd_session_list_all_profiles(
     print_session_rows(&rows, json, archived, "any profile")
 }
 
-pub(crate) async fn cmd_session(db: String, cmd: SessionCommand) -> Result<()> {
+/// `named` is set if the user chose the database with `--db`.
+pub(crate) async fn cmd_session(db: String, named: bool, cmd: SessionCommand) -> Result<()> {
     match cmd {
         SessionCommand::List {
             all,
             archived,
             all_profiles: _,
             json,
-        } => print_session_rows(
-            &session_rows(&db, all, archived).await?,
-            json,
-            archived,
-            &db,
-        )?,
+        } => {
+            // A missing database that the user named is an error.
+            let rows = if named || profile_db_exists(&db)? {
+                session_rows(&db, all, archived).await?
+            } else {
+                Vec::new()
+            };
+            print_session_rows(&rows, json, archived, &db)?;
+        }
         SessionCommand::Archive { ref id } | SessionCommand::Unarchive { ref id } => {
             let archived = matches!(cmd, SessionCommand::Archive { .. });
             let session: SessionId = id

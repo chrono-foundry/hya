@@ -744,7 +744,7 @@ Logout with `claude-plan` clears local credentials only. Hya warns if it cannot 
 
 | Command | Description |
 | --- | --- |
-| `hya session list [--all \| --archived] [--all-profiles] [--json]` | List the active profile's sessions (or those on `--db`) newest-first. `--all` includes subagents and archived sessions; `--archived` shows only archived sessions. `--all-profiles` lists every profile's database instead, read-only, with a `profile` column and JSON key; it skips profiles that have no database yet and cannot be combined with `--db`. |
+| `hya session list [--all \| --archived] [--all-profiles] [--json]` | List the active profile's sessions (or those on `--db`) newest-first. `--all` includes subagents and archived sessions; `--archived` shows only archived sessions. Before the first session creates the profile's database, the list is empty; a `--db` file that does not exist is an error. `--all-profiles` lists every profile's database instead, read-only, with a `profile` column and JSON key; it skips profiles that have no database yet and cannot be combined with `--db`. |
 | `hya session archive <ID>` | Archive a root session (routes through the running daemon when active). |
 | `hya session unarchive <ID>` | Unarchive a root session. |
 | `hya session events <ID>` | Dump a session's complete durable event log as JSONL (read-only; never locks `--db`). |
