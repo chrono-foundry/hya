@@ -90,6 +90,7 @@ struct ProjectSources {
     attempted: Option<[u8; 32]>,
     bundle_inputs: Option<[u8; 32]>,
     bundle_input_generation: Option<(u64, u64)>,
+    settings_stamps: Vec<[Option<Stamp>; 3]>,
     plugins: ProjectPlugins,
     inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
@@ -775,6 +776,12 @@ impl ProjectScopeRefresh {
         };
         let bundles_enabled = !self.installed.builtin_selection().is_bare();
         let input_gen = self.watched_scope_generation(&key, roots);
+        // A direct edit can precede its watcher event. Check the trusted settings
+        // files without walking bundle or skill directories on every bind.
+        let settings_stamps: Vec<_> = roots
+            .iter()
+            .map(|root| project_settings_paths(root).map(|path| Stamp::read(&path)))
+            .collect();
         let permissions_unchanged = state
             .permissions_snapshot
             .as_ref()
@@ -782,6 +789,7 @@ impl ProjectScopeRefresh {
         if !explicit
             && input_gen.is_some()
             && state.bundle_input_generation == input_gen
+            && state.settings_stamps == settings_stamps
             && state.base_revision == base.revision
             && state.roots == roots
             && state.skill_roots == skill_roots
@@ -843,6 +851,7 @@ impl ProjectScopeRefresh {
         let skill_roots_changed = state.skill_roots != skill_roots;
         state.bundle_inputs = Some(inputs.bundle_inputs);
         state.bundle_input_generation = input_gen;
+        state.settings_stamps = settings_stamps;
         state.permissions_snapshot = Some(snap);
         if !explicit
             && !skill_roots_changed
@@ -1231,6 +1240,14 @@ impl ProjectScopeRefresh {
     }
 }
 
+fn project_settings_paths(root: &Path) -> [PathBuf; 3] {
+    [
+        root.join(".hya/config.toml"),
+        root.join(".hya/config.local.toml"),
+        project_tool_priority_path(root),
+    ]
+}
+
 impl ScopeInputs {
     async fn scan(
         base: &BaseCatalogs,
@@ -1473,10 +1490,8 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
                     crate::app::plugins::root_plugins_dir(root),
                     WatchPath::PluginTree,
                 ),
-                (root.join(".hya/config.toml"), WatchPath::File),
-                (root.join(".hya/config.local.toml"), WatchPath::File),
-                (project_tool_priority_path(root), WatchPath::File),
             ]);
+            paths.extend(project_settings_paths(root).map(|path| (path, WatchPath::File)));
         }
         let mut desired = Vec::with_capacity(paths.len());
         for path in paths {
@@ -1902,5 +1917,26 @@ async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> a
     // explicit = true always forces a fresh ScopeInputs::scan even when input_gen is unchanged.
     let _ = refresh.refresh_scope_explicit(&runtime, &scope).await?;
     assert_eq!(refresh.scope_input_scans.load(Ordering::Relaxed), 3);
+
+    // Simulate the window before the watcher reports an external project edit.
+    refresh.changes.set_paths([]);
+    let priority = canon_project.join(".hya/tool-priority.toml");
+    std::fs::write(&priority, "[grep]\nproviders = [\"acme/b\"]\n")?;
+    // Make the two equal-length writes distinct even on coarse clocks.
+    std::fs::File::open(&priority)?.set_modified(std::time::UNIX_EPOCH)?;
+    refresh.refresh_scope_explicit(&runtime, &scope).await?;
+    let state = refresh.scope_state(&scope.key());
+    assert_eq!(
+        state.lock().await.tool_priority[&canon_project]["grep"],
+        ["acme/b"]
+    );
+    std::fs::write(&priority, "[grep]\nproviders = [\"acme/a\"]\n")?;
+    refresh.refresh_scope(&runtime, &scope).await?;
+    assert_eq!(
+        state.lock().await.tool_priority[&canon_project]["grep"],
+        ["acme/a"]
+    );
+    std::fs::write(&project_config, "[broken")?;
+    assert!(refresh.refresh_scope(&runtime, &scope).await.is_err());
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 ## Fixes
 
-- **Project settings take effect on the next call.** Changes to plugin settings and tool provider order no longer have to wait for a file notification.
+- **Project settings refresh sooner.** Hya checks for edits to project configuration and tool provider order on the next call, even if the file notification hasn't arrived.
 - **Signing in again can renew the right account (#753).** When a provider rejects a refresh token, Hya shows the login command for that account. Signing back into the same ChatGPT account keeps its settings. The CLI reports model discovery failures and retries a temporary failure once.
 - **Model lists stay available during refresh (#750).** A slow provider no longer holds up reads or edits to other providers. A late response cannot overwrite a newer model list or restore a provider you removed.
 - **ACP editors pick up account changes (#746, #747).** Open sessions refresh their model options after sign-in changes. A failed initialization can be retried without restarting the agent.
