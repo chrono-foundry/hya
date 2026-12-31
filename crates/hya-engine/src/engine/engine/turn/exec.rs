@@ -741,10 +741,9 @@ fn batch_inv<'a>(
     BatchInvocation {
         call,
         invocation: inv,
-        tool: r.tool.name(),
-        permission: r.permission,
+        effect: r.assumed_effect(),
         own_call: own,
-        input: Some(input),
+        patched: r.patched(input),
     }
 }
 

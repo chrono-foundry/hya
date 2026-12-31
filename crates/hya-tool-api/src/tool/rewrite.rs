@@ -1,5 +1,6 @@
 use std::{path::Path, sync::Arc};
 
+use super::ToolContract;
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     Event, Message, MessageId, ModelRef, Projection, SessionId, TokenUsage,
@@ -30,6 +31,8 @@ pub struct Pressure {
     pub used: u64,
     pub threshold: u64,
 }
+pub type Contracts<'a> = &'a (dyn Fn(&str) -> Option<Arc<ToolContract>> + Sync);
+
 #[derive(Clone, Copy)]
 pub struct RewriteCtx<'a> {
     pub session: SessionId,
@@ -46,6 +49,8 @@ pub struct RewriteCtx<'a> {
     pub models: Option<&'a dyn ModelHost>,
     pub hooks: Option<&'a dyn CompactionHooks>,
     pub todo_offered: bool,
+    /// The contract of the tool that has a name now, to read its past calls.
+    pub contracts: Contracts<'a>,
 }
 
 impl Pressure {

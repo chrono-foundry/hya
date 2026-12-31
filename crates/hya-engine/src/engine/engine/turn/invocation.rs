@@ -25,8 +25,8 @@ use crate::tool::effects::{
 };
 use crate::tool::execution::with_shell_job_context;
 use crate::tool::{
-    Action, AgentDef, Notices, ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError,
-    path as tpath, project_scope, tool_host as th,
+    Action, AgentDef, Notices, ProjectScope, ResolvedTool, Resource, TargetAction, ToolCtx,
+    ToolError, path as tpath, project_scope, tool_host as th,
 };
 
 type SpawnChild = fn(
@@ -203,13 +203,9 @@ pub(super) async fn prepare_capture(
     // A link may have moved while the call waited for approval or a bundle slot.
     // Use the same current targets for the snapshot and the tool's reservations.
     let queried = reported.map(|rep| call_effects(binding, resolved, input, Some(rep)));
-    let mut cap = FileCapture::before_with_effects(
-        resolved.tool.name(),
-        input,
-        &ctx.workdir,
-        queried.as_ref(),
-    )
-    .await;
+    let mut cap =
+        FileCapture::before_with_effects(&resolved.contract, input, &ctx.workdir, queried.as_ref())
+            .await;
     if let Some(effects) = &queried {
         capture_reported_writes(&mut cap, ctx, effects).await;
     }
@@ -248,7 +244,7 @@ fn call_effects(
     // A normalizer can restore the original bytes before a concurrent process
     // writes. Reading the file afterward cannot identify which call changed it.
     if ef.write_tracking == WriteTracking::Changed
-        && r.tool.name() == "edit"
+        && r.contract.action() == Some(TargetAction::Edit)
         && !b.post_write().is_empty()
     {
         ef.write_tracking = WriteTracking::Opened;

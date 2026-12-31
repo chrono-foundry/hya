@@ -257,14 +257,14 @@ pub(super) fn tools(
     .into_iter()
     .filter(|(_, enabled, _)| *enabled)
     .map(|(shell, _, permission)| {
-        ResolvedTool::new(
+        crate::engine::builtin_contracts::bound(ResolvedTool::new(
             Arc::new(IsolatedTool {
                 root: root.clone(),
                 revoked: revoked.clone(),
                 shell,
             }),
             permission,
-        )
+        ))
     })
     .collect()
 }

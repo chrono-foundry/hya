@@ -637,6 +637,7 @@ pub enum RuntimeRefreshError {
     },
 }
 
+use super::builtin_contracts::bound;
 pub use super::source::RuntimeSourceOwner;
 
 impl RuntimeSourceId {
@@ -831,6 +832,7 @@ impl RuntimeSource {
                 resolved
             })
             .or_else(|| self.owner.native_tools()?.resolve(slot))
+            .map(bound)
     }
     /// The source of the tools of hya itself.
     fn host(tools: ToolRegistrySnapshot) -> Self {
@@ -2995,7 +2997,7 @@ impl TurnBinding {
         self.snapshot.kernel_tools()
     }
     pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
-        self.snapshot.tools.resolve(n)
+        self.snapshot.tools.resolve(n).map(bound)
     }
     pub fn bundle_apis(&self, bid: &str) -> Option<SourceApis> {
         snap_bundle_apis(&self.snapshot, bid)
@@ -3762,7 +3764,7 @@ impl TurnBinding {
             schemas.push(ur.schema());
             let mut r = res.clone();
             r.tool = ur;
-            tools.insert("read".into(), r);
+            tools.insert("read".into(), bound(r));
         }
         Ok(Arc::new(CompiledResourceView {
             tools,
@@ -4547,7 +4549,7 @@ impl Cand {
         if res.tool.name() != name {
             res.tool = Arc::new(NamedTool::new(name.clone(), res.tool));
         }
-        res
+        bound(res)
     }
     fn view(&self) -> ToolViewFlags {
         match self.kind {
@@ -7310,6 +7312,7 @@ mod tests {
             models: None,
             hooks: None,
             todo_offered: false,
+            contracts: &|_| None,
         };
         for rw in binding.rewriters() {
             let _ = rw.before_round(cx).await;
@@ -7884,6 +7887,7 @@ mod tests {
             models: None,
             hooks: None,
             todo_offered: false,
+            contracts: &|_| None,
         };
         for rw in binding.rewriters() {
             let _ = rw.before_round(cx).await;

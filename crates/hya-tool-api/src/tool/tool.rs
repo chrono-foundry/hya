@@ -24,11 +24,13 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::tool::{
+    contract::{TargetAction, TargetSource, ToolContract},
     effects::{
-        EffectQuery, EffectSelector, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking,
+        EffectClass, EffectQuery, EffectSelector, EffectsFn, Exclusivity, ToolCallEffects,
+        WriteTracking,
     },
     interaction::InteractionPlane,
-    permission::{Action, Invocation, Mode, PermissionGate, Resource},
+    permission::{Invocation, Mode, PermissionGate},
     skill::SkillPlane,
     uri::{ArtifactPlane, DynamicUriHandler, HandleRouter, SchemeRegistryError, UriSchemaPlane},
 };
@@ -100,6 +102,7 @@ pub struct ResolvedTool {
     admission: ToolAdmission,
     code_only: bool,
     namespace: Option<Arc<crate::tool::ToolNamespace>>,
+    pub contract: Arc<ToolContract>,
 }
 #[derive(Clone, Default)]
 struct ToolRegistryInner {
@@ -321,9 +324,10 @@ impl ResolvedTool {
             admission: ToolAdmission::Leaf,
             code_only: false,
             namespace: None,
+            contract: Arc::default(),
         }
     }
-    withers! { with_code_only(c: bool) => code_only; with_namespace(ns: Option<Arc<crate::tool::ToolNamespace>>) => namespace; }
+    withers! { with_contract(c: Arc<ToolContract>) => contract; with_code_only(c: bool) => code_only; with_namespace(ns: Option<Arc<crate::tool::ToolNamespace>>) => namespace; }
     getters! {
         pub fn has_declared_effects -> bool: |s| s.effects.is_some();
         pub fn is_code_only -> bool: |s| s.code_only;
@@ -395,8 +399,8 @@ impl ResolvedTool {
     }
     pub fn invocation(&self, input: &Value) -> Result<Invocation, ToolError> {
         let name = self.tool.name();
-        // Typing into a background job's terminal runs commands like `bash`.
-        if name == "job" && input.get("op").and_then(Value::as_str) == Some("input") {
+        // Typing into the terminal of a job runs commands.
+        if self.contract.terminal_input && input["op"] == "input" {
             return input
                 .get("text")
                 .and_then(Value::as_str)
@@ -416,21 +420,36 @@ impl ResolvedTool {
             ToolPermission::Mcp => return Ok(Invocation::mcp(self.tool.mcp_permission_name())),
         };
         let inv = Invocation::tool(name, fb);
-        let (a, f, ctor): (Action, &str, fn(String) -> Resource) = match name {
-            "read" => (Action::Read, "path", Resource::Path),
-            "glob" => (Action::Glob, "path", Resource::Path),
-            "grep" => (Action::Grep, "path", Resource::Path),
-            "edit" | "apply_patch" => (Action::Edit, "path", Resource::Path),
-            "write" => (Action::custom("write"), "path", Resource::Path),
-            "skill" => (Action::Skill, "name", Resource::Skill),
-            "webfetch" => (Action::WebFetch, "url", Resource::Url),
-            "websearch" => (Action::WebSearch, "query", Resource::WebSearch),
-            _ => return Ok(inv),
+        let Some(target) = &self.contract.target else {
+            return Ok(inv);
         };
-        Ok(match input.get(f).and_then(Value::as_str) {
-            Some(v) => inv.with_resource(a, ctor(v.into())),
-            None => inv,
+        // A patch may name several files. `patched` lists them.
+        let (TargetSource::Fields(_), Some(action)) = (&target.source, target.action) else {
+            return Ok(inv);
+        };
+        Ok(match target.named(input) {
+            Some(value) => inv.with_resource(action.action(), action.resource(value.into())),
+            None => inv.with_operation(Some(action.action())),
         })
+    }
+    /// The files that a patch in `input` edits.
+    pub fn patched<'a>(&self, input: &'a Value) -> Vec<&'a str> {
+        let target = self.contract.target.as_ref();
+        let edits = target.filter(|t| t.action.is_some());
+        edits.map_or_else(Vec::new, |t| t.patched(input).collect())
+    }
+    /// What the permission rules assume a call does.
+    pub fn assumed_effect(&self) -> EffectClass {
+        use TargetAction::{Edit, WebFetch, WebSearch, Write};
+        match (self.contract.action(), self.permission) {
+            (Some(Edit | Write), _) => EffectClass::WorkspaceWrite,
+            (Some(WebFetch | WebSearch), _) | (_, ToolPermission::Mcp) => {
+                EffectClass::NetworkExternal
+            }
+            (_, ToolPermission::ReadOnly) => EffectClass::ReadOnly,
+            (_, ToolPermission::Task) => EffectClass::SessionControl,
+            _ => EffectClass::ProcessExec,
+        }
     }
 }
 

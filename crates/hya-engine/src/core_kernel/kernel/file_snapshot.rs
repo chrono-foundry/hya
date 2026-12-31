@@ -1,6 +1,7 @@
 pub use super::file_stamp::observation;
 use super::{file_stamp::stamp, workspace::ToolFileCheckpoint};
 use crate::tool::{
+    ToolContract,
     effects::{ResourceKey, ToolCallEffects},
     path::resolve_file,
     project_scope::resolve_path,
@@ -88,12 +89,12 @@ impl FileCapture {
         });
     }
 
-    pub async fn before(tool: &str, input: &Value, wd: &Path) -> Self {
-        Self::before_with_effects(tool, input, wd, None).await
+    pub async fn before(contract: &ToolContract, input: &Value, wd: &Path) -> Self {
+        Self::before_with_effects(contract, input, wd, None).await
     }
 
     pub(crate) async fn before_with_effects(
-        tool: &str,
+        contract: &ToolContract,
         input: &Value,
         wd: &Path,
         effects: Option<&ToolCallEffects>,
@@ -104,42 +105,21 @@ impl FileCapture {
                 .chain(&e.write_set)
                 .any(|t| matches!(t, ResourceKey::Uri(_)))
         });
-        let local_write = |raw: &str| local_target(wd, raw, mixed.map(|e| &e.write_set));
-        match tool {
-            "read" | "lsp" | "grep" => {
-                let raw = txt(input, "path")
-                    .filter(|p| !p.is_empty())
-                    .or_else(|| txt(input, "filePath"));
-                let path = raw.and_then(|p| local_target(wd, p, mixed.map(|e| &e.read_set)));
-                let grep = (tool == "grep"
-                    && mixed.is_none_or(|e| {
-                        e.read_set.iter().any(|k| matches!(k, ResourceKey::Path(_)))
-                    }))
-                .then(|| (wd.to_path_buf(), mixed.map(|e| e.read_set.clone())));
-                Self {
-                    reads: path.into_iter().collect(),
-                    grep,
-                    ..Self::default()
-                }
-            }
-            "write" | "edit" | "apply_patch" | "patch" => {
-                let paths: BTreeSet<_> = if matches!(tool, "write" | "edit") {
-                    txt(input, "path")
-                        .or_else(|| txt(input, "file_path"))
-                        .and_then(local_write)
-                        .into_iter()
-                        .collect()
-                } else {
-                    crate::tool::path::patch_input_paths(input)
-                        .filter_map(local_write)
-                        .collect()
-                };
-                let mut cap = Self::default();
-                cap.add_paths(paths).await;
-                cap
-            }
-            _ => Self::default(),
-        }
+        let files = |write, keys| {
+            let target = contract.target.iter();
+            let files = target.flat_map(move |t| t.files(input, write));
+            files.filter_map(move |raw| local_target(wd, raw, keys))
+        };
+        let searched = contract.reports_matches
+            && mixed.is_none_or(|e| e.read_set.iter().any(|k| matches!(k, ResourceKey::Path(_))));
+        let mut cap = Self {
+            reads: files(false, mixed.map(|e| &e.read_set)).collect(),
+            grep: searched.then(|| (wd.to_path_buf(), mixed.map(|e| e.read_set.clone()))),
+            ..Self::default()
+        };
+        let writes: BTreeSet<_> = files(true, mixed.map(|e| &e.write_set)).collect();
+        cap.add_paths(writes).await;
+        cap
     }
     pub async fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for path in paths {
@@ -474,6 +454,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn contract(tool: &str) -> std::sync::Arc<ToolContract> {
+        hya_bus_host::builtin_contracts::contract(tool).unwrap()
+    }
+
     #[tokio::test]
     async fn mixed_effects_do_not_capture_an_unrelated_local_namesake() {
         use crate::tool::effects::{EffectClass, Exclusivity, ReportedEffects};
@@ -486,7 +470,7 @@ mod tests {
         }
         .resolve(dir.path());
         let cap = FileCapture::before_with_effects(
-            "write",
+            &contract("write"),
             &json!({"path":"doc.txt", "cache":"cache.txt"}),
             dir.path(),
             Some(&effects),
@@ -494,7 +478,7 @@ mod tests {
         .await;
         assert!(cap.writes.is_empty());
         let read = FileCapture::before_with_effects(
-            "read",
+            &contract("read"),
             &json!({"path":"config.txt"}),
             dir.path(),
             Some(&effects),
@@ -517,7 +501,7 @@ mod tests {
         std::fs::write(dir.path().join("src.txt"), "needle").unwrap();
         std::fs::write(dir.path().join("index"), "unrelated").unwrap();
         let mut cap = FileCapture::before_with_effects(
-            "grep",
+            &contract("grep"),
             &json!({"pattern":"needle"}),
             dir.path(),
             Some(&effects),
@@ -560,7 +544,7 @@ mod tests {
         std::fs::write(root.join("a"), "old").unwrap();
         std::fs::write(root.join("b"), "other").unwrap();
         std::os::unix::fs::symlink("a", &link).unwrap();
-        let cap = FileCapture::before("write", &json!({"path":"link"}), &root).await;
+        let cap = FileCapture::before(&contract("write"), &json!({"path":"link"}), &root).await;
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("b", &link).unwrap();
         std::fs::write(&link, "new").unwrap();
@@ -604,7 +588,7 @@ mod tests {
         let old = stamp(&root.join("z")).await.unwrap();
         let mut known = BTreeMap::from([(old.path.clone(), old)]);
         let cap = FileCapture::before(
-            "apply_patch",
+            &contract("apply_patch"),
             &json!({"patchText":"*** Begin Patch\n*** Update File: a\n@@\n-old\n+new\n*** Update File: z\n@@\n-new\n+changed\n*** End Patch"}),
             &root,
         )
@@ -659,7 +643,7 @@ mod tests {
             let old = stamp(&link).await.unwrap();
             let mut known = BTreeMap::from([(old.path.clone(), old)]);
             let mut cap = FileCapture::before_with_effects(
-                "write",
+                &contract("write"),
                 &json!({"path":"link.txt"}),
                 dir.path(),
                 effects,
@@ -706,7 +690,8 @@ mod tests {
         );
         let f = dir.path().join("a.txt");
         std::fs::write(&f, "before").unwrap();
-        let cap = FileCapture::before("edit", &json!({"path": "a.txt"}), dir.path()).await;
+        let cap =
+            FileCapture::before(&contract("edit"), &json!({"path": "a.txt"}), dir.path()).await;
         std::fs::write(&f, "after").unwrap();
         let mut budget = BatchBlobBudget::default();
         let (blobs, ev, stamps) = cap
@@ -728,7 +713,8 @@ mod tests {
 
         let f2 = dir.path().join("b.txt");
         std::fs::write(&f2, "before").unwrap();
-        let cap2 = FileCapture::before("write", &json!({"path": "b.txt"}), dir.path()).await;
+        let cap2 =
+            FileCapture::before(&contract("write"), &json!({"path": "b.txt"}), dir.path()).await;
         std::fs::write(&f2, "changed").unwrap();
         let (blobs2, _, _) = cap2
             .finish_in_wave(
@@ -758,8 +744,12 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let cap =
-            FileCapture::before("bash", &json!({"command": "echo fresh > new.txt"}), root).await;
+        let cap = FileCapture::before(
+            &contract("bash"),
+            &json!({"command": "echo fresh > new.txt"}),
+            root,
+        )
+        .await;
         std::fs::write(root.join("new.txt"), "fresh").unwrap();
         let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();

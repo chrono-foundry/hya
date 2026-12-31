@@ -1636,11 +1636,16 @@ async fn stop_while_held(calls: &str, committing: bool, steered: bool) -> (usize
     slotted.bundle_slots = Some(slots);
     registry.register_resolved(slotted, &[], None).unwrap();
     let (tx, _requests) = mpsc::unbounded_channel();
+    let policy = PermissionPolicy::compile(crate::permission::PermissionRuleSpec {
+        allow: vec!["Bash".into()],
+        ..Default::default()
+    })
+    .unwrap();
     let engine = SessionEngine::new(
         crate::store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
         runtime(registry),
-        PermissionPlane::new(PermissionPolicy::default())
+        PermissionPlane::new(policy)
             .0
             .append_interceptor(hold.clone()),
         EventBus::default(),
@@ -1764,21 +1769,21 @@ async fn stop_right_after_a_steer_commits_every_started_call() {
         for (row, calls, committing, finished, (record, committed)) in [
             (
                 "running",
-                r#"["bash",{"n":1}]"#,
+                r#"["bash",{"command":"true","n":1}]"#,
                 false,
                 1,
                 ("error 1 cancelled", true),
             ),
             (
                 "running, another waiting for a slot",
-                r#"["bash",{"n":1}],["bash",{"n":2}]"#,
+                r#"["bash",{"command":"true","n":1}],["bash",{"command":"true","n":2}]"#,
                 false,
                 1,
                 ("error 1 cancelled", true),
             ),
             (
                 "in its before hook",
-                r#"["bash",{"n":1,"hold":"hook"}]"#,
+                r#"["bash",{"command":"true","n":1,"hold":"hook"}]"#,
                 false,
                 0,
                 ("error 1 cancelled", false),

@@ -25,7 +25,7 @@ use super::{
     ProjectTrust, denied, denied_with_reason, grant_directory, rejected_by_approver,
 };
 use crate::tool::permission::{
-    Action, Decision, Invocation, Mode, PermissionError, PermissionModel, Resource, ToolPermission,
+    Action, Decision, Invocation, Mode, PermissionError, PermissionModel, Resource,
 };
 use crate::tool::project_scope::{ProjectScope, Unresolved, resolve_path};
 pub use hya_domain::domain::effects::EffectClass;
@@ -95,10 +95,11 @@ pub struct GroupedAsk {
 pub struct BatchInvocation<'a> {
     pub call: ToolCallId,
     pub invocation: &'a Invocation,
-    pub tool: &'a str,
-    pub permission: ToolPermission,
+    /// What the tool is assumed to do.
+    pub effect: EffectClass,
     pub own_call: bool,
-    pub input: Option<&'a serde_json::Value>,
+    /// The files that a patch edits, if the call is one.
+    pub patched: Vec<&'a str>,
 }
 #[derive(Clone)]
 struct Check {
@@ -261,8 +262,7 @@ impl CompiledPermissionSnapshot {
     ) {
         let mut primary = ResolvedSubject::invocation(inv, Some(wd), resolve);
         primary.own_call = call.own_call;
-        let (effect, mut external, mut resolved_path) =
-            (call_effect(call.tool, call.permission), None, None);
+        let (effect, mut external, mut resolved_path) = (call.effect, None, None);
         let directory = match &primary.resource {
             Resource::Path(raw) if is_file_action(&primary.action) && !raw.contains("://") => {
                 let can = primary
@@ -316,7 +316,7 @@ impl CompiledPermissionSnapshot {
             .flatten();
         let (tool_name, can_dir) = (
             if primary.action == Action::Tool {
-                call.tool
+                inv.primary.value.as_str()
             } else {
                 ""
             },
@@ -427,25 +427,13 @@ impl CompiledPermissionSnapshot {
                 // the workdir and both spellings of paths containing "..".
                 let mut paths = HashMap::new();
                 let mut resolve = |p: &Path| resolve_once(&mut paths, p, &resolve_path);
-                let (mut checks, mut ran_patch) = (SmallVec::new(), false);
-                if call.tool == "apply_patch"
-                    && let Some(input) = call.input
-                {
-                    for p in crate::tool::path::patch_input_paths(input) {
-                        ran_patch = true;
-                        self.decide_invocation(
-                            call,
-                            &call
-                                .invocation
-                                .clone()
-                                .with_resource(Action::Edit, Resource::Path(p.into())),
-                            wd,
-                            &mut resolve,
-                            &mut checks,
-                        );
-                    }
+                let mut checks = SmallVec::new();
+                for path in &call.patched {
+                    let file = (Action::Edit, Resource::Path((*path).into()));
+                    let inv = call.invocation.clone().with_resource(file.0, file.1);
+                    self.decide_invocation(call, &inv, wd, &mut resolve, &mut checks);
                 }
-                if !ran_patch {
+                if call.patched.is_empty() {
                     self.decide_invocation(call, call.invocation, wd, &mut resolve, &mut checks);
                 }
                 (call.call, CallApproval { checks, paths })
@@ -884,16 +872,6 @@ impl PermissionPlane {
     pub fn send_grouped_ask(&self, ask: GroupedAsk) {
         ask.direct.store(true, Ordering::Relaxed);
         let _ = self.asks.send(ask.request);
-    }
-}
-
-fn call_effect(tool: &str, perm: ToolPermission) -> EffectClass {
-    match (tool, perm) {
-        ("edit" | "write" | "apply_patch", _) => EffectClass::WorkspaceWrite,
-        ("webfetch" | "websearch", _) | (_, ToolPermission::Mcp) => EffectClass::NetworkExternal,
-        (_, ToolPermission::ReadOnly) => EffectClass::ReadOnly,
-        (_, ToolPermission::Task) => EffectClass::SessionControl,
-        _ => EffectClass::ProcessExec,
     }
 }
 

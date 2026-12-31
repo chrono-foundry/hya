@@ -75,6 +75,7 @@ impl SessionEngine {
             models: Some(&models),
             hooks: Some(self),
             todo_offered: false,
+            contracts: &|name| Some(binding.resolve_tool(name)?.contract),
         };
         let agent = proj.session.agent.as_ref().map_or(
             binding.agent_catalog().default_agent_id(),

@@ -30,6 +30,7 @@ macro_rules! async_defaults {
 
 pub mod blocking_mutation;
 pub mod call_chain;
+pub mod contract;
 pub mod deadline;
 pub mod declaration;
 pub mod effects;
@@ -59,6 +60,7 @@ pub mod tool;
 #[doc(hidden)]
 pub mod tool_host;
 
+pub use contract::{TargetAction, TargetSource, ToolContract, ToolTarget};
 pub use hya_domain::domain::tool_error::ToolError;
 pub use interaction::{
     InteractionError, InteractionPlane, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption,

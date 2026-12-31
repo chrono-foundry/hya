@@ -1425,6 +1425,7 @@ impl Harness for EngineHarness<'_> {
                 errors: &errors,
             };
             let todo_offered = kernel::tools::is_offered(self.offered_tools(), kernel::tools::TODO);
+            let binding = &self.binding;
             let cx = RewriteCtx {
                 session: self.session,
                 message: self.message,
@@ -1440,6 +1441,7 @@ impl Harness for EngineHarness<'_> {
                 models: Some(&models),
                 hooks: Some(&self.engine),
                 todo_offered,
+                contracts: &|name| Some(binding.resolve_tool(name)?.contract),
             };
             kernel::before_round_cached(cx, self.binding.rewriters(), &self.s.transcript)
                 .await

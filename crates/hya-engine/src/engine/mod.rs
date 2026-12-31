@@ -1,6 +1,7 @@
 pub use hya_bus_host::{
-    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog, hooks, hya_bus,
-    mount_table, permission_mode, runtime_registry, sidecar, skill_catalog,
+    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog,
+    builtin_contracts, hooks, hya_bus, mount_table, permission_mode, runtime_registry, sidecar,
+    skill_catalog,
 };
 pub mod attachments;
 pub mod bundle_apis;

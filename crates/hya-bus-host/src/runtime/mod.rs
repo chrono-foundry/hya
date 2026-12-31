@@ -3,6 +3,7 @@
 
 pub mod agent_catalog;
 pub(crate) mod builtin_agents;
+pub mod builtin_contracts;
 pub mod bundle_apis;
 pub mod catalog_scope;
 pub mod chat_params;

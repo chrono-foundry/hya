@@ -8,7 +8,10 @@ use super::{
 };
 use crate::{
     core_kernel::CoreError,
-    tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
+    tool::{
+        TargetAction,
+        rewrite::{Contracts, ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
+    },
 };
 use hya_domain::domain::{
     AgentName, CompactionStrategy, Event, FinishReason, Message, MessageId, MessageProjection,
@@ -320,7 +323,10 @@ async fn commit(
     let Some(mut plan) = make(true)? else {
         return Ok(None);
     };
-    let (prior, mut tracked) = (prior_summary(plan.earlier_msgs), collect_tracked(&plan));
+    let (prior, mut tracked) = (
+        prior_summary(plan.earlier_msgs),
+        collect_tracked(cx.contracts, &plan),
+    );
     let needs_full = |plan: &Plan<'_>, tr: &Tracked, sum: Option<(bool, &str)>, pct: u64| {
         !plan.kept_tail.is_empty()
             && cx.window.filter(|w| w.max_context > 0).is_some_and(|w| {
@@ -332,7 +338,7 @@ async fn commit(
         && let Some(full) = make(false)?
     {
         plan = full;
-        tracked = collect_tracked(&plan);
+        tracked = collect_tracked(cx.contracts, &plan);
     }
     let mut spent = Vec::new();
     let mut fresh = summarize(cx, &plan, &mut spent).await;
@@ -341,7 +347,7 @@ async fn commit(
         && let Some(full) = make(false)?
     {
         plan = full;
-        tracked = collect_tracked(&plan);
+        tracked = collect_tracked(cx.contracts, &plan);
         fresh = summarize(cx, &plan, &mut spent).await;
     }
     let sum = chosen(fresh.as_deref(), prior.as_deref());
@@ -669,7 +675,7 @@ fn format_summarizer_prompt(plan: &Plan<'_>) -> String {
         bounded.trim()
     )
 }
-fn collect_tracked(plan: &Plan<'_>) -> Tracked {
+fn collect_tracked(contracts: Contracts<'_>, plan: &Plan<'_>) -> Tracked {
     let m: BTreeSet<String> = plan
         .proj
         .session
@@ -694,8 +700,9 @@ fn collect_tracked(plan: &Plan<'_>) -> Tracked {
                 state: ToolPartState::Completed { input, .. },
                 ..
             } = p
-                && name.as_str() == "read"
-                && let Some(path) = input.get("path").and_then(|v| v.as_str())
+                && let Some(contract) = contracts(name.as_str())
+                && contract.action() == Some(TargetAction::Read)
+                && let Some(path) = contract.target.as_ref().and_then(|t| t.named(input))
                 && !path.is_empty()
                 && !m.contains(path)
             {
@@ -887,7 +894,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let prompt = format_summarizer_prompt(&plan);
-            let tracked = collect_tracked(&plan);
+            let tracked = collect_tracked(&hya_bus_host::builtin_contracts::contract, &plan);
             let marker = render_marker(Initiator::Harness, &plan, None, Some(&tracked));
             assert!(prompt.contains("NORMAL-REPLY"));
             for text in [&prompt, &marker] {
@@ -919,7 +926,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let prompt = format_summarizer_prompt(&plan);
-        let tracked = collect_tracked(&plan);
+        let tracked = collect_tracked(&hya_bus_host::builtin_contracts::contract, &plan);
         let marker = render_marker(Initiator::Harness, &plan, None, Some(&tracked));
         for text in [&prompt, &marker] {
             assert!(text.contains("NORMAL-PROMPT") && text.contains("src/normal.rs"));

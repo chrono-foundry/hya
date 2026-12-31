@@ -175,9 +175,7 @@ async fn each_builtin_mode_resolves_unmatched_actions() {
             Mode::Allow,
             "{model:?}"
         );
-        let edit = plane
-            .evaluate_invocation(&Invocation::tool("write", Mode::Ask))
-            .mode;
+        let edit = plane.evaluate_invocation(&write_call()).mode;
         let expected_edit = match model {
             PermissionModel::AcceptEdits => Mode::Allow,
             _ => bash,
@@ -259,10 +257,7 @@ async fn bypass_skips_prompts_and_honors_deny_unless_ignored() {
             ..Default::default()
         }));
 
-        let auth_write = plane
-            .authorize(&Invocation::tool("write", Mode::Ask))
-            .await
-            .unwrap();
+        let auth_write = plane.authorize(&write_call()).await.unwrap();
         auth_write
             .assert(Action::Edit, path("foo.rs"))
             .await
@@ -675,6 +670,19 @@ async fn run_in_roots(
     (result, recorded)
 }
 
+/// `job` as the bus offers it.
+fn mounted_job() -> hya_backend::tool::ResolvedTool {
+    let registry = hya_backend::tool::ToolRegistry::default();
+    hya_builtins::tools::register_standard_tool(&registry, hya_builtins::tools::job_tool());
+    hya_backend::engine::builtin_contracts::bound(registry.resolve("job").unwrap())
+}
+
+/// A call of `write` that names no file.
+fn write_call() -> Invocation {
+    let operation = hya_backend::engine::builtin_contracts::operation("write");
+    Invocation::tool("write", Mode::Ask).with_operation(operation)
+}
+
 #[tokio::test]
 async fn project_roots_enforce_second_root_outside_symlink_and_bypass() {
     let layout = roots_layout();
@@ -732,10 +740,7 @@ async fn project_roots_enforce_second_root_outside_symlink_and_bypass() {
 }
 
 fn job_input_is_gated_like_a_shell_command() {
-    use hya_builtins::tools as kt;
-    let registry = hya_backend::tool::ToolRegistry::default();
-    kt::register_standard_tool(&registry, kt::job_tool());
-    let job = registry.resolve("job").unwrap();
+    let job = mounted_job();
     let (plane, _rx) = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Default));
     let input = job
         .invocation(&json!({"op": "input", "ids": ["j1"], "text": "rm -rf x\n"}))
@@ -788,12 +793,7 @@ fn hash_inside_parameter_expansion_is_not_a_comment() {
     // An unquoted comment fails closed: only an exact or regex rule allows it.
     assert_ne!(eval(&allow_only, "git diff # note"), Mode::Allow);
 
-    use hya_builtins::tools as kt;
-    let registry = hya_backend::tool::ToolRegistry::default();
-    kt::register_standard_tool(&registry, kt::job_tool());
-    let input = registry
-        .resolve("job")
-        .unwrap()
+    let input = mounted_job()
         .invocation(
             &json!({"op": "input", "ids": ["j1"], "text": "git diff ${x:- #}; echo hidden\n"}),
         )
@@ -2572,10 +2572,7 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
 /// syntax (`HEAD~1`, `HEAD^!`, `@{u}`) stays literal.
 #[test]
 fn terminal_input_needs_more_than_a_prefix_rule() {
-    use hya_builtins::tools as kt;
-    let registry = hya_backend::tool::ToolRegistry::default();
-    kt::register_standard_tool(&registry, kt::job_tool());
-    let job = registry.resolve("job").unwrap();
+    let job = mounted_job();
     let input = |text: &str| {
         job.invocation(&json!({"op": "input", "ids": ["j1"], "text": text}))
             .unwrap()
@@ -2647,7 +2644,6 @@ fn terminal_input_needs_more_than_a_prefix_rule() {
 /// a second prompt, on a plain plane and on a session-compiled one.
 #[tokio::test]
 async fn terminal_input_check_keeps_prefix_rules_off_and_prompts_once() {
-    use hya_builtins::tools as kt;
     // `None` when the check waits for an answer, that is, it prompted.
     async fn typed(plane: &PermissionPlane, text: &str) -> Option<Result<(), PermissionError>> {
         tokio::time::timeout(
@@ -2675,11 +2671,7 @@ async fn terminal_input_check_keeps_prefix_rules_off_and_prompts_once() {
     let (plane, _asks) = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass));
     assert!(matches!(typed(&plane, text).await, Some(Ok(()))));
 
-    let registry = hya_backend::tool::ToolRegistry::default();
-    kt::register_standard_tool(&registry, kt::job_tool());
-    let input = registry
-        .resolve("job")
-        .unwrap()
+    let input = mounted_job()
         .invocation(&json!({"op": "input", "ids": ["j1"], "text": text}))
         .unwrap();
     for session_compiled in [false, true] {

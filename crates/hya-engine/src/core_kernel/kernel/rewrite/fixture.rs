@@ -43,6 +43,7 @@ pub(crate) fn context<'a>(
         hooks: None,
         models: None,
         todo_offered: false,
+        contracts: &hya_bus_host::builtin_contracts::contract,
     }
 }
 

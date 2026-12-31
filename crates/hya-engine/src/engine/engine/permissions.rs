@@ -5,12 +5,12 @@ use super::permission_state::{
 };
 use super::scoped_grants::LiveParentRoots;
 use crate::core_kernel::CoreError;
-use crate::engine::TurnBinding;
 use crate::engine::hooks::HookChain;
 use crate::engine::permission_mode::{
     PublishedPermissionMode, SessionPermissionMode, builtin_permission_modes,
 };
 use crate::engine::store_bridge::commit_permission_change;
+use crate::engine::{TurnBinding, builtin_contracts::operation};
 use crate::permission::ScanView;
 use crate::permission::mode::{ModeApprover, derive_plane, effective_model};
 use crate::permission::{GrantScope, PermissionPlane};
@@ -482,7 +482,9 @@ impl SessionEngine {
             }
         }
         let inv = match (&action, resource) {
-            (Action::Tool, Resource::Tool(n)) => Some(Invocation::tool(n, Mode::Ask)),
+            (Action::Tool, Resource::Tool(n)) => {
+                Some(Invocation::tool(n, Mode::Ask).with_operation(operation(n)))
+            }
             (Action::Mcp, Resource::Command(n)) => Some(Invocation::mcp(n)),
             (Action::Bash, Resource::Command(c)) => {
                 Some(Invocation::command(tool.unwrap_or("bash"), c))

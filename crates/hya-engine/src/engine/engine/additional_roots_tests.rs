@@ -242,7 +242,7 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
 async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     use crate::permission::GrantScope;
     use crate::permission::{batch::ApprovalScope, batch::BatchInvocation, batch::ScopedGrant};
-    use crate::tool::{Invocation, Mode, Resource, ToolPermission};
+    use crate::tool::{Invocation, Mode, Resource};
     use hya_domain::domain::ToolCallId;
 
     let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
@@ -304,10 +304,9 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
                 &[BatchInvocation {
                     call,
                     invocation: &invocation,
-                    tool: "write",
-                    permission: ToolPermission::Tool,
+                    effect: crate::tool::effects::EffectClass::WorkspaceWrite,
                     own_call: false,
-                    input: None,
+                    patched: Vec::new(),
                 }],
                 &cwd,
             )
@@ -472,7 +471,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
 #[tokio::test]
 async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
     use crate::permission::{batch::ApprovalScope, batch::BatchInvocation, batch::ScopedGrant};
-    use crate::tool::{Invocation, Mode, Resource, ToolPermission};
+    use crate::tool::{Invocation, Mode, Resource};
     use hya_domain::domain::ToolCallId;
 
     let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
@@ -526,10 +525,9 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
                 &[BatchInvocation {
                     call,
                     invocation,
-                    tool: "write",
-                    permission: ToolPermission::Tool,
+                    effect: crate::tool::effects::EffectClass::WorkspaceWrite,
                     own_call: false,
-                    input: None,
+                    patched: Vec::new(),
                 }],
                 &cwd,
             )

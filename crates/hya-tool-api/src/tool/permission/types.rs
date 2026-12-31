@@ -55,6 +55,8 @@ pub struct Invocation {
     pub primary: ExactSubject,
     pub fallback: Mode,
     pub resource: Option<(Action, Resource)>,
+    /// What a tool does when no resource tells: rules for this action apply.
+    pub operation: Option<Action>,
     /// Text typed into a job's terminal rather than run by `bash -c`.
     pub terminal: bool,
 }
@@ -130,6 +132,7 @@ impl Invocation {
             primary,
             fallback,
             resource: None,
+            operation: None,
             terminal: false,
         }
     }
@@ -140,6 +143,7 @@ impl Invocation {
             primary,
             fallback: Mode::Ask,
             resource: None,
+            operation: None,
             terminal: false,
         }
     }
@@ -153,6 +157,7 @@ impl Invocation {
             primary,
             fallback: Mode::Ask,
             resource: None,
+            operation: None,
             terminal: false,
         }
     }
@@ -164,6 +169,10 @@ impl Invocation {
             terminal: true,
             ..Self::command(tool, text)
         }
+    }
+    pub fn with_operation(mut self, a: Option<Action>) -> Self {
+        self.operation = a;
+        self
     }
     pub fn with_resource(mut self, a: Action, r: Resource) -> Self {
         self.resource = Some((a, r));
@@ -181,16 +190,6 @@ impl Invocation {
         if self.primary.target != PermissionTarget::Tool {
             return Some(self.primary.permission().0);
         }
-        Some(match self.primary.value.as_str() {
-            "bash" => Action::Bash,
-            "read" => Action::Read,
-            "grep" => Action::Grep,
-            "edit" => Action::Edit,
-            "write" => Action::custom("write"),
-            "skill" => Action::Skill,
-            "webfetch" => Action::WebFetch,
-            "websearch" => Action::WebSearch,
-            _ => return None,
-        })
+        self.operation.clone()
     }
 }

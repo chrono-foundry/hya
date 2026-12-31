@@ -4376,6 +4376,7 @@ async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrit
                 models: None,
                 hooks: None,
                 todo_offered: true,
+                contracts: &|_| None,
             },
             std::slice::from_ref(&rewriter),
         )
