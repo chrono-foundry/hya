@@ -289,10 +289,11 @@ export function Composer(props: ComposerLayoutProps) {
   const part = (t: HookTree) => <RenderTree node={t.node} host={{ onAction: (a) => void extensionManager.action(t.extension, { kind: "renderer", id: t.renderer }, a) }} />
   return <box width="100%" flexDirection="column" flexShrink={0}><Show when={parts().above.length > 0}><box ref={(el: BoxRenderable) => above = el} width="100%" flexDirection="column" flexShrink={0} onSizeChange={() => setAboveRows(above?.height ?? 0)}><For each={parts().above}>{part}</For></box></Show><BaseComposer {...props} decorationRows={() => aboveRows() + belowRows()} /><Show when={parts().below.length > 0}><box ref={(el: BoxRenderable) => below = el} width="100%" flexDirection="column" flexShrink={0} onSizeChange={() => setBelowRows(below?.height ?? 0)}><For each={parts().below}>{part}</For></box></Show></box>
 }
+const noticeBelowComposer = (s: AppState) => s.remoteProgress ?? sessionUpdateBanner(s)
 export function MessagePane(props: ComposerProps) {
   const { store } = useApp()
   const [composerHeight, setComposerHeight] = createSignal<() => number>()
-  const updateBanner = () => store.state.remoteProgress ?? sessionUpdateBanner(store.state)
+  const updateBanner = () => noticeBelowComposer(store.state)
   const promptVisible = () => {
     // The dock is bottom-aligned above the composer and footer. Its last row is the hint.
     const measure = composerHeight()
@@ -440,6 +441,7 @@ export function PaneWorkspace() {
   const composerPromptRows = createMemo(() => { const p = currentPrompt(store.state)?.view; return p ? 4 + p.body.length + p.options.length + (p.group ? 2 : 0) : 0 })
   const composerPendingRows = createMemo(() => { const n = pendingLines(store.state, size().width).length; return n ? Math.min(3, n) + 2 : 0 })
   const composerDockRows = createMemo(() => dockRowCount(store.state, size().width))
+  const composerNoticeRows = createMemo(() => noticeBelowComposer(store.state) ? 1 : 0)
   const composerStatusRows = createMemo(() => statusLineShown(store.state, size().width) ? 1 : 0)
   const minimum = (node: PaneNode, dir: LayoutDirection): number => {
     if (node.type === "split") { const vals = node.children.map((c) => minimum(c.node, dir)), n = node.direction === dir ? vals.reduce((a, b) => a + b, 0) : Math.max(...vals); return dir === "row" && paneLeaves(node).every((p) => ["sessions", "todos", "context"].includes(p.kind)) ? Math.max(sidebarMinColumns, n) : n }
@@ -447,7 +449,7 @@ export function PaneWorkspace() {
     if (node.kind === "activity") return store.state.compacting || (turnActive(store.state) && (Boolean(store.state.selected) || store.state.interactions.length > 0)) ? 1 : 0
     if (node.kind !== "composer") return paneDefinitions[node.kind].minRows
     void store.state.secretEntry
-    return (ui.composerHeight?.() ?? 3) + composerPromptRows() + composerPendingRows() + (store.state.modeConfirm ? 1 : 0) + composerStatusRows() + composerDockRows()
+    return (ui.composerHeight?.() ?? 3) + composerPromptRows() + composerPendingRows() + (store.state.modeConfirm ? 1 : 0) + composerNoticeRows() + composerStatusRows() + composerDockRows()
   }
   const rects = createMemo(() => { rev(); return layoutRects(visibleRoot(), { left: 0, top: 0, right: size().width, bottom: size().height }, minimum) })
   createEffect(() => { const elig = paneLeaves(visibleRoot()).filter((p) => { const b = rects().get(p.id); return isSelectablePane(p) && Boolean(b && b.right > b.left && b.bottom > b.top) }); if (elig.length && !elig.some((p) => p.id === store.state.paneLayout.active)) store.setPaneLayout({ ...store.state.paneLayout, active: elig.find((p) => p.kind === "composer")?.id ?? elig[0]!.id }) })
