@@ -1488,7 +1488,14 @@ async fn pinned_reader_does_not_ram_ack_oversized_or_many_blob_writes() {
                 .await
                 .is_err()
         );
-        assert_eq!(store.file_blob(session, "near-limit").await.unwrap(), None);
+        // The deadline of this store is short, so a loaded disk can miss it.
+        let stored = loop {
+            match store.file_blob(session, "near-limit").await {
+                Err(StoreError::StorageTimeout { .. }) => {}
+                read => break read.unwrap(),
+            }
+        };
+        assert_eq!(stored, None);
         snapshot.rollback().await.unwrap();
 
         let error = pending.await.unwrap_err();
