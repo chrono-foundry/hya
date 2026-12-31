@@ -200,11 +200,17 @@ pub async fn resolve_spawn_model_for_host(
     host.catalog_reader()
         .authorize_agent_run(parent, caller, &target_name)
         .await?;
-    resolve_authorized_spawn_model_for_host(host, parent, request).await
+    let parent_model = host
+        .session_store()
+        .session_metadata(parent)
+        .await?
+        .and_then(|meta| meta.model);
+    resolve_authorized_spawn_model_for_host(host, parent, parent_model.as_ref(), request).await
 }
 
-/// Resolve the model (with any `#effort` suffix) of a child in `parent` after
-/// the caller has already run `authorize_agent_run`.
+/// Resolve the model (with any `#effort` suffix) of a child in `parent`, which
+/// runs on `parent_model`, after the caller has already run
+/// `authorize_agent_run`.
 ///
 /// Uses a single `agent_call_options` read (which already applies the agent's
 /// `model_policy.{model,category}` and remembered preference), falling back to
@@ -215,6 +221,7 @@ pub async fn resolve_spawn_model_for_host(
 pub async fn resolve_authorized_spawn_model_for_host(
     host: &dyn HostRuntime,
     parent: SessionId,
+    parent_model: Option<&ModelRef>,
     request: SpawnModelRequest,
 ) -> Result<ModelRef, HostError> {
     let target_name = AgentName::new(default_spawn_target(&request.agent));
@@ -233,6 +240,7 @@ pub async fn resolve_authorized_spawn_model_for_host(
     let catalog = host.model_caller().model_catalog().await?;
     resolve_spawn_model(
         &catalog,
+        parent_model,
         definition.as_ref(),
         call_options.as_ref(),
         request,
@@ -245,28 +253,62 @@ pub async fn resolve_authorized_spawn_model_for_host(
 ///
 /// Precedence from lowest to highest:
 /// 1. `catalog.default_model` (base model)
-/// 2. Agent's remembered preference (carried via `call_options.model`)
-/// 3. Agent's `model_policy.category`
-/// 4. Agent's `model_policy.model`
-/// 5. `request.category`
-/// 6. `request.model` (matched against `catalog.models` / `catalog.providers`)
-/// 7. Reasoning effort (`request.effort`, else `#effort` suffix from `request.model`)
+/// 2. `parent_model`, the model of the spawning session, while it is usable
+/// 3. Agent's remembered preference (carried via `call_options.model`)
+/// 4. Agent's `model_policy.category`
+/// 5. Agent's `model_policy.model`
+/// 6. `request.category`
+/// 7. `request.model` (matched against `catalog.models` / `catalog.providers`)
+/// 8. Reasoning effort (`request.effort`, else `#effort` suffix from `request.model`)
 ///
 /// # Errors
 /// Returns [`SpawnModelError::InvalidEffort`] when the requested effort label
 /// is unknown.
 pub fn resolve_spawn_model(
     catalog: &ModelCatalogSnapshot,
+    parent_model: Option<&ModelRef>,
     definition: Option<&PreparedAgent>,
     call_options: Option<&AgentCallOptions>,
     request: SpawnModelRequest,
 ) -> Result<SpawnModel, SpawnModelError> {
     let base_model = call_options
         .and_then(|options| options.model.clone())
+        .or_else(|| parent_model.and_then(|model| inherited_model(catalog, model)))
         .unwrap_or_else(|| catalog.default_model.clone());
     let request = resolve_request_model(catalog, request);
     let model = apply_spawn_model_policy(base_model, definition, &request, catalog);
     apply_spawn_effort(catalog, model, request.effort.as_deref())
+}
+
+/// The base model a child takes from its parent session, or `None` when the
+/// default applies: the parent has the default model or one that no provider
+/// serves. The parent's own `#effort` stays with the parent, because in a
+/// child's selector it would override the effort of the child's agent.
+fn inherited_model(catalog: &ModelCatalogSnapshot, parent: &ModelRef) -> Option<ModelRef> {
+    let base = without_effort(parent);
+    if base == without_effort(&catalog.default_model) {
+        return None;
+    }
+    let row = catalog.models.iter().find(|row| {
+        base.strip_prefix(row.provider_id.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(row.model_id.as_str())
+    });
+    let usable = match row {
+        Some(row) => row.servable,
+        // A provider can serve models that its catalog does not list.
+        None => base
+            .split_once('/')
+            .is_some_and(|(provider, _)| catalog.providers.iter().any(|id| id == provider)),
+    };
+    usable.then(|| ModelRef::new(base))
+}
+
+fn without_effort(model: &ModelRef) -> &str {
+    model
+        .as_str()
+        .rsplit_once('#')
+        .map_or(model.as_str(), |(base, _)| base)
 }
 
 /// Match the request's model against the live catalog.
@@ -380,11 +422,7 @@ pub fn apply_spawn_effort(
             effort_warning: None,
         });
     };
-    let base = model
-        .as_str()
-        .rsplit_once('#')
-        .map_or(model.as_str(), |(base, _)| base)
-        .to_owned();
+    let base = without_effort(&model).to_owned();
     let parsed = ParsedEffort::parse(label).ok_or_else(|| SpawnModelError::InvalidEffort {
         effort: label.to_owned(),
         model: base.clone(),
@@ -658,6 +696,7 @@ mod tests {
             );
             let resolved = resolve_spawn_model(
                 &catalog,
+                None,
                 Some(&def),
                 None,
                 SpawnModelRequest {
@@ -681,6 +720,7 @@ mod tests {
         let resolve = |model: Option<&str>, effort: Option<&str>| {
             resolve_spawn_model(
                 &catalog,
+                Some(&ModelRef::new("anthropic/claude-sonnet")),
                 Some(&def),
                 Some(&remembered),
                 SpawnModelRequest {
@@ -773,6 +813,69 @@ mod tests {
         for (effort, variants) in [("none", &["low"][..]), ("high", &["high"]), ("ultra", &[])] {
             let expected = format!("hya/offline#{effort}");
             assert_eq!(warned(effort, variants), (expected, None));
+        }
+    }
+
+    #[test]
+    fn a_child_without_a_model_of_its_own_runs_on_its_parents_model() {
+        let mut catalog = sample_catalog();
+        catalog.default_model = ModelRef::new("hya/offline#high");
+        for row in &mut catalog.models {
+            row.servable = row.provider_id != "hya" && row.model_id != "claude-opus";
+        }
+        let resolve = |parent: Option<&str>, policy: ModelPolicy, model: Option<&str>| {
+            resolve_spawn_model(
+                &catalog,
+                parent.map(ModelRef::new).as_ref(),
+                Some(&worker_agent("worker", policy)),
+                None,
+                SpawnModelRequest {
+                    agent: "worker".into(),
+                    model: model.map(str::to_string),
+                    category: None,
+                    effort: None,
+                },
+            )
+            .unwrap()
+            .model
+            .to_string()
+        };
+        let own = ModelPolicy {
+            model: Some("bundle/model".into()),
+            ..ModelPolicy::default()
+        };
+        for (parent, policy, request, expected) in [
+            // Not the default, which a daemon may still hold from before the
+            // first provider was added.
+            (Some("fake/model"), None, None, "fake/model"),
+            // The parent's effort is not the child agent's.
+            (Some("fake/model#high"), None, None, "fake/model"),
+            // A provider's catalog need not list every model it serves.
+            (Some("openai/unlisted"), None, None, "openai/unlisted"),
+            // The agent's own model and the request still win.
+            (Some("fake/model"), Some(own), None, "bundle/model"),
+            (
+                Some("fake/model"),
+                None,
+                Some("sonnet"),
+                "anthropic/claude-sonnet",
+            ),
+            // Without a usable parent model the default applies, as written.
+            (None, None, None, "hya/offline#high"),
+            (Some("hya/offline"), None, None, "hya/offline#high"),
+            (
+                Some("anthropic/claude-opus"),
+                None,
+                None,
+                "hya/offline#high",
+            ),
+            (Some("removed/model"), None, None, "hya/offline#high"),
+        ] {
+            assert_eq!(
+                resolve(parent, policy.unwrap_or_default(), request),
+                expected,
+                "parent={parent:?} request={request:?}"
+            );
         }
     }
 

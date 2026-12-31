@@ -882,6 +882,44 @@ async fn stop_returns_at_the_drain_deadline_when_a_turn_never_ends() {
     let host = FakeHost::new();
     host.hold_turns.store(true, Ordering::SeqCst);
     host.ignore_cancel.store(true, Ordering::SeqCst);
+/// A subagent runs on the model its caller's session has now, not on the
+/// default of the daemon.
+#[tokio::test]
+async fn a_task_without_a_model_uses_the_callers_session_model() {
+    use crate::tool_context::Tool as _;
+
+    let host = FakeHost::new();
+    let root = host.root("build");
+    host.push(
+        root,
+        Event::ModelSwitched {
+            session: root,
+            model: ModelRef::new("fake/picked#high"),
+        },
+    );
+    let supervisor = started(&host).await;
+    crate::testkit::allow_task(&host.sdk);
+    let call = host.sdk.context();
+    let mut ctx = crate::testkit::tool_context(&call, Some(root));
+    ctx.roster.push(crate::tool_context::AgentDef {
+        name: "hya-task".into(),
+        ..Default::default()
+    });
+    crate::spawn::TaskTool::new(Arc::clone(&supervisor))
+        .execute(
+            &ctx,
+            json!({ "description": "dig", "prompt": "dig", "subagent_type": "hya-task" }),
+        )
+        .await
+        .unwrap();
+    let child = team(&host, root).members[0].child.unwrap();
+    assert_eq!(
+        host.fold(child).session.model,
+        Some(ModelRef::new("fake/picked"))
+    );
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
     let root = host.root("build");
     let supervisor = started(&host).await;
     let member = supervisor

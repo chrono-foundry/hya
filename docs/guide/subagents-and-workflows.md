@@ -24,6 +24,8 @@ Open `/agent` to inspect the available roles. Use `hya-main` for everyday work o
 <details class="guide-detail">
 <summary>Choose a model and thinking effort for each role</summary>
 
+A subagent runs on the model of the session that starts it, unless its role or the request names another one. It uses its role's thinking effort, not that of the session.
+
 In `/agent`, highlight a role and press `m` to pin its default model or `t` to set its thinking effort. For example, you can assign a faster model to `hya-scout` and keep a stronger reasoning model for `hya-reviewer`.
 
 </details>
