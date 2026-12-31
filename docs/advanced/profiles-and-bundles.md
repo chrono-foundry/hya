@@ -411,6 +411,8 @@ hya bundle install --claude './marketplace#code-review'
 
 Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and standard lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreCompact`, `SessionStart`, `SessionEnd`) automatically.
 
+A command or skill without a `name` takes the name of its file or directory. Without a `description`, Hya uses the first line of its text. Scripts that are executable in the plugin stay executable. To apply these rules to a plugin that an older version of Hya imported, remove it and import it again.
+
 An empty `matcher` or `*` matches every tool. Names separated by `|` or `,` match exactly. Other values are unanchored JavaScript regular expressions such as `mcp__.*` or `^Notebook`. Hya rejects invalid regular expressions.
 
 As in Claude Code, all commands that match one hook event start at once, so a command must not depend on another running first. For `PreToolUse`, any command that fails or vetoes blocks the tool call.
