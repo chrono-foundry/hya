@@ -77,14 +77,17 @@ impl<S: RuntimeLifecycle> ServerRuntime<S> {
     }
 
     /// Fetch the model lists that startup queued, then keep renewing expired
-    /// ones until the server drains. Nothing waits for these requests.
+    /// ones until the server drains. Only a session or turn whose model is not known
+    /// yet waits for the first round.
     pub fn spawn_provider_catalog_refresh(
         &mut self,
         report_error: impl Fn(anyhow::Error) + Send + Sync + 'static,
     ) {
         let pending = std::mem::take(&mut self.pending_discovery);
+        let queued = !pending.is_empty();
         let mut refresher = self.provider_manager().catalog_refresher(pending);
         let state = self.state.clone();
+        let mut first = queued.then(|| StartupModels::loading(&state));
         // Only the pause ends early. Dropping a request could lose an OAuth
         // token that the provider has already rotated.
         tokio::spawn(async move {
@@ -94,6 +97,7 @@ impl<S: RuntimeLifecycle> ServerRuntime<S> {
                     Ok(false) => {}
                     Err(e) => report_error(e),
                 }
+                first.take();
                 tokio::select! {
                     () = state.stop.cancelled() => break,
                     () = state.drain_token.cancelled() => break,
@@ -119,5 +123,21 @@ impl<S: RuntimeLifecycle> ServerRuntime<S> {
 
     pub async fn finish_shutdown(&mut self) -> Result<(), CoreError> {
         self.built.finish_shutdown().await
+    }
+}
+
+/// Marks startup's model discovery as running until dropped.
+struct StartupModels(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl StartupModels {
+    fn loading(state: &AppState) -> Self {
+        state.startup_models.send_replace(true);
+        Self(Arc::clone(&state.startup_models))
+    }
+}
+
+impl Drop for StartupModels {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
     }
 }

@@ -47,6 +47,9 @@ pub(super) async fn open_mcp_session(
     st: SharedState,
     req: pb::OpenMcpSessionRequest,
 ) -> Result<impl Stream<Item = pb::OpenMcpSessionResponse> + Send + use<>, V2Error> {
+    if req.session.is_empty() {
+        st.await_startup_model(&req.model).await;
+    }
     let lease = mcp::open_session(&st.sessions(), &st.session_defaults(), req, |id| {
         st.watchers.schedule(id, Wait::Unclaimed)
     })

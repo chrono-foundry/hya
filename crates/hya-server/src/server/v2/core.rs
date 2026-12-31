@@ -863,6 +863,7 @@ pub(super) async fn create_session(
     State(st): State<SharedState>,
     Json(req): Json<pb::CreateSessionRequest>,
 ) -> V2Res<pb::CreateSessionResponse> {
+    st.await_startup_model(&req.model).await;
     let session = st
         .sessions()
         .create(req, &st.session_defaults(), |id| {
@@ -1052,6 +1053,7 @@ pub(super) async fn admit_turn(
     session: SessionId,
     req: pb::CreateTurnRequest,
 ) -> V2Res<pb::CreateTurnResponse> {
+    st.await_session_model(session).await;
     Ok(Json(
         st.turns()
             .create(
