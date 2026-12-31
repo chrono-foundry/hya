@@ -379,6 +379,11 @@ async fn the_agents_handoff_policy_decides_whether_a_model_writes_the_handoff() 
     let completes = host.completes.lock().unwrap().clone();
     assert_eq!(completes.len(), 1);
     assert_eq!(completes[0].max_tokens, Some(1500));
+    let prompt = format!("{:?}", completes[0].messages.last().unwrap());
+    assert!(
+        prompt.contains("submitted-report outcome") && prompt.contains("done"),
+        "{prompt}"
+    );
     let handoff = |session| TeamState::of(&host.fold(session)).unwrap().handoff.unwrap();
     let (written, deterministic) = (handoff(members[0].session), handoff(members[1].session));
     assert_eq!((written.doc.as_str(), written.degraded), ("HANDOFF", false));
@@ -874,6 +879,44 @@ async fn task_gives_its_members_the_calling_turns_guidance() {
     };
     assert_eq!(guidance(child.session).as_deref(), Some("stay in src/"));
     assert_eq!(guidance(grandchild).as_deref(), Some("stay in src/"));
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
+/// A subagent runs on the model its caller's session has now, not on the
+/// default of the daemon.
+#[tokio::test]
+async fn a_task_without_a_model_uses_the_callers_session_model() {
+    use crate::tool_context::Tool as _;
+
+    let host = FakeHost::new();
+    let root = host.root("build");
+    host.push(
+        root,
+        Event::ModelSwitched {
+            session: root,
+            model: ModelRef::new("fake/picked#high"),
+        },
+    );
+    let supervisor = started(&host).await;
+    crate::testkit::allow_task(&host.sdk);
+    let call = host.sdk.context();
+    let mut ctx = crate::testkit::tool_context(&call, Some(root));
+    ctx.roster.push(crate::tool_context::AgentDef {
+        name: "hya-task".into(),
+        ..Default::default()
+    });
+    crate::spawn::TaskTool::new(Arc::clone(&supervisor))
+        .execute(
+            &ctx,
+            json!({ "description": "dig", "prompt": "dig", "subagent_type": "hya-task" }),
+        )
+        .await
+        .unwrap();
+    let child = team(&host, root).members[0].child.unwrap();
+    assert_eq!(
+        host.fold(child).session.model,
+        Some(ModelRef::new("fake/picked"))
+    );
     supervisor.stop(FinishCause::Shutdown).await;
 }
 

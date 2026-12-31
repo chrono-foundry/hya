@@ -122,6 +122,17 @@ pub enum ReportOutcome {
     Failed,
 }
 
+impl ReportOutcome {
+    /// The outcome as the `report` tool names it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Why a member left the live roster.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

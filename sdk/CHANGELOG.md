@@ -39,6 +39,7 @@
 
 - Reorganize the protocol, hya-bus, Native ABI and TUI extension guides. No API changes or migration required for this documentation update.
 - Document that a bundle needs no mount for a hook point that it declares for others to implement (`<bundle-id>:<point>`). Hosts 0.68.1 to 0.68.3 wrongly skip such a bundle.
+- An agent whose tools are all read-only keeps the `report` and `wait` tools that the host adds. No API changes.
 - `BundleSummary.state` can be `failed`: the server could not load the bundle, and `error` gives the reason. Hosts up to 0.68.4 report `active`. No field changes.
 - `WaitTurn` over HTTP takes `timeoutMs` in the query or in the JSON body, and the query wins. A malformed body is `400 invalid_argument`; before, the body was ignored. No field changes.
 - `ListMountsRequest.kind` also accepts a domain such as `hya.tool`. An unknown value is `invalid_argument` instead of an empty list. No field changes.

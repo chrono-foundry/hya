@@ -715,8 +715,15 @@ pub trait HostSessionStore: Send + Sync {
         ))
     }
 
-    /// Read the folded projection for `session`.
+    /// Read the folded projection for `session`. The inputs and outputs of its
+    /// tool calls are left out (null); [`Self::read_transcript`] has them.
     async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError>;
+
+    /// Read the folded projection for `session` with the inputs and outputs of
+    /// its tool calls.
+    async fn read_transcript(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+        self.read_projection(session).await
+    }
 
     /// Read session header metadata (`session` + `last_seq`) without messages or extensions.
     async fn read_session_header(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {

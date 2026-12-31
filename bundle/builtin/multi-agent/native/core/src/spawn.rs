@@ -389,12 +389,13 @@ impl Tool for TaskTool {
             .supervisor
             .host()
             .map_err(|error| ToolError::Other(error.to_string()))?;
-        let caller = host
+        let parent_meta = host
             .session_store()
             .session_metadata(parent)
             .await
             .map_err(|error| ToolError::Other(error.to_string()))?
-            .ok_or_else(|| ToolError::Other(format!("session not found: {parent}")))?
+            .ok_or_else(|| ToolError::Other(format!("session not found: {parent}")))?;
+        let caller = parent_meta
             .agent
             .ok_or_else(|| ToolError::Other("the calling session has no agent".to_string()))?;
         let roster_names: HashSet<&str> =
@@ -478,6 +479,7 @@ impl Tool for TaskTool {
             let inline = member.inline_agent.as_ref();
             let resolved = resolve_spawn_model(
                 &model_catalog,
+                parent_meta.model.as_ref(),
                 definition,
                 call_options,
                 SpawnModelRequest {

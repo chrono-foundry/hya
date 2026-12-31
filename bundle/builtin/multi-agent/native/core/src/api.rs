@@ -320,6 +320,7 @@ impl SupervisorApiHandler {
                         crate::spawn_policy::resolve_authorized_spawn_model_for_host(
                             host.as_ref(),
                             session,
+                            meta.model.as_ref(),
                             crate::spawn_policy::SpawnModelRequest {
                                 agent: body.agent.as_str().to_owned(),
                                 model: None,
@@ -374,13 +375,9 @@ impl SupervisorApiHandler {
                     crate::supervisor::ActivationResult::Settled { final_text } => {
                         ("done", final_text)
                     }
-                    crate::supervisor::ActivationResult::Reported { outcome, text } => (
-                        match outcome {
-                            crate::model::ReportOutcome::Done => "done",
-                            crate::model::ReportOutcome::Failed => "failed",
-                        },
-                        text,
-                    ),
+                    crate::supervisor::ActivationResult::Reported { outcome, text } => {
+                        (outcome.as_str(), text)
+                    }
                     crate::supervisor::ActivationResult::Ended { status, note, .. } => (
                         if status == crate::model::MemberRunStatus::Cancelled {
                             "cancelled"

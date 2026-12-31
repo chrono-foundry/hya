@@ -110,6 +110,12 @@ with tempfile.TemporaryDirectory() as scratch:
         assert dict(counts) == refused_then_met, (dict(counts), out)
         print(f"ok hya loop: {dict(counts)}", flush=True)
 
+        verdicts[:] = [False]
+        counts.clear()
+        code, out = cli("--bundles", "full", "--yolo", "loop", "--target", TARGET, "--budget", "1")
+        assert code == 1 and "BudgetLimited { iterations: 1" in out, (code, out)
+        print("ok hya loop: a spent budget exits 1", flush=True)
+
         with support["host_server"](hya, env, project, root / "server.log") as base:
             request = support["request"]
             session = request(f"{base}/v2/sessions", {

@@ -625,7 +625,7 @@ async fn terminal_handoff_supports_model_and_deterministic_degraded_fallback() {
         },
     );
 
-    let req_msgs = build_handoff_messages(&[], Some("PRIOR_SUMMARY"));
+    let req_msgs = build_handoff_messages(&[], Some("PRIOR_SUMMARY"), None);
     assert_eq!(req_msgs.len(), 1);
 
     // Without a model reply, falls back deterministically with degraded=true.
@@ -652,6 +652,238 @@ async fn terminal_handoff_supports_model_and_deterministic_degraded_fallback() {
     .await;
     assert!(!model.degraded);
     assert!(model.doc.contains("Feature X"));
+}
+
+/// The handoff says what the agent did: its request carries the tool calls,
+/// their results and the report, within a budget.
+#[tokio::test]
+async fn terminal_handoff_sees_bounded_tool_calls_and_the_submitted_report() {
+    use crate::model::ReportOutcome;
+    use crate::testkit::FakeHost;
+
+    let host = FakeHost::new();
+    let session = host.root("hya-scout");
+    let text = |role, text: &str| {
+        let (message, part) = (MessageId::new(), PartId::new());
+        for event in [
+            Event::MessageStarted {
+                session,
+                message,
+                role,
+                agent: None,
+                model: None,
+            },
+            Event::TextStart {
+                session,
+                message,
+                part,
+            },
+            Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: text.into(),
+            },
+        ] {
+            host.push(session, event);
+        }
+        message
+    };
+    let tool =
+        |message, name: &str, input: serde_json::Value, output: Result<serde_json::Value, &str>| {
+            let (part, call) = (PartId::new(), hya_bus::ToolCallId::new());
+            let requested = Event::ToolCallRequested {
+                session,
+                message,
+                part,
+                call,
+                name: hya_bus::ToolName::new(name),
+                input,
+                provider_data: None,
+            };
+            host.push(session, requested);
+            host.push(
+                session,
+                match output {
+                    Ok(output) => Event::ToolResult {
+                        session,
+                        message,
+                        part,
+                        call,
+                        output,
+                        time_ms: 1,
+                        authorization: None,
+                    },
+                    Err(error) => Event::ToolError {
+                        session,
+                        message,
+                        part,
+                        call,
+                        message_text: error.into(),
+                        value: None,
+                        authorization: None,
+                    },
+                },
+            );
+        };
+    text(Role::User, "Read notes.txt and report the secret word");
+    let work = text(Role::Assistant, "Looking.");
+    let big = format!("FIRST{}LAST", "x".repeat(50_000));
+    for index in 0..40 {
+        tool(
+            work,
+            "bash",
+            json!({ "command": format!("step-{index}") }),
+            Ok(json!(big)),
+        );
+    }
+    tool(
+        work,
+        "read",
+        json!({ "path": "missing.txt" }),
+        Err("no such file"),
+    );
+    tool(
+        work,
+        "read",
+        json!({ "path": "notes.txt" }),
+        Ok(json!({ "output": "secret word: marmalade", "title": "notes.txt" })),
+    );
+    let report = "Secret word: marmalade, line 3";
+    tool(
+        work,
+        "report",
+        json!({ "result": report }),
+        Ok(json!("Report submitted")),
+    );
+
+    let options = TerminalHandoffOptions {
+        report: Some((ReportOutcome::Done, report.into())),
+        ..TerminalHandoffOptions::default()
+    };
+    let handoff =
+        generate_terminal_handoff(host.as_ref(), session, options, CancellationToken::new()).await;
+    assert!(!handoff.degraded);
+    let request = host.completes.lock().unwrap().remove(0);
+    let sent = request
+        .messages
+        .iter()
+        .flat_map(|message| match message {
+            hya_bus::Message::User { parts, .. } | hya_bus::Message::Assistant { parts, .. } => {
+                parts.clone()
+            }
+            other => panic!("unexpected {other:?}"),
+        })
+        .map(|part| match part {
+            hya_bus::Part::Text { text, .. } => text,
+            other => panic!("the call offers no tools, so it must not send {other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let at = |needle: &str| {
+        sent.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in {sent}"))
+    };
+    // In order: the text, the calls with their results, the report.
+    assert!(at("Looking.") < at("[tool call: bash"));
+    assert!(at("step-39") < at("no such file"));
+    assert!(at(r#"[tool call: read {"path":"missing.txt"}, failed]"#) < at("no such file"));
+    assert!(at(r#"[tool call: read {"path":"notes.txt"}, ok]"#) < at("secret word: marmalade"));
+    assert!(at("secret word: marmalade") < at(r#"<submitted-report outcome="done">"#));
+    assert_eq!(sent.matches(report).count(), 1);
+    // A result keeps its two ends, and the newest calls come first.
+    assert!(sent.contains("FIRST") && sent.contains("LAST"));
+    assert!(!sent.contains("step-0\""), "older calls leave first");
+    assert!(sent.chars().count() < 40_000, "{}", sent.chars().count());
+}
+
+/// Without a model, a reported task is not listed as pending again.
+#[tokio::test]
+async fn a_deterministic_handoff_does_not_list_reported_work_as_pending() {
+    use crate::handoff::degraded_terminal_handoff;
+    use crate::model::ReportOutcome;
+    use crate::testkit::FakeHost;
+
+    let host = FakeHost::new();
+    let session = host.root("hya-scout");
+    let (message, part) = (MessageId::new(), PartId::new());
+    for event in [
+        Event::MessageStarted {
+            session,
+            message,
+            role: Role::User,
+            agent: None,
+            model: None,
+        },
+        Event::TextStart {
+            session,
+            message,
+            part,
+        },
+        Event::TextDelta {
+            session,
+            message,
+            part,
+            delta: "Read notes.txt".into(),
+        },
+    ] {
+        host.push(session, event);
+    }
+    let doc = async |outcome| {
+        let report = (outcome, "marmalade".to_owned());
+        degraded_terminal_handoff(host.as_ref(), session, Some(&report))
+            .await
+            .doc
+    };
+    let done = doc(ReportOutcome::Done).await;
+    assert!(done.contains("2. Current state - marmalade"), "{done}");
+    assert!(done.contains("5. Pending tasks - none"), "{done}");
+    let failed = doc(ReportOutcome::Failed).await;
+    assert!(
+        failed.contains("5. Pending tasks - Read notes.txt"),
+        "{failed}"
+    );
+}
+
+/// A report is often a numbered list, and the handoff holds it before the
+/// sections that the next one carries over.
+#[tokio::test]
+async fn a_numbered_report_does_not_replace_the_carried_sections() {
+    use crate::handoff::degraded_terminal_handoff;
+    use crate::model::{Fact, HandoffCommitted, ReportOutcome};
+    use crate::testkit::FakeHost;
+
+    let host = FakeHost::new();
+    let session = host.root("hya-scout");
+    let mut doc = "1. Goal - g\n2. Current state - s\n3. **Files and code** - src/auth.rs\n\
+                   4. Decisions - keep the v1 format\n5. Pending tasks - none\n"
+        .to_owned();
+    let report = "Findings:\n1. login ok\n2. logout ok\n3. typo in README\n4. slow test\n5. x";
+    let report = (ReportOutcome::Done, report.to_owned());
+    for generation in 1..=3 {
+        let handoff = HandoffCommitted {
+            handle: "main/scout".into(),
+            generation,
+            doc,
+            degraded: generation > 1,
+        };
+        host.push(session, Fact::HandoffCommitted(handoff).into_event(session));
+        doc = degraded_terminal_handoff(host.as_ref(), session, Some(&report))
+            .await
+            .doc;
+        let section = |heading: &str| {
+            let (_, rest) = doc.split_once(heading).unwrap();
+            rest.lines().next().unwrap().to_owned()
+        };
+        assert!(
+            section("\n3. Files and code - ").ends_with(") src/auth.rs"),
+            "{doc}"
+        );
+        assert!(
+            section("\n4. Decisions - ").ends_with(") keep the v1 format"),
+            "{doc}"
+        );
+    }
 }
 
 #[tokio::test]

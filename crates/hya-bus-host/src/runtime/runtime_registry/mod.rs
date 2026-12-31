@@ -3822,9 +3822,27 @@ impl TurnBinding {
         let effect_ceiling = policy
             .effect_ceiling
             .or_else(|| implicit_readonly.then_some(EffectClass::ReadOnly));
+        // A ceiling that only follows from the agent's own choice of tools spares
+        // the coordination tools the harness adds: without `report` a subagent
+        // could not hand in its result.
+        let coordinates = |name: &str| {
+            let injected = pm0
+                .get(name)
+                .is_some_and(|id| by_kind[0][id].view().inject.is_some());
+            let mounts = &self.snapshot.mount_table;
+            implicit_readonly
+                && injected
+                && mounts
+                    .exclusive(&format!("hya.tool/{name}"))
+                    .and_then(|stack| stack.active())
+                    .is_some_and(|node| node.effect_class == Some(EffectClass::SessionControl))
+        };
         if let Some(ceiling) = effect_ceiling {
             let tool_names: Vec<String> = tools.keys().cloned().collect();
             for name in tool_names {
+                if coordinates(&name) {
+                    continue;
+                }
                 let Some(selection) = self.snapshot.mount_table.resolve_tool_with_ceiling(
                     &name,
                     &policy.agent_id,
@@ -6338,6 +6356,60 @@ mod tests {
         let policy = v.policy.with_effect_ceiling(EffectClass::WorkspaceWrite);
         let limited = v.binding.compile_agent_resources(&policy).unwrap();
         assert!(limited.resolve_tool("edit").is_none());
+    }
+
+    /// An agent whose tools are all read-only still reports to its parent and
+    /// waits, but gets no other injected tool of a higher effect class.
+    #[test]
+    fn a_read_only_agent_keeps_the_injected_coordination_tools() {
+        struct Native(ToolRegistrySnapshot);
+        impl RuntimeSourceOwner for Native {
+            fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {
+                Some(&self.0)
+            }
+            fn register_native_tools(
+                &self,
+                reg: &ToolRegistry,
+                _: &dyn Fn(&str) -> bool,
+            ) -> Result<(), String> {
+                for (name, tool) in self.0.canonical_tools() {
+                    reg.register_resolved(tool, &[], None)
+                        .map_err(|e| e.to_string())?;
+                    reg.set_view_flags(&name, self.0.view_flags(&name));
+                }
+                Ok(())
+            }
+        }
+        let tools = ToolRegistry::default();
+        for (name, class, inject) in [
+            ("report", EffectClass::SessionControl, true),
+            ("fetch", EffectClass::NetworkExternal, true),
+            ("restart", EffectClass::SessionControl, false),
+        ] {
+            let effects = move |_: &Value, _: &Path| {
+                crate::tool::effects::ToolCallEffects::new(
+                    class,
+                    crate::tool::effects::Exclusivity::Exclusive,
+                )
+            };
+            let tool = ResolvedTool::new(Arc::new(StubTool(name)), ToolPermission::ReadOnly);
+            tools
+                .register_resolved(tool.with_effects(Arc::new(effects)), &[], None)
+                .unwrap();
+            let inject = inject.then_some(ToolViewInject::Always);
+            let undeniable = name == "report";
+            tools.set_view_flags(name, ToolViewFlags { inject, undeniable });
+        }
+        let reg = registry();
+        let id = RuntimeSourceId::bundle("acme/team");
+        let team = RuntimeSource::new(id, [1; 32], Arc::new(Native(tools.snapshot())), vec![]);
+        reg.refresh(|c| c.upsert_sources(vec![team])).unwrap();
+        let v = view(&reg, &["harness:tool/read", "harness:tool/restart"], &[]);
+        assert!(v.listed("read") && v.listed("report"));
+        assert!(!v.listed("fetch") && !v.listed("restart"));
+        // An agent that also has a tool with side effects has no ceiling.
+        let v = view(&reg, &["harness:tool/read", "harness:tool/edit"], &[]);
+        assert!(v.listed("report") && v.listed("fetch"));
     }
 
     #[test]

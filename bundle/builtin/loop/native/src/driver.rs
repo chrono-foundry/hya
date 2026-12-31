@@ -333,6 +333,7 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for NativeLoopDriver {
         let outcome = self.run_loop(runtime, run, cancel).await?;
         let mut report = b::RunResponse {
             stdout: format!("loop outcome: {outcome:?}\n"),
+            exit_code: outcome.exit_code(),
             ..b::RunResponse::default()
         };
         if let DriverRunOutcome::InvalidCondition { reason, .. } = &outcome {
@@ -340,7 +341,6 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for NativeLoopDriver {
                 "warning: the loop condition itself is broken, so this is NOT a success: {reason}\n\
                  Error: loop ended on a broken condition; not a success\n"
             );
-            report.exit_code = 1;
         }
         Ok(Packet::new(report))
     }

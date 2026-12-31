@@ -24,6 +24,8 @@ Open `/agent` to inspect the available roles. Use `hya-main` for everyday work o
 <details class="guide-detail">
 <summary>Choose a model and thinking effort for each role</summary>
 
+A subagent runs on the model of the session that starts it, unless its role or the request names another one. It uses its role's thinking effort, not that of the session.
+
 In `/agent`, highlight a role and press `m` to pin its default model or `t` to set its thinking effort. For example, you can assign a faster model to `hya-scout` and keep a stronger reasoning model for `hya-reviewer`.
 
 </details>
@@ -67,7 +69,7 @@ Report the test result and any remaining concerns.
 
 Each helper gets a separate context window and returns a summary to the agent that started it. Search output and build logs stay in the helper's session. Delegation supports two levels below the main chat, from child to grandchild.
 
-After reporting back, a helper sleeps without consuming model tokens. A follow-up can wake the same helper and reuse its saved handoff. See [Concurrency, Limits & Diagnostics](../advanced/tuning.md) for pool and team limits.
+After reporting back, a helper sleeps without consuming model tokens. A follow-up can wake the same helper and reuse its saved handoff, which records what the helper did, what it reported and what is still open. See [Concurrency, Limits & Diagnostics](../advanced/tuning.md) for pool and team limits.
 
 </details>
 
