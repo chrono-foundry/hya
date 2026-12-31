@@ -287,6 +287,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 - **`Client`** — Low-level unscoped HTTP client (`Client::with_http_client(base_url, http)` lets you attach default headers like `x-hya-bridge-token`).
 - **`SessionMirror`** — Deterministic reducer that reconciles live `seq = 0` part deltas, durable `seq > 0` updates, `ExtensionEvent` frames, and `SessionInfo.extensions` snapshots without duplicating parts.
 
+Call `sdk.health().await?` to fetch `pb::GetHealthResponse` from `GET /v2/health` when you only need daemon status and capabilities. This request is independent of the session directory.
+
 Subscribe before submitting the prompt. If the mirror requests a resync, load every message page before rebuilding it. This example uses `hya/offline` to demonstrate events without a provider.
 
 <details class="guide-detail">
