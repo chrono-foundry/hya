@@ -97,15 +97,20 @@
     return { seq, promise };
   };
   const invoke = (kind, name) => (input) => schedule(kind, name, input).promise;
+  // Some models are trained to write the namespace of their native tool calls.
+  const named = (name) => canonical.get(name) ?? canonical.get(String(name).replace(/^functions\./, ""));
   const resolve = (method, name) => {
-    const tool = canonical.get(name);
+    const tool = named(name);
     if (tool === undefined) throw new TypeError(`tools.${method}: unknown tool \`${String(name)}\``);
     return tool;
   };
   // Not async: a full queue must stop a loop that never awaits. An unknown name still rejects.
-  const callTool = (name, input) => canonical.has(name)
-    ? schedule("tool", canonical.get(name), input).promise
-    : (async () => resolve("call", name))();
+  const callTool = (name, input) => {
+    const tool = named(name);
+    return tool === undefined
+      ? (async () => resolve("call", name))()
+      : schedule("tool", tool, input).promise;
+  };
   const callAsync = (name, input) => {
     const { seq, promise } = schedule("tool", resolve("call_async", name), input);
     const handle = `script-call:${call}:${seq}`;
