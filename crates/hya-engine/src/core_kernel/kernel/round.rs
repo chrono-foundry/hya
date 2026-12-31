@@ -67,6 +67,8 @@ pub struct Round {
     pub tokens: Option<TokenUsage>,
     pub deadline_cut: Option<DeadlineCut>,
     pub(crate) preempted: bool,
+    /// The step's end is already recorded.
+    pub(crate) step_closed: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadlineCut {
@@ -112,6 +114,8 @@ struct State {
     priced: Option<(u32, ModelRef, Option<crate::provider::ModelCost>)>,
     /// The usage event was committed together with the round's output.
     usage_recorded: bool,
+    close_step: bool,
+    step_closed: bool,
 }
 impl State {
     fn usage(&self, session: SessionId, message: MessageId) -> Option<E> {
@@ -276,7 +280,7 @@ pub async fn collect_batches(
     stream: BatchEventStream,
     cancel: &CancellationToken,
 ) -> Result<Round, Failure> {
-    collect_priced_batches(
+    collect_step(
         emit,
         complete,
         session,
@@ -288,11 +292,13 @@ pub async fn collect_batches(
         None,
         None,
         std::time::Instant::now(),
+        false,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) async fn collect_priced_batches(
     emit: &dyn Emit,
     complete: Option<&dyn CompleteText>,
@@ -306,9 +312,34 @@ pub(super) async fn collect_priced_batches(
     price: Option<crate::provider::ModelCost>,
     started: std::time::Instant,
 ) -> Result<Round, Failure> {
+    collect_step(
+        emit, complete, session, message, step, model, stream, cancel, preempt, price, started,
+        false,
+    )
+    .await
+}
+
+/// Collect one round. With `close_step`, an answer that ends its step also records the step's
+/// end in the commit of its output ([`Round::step_closed`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn collect_step(
+    emit: &dyn Emit,
+    complete: Option<&dyn CompleteText>,
+    session: SessionId,
+    message: MessageId,
+    step: u32,
+    model: &ModelRef,
+    stream: BatchEventStream,
+    cancel: &CancellationToken,
+    preempt: Option<&CancellationToken>,
+    price: Option<crate::provider::ModelCost>,
+    started: std::time::Instant,
+    close_step: bool,
+) -> Result<Round, Failure> {
     let mut b = State {
         waiting: Some((step, started)),
         priced: Some((step, model.clone(), price)),
+        close_step,
         ..Default::default()
     };
     let mut res = drain(
@@ -340,6 +371,7 @@ pub(super) async fn collect_priced_batches(
             tokens: b.tokens,
             deadline_cut: b.cut,
             preempted: b.preempted,
+            step_closed: b.step_closed,
         }),
         Err(error) => Err(Failure {
             error,
@@ -708,12 +740,25 @@ async fn drain(
     let usage = b.usage(s, m);
     let has_usage = usage.is_some();
     batch.extend(usage);
+    // Nothing can follow an answer without tool calls in its step. A steer or a cancel that
+    // came during the stream still ends the step its own way.
+    let finish = b.finish.unwrap_or(FinishReason::Stop);
+    let closes = b.close_step
+        && b.calls.is_empty()
+        && b.cut.is_none()
+        && !b.preempted
+        && matches!(finish, FinishReason::Stop | FinishReason::Length)
+        && !cancel.is_cancelled()
+        && !preempted(preempt);
+    if closes && let Some((step, ..)) = &b.priced {
+        batch.push(super::step_finished(s, m, *step, finish, None));
+    }
     if before_tools {
         emit.emit_before_tools(s, batch, cancel).await?;
     } else {
         emit.emit(s, batch).await?;
     }
-    b.usage_recorded = has_usage;
+    (b.usage_recorded, b.step_closed) = (has_usage, closes);
     Ok(())
 }
 pub fn system_message_events(session: SessionId, message: MessageId, text: String) -> Vec<E> {
@@ -923,6 +968,63 @@ mod tests {
             self.emit(s, evs)
         }
         fn live(&self, _: Event) {}
+    }
+
+    #[tokio::test]
+    async fn an_answer_closes_its_step_unless_a_steer_or_cancel_came_first() {
+        let (s, m, p) = (SessionId::new(), MessageId::new(), PartId::new());
+        let batch = |finish| {
+            vec![
+                crate::events::text_start(s, m, p),
+                crate::events::text_delta(s, m, p, "answer".into()),
+                crate::events::text_end(s, m, p),
+                Event::MessageFinished {
+                    session: s,
+                    message: m,
+                    role: Role::Assistant,
+                    finish,
+                    tokens: None,
+                    cause: None,
+                },
+            ]
+        };
+        // (finish, asked to close, steered during the text, step closed)
+        for (finish, close, steer, closed) in [
+            (FinishReason::Stop, true, false, true),
+            (FinishReason::Length, true, false, true),
+            (FinishReason::Stop, false, false, false),
+            (FinishReason::Stop, true, true, false),
+            (FinishReason::Refusal, true, false, false),
+            (FinishReason::Error, true, false, false),
+        ] {
+            let (sink, token) = (Commits::default(), CancellationToken::new());
+            let hook = SteerOnTextEnd(token.clone());
+            let Ok(round) = collect_step(
+                &sink,
+                steer.then_some(&hook as &dyn CompleteText),
+                s,
+                m,
+                3,
+                &ModelRef::new("p/m"),
+                Box::pin(futures::stream::iter(vec![Ok(batch(finish))])),
+                &CancellationToken::new(),
+                Some(&token),
+                None,
+                std::time::Instant::now(),
+                close,
+            )
+            .await
+            else {
+                panic!("{finish:?}: round failed");
+            };
+            assert_eq!(round.step_closed, closed, "{finish:?} {steer}");
+            let commits = sink.0.lock().unwrap();
+            assert_eq!(commits.len(), 1);
+            let ends = commits[0].iter().filter(|e| {
+                matches!(e, Event::StepFinished { step: 3, finish: f, error: None, .. } if *f == finish)
+            });
+            assert_eq!(ends.count(), usize::from(closed), "{finish:?} {steer}");
+        }
     }
 
     #[tokio::test]
