@@ -499,6 +499,10 @@ impl Sdk {
             .await?)
     }
 
+    pub async fn health(&self) -> SRes<pb::GetHealthResponse> {
+        Ok(self.1.get("/v2/health", None).await?)
+    }
+
     pub async fn bootstrap(&self) -> SRes<pb::Bootstrap> {
         Ok(self.1.get("/v2/bootstrap", self.dq().as_deref()).await?)
     }
