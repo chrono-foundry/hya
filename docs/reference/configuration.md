@@ -121,7 +121,7 @@ reasoning = "medium"
 | `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600, full_tool_plane = []}` | Installed bundle selection, idle reload interval, third-party bundles with [every tool](#bundlesfull_tool_plane), and inline `[bundles."<publisher>/<name>"]` overrides. |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
 | `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
-| `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core REPL Mode (`repl-mode__run`), its stateless variant and optional Jev classifier settings. |
+| `tools` | `{code?: CodeToolConfig, builtin?: BuiltinToolsConfig}` | `{code = {mode = "normal"}}` | `code`: core REPL Mode (`repl-mode__run`), its stateless variant and optional Jev classifier settings. `builtin`: [tools of hya to leave out](#toolsbuiltin). |
 
 </div>
 
@@ -315,7 +315,7 @@ Leave out tools that hya itself provides. Their schemas and their lines in the s
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `tools.builtin.disable` | `string[]` | `[]` | Built-in tools to leave out: `write`, `edit`, `bash` (and its alias `shell`), `grep`, `job`, `skill`, `todo`, `rewrite`. |
-| `tools.builtin.disable_all` | `bool` | `false` | Leave out every built-in tool except `read`, and the script tool. |
+| `tools.builtin.disable_all` | `bool` | `false` | Leave out every built-in tool except `read`. The script tool goes too, so `tools.code.mode` cannot be `with_tools` or `only`. |
 | `tools.builtin.dangerously_disable_read_and_leave_model_without_any_tools` | `bool` | `false` | Offer no tool at all, including those of bundles, plugins and MCP servers. Needs `disable_all = true`. Providers, hooks and agents still load. |
 
 A change applies after a restart. Set these keys in the user configuration or a profile. A project configuration cannot contain them.
@@ -547,7 +547,7 @@ webfetch = { enabled = false }
 
 Loaded only from registered Project roots with saved `trust = "all"` (`trust = "none"` on any root blocks opening the Project).
 
-- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
+- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools` (except [`tools.builtin`](#toolsbuiltin)), `context`, `bundles`, and `plugins`.
 - Project files cannot set `permissions_file`, `permission_preset` or permission rules.
 
 <details class="guide-detail">

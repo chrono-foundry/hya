@@ -180,7 +180,7 @@ my-bundle/
 | `kind` / `schema_version` | Required: `kind: Bundle` and `schema_version: 2`. |
 | `identity` | Required `{ id: "<publisher>/<name>", version: "<semver>", publisher: "<name>" }`. |
 | `namespace` | Optional tool/schema prefix (defaults to `<name>`; cannot be `mcp`, `harness`, `builtin`, or `plugin`). |
-| `requires` / `overrides` | Prerequisite `<publisher>/<name>` bundle IDs, or the bundle ID whose tools, agents, skills and commands this bundle replaces (e.g. `overrides: hya/bare`; `todo` and `rewrite` are reserved). |
+| `requires` / `overrides` | Prerequisite `<publisher>/<name>` bundle IDs, or the bundle ID whose tools, agents, skills, commands and drivers this bundle replaces (e.g. `overrides: hya/bare`; `todo` and `rewrite` are reserved). |
 | `default_agent` | Optional ID of a non-private `role: main` agent in this bundle to make the default primary agent. |
 | `profile` | Optional `{ name, description?, default_agent?, config? }` for a dedicated [configuration profile](../advanced/profiles-and-bundles.md#set-up-a-profile-from-a-bundle). The name uses ASCII letters, digits, dots, underscores or hyphens. It must be nonempty, cannot start with a dot, cannot contain `..`, and cannot be `default`. The optional default agent is a non-private main agent of this bundle. `config` is a map of TOML-compatible values written under the bundle ID. |
 
@@ -215,7 +215,7 @@ my-bundle/
 | `apis` / `schemas` | Custom `hya.v2` HTTP/gRPC routes (`scope: global \| session`, `method`, `path`, optional JSON schemas) and custom URI schemes (`scheme`, `tool`, `writable?`). |
 | `permission_modes` | Custom `/permissions` modes (`[{ id, title, description? }]`) backed by `hook/permission.approve`. |
 | `cli` | Custom `hya` CLI subcommands (`name`, optional `parent: [...]`, `driver:` or `api:`, `database: false \| true \| read`, `args`). Displayed in `--help` with `[from: <publisher/name>]`. |
-| `mounts` | Optional `{ exports: [...] }` declaring unified [hya-bus](hya-bus.md) mount points (`point`, `topology`: `exclusive \| pipeline \| fan_out`, `mode`: `pure \| scoped`, `replaces`, `before`, `after`, `contract`, `streams`). Calling another bundle needs no declaration. Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically on load (`todo` and `rewrite` remain reserved and cannot be replaced). |
+| `mounts` | Optional `{ exports: [...] }` declaring unified [hya-bus](hya-bus.md) mount points (`point`, `topology`: `exclusive \| pipeline \| fan_out`, `mode`: `pure \| scoped`, `replaces`, `before`, `after`, `contract`, `streams`, and `schema_version` and `schema_sha256` for the [state of a bundle](hya-bus.md#drivers-and-bundle-state-with-several-providers)). Calling another bundle needs no declaration. Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically on load (`todo` and `rewrite` remain reserved and cannot be replaced). |
 
 </div>
 
@@ -331,7 +331,7 @@ Hya knows what `read`, `write`, `edit`, `bash`, `grep`, `glob`, `apply_patch`, `
 | Field | Meaning |
 | --- | --- |
 | `target.source` | `{ "fields": [...] }` lists the arguments that may name the resource, the preferred one first. `"patch"` takes the files from a patch in `patchText` or `patch`. |
-| `target.action` | `read`, `grep`, `glob`, `edit`, `write`, `skill`, `web_fetch` or `web_search`. It selects the permission rules, such as `Edit(...)`. Without it no path rule applies, and the call counts as a read. |
+| `target.action` | `read`, `grep`, `glob`, `edit`, `write`, `skill`, `web_fetch` or `web_search`. It selects the permission rules, such as `Edit(...)`. Without it no path rule applies. The files still count as read, or as changed if a patch names them. |
 | `uri` | `read` or `write`: the target also takes URIs such as `artifact://`. |
 | `reports_matches` | `true` if `metadata.display.groups` of the result lists the files it read. |
 | `models` | Lower-case patterns such as `gpt*`. Only matching models get the tool. |

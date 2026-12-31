@@ -664,7 +664,7 @@ The **`hya.v2.Bus`** service exposes the unified `hya-bus` mount table, conflict
 
 | Route | gRPC Method | Purpose |
 | --- | --- | --- |
-| `GET /v2/bus/conflicts` | `Bus.ListConflicts` | List unresolved mount conflicts in `conflicts`, tools with more than one provider in `sharedTools`, and pipeline diagnostics. Shared tools have an order and are no conflicts. |
+| `GET /v2/bus/conflicts` | `Bus.ListConflicts` | List mount conflicts in `conflicts`, also for a name that one of the bundles keeps, tools with more than one provider in `sharedTools`, and pipeline diagnostics. Shared tools have an order and are no conflicts. |
 | `PUT /v2/bus/priority` | `Bus.SetToolPriority` | Set the order of a tool's providers (`{"tool":"grep","providers":["acme/search"]}`) or return the tool to hya (`{"tool":"grep","auto":true}`). Providers left out follow in the default order. With `"project":true` and an absolute `directory`, the call changes the [Project's own order](../reference/configuration.md#the-order-of-a-project) instead, which needs checkout trust `all`. `project` in the answer of `GET /v2/bus/mounts` is the root that can have one, or empty. The daemon answers with the new entry once new turns use it. `setBy` and `providerOrder` of a mount entry show the order. |
 
 </div>

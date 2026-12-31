@@ -415,7 +415,7 @@ Native tools participate in [per-session batch scheduling](plugins-and-hooks.md#
 <div id="abi-effects" data-tab="Effects">
 
 - **Effect classification (`Effects`):** Given up to 128 candidate call argument attachments and the session `workdir`, return one side-effect-free `EffectFootprint` per call (`effect_class` such as `ReadOnly`, `WorkspaceWrite`, `ProcessExec`, or `NetworkExternal`, plus `read_set`, `write_set`, and `exclusive`).
-- **Virtual workspaces:** A tool reporting only URI targets in a nonempty effect footprint supplies its own observations. Hya skips the name-based host filesystem snapshot for that call. When the combined declaration and query include both URIs and local writes, Hya captures local write targets and named files under declared directories once per resolved path. Report the same URI for the same logical file so conflicting reads and writes are ordered.
+- **Virtual workspaces:** A tool reporting only URI targets in a nonempty effect footprint supplies its own observations. Hya skips its own snapshot of the files that the [contract](bundles.md) of the tool names. When the combined declaration and query include both URIs and local writes, Hya captures local write targets and named files under declared directories once per resolved path. Report the same URI for the same logical file so conflicting reads and writes are ordered.
 
 </div>
 
@@ -813,7 +813,7 @@ because one call can start several runs. Treat `arguments` as untrusted model ou
 larger than 64 KiB are not attached: `arguments` is absent and `tool_input_truncated` is set.
 
 From `Hook` revision `4`, `command_reads` is present when the host parsed a foreground
-`bash` command and established that it only reads. An absent field means unknown,
+command of `bash`, or of another tool with `"permission": "command"`, and established that it only reads. An absent field means unknown,
 including on older hosts. The host does not judge which files may be read. `paths` lists the files and
 directories that it names, with `cd` applied. Expand the wildcards of an entry with `glob` and
 treat the command as unknown if a match starts with `-`. Resolve links, and take an entry with
