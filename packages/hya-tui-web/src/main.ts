@@ -300,6 +300,8 @@ export function startHost(options: HostOptions): Host {
 
   const server: Server<Conn> = Bun.serve<Conn>({
     hostname: options.hostname ?? "127.0.0.1", port: options.port ?? 7681, development: false,
+    // With `development: false` Bun shares the port with any other host that serves it, and only one gets the browsers.
+    reusePort: false,
     ...(staticAssets ? {} : { routes: { "/": devPage! } }),
     fetch(req, srv) {
       const url = new URL(req.url), host = req.headers.get("host")?.toLowerCase() ?? ""
