@@ -192,6 +192,7 @@ impl SessionEngine {
             bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
             code_tool: None,
             model_categories: Arc::clone(&model_categories),
+            default_model: None,
             known_bundle_tools: runtime.known_bundle_tools_snapshot(),
             base_hooks: Arc::clone(&hooks),
         }));
@@ -280,6 +281,13 @@ impl SessionEngine {
         self.sync_builder_generation();
         self
     }
+    /// Follow the `default_model` setting of the configuration instead of the
+    /// model given at startup. `None` leaves the choice to Hya.
+    pub fn with_configured_default_model(self, setting: Option<ModelRef>) -> Self {
+        let setting = Some(setting);
+        publish_generation!(self.generation, default_model: Some(&setting));
+        self
+    }
     pub fn with_compact_max_context(self, compact_max_context: u32) -> Self {
         publish_generation!(self.generation, compact_max_context: Some(&compact_max_context));
         self
@@ -327,6 +335,7 @@ impl SessionEngine {
             self.runtime.set_full_plane_grants(ids);
         }
         let fallbacks = update.model_fallbacks.map(model_fallbacks);
+        let default_model = update.default_model.map(Some);
         let code_tool = update.code_tool.map(|t| {
             t.map(|(n, exclusive)| CodeTool {
                 name: Arc::from(n),
@@ -341,6 +350,7 @@ impl SessionEngine {
             bundle_session_idle: update.bundle_session_idle.as_ref(),
             code_tool: code_tool.as_ref(),
             model_categories: update.model_categories.as_ref(),
+            default_model: default_model.as_ref(),
             base_hooks: update.base_hooks.as_ref(),
         )
     }

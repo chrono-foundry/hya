@@ -501,7 +501,7 @@ async fn session_agent(
     let active_model = model
         .or(p.session.model.as_ref())
         .cloned()
-        .unwrap_or_else(|| agent.model.clone());
+        .unwrap_or_else(|| st.catalog.engine.default_model(&agent.model));
     if active_model != agent.model {
         agent.reasoning = None;
     }

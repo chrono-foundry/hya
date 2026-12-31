@@ -45,6 +45,7 @@ pub struct SessionDefaults<'a> {
 impl SessionDefaults<'_> {
     pub fn resolve_agent_model(
         &self,
+        engine: &SessionEngine,
         binding: &TurnBinding,
         requested: Option<&str>,
         explicit: Option<ModelRef>,
@@ -61,10 +62,10 @@ impl SessionDefaults<'_> {
         let agent = AgentName::new(def.stable_id);
         let model = match (explicit, self.models) {
             (Some(m), _) => m,
-            (None, None) => self.fallback.model.clone(),
+            (None, None) => engine.default_model(&self.fallback.model),
             (None, Some(ctrl)) => {
                 let row = ctrl
-                    .states(binding, &self.fallback.model)
+                    .states(binding, &engine.default_model(&self.fallback.model))
                     .into_iter()
                     .find(|s| s.agent_id == agent.as_str())
                     .ok_or_else(|| {
@@ -165,7 +166,8 @@ impl Sessions<'_> {
             .engine
             .bind_scope_runtime(&scope, Path::new(&workdir))
             .await?;
-        let (agent, model) = defaults.resolve_agent_model(&binding, requested, explicit)?;
+        let (agent, model) =
+            defaults.resolve_agent_model(self.engine, &binding, requested, explicit)?;
         drop(binding);
         let (temp_chat, ephemeral) = (
             req.temp_chat && parent.is_none(),
@@ -549,7 +551,7 @@ impl Sessions<'_> {
                         .session
                         .model
                         .clone()
-                        .unwrap_or_else(|| fallback.model.clone()),
+                        .unwrap_or_else(|| self.engine.default_model(&fallback.model)),
                     workdir,
                     project: proj.session.project,
                     kind: proj.session.kind,

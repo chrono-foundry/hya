@@ -80,6 +80,26 @@ impl SessionEngine {
 }
 
 impl SessionEngine {
+    /// The model for work that names none: `startup`, or what the configuration
+    /// selects in the current catalog if the default follows the configuration.
+    #[must_use]
+    pub fn default_model(&self, startup: &ModelRef) -> ModelRef {
+        let current = self.current_generation();
+        let Some(configured) = &current.default_model else {
+            return startup.clone();
+        };
+        let catalog = current.provider_catalog();
+        let serves = |m: &ModelRef| {
+            let base = ModelRef::new(split_effort(m).0);
+            catalog.models().iter().any(|row| row.model_ref() == base)
+        };
+        let role = configured
+            .as_ref()
+            .and_then(|m| m.as_str().strip_prefix('@'))
+            .and_then(|r| current.model_categories().resolve_servable(r, serves));
+        catalog.default_for(role.as_ref().map(|r| &r.model).or(configured.as_ref()))
+    }
+
     /// Rebind `session` to the latest [`RuntimeGeneration`] if only that one can
     /// serve `model`, such as after its provider was added. A session whose
     /// pinned providers serve the model keeps them, its bundles and its prompt

@@ -63,7 +63,7 @@ hya config show --effective
 
 ### Live server reload
 
-The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. Running turns keep their pinned settings. Changes to `default_agent` apply to new sessions.
+The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. Running turns keep their pinned settings. Changes to `default_agent` and `default_model` apply to new sessions, unless `--model` or `HYA_MODEL` chose the model when the server started.
 
 <details class="guide-detail">
 <summary>Manual reload, errors and API responses</summary>

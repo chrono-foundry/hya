@@ -27,6 +27,7 @@ use crate::plugin::mcp::McpServerConfig;
 use crate::provider::ReasoningEffort;
 use crate::tool::{PermissionModel as PM, SessionPermissionMode as SM};
 use anyhow::{Context as _, ensure};
+use hya_domain::domain::ModelRef;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -50,6 +51,8 @@ pub struct EngineSettings {
     pub(crate) startup_providers: Option<Arc<StartupProviders>>,
     pub(crate) file: FileConfig,
     config_file: Option<PathBuf>,
+    /// The launch named no model, so the default follows the configuration.
+    pub(crate) follow_default_model: bool,
     /// The launch chose its own bundles instead of the configured ones.
     bundles_overridden: bool,
     pub(crate) permissions_store: Option<Arc<PermissionsStore>>,
@@ -71,6 +74,7 @@ getters!(EngineSettings {
     pub builtin_bundles -> &BuiltinBundleSelection : |s| &s.file.bundles.builtin;
     pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
     pub full_plane_grants -> &std::collections::BTreeSet<String> : |s| &s.file.bundles.full_tool_plane;
+    pub default_model -> Option<ModelRef> : |s| s.file.default_model.as_deref().map(ModelRef::new);
     pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
     pub code_mode -> CodeMode : |s| s.file.tools.as_ref().and_then(|t| t.code.mode).unwrap_or_else(|| s.default_code_mode());
     pub code_repl -> bool : |s| s.file.tools.as_ref().and_then(|t| t.code.repl).unwrap_or(true);

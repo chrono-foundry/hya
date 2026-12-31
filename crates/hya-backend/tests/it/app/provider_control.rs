@@ -2091,7 +2091,8 @@ async fn a_provider_added_at_run_time_serves_open_and_new_sessions() {
     let env = env("open-session", None);
     let (base_url, fake) = fake_provider().await;
     let (offline, _) = hya_backend::app::offline_router(None);
-    let (app, _) = app(offline).await;
+    let (app, state) = app(offline).await;
+    let engine = state.engine.clone();
     let new = json!({"workdir": env.root});
     let body = ok(&app, Method::POST, "/v2/sessions", new.clone()).await;
     assert_eq!(body["session"]["model"]["modelId"], "offline", "{body}");
@@ -2111,4 +2112,15 @@ async fn a_provider_added_at_run_time_serves_open_and_new_sessions() {
     ok(&app, Method::PATCH, &uri, json!({"model": "gw/alpha"})).await;
     let seen = turn_models(&app, &fake, &open, "again").await;
     assert!(seen.contains(&json!("alpha")), "{seen:?}");
+
+    // The offline model stays if the user chose it at startup.
+    let body = ok(&app, Method::POST, "/v2/sessions", new.clone()).await;
+    assert_eq!(body["session"]["model"]["modelId"], "offline", "{body}");
+    // Otherwise a session without a chosen model starts on a real one.
+    engine.publish_config_update(hya_backend::engine::RuntimeConfigUpdate {
+        default_model: Some(None),
+        ..Default::default()
+    });
+    let body = ok(&app, Method::POST, "/v2/sessions", new).await;
+    assert_eq!(body["session"]["model"]["modelId"], "alpha", "{body}");
 }

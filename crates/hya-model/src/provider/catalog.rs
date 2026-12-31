@@ -164,27 +164,35 @@ impl ProviderCatalogSnapshot {
         }
         providers.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
         providers.dedup_by(|a, b| a.provider_id == b.provider_id);
-        let default_model = requested_default
+        let mut snapshot = Self {
+            models: Arc::from(models),
+            providers: Arc::from(providers),
+            default_model: ModelRef::new("hya/offline"),
+            notice,
+        };
+        snapshot.default_model = snapshot.default_for(requested_default.as_ref());
+        snapshot
+    }
+
+    /// The model `requested` names in this catalog, by its full or an unambiguous
+    /// bare ID, else the automatic default.
+    #[must_use]
+    pub fn default_for(&self, requested: Option<&ModelRef>) -> ModelRef {
+        requested
             .and_then(|req| {
                 let s = req.as_str();
-                if let Some(m) = models.iter().find(|m| {
+                if let Some(m) = self.models.iter().find(|m| {
                     s.strip_prefix(m.provider_id.as_str())
                         .and_then(|r| r.strip_prefix('/'))
                         == Some(m.model_id.as_str())
                 }) {
                     return Some(m.model_ref());
                 }
-                let mut bare = models.iter().filter(|m| m.model_id == s);
+                let mut bare = self.models.iter().filter(|m| m.model_id == s);
                 let m = bare.next()?;
                 bare.next().is_none().then(|| m.model_ref())
             })
-            .or_else(|| models.first().map(ProviderModel::model_ref))
-            .unwrap_or_else(|| ModelRef::new("hya/offline"));
-        Self {
-            models: Arc::from(models),
-            providers: Arc::from(providers),
-            default_model,
-            notice,
-        }
+            .or_else(|| self.models.first().map(ProviderModel::model_ref))
+            .unwrap_or_else(|| ModelRef::new("hya/offline"))
     }
 }

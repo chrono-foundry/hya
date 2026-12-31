@@ -107,7 +107,7 @@ async fn open_model_rx(
 impl ports::ModelCalls for AppHostRuntime {
     host_on! { self;
         complete(req: ModelCallRequest, cancel: CancellationToken) -> ModelCallResponse {
-            let (model, mut rx) = open_model_rx(&*self.engine()?, &self.default_agent.model, req, cancel).await?;
+            let (model, mut rx) = open_model_rx(&*self.engine()?, &self.default_model(), req, cancel).await?;
             let (mut text, mut reasoning, mut tool_calls, mut finish_reason, mut usage) = (String::new(), String::new(), Vec::new(), FinishReason::Stop, None);
             while let Some(c) = rx.recv().await {
                 match c? {
@@ -121,7 +121,7 @@ impl ports::ModelCalls for AppHostRuntime {
             Ok(ModelCallResponse { model, text, reasoning: (!reasoning.is_empty()).then_some(reasoning), tool_calls, finish_reason, usage })
         }
         stream(req: ModelCallRequest, cancel: CancellationToken) -> ModelRx {
-            Ok(open_model_rx(&*self.engine()?, &self.default_agent.model, req, cancel).await?.1)
+            Ok(open_model_rx(&*self.engine()?, &self.default_model(), req, cancel).await?.1)
         }
         model_catalog() -> ModelCatalogSnapshot {
             let p = self.engine()?.provider_snapshot();
@@ -132,7 +132,7 @@ impl ports::ModelCalls for AppHostRuntime {
                 reasoning_variants: r.reasoning_variants.clone(),
             }).collect();
             Ok(ModelCatalogSnapshot {
-                default_model: self.default_agent.model.clone(),
+                default_model: self.default_model(),
                 providers: cat.providers().iter().map(|s| s.provider_id.clone()).collect(),
                 models, categories: self.categories.resolution_candidates().into_iter().collect(),
             })

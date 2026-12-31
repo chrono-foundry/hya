@@ -287,7 +287,10 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     ));
     let (agent_cfg, agent_efforts) =
         settings.agents(&categories, |m| router.resolve(m).is_some())?;
-    let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus);
+    let mut engine = SessionEngine::new(store.clone(), router, runtime, permission, bus);
+    if settings.follow_default_model {
+        engine = engine.with_configured_default_model(settings.default_model());
+    }
     #[cfg(not(all(unix, feature = "native-v3")))]
     engine.configure_stream_governor(settings.admission())?;
     let engine = Arc::new(

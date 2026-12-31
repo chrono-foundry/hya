@@ -711,7 +711,7 @@ ep!(list_saved_rules(st, query req: pb::ListSavedRulesRequest) -> pb::ListSavedR
 ep!(list_agent_models(st, query req: pb::ListAgentModelsRequest) -> pb::ListAgentModelsResponse {
     let (ctrl, b) = (am_ctrl(&st)?, model_binding(&st, &req.directory, &req.session).await?);
     let mut agents = Vec::new();
-    for r in ctrl.states(&b, &st.agent.model) { agents.push(with_agent_effort(&st.engine, &b, r).await?); }
+    for r in ctrl.states(&b, &st.default_model()) { agents.push(with_agent_effort(&st.engine, &b, r).await?); }
     pb::ListAgentModelsResponse { agents }
 });
 
@@ -863,7 +863,7 @@ pub(super) async fn set_agent_model(
 ) -> V2Res<pb::AgentModelState> {
     let (b, pref) = parse_am_body(&st, body.as_ref().map(|j| &j.0), "preference").await?;
     let r = am_ctrl(&st)?
-        .set_state(&b, &id, pref, &st.agent.model)
+        .set_state(&b, &id, pref, &st.default_model())
         .await?;
     st.bump_metadata_epoch();
     Ok(Json(with_agent_effort(&st.engine, &b, r).await?))
@@ -875,7 +875,7 @@ pub(super) async fn save_agent_model_configuration(
 ) -> V2Res<pb::AgentModelState> {
     let (b, m) = parse_am_body(&st, body.as_ref().map(|j| &j.0), "model").await?;
     let r = am_ctrl(&st)?
-        .save_configuration(&b, &id, m, &st.agent.model)
+        .save_configuration(&b, &id, m, &st.default_model())
         .await?;
     st.notify_catalog_updated();
     Ok(Json(with_agent_effort(&st.engine, &b, r).await?))
