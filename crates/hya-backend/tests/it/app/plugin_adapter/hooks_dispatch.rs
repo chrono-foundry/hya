@@ -797,3 +797,130 @@ for line in sys.stdin:
         host.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn chat_params_scopes_compose_once_and_the_next_round_starts_with_raw_history() {
+    use crate::{
+        engine::support,
+        fixtures::TestTurn as _,
+        provider_test_support::{FakeProvider, FakeStep},
+    };
+    use hya_backend::{
+        engine::{HookChain, HookEntry},
+        permission::PermissionPolicy,
+    };
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("observed");
+    let script = r#"
+import json, os, sys
+name, scope = os.environ["NAME"], os.environ["SCOPE"]
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    answer = {"jsonrpc":"2.0","id":msg.get("id")}
+    if method == "initialize":
+        answer["result"] = {
+            "protocol_version":1, "plugin":{"id":name,"version":"1.0.0","kind":"rust"},
+            "hooks":[{"name":"chat.params","scope":scope}],"tools":[]
+        }
+    elif method == "hook/chat.params":
+        req = msg["params"]["request"]
+        with open(os.environ["LOG"], "a") as f:
+            print(json.dumps([name, req]), file=f)
+        if name == "broken":
+            answer["error"] = {"code":-32000,"message":"expected hook error"}
+        else:
+            patch = {"system":req["system"] + "|" + name}
+            if name == "tail" and req["messages"][-1]["role"] == "user":
+                req["messages"][-1]["parts"][0]["text"] = "local-tail"
+                patch["messages"] = req["messages"]
+            if name == "history":
+                req["messages"][0]["parts"][0]["text"] = "local-history"
+                patch["messages"] = req["messages"]
+            answer["result"] = {"outcome":"continue","patch":patch}
+    elif "id" in msg:
+        answer["result"] = {}
+    else:
+        continue
+    print(json.dumps(answer),flush=True)
+    if method == "shutdown": break
+"#;
+    let specs = [
+        ("params", "params_only"),
+        ("tail", "last_message"),
+        ("broken", "params_only"),
+        ("history", "full_history"),
+    ]
+    .into_iter()
+    .map(|(name, scope)| {
+        let mut spec = py_spec(name, script);
+        spec.env.insert("NAME".into(), name.into());
+        spec.env.insert("SCOPE".into(), scope.into());
+        spec.env
+            .insert("LOG".into(), log.to_string_lossy().into_owned());
+        spec
+    })
+    .collect();
+    let host = Arc::new(PluginHost::connect_all(specs, host_info()).await);
+    assert_eq!(host.len(), 4);
+    let adapter = Arc::new(PluginHostAdapter::new(host.clone()));
+    let provider = Arc::new(FakeProvider::scripted_turns(vec![
+        FakeStep::tool_round("missing", json!({})),
+        FakeStep::text_round("done"),
+    ]));
+    let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default())
+        .await
+        .with_hook_chain(HookChain::new(vec![HookEntry::retaining(
+            adapter.clone(),
+            adapter,
+        )]));
+    let agent = support::agent_spec("build", "fake", dir.path());
+    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
+    engine.admit_ok(session, "original".into()).await;
+    engine.expect_stop(session, &agent).await;
+    host.shutdown().await.unwrap();
+
+    let rows: Vec<(String, Value)> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 8);
+    for (i, round) in rows.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(
+            round.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            ["params", "tail", "broken", "history"]
+        );
+        let [(_, params), (_, tail), (_, broken), (_, history)] = round;
+        assert!(params.get("messages").is_none() && params.get("tools").is_none());
+        assert!(!params["system"].as_str().unwrap().contains("|params"));
+        assert_eq!(tail["messages"].as_array().unwrap().len(), 1);
+        assert!(tail.get("tools").is_none());
+        assert_eq!(broken["system"], history["system"]);
+        assert!(
+            history["system"]
+                .as_str()
+                .unwrap()
+                .ends_with("|params|tail")
+        );
+        assert!(history["tools"].is_array());
+        assert_eq!(
+            history["messages"][0]["parts"][0]["text"],
+            if i == 0 { "local-tail" } else { "original" }
+        );
+    }
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    for req in requests {
+        assert!(req.system.unwrap().ends_with("|params|tail|history"));
+        assert_eq!(json!(req.messages)[0]["parts"][0]["text"], "local-history");
+    }
+    let replay = serde_json::to_string(&engine.replay(session).await.unwrap()).unwrap();
+    assert!(
+        replay.contains("original")
+            && !replay.contains("local-history")
+            && !replay.contains("local-tail")
+    );
+}
