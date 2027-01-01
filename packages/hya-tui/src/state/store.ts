@@ -1234,6 +1234,15 @@ export function createAppStore() {
       if (x && xsid && state.selected?.id === xsid) {
         const applied = parseSteerAppliedEvent(xsid, x.bundle, x.kind, x.payload)
         if (applied) set("steers", mergeSteerRecord(state.steers, applied))
+        if (x.bundle === "hya/engine" && x.kind === "module_fallback" && x.payload && typeof x.payload === "object") {
+          const { slot, provider, reason, success } = x.payload as Record<string, unknown>
+          if (typeof slot === "string" && typeof provider === "string" && typeof reason === "string" && typeof success === "boolean") {
+            const outcome = success ? "Hya used the built-in policy." : "The built-in policy also failed."
+            const warning = stripTerminalControls(`⚠ ${provider} failed to decide ${slot} (${reason}). ${outcome}`)
+            addNotice(warning, `module-fallback-${e.seq || ++noticeIds}`)
+            set("status", warning)
+          }
+        }
         const fb = effortFallbackOf(e)
         if (fb) {
           const effectiveEffort = fb.effectiveEffort === "none" ? "" : fb.effectiveEffort

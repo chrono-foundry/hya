@@ -245,6 +245,10 @@ impl ServerReloader {
         watched: bool,
     ) -> Result<pb::ReloadServerResponse, V2Error> {
         let mut previous = self.gate.lock().await;
+        self.catalog_refresh
+            .installed()
+            .refresh_module_grants()
+            .await;
         let before_gen = self.state.server_generation();
         let Candidate {
             mut applied,

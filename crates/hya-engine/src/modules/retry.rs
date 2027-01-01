@@ -1,4 +1,4 @@
-use super::error::ModuleError;
+use super::error::{ModuleBinding, ModuleError};
 use crate::provider::{ProviderError, ProviderRetryClass};
 use futures::future::BoxFuture;
 use std::time::Duration;
@@ -6,6 +6,10 @@ use std::time::Duration;
 /// Choose the next delay for one eligible failure. The engine enforces limits
 /// and owns the wait, cancellation, retry counter and notification.
 pub trait RetryPolicy: Send + Sync {
+    fn binding(&self) -> Option<&ModuleBinding> {
+        None
+    }
+
     fn decide<'a>(
         &'a self,
         input: &'a RetryInput,

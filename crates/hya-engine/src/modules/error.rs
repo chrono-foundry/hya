@@ -14,3 +14,63 @@ pub enum ModuleError {
     #[error("module execution failed")]
     ExecutionFailed,
 }
+
+/// The host retains the grant independently of the replaceable implementation.
+/// A selection change does not revoke a grant.
+pub struct ModuleBinding {
+    pub provider: String,
+    pub timeout: std::time::Duration,
+    pub fallback: bool,
+    pub revoked: tokio_util::sync::CancellationToken,
+}
+
+impl ModuleBinding {
+    pub(crate) fn may_fallback(&self, error: ModuleError, start: tokio::time::Instant) -> bool {
+        self.fallback
+            && error == ModuleError::ExecutionFailed
+            && !self.revoked.is_cancelled()
+            && start.elapsed() < self.timeout
+    }
+
+    pub(crate) fn notice(
+        &self,
+        session: hya_domain::domain::SessionId,
+        slot: &str,
+        error: ModuleError,
+        success: bool,
+    ) -> hya_domain::domain::Event {
+        hya_domain::domain::Event::Extension {
+            session,
+            bundle: "hya/engine".into(),
+            kind: "module_fallback".into(),
+            payload: serde_json::json!({
+                "slot": slot,
+                "provider": self.provider,
+                "reason": error.to_string(),
+                "success": success,
+            }),
+        }
+    }
+}
+
+/// Render a host fallback notification for transcript clients.
+pub fn module_fallback_summary(
+    bundle: &str,
+    kind: &str,
+    payload: &serde_json::Value,
+) -> Option<String> {
+    if bundle != "hya/engine" || kind != "module_fallback" {
+        return None;
+    }
+    let slot = payload.get("slot")?.as_str()?;
+    let provider = payload.get("provider")?.as_str()?;
+    let reason = payload.get("reason")?.as_str()?;
+    let outcome = if payload.get("success")?.as_bool()? {
+        "Hya used the built-in policy."
+    } else {
+        "The built-in policy also failed."
+    };
+    Some(format!(
+        "{provider} failed to decide {slot} ({reason}). {outcome}"
+    ))
+}

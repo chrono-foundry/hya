@@ -38,7 +38,9 @@ use crate::engine::hooks::{
 use crate::engine::prompt::{
     PromptEnv, discover_context_files_async, render_environment_and_context, today,
 };
-use crate::modules::{BuiltinRetry, ModuleError, RetryDecision, RetryFailure, RetryInput};
+use crate::modules::{
+    BuiltinRetry, ModuleError, RetryDecision, RetryFailure, RetryInput, RetryPolicy as _,
+};
 use crate::provider::{
     CompletionRequest, ProviderError, ReasoningEffort, RequestBodyCache,
     router::{BatchEventStream, CompletionRequestView},
@@ -1212,7 +1214,9 @@ impl EngineHarness<'_> {
         };
         let policy = self.modules.retry.as_deref().unwrap_or(&BuiltinRetry);
         let preempt = self.sampling_preempt();
-        let decision = tokio::select! {
+        let binding = policy.binding();
+        let started = binding.map(|_| tokio::time::Instant::now());
+        let mut decision = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return None,
             () = kernel::wait_preempt(preempt.as_ref()) => return None,
@@ -1224,6 +1228,20 @@ impl EngineHarness<'_> {
                 }
             } => result,
         };
+        if let (Err(error), Some(binding), Some(started)) = (decision, binding, started)
+            && binding.may_fallback(error, started)
+            && !self.cancel.is_cancelled()
+            && remaining().is_none_or(|d| !d.is_zero())
+        {
+            decision = BuiltinRetry.decide(&input).await;
+            let notice = binding.notice(self.session, "retry", error, decision.is_ok());
+            if self.emit_batch(vec![notice]).await.is_err() {
+                return None;
+            }
+        }
+        if binding.is_some_and(|b| b.revoked.is_cancelled()) {
+            return None;
+        }
         match decision {
             Ok(RetryDecision::Stop) => None,
             Ok(RetryDecision::RetryAfter { delay }) if delay <= input.max_delay => (remaining()

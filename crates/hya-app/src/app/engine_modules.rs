@@ -1,3 +1,304 @@
-//! User-selected Engine Bus implementations.
+//! User-selected Engine Bus implementations. Only the host sees a session ID
+//! or an operation handle. The implementation receives its typed decision input.
 #[rustfmt::skip]
-mod wire;
+pub(super) mod wire;
+
+use super::config::{
+    ContentGrants, ContentScope, EngineConfig, ModulePolicy, ModuleSlot, OnFailure,
+};
+use crate::engine::{
+    hya_bus::Error,
+    runtime_registry::{BoundOperation, RuntimeSnapshot},
+};
+use crate::plugin::monotonic_ns;
+use futures::future::BoxFuture;
+use hya_bus_host::load::process_bus::{
+    STATUS_ABORTED, STATUS_CANCELLED, STATUS_DEADLINE_EXCEEDED, STATUS_INTERNAL, STATUS_UNKNOWN,
+};
+use hya_domain::domain::SessionId;
+use hya_engine::modules::{
+    EngineModules, ModuleBinding, ModuleError, RetryDecision, RetryFailureClass, RetryInput,
+    RetryPhase, RetryPolicy,
+};
+use prost::Message;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+use wire::retry::{
+    FailureClass, FailurePhase, RetryRequest, RetryResponse, retry_response::Decision,
+};
+
+#[derive(Default)]
+pub(super) struct Grants {
+    // Selection changes do not revoke existing leases. Disabling a bundle or
+    // changing its verified source does, even if its ID later reappears.
+    active: BTreeMap<(String, bool, Option<ContentScope>), CancellationToken>,
+}
+
+impl Grants {
+    pub(super) fn tracks_content(&self) -> bool {
+        self.active.keys().any(|(_, _, scope)| scope.is_some())
+    }
+
+    pub(super) fn apply_permissions(&mut self, config: &ContentGrants) {
+        self.active.retain(|(id, official, scope), token| {
+            let allowed = scope.is_none_or(|scope| config.allows(id, *official, scope));
+            if !allowed {
+                token.cancel();
+            }
+            allowed
+        });
+    }
+
+    fn acquire(
+        &mut self,
+        config: &ContentGrants,
+        id: &str,
+        official: bool,
+        scope: Option<ContentScope>,
+    ) -> Result<CancellationToken, Error> {
+        if scope.is_some_and(|scope| !config.allows(id, official, scope)) {
+            return Err(Error::Denied);
+        }
+        Ok(self
+            .active
+            .entry((id.to_owned(), official, scope))
+            .or_default()
+            .clone())
+    }
+
+    pub(super) fn refresh(&mut self, publication: &RuntimeSnapshot) {
+        let catalog = publication.bundle_catalog();
+        self.active.retain(|(id, official, _), token| {
+            let enabled = catalog.is_official(id) == *official
+                && catalog.bundles().iter().any(|b| b.identity().id == *id);
+            if !enabled {
+                token.cancel();
+            }
+            enabled
+        });
+    }
+
+    /// Passing no session checks the whole selection and drops all leases.
+    pub(super) fn resolve(
+        &mut self,
+        publication: &RuntimeSnapshot,
+        config: &EngineConfig,
+        root: Option<SessionId>,
+        defaults: &Arc<EngineModules>,
+    ) -> Result<Arc<EngineModules>, String> {
+        self.apply_permissions(&config.grants);
+        let mut table = defaults.clone();
+        for (&slot, id) in &config.modules {
+            if id == "builtin" {
+                continue;
+            }
+            let policy = config.module_policy.get(&slot).copied().unwrap_or_default();
+            let problem = |e: Error| format!("engine.modules.{} ({id}): {e}", slot.name());
+            let catalog = publication.bundle_catalog();
+            if !catalog.bundles().iter().any(|b| b.identity().id == *id) {
+                return Err(problem(Error::Missing));
+            }
+            let official = catalog.is_official(id);
+            match slot {
+                ModuleSlot::Retry => {
+                    let operation = publication
+                        .bind_pure(id, &wire::retry_decide())
+                        .map_err(problem)?;
+                    if let Some(root) = root {
+                        let revoked = self
+                            .acquire(&config.grants, id, official, None)
+                            .map_err(problem)?;
+                        let rpc = Unary::new(operation, root, id, policy, revoked);
+                        Arc::make_mut(&mut table).retry = Some(Arc::new(rpc));
+                    }
+                }
+            }
+        }
+        Ok(table)
+    }
+}
+
+struct Unary {
+    operation: BoundOperation,
+    root: SessionId,
+    binding: ModuleBinding,
+    max_output: usize,
+}
+
+fn failure(error: Error) -> ModuleError {
+    // Never pass provider diagnostics to the engine. Only a definite runtime
+    // failure permits local recomputation. Unknown grants and lost instances fail closed.
+    match error {
+        Error::Provider(STATUS_INTERNAL | STATUS_ABORTED | STATUS_UNKNOWN) => {
+            ModuleError::ExecutionFailed
+        }
+        Error::Provider(STATUS_CANCELLED) | Error::Cancelled | Error::Denied => {
+            ModuleError::Cancelled
+        }
+        Error::Provider(STATUS_DEADLINE_EXCEEDED) | Error::Deadline => ModuleError::Timeout,
+        Error::Unavailable | Error::Missing => ModuleError::Unavailable,
+        Error::Incompatible | Error::Unsupported => ModuleError::Incompatible,
+        _ => ModuleError::InvalidDecision,
+    }
+}
+
+impl Unary {
+    fn new(
+        operation: BoundOperation,
+        root: SessionId,
+        id: &str,
+        policy: ModulePolicy,
+        revoked: CancellationToken,
+    ) -> Self {
+        Self {
+            operation,
+            root,
+            max_output: policy.max_output_bytes.map_or(1024, |v| v.get()),
+            binding: ModuleBinding {
+                provider: id.to_owned(),
+                timeout: Duration::from_millis(
+                    policy.timeout_ms.map_or(1500, |v| u64::from(v.get())),
+                ),
+                fallback: policy.on_failure == OnFailure::Builtin,
+                revoked,
+            },
+        }
+    }
+
+    async fn call<T: Message + Default>(
+        &self,
+        request: impl Message,
+        remaining: Option<Duration>,
+    ) -> Result<T, ModuleError> {
+        let budget = remaining.map_or(self.binding.timeout, |r| r.min(self.binding.timeout));
+        let deadline = tokio::time::Instant::now() + budget;
+        let mono =
+            monotonic_ns().saturating_add(u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX));
+        let revoked = &self.binding.revoked;
+        if revoked.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        let payload = request.encode_to_vec();
+        let call = self
+            .operation
+            .invoke(self.root, revoked.clone(), mono, payload);
+        let reply = tokio::time::timeout_at(deadline, call)
+            .await
+            .map_err(|_| ModuleError::Timeout)?
+            .map_err(failure)?;
+        if reply.len() > self.max_output {
+            return Err(ModuleError::InvalidDecision);
+        }
+        let result = T::decode(reply.as_slice()).map_err(|_| ModuleError::InvalidDecision)?;
+        if revoked.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ModuleError::Timeout);
+        }
+        Ok(result)
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl RetryPolicy for Unary {
+    fn binding(&self) -> Option<&ModuleBinding> {
+        Some(&self.binding)
+    }
+
+    fn decide<'a>(
+        &'a self,
+        input: &'a RetryInput,
+    ) -> BoxFuture<'a, Result<RetryDecision, ModuleError>> {
+        Box::pin(async move {
+            let failure_class = match input.failure.class {
+                RetryFailureClass::Transient => FailureClass::Transient,
+                RetryFailureClass::InterruptedBody => FailureClass::InterruptedBody,
+                RetryFailureClass::TruncatedBody => FailureClass::TruncatedBody,
+            };
+            let failure_phase = match input.failure.phase {
+                RetryPhase::BeforeStream => FailurePhase::BeforeStream,
+                RetryPhase::InStream => FailurePhase::InStream,
+            };
+            let request = RetryRequest {
+                failure_class: failure_class as i32,
+                failure_phase: failure_phase as i32,
+                http_status: input.failure.http_status.map(u32::from),
+                retry_after_ms: input.failure.retry_after.map(millis),
+                retries_used: input.retries_used,
+                max_retries: input.max_retries,
+                suggested_delay_ms: millis(input.suggested_delay),
+                max_delay_ms: millis(input.max_delay),
+                remaining_budget_ms: input.remaining_budget.map(millis),
+            };
+            let reply: RetryResponse = self.call(request, input.remaining_budget).await?;
+            match reply.decision.ok_or(ModuleError::InvalidDecision)? {
+                Decision::Stop(_) => Ok(RetryDecision::Stop),
+                Decision::RetryAfter(after) => {
+                    let delay =
+                        Duration::from_millis(after.delay_ms.ok_or(ModuleError::InvalidDecision)?);
+                    if delay > input.max_delay {
+                        return Err(ModuleError::InvalidDecision);
+                    }
+                    Ok(RetryDecision::RetryAfter { delay })
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_access_is_scoped_and_revocation_is_permanent_for_existing_leases()
+    -> anyhow::Result<()> {
+        let id = "acme/example";
+        let mut grants = Grants::default();
+        let mut config: ContentGrants = toml::from_str(
+            r#"
+            [official]
+            "acme/example" = ["context", "history"]
+            [by_id]
+            "acme/example" = ["answer_tail"]
+        "#,
+        )?;
+        let context = grants.acquire(&config, id, true, Some(ContentScope::Context))?;
+        let history = grants.acquire(&config, id, true, Some(ContentScope::History))?;
+        let tail = grants.acquire(&config, id, false, Some(ContentScope::AnswerTail))?;
+        assert!(
+            grants
+                .acquire(&config, id, false, Some(ContentScope::Context))
+                .is_err()
+        );
+        assert!(
+            grants
+                .acquire(&config, id, true, Some(ContentScope::AnswerTail))
+                .is_err()
+        );
+        assert!(
+            grants
+                .acquire(&config, "acme/other", false, Some(ContentScope::AnswerTail))
+                .is_err()
+        );
+        grants.apply_permissions(&config);
+        assert!(!context.is_cancelled() && !tail.is_cancelled());
+        config.by_id.clear();
+        config
+            .official
+            .insert(id.into(), [ContentScope::History].into());
+        grants.apply_permissions(&config);
+        assert!(context.is_cancelled() && tail.is_cancelled());
+        assert!(!history.is_cancelled());
+        config
+            .by_id
+            .insert(id.into(), [ContentScope::AnswerTail].into());
+        let fresh = grants.acquire(&config, id, false, Some(ContentScope::AnswerTail))?;
+        assert!(!fresh.is_cancelled() && tail.is_cancelled());
+        Ok(())
+    }
+}

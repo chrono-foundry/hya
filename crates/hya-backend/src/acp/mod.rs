@@ -979,7 +979,7 @@ impl Session {
         if (ev.session.is_empty() || ev.session == self.id)
             && (w & 4) != 0
             && let Some(P::ExtensionEvent(x)) = &ev.payload
-            && let Some(n) = effort_fallback_notice(x)
+            && let Some(n) = fallback_notice(x)
         {
             self.send(c, SessionUpdate::Notice(n))?;
         }
@@ -3587,9 +3587,14 @@ fn retry_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
     })
 }
 
-/// A requested reasoning effort was unsupported and downgraded along the fallback chain.
-fn effort_fallback_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
+/// Represent engine policy and reasoning-effort changes as editor warnings.
+fn fallback_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
     use hya_engine::core_kernel::kernel::effort_fallback::{BUNDLE, EffortFallback, KIND};
+    if x.bundle == "hya/engine" && x.kind == "module_fallback" {
+        let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
+        let summary = hya_engine::modules::module_fallback_summary(&x.bundle, &x.kind, &payload)?;
+        return Some(Notice::new(NoticeSeverity::Warning, summary));
+    }
     if x.bundle != BUNDLE || x.kind != KIND {
         return None;
     }
@@ -4010,7 +4015,7 @@ impl<'a> Output<'a> {
                 }
                 if self.3 == Phase::Active
                     && self.6 & 4 != 0
-                    && let Some(n) = retry_notice(x).or_else(|| effort_fallback_notice(x))
+                    && let Some(n) = retry_notice(x).or_else(|| fallback_notice(x))
                 {
                     self.0.send(&self.1, SessionUpdate::Notice(n))?;
                 }

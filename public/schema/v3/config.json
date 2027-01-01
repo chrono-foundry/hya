@@ -211,6 +211,9 @@
     "admission": {
       "$ref": "#/$defs/AdmissionFile",
       "description": "Process-wide stream, step, and leaf tool admission."
+    },
+    "engine": {
+      "$ref": "#/$defs/EngineConfig"
     }
   },
   "required": [
@@ -749,6 +752,94 @@
           "minimum": 1,
           "description": "Maximum wait for a step or stream slot in milliseconds.",
           "maximum": 4294967295
+        }
+      }
+    },
+    "EngineModule": {
+      "type": "string",
+      "pattern": "^(builtin|[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+)$"
+    },
+    "EnginePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "on_failure": {
+          "enum": [
+            "error",
+            "builtin"
+          ],
+          "default": "error"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "EngineConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "modules": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "retry": {
+              "$ref": "#/$defs/EngineModule"
+            }
+          }
+        },
+        "module_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "retry": {
+              "$ref": "#/$defs/EnginePolicy"
+            }
+          }
+        },
+        "grants": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "official": {
+              "type": "object",
+              "propertyNames": {
+                "pattern": "^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "context",
+                    "history",
+                    "answer_tail"
+                  ]
+                }
+              }
+            },
+            "by_id": {
+              "type": "object",
+              "propertyNames": {
+                "pattern": "^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "context",
+                    "history",
+                    "answer_tail"
+                  ]
+                }
+              }
+            }
+          }
         }
       }
     }

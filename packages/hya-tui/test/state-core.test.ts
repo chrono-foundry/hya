@@ -305,6 +305,17 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(statusPart(store.state, "model")?.text).toBe("deepseek-reasoner")
     expect(isKnownEffort({ id: "a/m", reasoning: true, reasoningVariants: ["low", "high"] }, "minimal")).toBe(true)
 
+    const fallback = {
+      seq: "15", session: "s1",
+      extensionEvent: { sessionId: "s1", bundle: "hya/engine", kind: "module_fallback",
+        payload: { slot: "retry", provider: "test/policy", reason: "module execution failed", success: true } },
+    }
+    store.applyEvent(fallback)
+    store.applyEvent(fallback)
+    expect(store.state.status).toBe("⚠ test/policy failed to decide retry (module execution failed). Hya used the built-in policy.")
+    expect(store.state.dividers.filter((d) => d.id === "module-fallback-15")).toHaveLength(1)
+    expect(store.state.selected?.effectiveEffort).toBe("")
+
     const lines = startupLines(
       {
         contextFiles: [{ path: "/work/AGENTS.md", scope: "project" }],

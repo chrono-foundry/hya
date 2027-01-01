@@ -394,6 +394,9 @@ mod layers;
 #[path = "process_v2.rs"]
 mod process_v2;
 
+#[path = "engine.rs"]
+mod engine_decisions;
+
 #[path = "streams.rs"]
 mod streams;
 

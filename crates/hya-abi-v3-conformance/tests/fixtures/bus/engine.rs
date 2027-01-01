@@ -1,0 +1,84 @@
+//! Engine decision provider compiled solely against the public Bus SDK.
+use hya_bus::bus::{self, ExecuteCapabilityRequest, ExecuteCapabilityResponse, provider};
+use hya_bus::engine::{
+    Message,
+    retry::{
+        FailureClass, FailurePhase, RetryRequest, RetryResponse,
+        retry_response::{Decision, RetryAfter, Stop},
+    },
+    retry_decide,
+};
+use hya_bus::status::*;
+use hya_bus::wire::handshake::DescribeResponse;
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+
+struct Decisions;
+
+impl BundleAuthor for Decisions {
+    fn new() -> Self {
+        Self
+    }
+
+    fn describe(&self) -> DescribeResponse {
+        let mut desc = DescribeResponse::default();
+        bus::offer(&mut desc, 1, "retry", false, [retry_decide()]);
+        desc
+    }
+
+    fn route(router: &mut Router<Self>) {
+        hya_bus::register_interface!(router, provider);
+    }
+}
+
+fn decide(bytes: &[u8]) -> Result<Vec<u8>, CallError> {
+    let req = RetryRequest::decode(bytes).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+    // A field outside this operation's allowlist must fail the conformance case.
+    if req.encode_to_vec() != bytes
+        || req.retries_used >= req.max_retries
+        || req.max_delay_ms != 60_000
+        || req.failure_class() == FailureClass::Unspecified
+        || req.failure_phase() == FailurePhase::Unspecified
+    {
+        return Err(STATUS_INVALID_ARGUMENT.into());
+    }
+    let delay = |delay_ms| Some(Decision::RetryAfter(RetryAfter { delay_ms }));
+    let decision = match req.http_status {
+        Some(429) if req.retry_after_ms == Some(15_000) && req.remaining_budget_ms.is_none() => {
+            delay(Some(0))
+        }
+        Some(500) => None,
+        Some(501) => delay(None),
+        Some(502) => return Err(STATUS_PERMISSION_DENIED.into()),
+        Some(503) => return Err(STATUS_INTERNAL.into()),
+        Some(504) => delay(Some(req.max_delay_ms + 1)),
+        None if req.retry_after_ms == Some(0) && req.remaining_budget_ms == Some(2000) => {
+            delay(Some(1))
+        }
+        _ => Some(Decision::Stop(Stop {})),
+    };
+    Ok(RetryResponse { decision }.encode_to_vec())
+}
+
+impl provider::Handler<CallContext<'_>, AttachmentData> for Decisions {
+    async fn execute(
+        &self,
+        _: &CallContext<'_>,
+        req: Packet<ExecuteCapabilityRequest, AttachmentData>,
+    ) -> Result<Packet<ExecuteCapabilityResponse, AttachmentData>, CallError> {
+        let msg = req.message;
+        if msg.mount_point.is_some() || !req.attachments.is_empty() {
+            return Err(STATUS_INVALID_ARGUMENT.into());
+        }
+        let payload = match msg.handle {
+            1 if msg.exact == Some(retry_decide()) => decide(&msg.payload)?,
+            _ => return Err(STATUS_INVALID_ARGUMENT.into()),
+        };
+        Ok(Packet::new(ExecuteCapabilityResponse {
+            exact: msg.exact,
+            payload,
+            ..Default::default()
+        }))
+    }
+}
+
+hya_bus::export_native_bundle_v3!(Decisions, id = "test/bus-engine", version = "1.0.0");

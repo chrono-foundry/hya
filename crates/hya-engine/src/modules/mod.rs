@@ -7,7 +7,7 @@ pub use context::{
     ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,
     ContextOrigin, ContextPart, ContextPlan, ContextUnit, ResultLimit,
 };
-pub use error::ModuleError;
+pub use error::{ModuleBinding, ModuleError, module_fallback_summary};
 
 pub use retry::{
     BuiltinRetry, NoRetry, RetryDecision, RetryFailure, RetryFailureClass, RetryInput, RetryPhase,

@@ -130,6 +130,7 @@ reasoning = "medium"
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `context` | `{token_accounting?, compact_max_context?}` | `{token_accounting = "auto", compact_max_context = 400000}` | Context window occupancy accounting and auto-compaction window cap. |
+| [`engine`](#engine-modules) | `{ modules?, module_policy? }` | Built-in | Choose a policy bundle by ID in user settings or a user-selected profile. |
 | `provider_retry` | `{max_attempts?, backoff_base_ms?, backoff_max_ms?}` | Engine defaults | Global retry budget for upstream provider routes. |
 | `catalog_scopes` | `{directory_max?, project_max?, max?, idle_ttl_secs?}` | `{directory_max = 1024, project_max = 32, idle_ttl_secs = 1800}` | Cached Directory and Project catalog overlay limits. |
 | `projection_cache_budget_bytes` | `u64` (`>= 1`) | `1610612736` (1.5 GiB) | In-memory byte budget for folded session projections. |
@@ -358,6 +359,46 @@ max_files = 500
 ```
 
 </details>
+
+### Engine modules
+
+An enabled bundle can supply a particular decision to Hya's engine. For example, use an installed `acme/retry` bundle to decide whether to retry an interrupted model round.
+
+```toml
+[engine.modules]
+retry = "acme/retry"
+
+[engine.module_policy.retry]
+on_failure = "builtin"
+timeout_ms = 1500
+max_output_bytes = 1024
+```
+
+Omit a slot to inherit its implementation. Set it to `"builtin"` to restore Hya's implementation. Policy fields inherit individually from the user file through the selected profile's ancestors to the profile itself. Edit the files directly. Projects, profiles chosen by a project and client settings edits cannot set these values. The engine and its main loop are fixed. `--bare` skips bundle selections with a warning.
+
+Hya checks every selection at startup. A missing, disabled, scoped or incompatible provider fails validation. The first operation that needs a module binds all slots for the root session and its children. Edit your settings to change the selection for sessions that have yet to use a module. Existing bindings survive `/reload` and upgrades until the root session closes. Archiving and reopening the root makes a fresh selection. Disabling a provider revokes access immediately on publication and cancels calls in flight. A lost instance cannot be replaced within its binding.
+
+| Slot | Input and decision | Default timeout | Default output limit |
+| --- | --- | ---: | ---: |
+| `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1500 ms | 1024 bytes |
+
+Each slot accepts a positive `timeout_ms` and `max_output_bytes`. Turn time and transport limits still apply. The retry delay itself runs under the turn deadline. The default `on_failure = "error"` stops retries with the original model error if the policy fails. With `"builtin"`, Hya can recompute a failed decision once on the same input while time and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+
+#### Access to conversation content
+
+Selecting a module grants no access to sensitive content. Grant each bundle only the data it needs. The independent scopes are `context` for the model context, `history` for history to compact, and `answer_tail` for the end of an answer. Retry decisions need none of these.
+
+```toml
+[engine.grants.official]
+"hya/example" = ["context"]
+
+[engine.grants.by_id]
+"acme/id" = ["history", "answer_tail"]
+```
+
+Hya verifies the official origin and matches the full ID for `official` grants. The two tables never share grants. **Use `by_id` at your own risk.** For local and third-party bundles Hya checks only the full ID and scope. It cannot authenticate the publisher. An upgrade or replacement with the same ID can read the granted data even if a different person supplied it. Remove the grant and reload before installing a replacement you do not trust.
+
+[Implement a policy using hya-bus](../developers/hya-bus.md#engine-decisions).
 
 ### `context` & `provider_retry`
 

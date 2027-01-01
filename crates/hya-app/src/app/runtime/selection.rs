@@ -245,7 +245,11 @@ pub async fn resolve_runtime_at(
             Ok(r) => r,
             Err(e) => {
                 eprintln!("hya: config error ({e:#}); using the offline provider");
-                offline_runtime_at(model_override, kinds, source.clone(), config_file.clone())
+                let mut offline =
+                    offline_runtime_at(model_override, kinds, source.clone(), config_file.clone());
+                // Provider resolution cannot discard the user's module selection.
+                offline.settings.file.engine = config::engine_config(&config_file, &profile)?;
+                offline
             }
         },
     };

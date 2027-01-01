@@ -180,6 +180,22 @@ The bus changes no other check. Tool permissions, project trust, agent effect ce
 
 </details>
 
+## Engine decisions
+
+A [user-selected module](../reference/configuration.md#engine-modules) supplies decisions through pure operations. Hya matches the enabled bundle ID and exact operation contract in the global publication. Mount priority and `replaces` do not participate. The host keeps execution, cancellation, timing and event authority. Pure calls cannot use session callbacks, delegate or prepare events. Native code runs in the host process, so only install code you trust.
+
+Use the [generated Rust or TypeScript contracts](native-abi.md#engine-bus-contracts) from `proto/hya/engine/`. ProcessBus carries binary protobuf in `payload_base64`. Native providers echo the exact spec in the response.
+
+### Round retry
+
+Advertise the unary `engine.retry/decide` major 1, revision 1 capability with `hya_bus::offer(&mut desc, 1, "retry", false, [hya_bus::engine::retry_decide()])`. A process bundle declares the same pure contract using `RETRY_DECIDE`. Decode `RetryRequest` and return one `RetryResponse` decision.
+
+- `failure_class` is transient, interrupted body or truncated body. `failure_phase` is before the stream or in the stream. `http_status` and `retry_after_ms` are optional. Credentials, route details and raw errors stay with Hya.
+- `retries_used` starts at zero. `max_retries` counts extra attempts in the current sequence. `suggested_delay_ms` comes from the host schedule. The provider hint is advisory. `remaining_budget_ms` is absent without a deadline and excludes the final window.
+- Return `stop` or `retry_after` with an explicit `delay_ms` between zero and `max_delay_ms` inclusive. Hya rechecks that the wait fits strictly inside the remaining time. The policy never sleeps or sends requests. An accepted retry reuses the prepared model request and records a single `round_retry` event.
+
+Rust hosts can use `SessionEngine::with_retry_policy` and `with_context_builder` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
+
 ## Decorator Delegation (`invoke_next`) & Effect Ceiling Guard
 
 - **Stack delegation (`bus::invoke_next`):** The owner of an `ExclusiveStack` layer passes a call to the layer directly below its own, in the **same session-pinned snapshot**. See [Calling and delegating](#calling-and-delegating).

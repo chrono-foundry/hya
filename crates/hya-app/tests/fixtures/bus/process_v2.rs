@@ -15,7 +15,7 @@ const PURE_CALC_SHA: &str = "050505050505050505050505050505050505050505050505050
 
 const PROCESS_TS: &str = include_str!("../../../../../bundle/shared/hya-bus-process/process.ts");
 
-fn js_bundle_catalog(
+pub(super) fn js_bundle_catalog(
     id: &str,
     namespace: &str,
     extra_manifest: &str,
