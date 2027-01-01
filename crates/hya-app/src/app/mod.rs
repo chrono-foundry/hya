@@ -27,6 +27,7 @@ pub mod commands;
 pub mod config;
 pub mod control;
 mod defaults;
+mod engine_modules;
 mod file_changes;
 pub mod files;
 #[cfg(all(unix, feature = "native-v3"))]

@@ -21,6 +21,7 @@ fn descriptor(root: &Path, source: &str, name: &str) -> Result<Vec<PathBuf>> {
 pub fn run(_args: Vec<String>) -> Result<()> {
     let root = crate::workspace::root();
     let protos = descriptor(&root, "proto/hya/v2", "hya-v2-descriptor.bin")?;
+    crate::gen_engine::generate(&root)?;
     let c = parse_contract(&protos)?;
     crate::workspace::write_file(
         &root.join("target/xtask/grpc_generated.rs"),

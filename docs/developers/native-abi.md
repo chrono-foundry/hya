@@ -865,6 +865,31 @@ id = "acme-coder-1"
 
 </div>
 
+### Engine Bus contracts
+
+A bundle offers one exact business contract per operation. The user must
+select its bundle ID. Use the generated `hya_bus::engine::retry_decide()`
+specification to register `engine.retry/decide` with `hya_bus::offer`.
+Implement `CapabilityProvider.Execute` in pure mode and echo the exact
+specification. Decode `retry::RetryRequest` and encode
+`retry::RetryResponse` using `hya_bus::engine::Message`. An explicit
+`RetryAfter { delay_ms: Some(0) }` means retry immediately. An absent delay
+is invalid. A ProcessBus provider can import `RETRY_DECIDE` from
+`bundle/shared/hya-bus-process/engine.gen.ts` and use the same protobuf
+payloads in `payload_base64`.
+
+The source of these messages is `proto/hya/engine`. Run
+`cargo run -p xtask -- gen-api` to rebuild the Rust messages, offer
+constructors and TypeScript constants from a shared descriptor. With the pinned vendored
+compiler, hash the length-delimited method descriptor followed by its
+transitively referenced types in fully qualified name order. Each type
+contributes its name as a length-delimited protobuf string wrapper, a
+one-byte kind (1 for messages, 2 for enums) and its length-delimited
+descriptor. Declaration order within a type matters. File paths, comments
+and unrelated methods are excluded. Change the affected business revision
+when publishing an incompatible contract. The native dispatch table and
+`hya.v2` protocol have separate version rules.
+
 ## Verifying & Checking Compatibility
 
 Native ABI v3 evolves strictly additively within major version `3`: new methods and fields bump an interface's `revision`, unknown fields are ignored, and deprecated methods/fields carry a `Deprecation` notice in `Negotiate` with a `removed_after` window of **at least three host minor releases**. Gate optional newer methods at runtime with `ctx.has_interface(interface_id, min_revision)`.

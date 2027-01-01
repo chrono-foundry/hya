@@ -23,6 +23,9 @@ pub use serde_json;
 
 pub mod bus;
 pub mod conduit;
+/// Exact Engine Bus offers and their protobuf messages.
+#[rustfmt::skip]
+pub mod engine;
 mod driver_route;
 pub mod reducer;
 mod support;

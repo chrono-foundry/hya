@@ -1,0 +1,38 @@
+syntax = "proto3";
+package hya.engine.retry.v1;
+
+enum FailureClass {
+  FAILURE_CLASS_UNSPECIFIED = 0;
+  TRANSIENT = 1;
+  INTERRUPTED_BODY = 2;
+  TRUNCATED_BODY = 3;
+}
+enum FailurePhase {
+  FAILURE_PHASE_UNSPECIFIED = 0;
+  BEFORE_STREAM = 1;
+  IN_STREAM = 2;
+}
+message RetryRequest {
+  FailureClass failure_class = 1;
+  FailurePhase failure_phase = 2;
+  optional uint32 http_status = 3;
+  optional uint64 retry_after_ms = 4;
+  uint32 retries_used = 5;
+  uint32 max_retries = 6;
+  uint64 suggested_delay_ms = 7;
+  uint64 max_delay_ms = 8;
+  optional uint64 remaining_budget_ms = 9;
+}
+message RetryResponse {
+  message Stop {}
+  message RetryAfter { optional uint64 delay_ms = 1; }
+  oneof decision {
+    Stop stop = 1;
+    RetryAfter retry_after = 2;
+  }
+}
+
+// Business messages carried by a pure Bus offer. No new transport service.
+service Retry {
+  rpc Decide(RetryRequest) returns (RetryResponse);
+}

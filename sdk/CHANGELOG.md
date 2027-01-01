@@ -1,5 +1,9 @@
 # 5.0.0 (major)
 
+- Rust bundles can use `hya_bus::engine::retry_decide()` and the protobuf
+  messages in `hya_bus::engine::retry` for a pure round retry policy. These
+  are independent Bus contracts. Existing ABI v3 bundles need no changes.
+
 - The Rust SDK adds `Sdk::health()` to read daemon health and capabilities
   without loading the full bootstrap response. `Sdk::for_local_daemon` and
   `RemoteTarget::new` skip loading system trust roots for direct `http://`

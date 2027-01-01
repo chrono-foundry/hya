@@ -1838,6 +1838,7 @@ name = "hya-bundle-sdk"
 version = "5.0.0"
 dependencies = [
  "hya-native-v3-wire",
+ "prost",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -6206,6 +6207,7 @@ dependencies = [
  "once_cell",
  "proc-macro2",
  "prost",
+ "prost-build",
  "prost-types",
  "quote",
  "regex",
@@ -6214,6 +6216,7 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_norway",
+ "sha2",
  "simd-adler32",
  "slab",
  "syn 2.0.119",

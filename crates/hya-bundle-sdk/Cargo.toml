@@ -21,6 +21,7 @@ path = "tests/it/main.rs"
 workspace = true
 
 [dependencies]
+prost.workspace = true
 hya-native-v3-wire = { path = "../hya-native-v3-wire", features = ["bundle-runtime"] }
 serde_json.workspace = true
 tokio.workspace = true

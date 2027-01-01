@@ -7,6 +7,8 @@ mod boundary;
 #[cfg(feature = "codegen")]
 mod gen_api;
 #[cfg(feature = "codegen")]
+mod gen_engine;
+#[cfg(feature = "codegen")]
 mod gen_native;
 #[cfg(feature = "codegen")]
 mod gen_plugin;
