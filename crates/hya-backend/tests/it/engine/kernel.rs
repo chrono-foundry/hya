@@ -1553,6 +1553,29 @@ async fn retry_backoff_nine_attempt_bound_and_round_reset() {
         .clock
         .assert_waits(&[5, 10, 20, 40, 60, 60, 60, 60, 5, 10, 20, 40, 60, 60, 60, 60]);
     assert_eq!(flaky.requests.lock().unwrap().len(), 18);
+    let notices: Vec<_> = fx
+        .log()
+        .await
+        .iter()
+        .filter_map(|event| {
+            let Event::Extension {
+                bundle,
+                kind,
+                payload,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            let retry = kernel::round_retry::RoundRetry::parse(bundle, kind, payload)?;
+            Some((retry.attempt, retry.max_attempts, retry.wait.as_secs()))
+        })
+        .collect();
+    let sequence: Vec<_> = (1..=8)
+        .zip(backoff)
+        .map(|(attempt, wait)| (attempt, 8, wait))
+        .collect();
+    assert_eq!(notices, sequence.repeat(2));
 }
 
 async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhaustion() {
@@ -4403,8 +4426,11 @@ async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrit
 }
 
 async fn a6_harness_rewrite_and_restart() {
-    let fx = fixture(
-        "a6",
+    let dir = super::support::TestDir::new("a6");
+    let db = dir.path().join("session.db");
+    let db = db.to_str().unwrap();
+    let fx = fixture_with_store(
+        dir.path().to_path_buf(),
         FakeProvider::scripted_turns(vec![
             vec![
                 FakeStep::Reasoning("look before acting".into()),
@@ -4421,6 +4447,7 @@ async fn a6_harness_rewrite_and_restart() {
             text("checked"),
         ])
         .with_max_context(4_000),
+        SessionStore::connect(db).await.unwrap(),
     )
     .await;
     fx.expect_stop("go").await;
@@ -4511,6 +4538,50 @@ async fn a6_harness_rewrite_and_restart() {
         attempts += 1;
     }
     assert_eq!(attempts, turn_requests.len());
+    let trace: Vec<_> = log
+        .iter()
+        .filter_map(|event| {
+            Some(match event {
+                Event::StepStarted { .. } => "start",
+                Event::ToolCallRequested { .. } => "call",
+                Event::StepFinished { .. } => "end",
+                Event::PermissionBatchDecided { batch, .. } => {
+                    assert_eq!(
+                        (batch.allowed_count, batch.denied_count, batch.pending_count),
+                        (1, 0, 0)
+                    );
+                    "allow"
+                }
+                Event::ToolResult {
+                    authorization: None,
+                    ..
+                } => "result",
+                Event::UsageRecorded { .. } => "usage",
+                Event::ContextCompacted {
+                    step_cut: Some(_), ..
+                } => "fold",
+                Event::MessageFinished {
+                    role: Role::Assistant,
+                    finish: FinishReason::Stop,
+                    ..
+                } => "stop",
+                _ => return None,
+            })
+        })
+        .collect();
+    assert_eq!(
+        trace,
+        [
+            "start", "call", "usage", "end", "allow", "result", "fold", "start", "end", "stop"
+        ]
+    );
+    let expected = Projection::from_events(&envelopes);
+    let usage = expected.session.usage.total();
+    assert_eq!((usage.input, usage.output), (3600, 20));
+    let session = fx.session;
+    drop(fx);
+    let reopened = SessionStore::connect(db).await.unwrap();
+    assert_eq!(reopened.read_projection(session).await.unwrap(), expected);
 }
 
 async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {

@@ -42,6 +42,7 @@ enum RetryItem {
     Tool,
     Error,
     Interrupted,
+    Pending,
     Fatal,
 }
 
@@ -149,6 +150,7 @@ impl Provider for ScriptedRetryProvider {
                     input: json!({}),
                     provider_data: None,
                 })),
+                RetryItem::Pending => return Ok(Box::pin(stream::pending())),
                 RetryItem::Interrupted => out.push(Err(ProviderError::StreamInterrupted(
                     "connection closed".into(),
                 ))),
@@ -463,6 +465,85 @@ async fn terminal_failure_and_retry_exhaustion_close_once() -> Result<(), Box<dy
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn steering_restarts_retry_count_without_completing_a_round() {
+    use hya_backend::tool::host_runtime::TurnStart;
+    let (engine, agent, session, opens) = retry_fixture(
+        vec![
+            vec![RetryItem::Interrupted],
+            vec![RetryItem::Pending],
+            vec![RetryItem::Interrupted],
+            vec![RetryItem::Text("redirected")],
+        ],
+        true,
+    )
+    .await;
+    let prompt = engine
+        .read_projection(session)
+        .await
+        .unwrap()
+        .session
+        .messages[0]
+        .id;
+    let cancel = CancellationToken::new();
+    let turn = engine
+        .admit_prompt_turn::<CoreError>(
+            session,
+            TurnStart::IfIdle,
+            &cancel,
+            prompt,
+            true,
+            None,
+            async { Ok(Some(prompt)) },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = engine.bus().subscribe();
+    let steer = async {
+        while !matches!(
+            events.recv().await.unwrap().event,
+            Event::StepStarted { step: 1, .. }
+        ) {}
+        engine
+            .steer_turn(session, prompt, "redirect".into(), vec![], None)
+            .await
+            .unwrap()
+    };
+    let run = engine.run_admitted_turn(turn, &agent, cancel, &[], None, None);
+    let (finish, outcome) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, steer) })
+            .await
+            .unwrap();
+    assert!(matches!(
+        outcome,
+        hya_backend::engine::SteerOutcome::Injected { .. }
+    ));
+    assert_eq!(finish.unwrap(), FinishReason::Stop);
+    assert_eq!(*opens.lock().unwrap(), 4);
+    let log = engine.replay(session).await.unwrap();
+    let retries = log
+        .iter()
+        .filter_map(|row| match &row.event {
+            Event::Extension {
+                bundle,
+                kind,
+                payload,
+                ..
+            } => kernel::round_retry::RoundRetry::parse(bundle, kind, payload),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 2);
+    assert_ne!(retries[0].message, retries[1].message);
+    for retry in retries {
+        assert_eq!(
+            (retry.attempt, retry.max_attempts, retry.wait),
+            (1, 8, Duration::ZERO)
+        );
+    }
 }
 
 async fn cancellation_during_backoff_is_prompt() -> Result<(), Box<dyn std::error::Error>> {
