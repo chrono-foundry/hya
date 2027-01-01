@@ -1610,6 +1610,16 @@ impl Harness for EngineHarness<'_> {
             );
             self.s.feedback_tail = window
                 .and_then(|w| kernel::request::fit_tool_feedback(&mut req, view.projection, w));
+            // A hook can replace the entire conversation. Preview ranking and
+            // artifact provenance still come from the authorized input.
+            let readable = |tc: &TurnContext, tools: &[ToolSchema]| {
+                tools.iter().any(|tool| {
+                    let tool = tc.resources.resolve_tool(tool.name.as_str());
+                    tool.is_some_and(|t| t.contract.uri == Some(crate::tool::UriAccess::Read))
+                })
+            };
+            let preview = (self.tc.engine.action_mode.is_none() && readable(&self.tc, &req.tools))
+                .then(|| crate::core_kernel::output_cap::PreviewSources::capture(&req.messages));
             if let Some(hooks) = self
                 .engine
                 .active_hook_dispatcher(self.session)
@@ -1627,6 +1637,12 @@ impl Harness for EngineHarness<'_> {
                         &mut req,
                     )
                     .await;
+                let start = self
+                    .s
+                    .request_edits
+                    .unchanged_messages(req.messages.len())
+                    .unwrap_or(0);
+                messages::validate_hook_history(&req.messages, start)?;
             }
             let tracked = !self.s.request_edits.untracked && self.s.request_edits.tools.is_none();
             let same_prompt = tracked && req.system.as_deref() == Some(self.prompt.system.as_str());
@@ -1638,23 +1654,19 @@ impl Harness for EngineHarness<'_> {
             );
             // Actions owns a lossless JSON/table view of successful commands.
             // Only select excerpts when the model can also request a reread.
-            self.s.preview = (self.tc.engine.action_mode.is_none()
-                && req.tools.iter().any(|tool| {
-                    let tool = self.tc.resources.resolve_tool(tool.name.as_str());
-                    tool.is_some_and(|t| t.contract.uri == Some(crate::tool::UriAccess::Read))
-                }))
-            .then(|| {
-                let window =
-                    self.routes.resolve(&self.model).as_deref().map(|route| {
+            self.s.preview = preview
+                .filter(|_| tracked || readable(&self.tc, &req.tools))
+                .map(|sources| {
+                    let window = self.routes.resolve(&self.model).as_deref().map(|route| {
                         rewrite_host::resolved_window(route, self.compact_max_context)
                     });
-                let remaining = window.filter(|w| w.max_context != 0).map_or(16000, |w| {
-                    (w.max_context as usize)
-                        .saturating_sub(self.s.request_tokens.estimate(&req, w))
-                        .saturating_sub(req.max_output_tokens.unwrap_or_default() as usize)
+                    let remaining = window.filter(|w| w.max_context != 0).map_or(16000, |w| {
+                        (w.max_context as usize)
+                            .saturating_sub(self.s.request_tokens.estimate(&req, w))
+                            .saturating_sub(req.max_output_tokens.unwrap_or_default() as usize)
+                    });
+                    sources.with_budget(remaining)
                 });
-                crate::core_kernel::output_cap::ModelResults::new(remaining, &req.messages)
-            });
             self.s
                 .request_bodies
                 .begin_request(unchanged.unwrap_or(0), tracked.then_some(self.s.prompt_rev));

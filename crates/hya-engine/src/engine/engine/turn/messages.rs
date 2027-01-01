@@ -17,6 +17,61 @@ use crate::provider::ReasoningEffort;
 use crate::tool::{NAMESPACE_SEPARATOR, TargetAction, TargetSource, ToolPermission};
 use hya_domain::domain::{AgentName, ConfigGeneration, Event, MessageId, SessionId};
 
+/// The history hook owns the edited suffix, including deletion of the
+/// original input. Each tool part encodes a call and its paired outcome.
+pub(super) fn validate_hook_history(
+    messages: &[hya_domain::domain::Message],
+    start: usize,
+) -> Result<(), crate::core_kernel::CoreError> {
+    use hya_domain::domain::{Message, Part, ToolPartState};
+    let invalid = || crate::core_kernel::CoreError::Invalid("invalid chat.params history".into());
+    if messages.is_empty() {
+        return Err(invalid());
+    }
+    for message in &messages[start..] {
+        match message {
+            Message::System { .. } => {}
+            Message::User { parts, .. } => {
+                if parts.is_empty()
+                    || parts
+                        .iter()
+                        .any(|p| !matches!(p, Part::Text { .. } | Part::Media { .. }))
+                {
+                    return Err(invalid());
+                }
+            }
+            Message::Assistant {
+                parts,
+                last_step_start,
+                ..
+            } => {
+                if last_step_start.is_some_and(|i| i > parts.len()) {
+                    return Err(invalid());
+                }
+                let mut calls = std::collections::HashSet::new();
+                for part in parts {
+                    if let Part::Tool {
+                        call_id,
+                        name,
+                        state,
+                        ..
+                    } = part
+                        && (name.as_str().is_empty()
+                            || !calls.insert(call_id)
+                            || !matches!(
+                                state,
+                                ToolPartState::Completed { .. } | ToolPartState::Error { .. }
+                            ))
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn delivery_tool<'a>(
     res: &CompiledResourceView,
     offered: &'a [ToolSchema],

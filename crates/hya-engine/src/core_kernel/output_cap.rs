@@ -12,10 +12,15 @@ pub struct ModelResults {
     pub recent: Vec<ArtifactId>,
 }
 
-impl ModelResults {
+pub(crate) struct PreviewSources {
+    intent: String,
+    recent: Vec<ArtifactId>,
+}
+
+impl PreviewSources {
     // Derive the working set from this request only. Don't enumerate files,
     // persist prompt text, or create another durable session history.
-    pub fn new(remaining: usize, messages: &[Message]) -> Self {
+    pub(crate) fn capture(messages: &[Message]) -> Self {
         let intent = current_turn_start(messages)
             .and_then(|i| match &messages[i] {
                 Message::User { parts, .. } => Some(
@@ -67,9 +72,13 @@ impl ModelResults {
             })
             .take(4)
             .collect();
-        Self {
-            preview: Preview::new(remaining, intent),
-            recent,
+        Self { intent, recent }
+    }
+
+    pub(crate) fn with_budget(self, remaining: usize) -> ModelResults {
+        ModelResults {
+            preview: Preview::new(remaining, self.intent),
+            recent: self.recent,
         }
     }
 }
@@ -150,7 +159,7 @@ mod tests {
             finish: None,
             tokens: None,
         };
-        let model = ModelResults::new(16000, &[message]);
+        let model = PreviewSources::capture(&[message]).with_budget(16000);
         assert_eq!(
             model
                 .recent
@@ -159,7 +168,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["5", "4", "3", "2"]
         );
-        assert!(ModelResults::new(16000, &[]).recent.is_empty());
+        assert!(
+            PreviewSources::capture(&[])
+                .with_budget(16000)
+                .recent
+                .is_empty()
+        );
     }
 
     #[test]

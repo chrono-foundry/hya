@@ -299,3 +299,99 @@ async fn omitting_current_input_fails_before_hooks_and_provider() {
     assert!(provider.requests().is_empty());
     assert!(observe.0.lock().unwrap().is_empty());
 }
+
+struct Rewrite(bool);
+impl NativeHook for Rewrite {
+    fn id(&self) -> &str {
+        "rewrite"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ChatParams]
+    }
+}
+
+impl ChatParamsHook for Rewrite {
+    fn patch_chat_params<'a, 'b>(
+        &'a self,
+        _: &'a ChatParamsContext,
+        state: &'a mut ChatParamsState<'b>,
+    ) -> BoxFuture<'a, ()> {
+        use crate::engine::hooks::ChatParamsScope;
+        use hya_domain::domain::{MessageId, PartId, ToolCallId, ToolName, ToolPartState};
+        Box::pin(async move {
+            assert_eq!(lines(&state.request().messages), ["original"]);
+            let part = if self.0 {
+                Part::Tool {
+                    id: PartId::new(),
+                    call_id: ToolCallId::new(),
+                    name: ToolName::new("read"),
+                    state: ToolPartState::Running {
+                        input: serde_json::Value::Null,
+                    },
+                    provider_data: None,
+                }
+            } else {
+                Part::Text {
+                    id: PartId::new(),
+                    text: "replacement".into(),
+                }
+            };
+            state.replace_messages(
+                ChatParamsScope::FullHistory,
+                vec![Message::User {
+                    id: MessageId::new(),
+                    parts: vec![part],
+                }],
+            );
+        })
+    }
+}
+
+#[tokio::test]
+async fn history_hook_can_replace_the_current_input_but_cannot_forge_a_tool_batch() {
+    for invalid in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FakeProvider::scripted(FakeStep::text_round("done")));
+        let hook = Arc::new(Rewrite(invalid));
+        let host = engine(provider.clone())
+            .await
+            .with_context_builder(Arc::new(Relevant(AtomicUsize::new(0))))
+            .with_hook_chain(HookChain::new(vec![
+                HookEntry::new(hook.clone()).with_chat_params_hook(hook),
+            ]));
+        let session = host
+            .create(fixtures::project(
+                None,
+                "resident",
+                "fake",
+                dir.path().to_string_lossy(),
+            ))
+            .await
+            .unwrap();
+        host.admit_user_prompt(session, "original".into())
+            .await
+            .unwrap();
+        let result = host
+            .run_turn(
+                session,
+                &fixtures::agent("resident", "fake", dir.path().into()),
+                CancellationToken::new(),
+            )
+            .await;
+        if invalid {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid chat.params history")
+            );
+            assert!(provider.requests().is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(lines(&provider.requests()[0].messages), ["replacement"]);
+        }
+        let events = host.replay(session).await.unwrap();
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(serialized.contains("original") && !serialized.contains("replacement"));
+    }
+}
