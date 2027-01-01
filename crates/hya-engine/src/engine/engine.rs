@@ -3,6 +3,8 @@ mod additional_roots_tests;
 mod admission;
 pub(crate) mod bundle_sessions;
 #[cfg(test)]
+mod context_tests;
+#[cfg(test)]
 mod event_publication_tests;
 mod events;
 mod executions;
@@ -265,6 +267,15 @@ impl SessionEngine {
     /// Replace only the policy for retrying interrupted model rounds.
     pub fn with_retry_policy(mut self, policy: Arc<dyn crate::modules::RetryPolicy>) -> Self {
         Arc::make_mut(&mut self.modules).retry = Some(policy);
+        self
+    }
+
+    /// Select the temporary base request independently of the chat.params chain.
+    pub fn with_context_builder(
+        mut self,
+        builder: Arc<dyn crate::modules::ContextBuilder>,
+    ) -> Self {
+        Arc::make_mut(&mut self.modules).context = Some(builder);
         self
     }
 

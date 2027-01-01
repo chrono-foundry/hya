@@ -1,3 +1,5 @@
+pub(crate) mod context;
+
 use super::transcript::{
     AGENT, CRITERIA_CHECKPOINT, View, is_completion_check, is_empty_turn_notice,
 };
@@ -1430,37 +1432,55 @@ impl RequestTokenEstimate {
         let overhead = self
             .overhead
             .unwrap_or_else(|| a.estimate_request(&[], req.system.as_deref(), &req.tools, p));
-        let entry_idx = if let Some(idx) = self
-            .prefixes
-            .iter()
-            .position(|e| e.policy == p && e.sends_tool_images == img)
-        {
-            idx
-        } else {
-            self.prefixes.push(TokenPrefixCache::new(p, img));
-            self.prefixes.len() - 1
-        };
-        let entry = &mut self.prefixes[entry_idx];
-        let msgs = &req.messages;
-        let (turn, last_a) = entry.clamp_for_messages(msgs);
-        let mut prefix = entry.cumulative.last().copied().unwrap_or_default();
-        for (i, msg) in msgs.iter().enumerate().skip(entry.cumulative.len()) {
+        let entry = score_prefixes(
+            &mut self.prefixes,
+            &req.messages,
+            &a,
+            p,
+            img,
             #[cfg(test)]
-            {
-                self.scored_messages += 1;
-            }
-            let cost = score_alone(&a, p, msg, i, turn, img && last_a != Some(i));
-            let provider = p == ReasoningReplayPolicy::ProviderData;
-            prefix = prefix.append(cost, provider && i > 0 && same_assistant(msgs, i - 1, i));
-            if provider && let Message::Assistant { parts, tokens, .. } = msg {
-                prefix.apply_provider_usage(&a, parts, *tokens);
-            }
-            entry.cumulative.push(prefix);
-        }
-        let c = overhead + prefix.total;
+            &mut self.scored_messages,
+        );
+        let c = overhead + entry.cumulative.last().map_or(0, |prefix| prefix.total);
         self.cached.push((p, img, c));
         c
     }
+}
+
+fn score_prefixes<'a>(
+    prefixes: &'a mut Vec<TokenPrefixCache>,
+    msgs: &[Message],
+    a: &TokenAccounting,
+    p: ReasoningReplayPolicy,
+    img: bool,
+    #[cfg(test)] scored_messages: &mut usize,
+) -> &'a TokenPrefixCache {
+    let entry_idx = if let Some(idx) = prefixes
+        .iter()
+        .position(|e| e.policy == p && e.sends_tool_images == img)
+    {
+        idx
+    } else {
+        prefixes.push(TokenPrefixCache::new(p, img));
+        prefixes.len() - 1
+    };
+    let entry = &mut prefixes[entry_idx];
+    let (turn, last_a) = entry.clamp_for_messages(msgs);
+    let mut prefix = entry.cumulative.last().copied().unwrap_or_default();
+    for (i, msg) in msgs.iter().enumerate().skip(entry.cumulative.len()) {
+        #[cfg(test)]
+        {
+            *scored_messages += 1;
+        }
+        let cost = score_alone(a, p, msg, i, turn, img && last_a != Some(i));
+        let provider = p == ReasoningReplayPolicy::ProviderData;
+        prefix = prefix.append(cost, provider && i > 0 && same_assistant(msgs, i - 1, i));
+        if provider && let Message::Assistant { parts, tokens, .. } = msg {
+            prefix.apply_provider_usage(a, parts, *tokens);
+        }
+        entry.cumulative.push(prefix);
+    }
+    entry
 }
 
 /// Give the domain estimator one batch with the same replay context it

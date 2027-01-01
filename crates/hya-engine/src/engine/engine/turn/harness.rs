@@ -23,7 +23,10 @@ use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::effort_fallback::{
     EffortLimits, is_unsupported_effort_error, split_effort, with_effort,
 };
-use crate::core_kernel::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
+use crate::core_kernel::kernel::request::{
+    RenderedTranscriptCache, RequestTokenEstimate,
+    context::{ContextEdits, ContextRequest},
+};
 use crate::core_kernel::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::engine::RuntimeGeneration;
 use crate::engine::hooks::chat_params::ChatParamsEdits;
@@ -455,6 +458,7 @@ struct HarnessState {
     transcript: RenderedTranscriptCache,
     request_bodies: RequestBodyCache,
     request_edits: ChatParamsEdits,
+    context_edits: Option<ContextEdits>,
     feedback_tail: Option<(usize, Message)>,
     tool_state: ToolState,
     root_session: Option<SessionId>,
@@ -484,6 +488,19 @@ struct HarnessState {
     failed_steps: Vec<(EffortAttempt, String)>,
     /// An accepted stream of this round rejected the effort later.
     rejected_in_stream: bool,
+}
+
+impl HarnessState {
+    fn unchanged(&self, len: usize) -> Option<usize> {
+        let mut prefix = self.request_edits.unchanged_messages(len)?;
+        if let Some((idx, _)) = &self.feedback_tail {
+            prefix = prefix.min(*idx);
+        }
+        if let Some(edits) = &self.context_edits {
+            prefix = prefix.min(edits.unchanged);
+        }
+        Some(prefix)
+    }
 }
 
 #[derive(Clone)]
@@ -1540,20 +1557,43 @@ impl Harness for EngineHarness<'_> {
                 .tools
                 .take()
                 .unwrap_or_else(|| std::mem::take(&mut self.s.offered));
+            let window = self
+                .routes
+                .resolve(&self.model)
+                .as_deref()
+                .map(|route| rewrite_host::resolved_window(route, 0));
+            let messages = if let Some(builder) = self.tc.engine.modules.context.as_deref() {
+                let preempt = self.sampling_preempt();
+                let request = ContextRequest {
+                    builder,
+                    identity: "embedded",
+                    projection: view.projection,
+                    model: &self.model,
+                    window,
+                    overhead: self.prompt.overhead_tokens,
+                    system: &self.prompt.system,
+                    tools: &tools,
+                };
+                let (messages, edits) = tokio::select! {
+                    biased;
+                    () = self.tc.cancel.cancelled() => return Err(CoreError::Cancelled),
+                    () = kernel::wait_preempt(preempt.as_ref()) => return Err(CoreError::Cancelled),
+                    result = self.s.transcript.build_context(request) => result.map_err(|e| CoreError::Invalid(format!("context builder: {e}")))?,
+                };
+                self.s.context_edits = edits;
+                messages
+            } else {
+                self.s.transcript.take_messages()
+            };
             let mut req = kernel::request::request_with_messages(
                 &self.prompt.system,
                 tools,
                 &self.model,
-                self.s.transcript.take_messages(),
+                messages,
                 effort,
             );
-            self.s.feedback_tail = self.routes.resolve(&self.model).and_then(|route| {
-                kernel::request::fit_tool_feedback(
-                    &mut req,
-                    view.projection,
-                    rewrite_host::resolved_window(&route, 0),
-                )
-            });
+            self.s.feedback_tail = window
+                .and_then(|w| kernel::request::fit_tool_feedback(&mut req, view.projection, w));
             if let Some(hooks) = self
                 .engine
                 .active_hook_dispatcher(self.session)
@@ -1574,16 +1614,7 @@ impl Harness for EngineHarness<'_> {
             }
             let tracked = !self.s.request_edits.untracked && self.s.request_edits.tools.is_none();
             let same_prompt = tracked && req.system.as_deref() == Some(self.prompt.system.as_str());
-            let unchanged = self
-                .s
-                .request_edits
-                .unchanged_messages(req.messages.len())
-                .map(|u| {
-                    self.s
-                        .feedback_tail
-                        .as_ref()
-                        .map_or(u, |(idx, _)| u.min(*idx))
-                });
+            let unchanged = self.s.unchanged(req.messages.len());
             self.s.request_tokens = self.s.transcript.request_tokens(
                 &req,
                 unchanged,
@@ -1617,15 +1648,7 @@ impl Harness for EngineHarness<'_> {
 
     fn request_sha256(&mut self, req: &CompletionRequest) -> Result<String, CoreError> {
         let e = &self.s.request_edits;
-        let unchanged = e
-            .unchanged_messages(req.messages.len())
-            .map(|u| {
-                self.s
-                    .feedback_tail
-                    .as_ref()
-                    .map_or(u, |(idx, _)| u.min(*idx))
-            })
-            .unwrap_or(0);
+        let unchanged = self.s.unchanged(req.messages.len()).unwrap_or(0);
         self.s.transcript.request_sha256(
             req,
             (!e.untracked && e.tools.is_none()).then_some(self.s.prompt_rev),
@@ -1634,13 +1657,11 @@ impl Harness for EngineHarness<'_> {
     }
 
     fn reclaim_request(&mut self, req: CompletionRequest) {
+        let unchanged = self.s.unchanged(req.messages.len()).unwrap_or(0);
+        let context_edits = self.s.context_edits.take();
         let feedback_tail = self.s.feedback_tail.take();
         let mut edits = std::mem::take(&mut self.s.request_edits);
         let req_tokens = std::mem::take(&mut self.s.request_tokens);
-        let unchanged = edits
-            .unchanged_messages(req.messages.len())
-            .map(|u| feedback_tail.as_ref().map_or(u, |(idx, _)| u.min(*idx)))
-            .unwrap_or(0);
         self.s.request_bodies.invalidate_from(unchanged);
         self.prompt.tools = edits.tools.take();
         if edits.untracked {
@@ -1659,6 +1680,9 @@ impl Harness for EngineHarness<'_> {
             if let Some((idx, orig)) = feedback_tail {
                 msgs.truncate(idx);
                 msgs.push(orig);
+            }
+            if let Some(edits) = context_edits {
+                msgs = edits.restore(msgs);
             }
             self.s.transcript.reclaim_messages(msgs);
             self.s.transcript.reclaim_tokens(req_tokens);

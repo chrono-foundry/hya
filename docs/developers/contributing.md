@@ -36,6 +36,24 @@ is greater. Zero is valid. An invalid decision or a policy error ends the
 round with its original provider error. The engine alone waits, accounts
 for attempts and publishes [retry notices](../reference/configuration.md).
 
+Use `engine.with_context_builder(Arc::new(builder))` to supply a
+`hya_engine::modules::ContextBuilder`. Its `build(&ContextInput)` receives
+the system prompt, tool schemas, model, budget and ordered units of rendered
+messages. `ContextMessage::parts()` exposes authorized text, replayable
+reasoning, media and tool state. Provider metadata stays with the original
+parts. Return `ContextPlan::Preserve` or `ContextPlan::Compose { items }`.
+Each `ContextItem::Use { unit_ref, limits }` keeps one whole unit.
+A `ResultLimit { result_ref, max_tokens }` can shorten a plain text tool
+result with a positive token limit. References expire after each build.
+Keep the required units in order. Reorder or omit independent history
+between them. Add `ContextItem::Inject { text, sources }` before the active
+turn for attributed reference material. Sources can name omitted units.
+
+The host checks the plan, applies tool feedback and then runs the existing
+`chat.params` hook chain once. Retries reuse that request. The next build
+starts from the session projection, without temporary references or patches.
+The default engine sends the original view through the same hook chain.
+
 </div>
 
 <div id="arch-server" data-tab="Server">
