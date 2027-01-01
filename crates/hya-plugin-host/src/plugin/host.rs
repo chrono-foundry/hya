@@ -511,6 +511,22 @@ impl PluginConn {
         }
     }
 
+    /// Borrow the live connection for a host operation that must never restart
+    /// the process or follow a replacement under the same plugin ID.
+    #[must_use]
+    pub fn pin_client(&self) -> Option<PluginClient> {
+        let live = self.lock_live();
+        let client = &live.as_ref()?.client;
+        if self.stopped.load(Ordering::Relaxed)
+            || self.disabled.load(Ordering::Relaxed)
+            || self.declaration_drift.load(Ordering::Relaxed)
+            || client.is_closed()
+        {
+            return None;
+        }
+        Some(client.clone())
+    }
+
     async fn ensure_client(&self) -> Result<PluginClient, PluginError> {
         let _c = self.connecting.lock().await;
         if self.disabled.load(Ordering::Relaxed) {
@@ -1271,7 +1287,7 @@ for line in sys.stdin:
 
     async fn ensure_client_replaces_sidecar_after_shutdown_timeout() {
         let (conn, listener, mut child) = controlled_connection(100).await;
-        let old = conn.ensure_client().await.unwrap();
+        let old = conn.pin_client().unwrap();
         let mut call = Box::pin(old.call(
             crate::plugin::messages::METHOD_SHUTDOWN,
             json!({"hold": true}),
@@ -1288,10 +1304,14 @@ for line in sys.stdin:
             Err(crate::plugin::PluginError::Timeout { .. })
         ));
         assert!(old.is_closed());
+        assert!(conn.pin_client().is_none());
+        assert!(conn.restarts.lock().await.is_empty());
         let replacement = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             tokio::join!(conn.ensure_client(), control(&listener, "reply"))
         })
         .await;
+        assert!(!old.same_connection(&conn.pin_client().unwrap()));
+        assert!(old.is_closed());
         let closed = replacement
             .as_ref()
             .map(|(client, _)| client.as_ref().unwrap().is_closed())

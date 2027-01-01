@@ -359,6 +359,8 @@ pub struct ProcessOffers {
     pub streams: Vec<StreamHandler>,
 }
 
+struct PureProcess(crate::plugin::PluginClient);
+
 struct ProcessEndpoint {
     conn: Weak<PluginConn>,
     mode: ExecutionMode,
@@ -457,15 +459,64 @@ impl ProcessEndpoint {
     }
 }
 
-impl Endpoint for ProcessEndpoint {
-    fn bind_pure(self: Arc<Self>) -> Result<Arc<dyn Endpoint>, Error> {
+impl ProcessEndpoint {
+    fn pin(&self) -> Result<Arc<PureProcess>, Error> {
         if self.mode != ExecutionMode::Pure {
             return Err(Error::Incompatible);
         }
-        if self.conn.strong_count() == 0 {
-            return Err(Error::Unavailable);
-        }
-        Ok(self)
+        let client = self
+            .conn
+            .upgrade()
+            .and_then(|c| c.pin_client())
+            .ok_or(Error::Unavailable)?;
+        Ok(Arc::new(PureProcess(client)))
+    }
+}
+
+impl Endpoint for PureProcess {
+    fn execute<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: Option<&'a Spec>,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Reply, Error>> {
+        Box::pin(async move {
+            let budget = call_budget(ctx.deadline_mono_ns, INVOKE_TIMEOUT)?;
+            if self.0.is_closed() {
+                return Err(Error::Unavailable);
+            }
+            // Never issue a reverse RPC token. Protobuf is opaque even if the
+            // bytes also happen to be valid JSON.
+            let params = json!({
+                "exact": spec_to_wire(spec.ok_or(Error::Invalid)?.clone()),
+                "payload_base64": base64::engine::general_purpose::STANDARD.encode(payload),
+                "call_chain_id": ctx.call_chain.id,
+            });
+            let raw = self
+                .0
+                .bus_invoke(params, budget)
+                .await
+                .map_err(|e| plugin_error_to_bus(e, false))?;
+            if self.0.is_closed() {
+                return Err(Error::Unavailable);
+            }
+            let reply: BusInvokeReply = serde_json::from_value(raw).map_err(|_| Error::BadReply)?;
+            if reply.payload.is_some() {
+                return Err(Error::BadReply);
+            }
+            let payload = decode_payload(&None, reply.payload_base64.as_deref())
+                .map_err(|_| Error::BadReply)?;
+            Ok(Reply {
+                payload,
+                events: Vec::new(),
+            })
+        })
+    }
+}
+
+impl Endpoint for ProcessEndpoint {
+    fn bind_pure(self: Arc<Self>) -> Result<Arc<dyn Endpoint>, Error> {
+        Ok(self.pin()?)
     }
 
     fn execute<'a>(
