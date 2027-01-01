@@ -113,6 +113,11 @@ async fn contract_cases(f: &Fixture, refresh: &InstalledBundleRefresh, id: &str)
     let retry = table.retry.as_ref().unwrap();
     assert!(!retry.binding().unwrap().fallback);
     assert_eq!(
+        retry.binding().unwrap().timeout,
+        Duration::from_millis(1500)
+    );
+    assert_eq!(retry.binding().unwrap().max_output_bytes, 1024);
+    assert_eq!(
         retry.decide(&request(429)).await,
         Ok(RetryDecision::RetryAfter {
             delay: Duration::ZERO

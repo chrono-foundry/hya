@@ -20,16 +20,23 @@ pub enum ModuleError {
 pub struct ModuleBinding {
     pub provider: String,
     pub timeout: std::time::Duration,
+    pub max_output_bytes: usize,
     pub fallback: bool,
     pub revoked: tokio_util::sync::CancellationToken,
 }
 
 impl ModuleBinding {
-    pub(crate) fn may_fallback(&self, error: ModuleError, start: tokio::time::Instant) -> bool {
+    /// Compute once at the start of the logical operation, including any
+    /// local recovery. Opening a stream or changing phases grants no extra time.
+    pub fn deadline(&self, remaining: Option<std::time::Duration>) -> tokio::time::Instant {
+        tokio::time::Instant::now() + remaining.map_or(self.timeout, |r| r.min(self.timeout))
+    }
+
+    pub(crate) fn may_fallback(&self, error: ModuleError, deadline: tokio::time::Instant) -> bool {
         self.fallback
             && error == ModuleError::ExecutionFailed
             && !self.revoked.is_cancelled()
-            && start.elapsed() < self.timeout
+            && tokio::time::Instant::now() < deadline
     }
 
     pub(crate) fn notice(
@@ -73,4 +80,33 @@ pub fn module_fallback_summary(
     Some(format!(
         "{provider} failed to decide {slot} ({reason}). {outcome}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_consumes_the_original_slot_and_turn_budget() {
+        let binding = ModuleBinding {
+            provider: "test/peer".into(),
+            timeout: Duration::from_secs(2),
+            max_output_bytes: 1024,
+            fallback: true,
+            revoked: Default::default(),
+        };
+        let slot = binding.deadline(None);
+        let turn = binding.deadline(Some(Duration::from_millis(600)));
+        tokio::time::advance(Duration::from_millis(599)).await;
+        assert!(binding.may_fallback(ModuleError::ExecutionFailed, turn));
+        assert!(!binding.may_fallback(ModuleError::InvalidDecision, turn));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!binding.may_fallback(ModuleError::ExecutionFailed, turn));
+        assert!(binding.may_fallback(ModuleError::ExecutionFailed, slot));
+        tokio::time::advance(Duration::from_millis(1400)).await;
+        assert!(!binding.may_fallback(ModuleError::ExecutionFailed, slot));
+        binding.revoked.cancel();
+        assert!(!binding.may_fallback(ModuleError::ExecutionFailed, binding.deadline(None)));
+    }
 }

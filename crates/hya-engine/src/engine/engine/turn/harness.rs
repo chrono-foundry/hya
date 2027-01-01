@@ -1215,7 +1215,7 @@ impl EngineHarness<'_> {
         let policy = self.modules.retry.as_deref().unwrap_or(&BuiltinRetry);
         let preempt = self.sampling_preempt();
         let binding = policy.binding();
-        let started = binding.map(|_| tokio::time::Instant::now());
+        let deadline = binding.map(|b| b.deadline(remaining_budget));
         let mut decision = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return None,
@@ -1228,12 +1228,15 @@ impl EngineHarness<'_> {
                 }
             } => result,
         };
-        if let (Err(error), Some(binding), Some(started)) = (decision, binding, started)
-            && binding.may_fallback(error, started)
+        if let (Err(error), Some(binding), Some(limit)) = (decision, binding, deadline)
+            && binding.may_fallback(error, limit)
             && !self.cancel.is_cancelled()
             && remaining().is_none_or(|d| !d.is_zero())
         {
             decision = BuiltinRetry.decide(&input).await;
+            if !binding.may_fallback(error, limit) {
+                return None;
+            }
             let notice = binding.notice(self.session, "retry", error, decision.is_ok());
             if self.emit_batch(vec![notice]).await.is_err() {
                 return None;

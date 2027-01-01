@@ -89,7 +89,17 @@ async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
             .await?;
         assert_eq!(stream.reader.recv().await, result);
     }
-    let mut stream = binding.open(f.root, &cancel, deadline, 7).await?;
+    let policy: crate::app::config::ModulePolicy =
+        toml::from_str("timeout_ms=80\nmax_output_bytes=7\non_failure='builtin'")?;
+    let limits = policy.binding(id, cancel.clone(), Duration::from_secs(30), 8 << 20);
+    let mut stream = binding
+        .open(
+            f.root,
+            &limits.revoked,
+            limits.deadline(None),
+            limits.max_output_bytes,
+        )
+        .await?;
     stream
         .writer
         .send([vec![1; 4], vec![2; 4]].into_iter())
@@ -102,8 +112,8 @@ async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
         .open(
             f.root,
             &cancel,
-            Instant::now() + Duration::from_millis(60),
-            64,
+            limits.deadline(None),
+            limits.max_output_bytes,
         )
         .await?;
     stream

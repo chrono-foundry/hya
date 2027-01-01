@@ -108,7 +108,11 @@ impl Grants {
                         let revoked = self
                             .acquire(&config.grants, id, official, None)
                             .map_err(problem)?;
-                        let rpc = Unary::new(operation, root, id, policy, revoked);
+                        let rpc = Unary {
+                            operation,
+                            root,
+                            binding: policy.binding(id, revoked, Duration::from_millis(1500), 1024),
+                        };
                         Arc::make_mut(&mut table).retry = Some(Arc::new(rpc));
                     }
                 }
@@ -122,7 +126,6 @@ struct Unary {
     operation: BoundOperation,
     root: SessionId,
     binding: ModuleBinding,
-    max_output: usize,
 }
 
 fn failure(error: Error) -> ModuleError {
@@ -142,36 +145,34 @@ fn failure(error: Error) -> ModuleError {
     }
 }
 
-impl Unary {
-    fn new(
-        operation: BoundOperation,
-        root: SessionId,
+impl ModulePolicy {
+    pub(in crate::app) fn binding(
+        self,
         id: &str,
-        policy: ModulePolicy,
         revoked: CancellationToken,
-    ) -> Self {
-        Self {
-            operation,
-            root,
-            max_output: policy.max_output_bytes.map_or(1024, |v| v.get()),
-            binding: ModuleBinding {
-                provider: id.to_owned(),
-                timeout: Duration::from_millis(
-                    policy.timeout_ms.map_or(1500, |v| u64::from(v.get())),
-                ),
-                fallback: policy.on_failure == OnFailure::Builtin,
-                revoked,
-            },
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> ModuleBinding {
+        ModuleBinding {
+            provider: id.to_owned(),
+            timeout: self
+                .timeout_ms
+                .map_or(timeout, |ms| Duration::from_millis(ms.get().into())),
+            max_output_bytes: self.max_output_bytes.map_or(max_output_bytes, |v| v.get()),
+            fallback: self.on_failure == OnFailure::Builtin,
+            revoked,
         }
     }
+}
 
+impl Unary {
     async fn call<T: Message + Default>(
         &self,
         request: impl Message,
         remaining: Option<Duration>,
     ) -> Result<T, ModuleError> {
-        let budget = remaining.map_or(self.binding.timeout, |r| r.min(self.binding.timeout));
-        let deadline = tokio::time::Instant::now() + budget;
+        let deadline = self.binding.deadline(remaining);
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mono =
             monotonic_ns().saturating_add(u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX));
         let revoked = &self.binding.revoked;
@@ -186,7 +187,7 @@ impl Unary {
             .await
             .map_err(|_| ModuleError::Timeout)?
             .map_err(failure)?;
-        if reply.len() > self.max_output {
+        if reply.len() > self.binding.max_output_bytes {
             return Err(ModuleError::InvalidDecision);
         }
         let result = T::decode(reply.as_slice()).map_err(|_| ModuleError::InvalidDecision)?;
