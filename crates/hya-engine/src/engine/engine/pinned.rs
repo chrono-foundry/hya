@@ -19,6 +19,24 @@ pub(super) fn pinned(
     sessions.pinned_generation(root)
 }
 impl SessionEngine {
+    pub(super) async fn modules_for(
+        &self,
+        session: SessionId,
+    ) -> Result<Arc<crate::modules::EngineModules>, CoreError> {
+        let Some(source) = &self.module_source else {
+            return Ok(self.modules.clone());
+        };
+        if self.visitor.is_some() {
+            return Ok(self.modules.clone());
+        }
+        let root = self.bundle_root(session).await?;
+        let cell = self.turn_gate.bundle_sessions.modules(root);
+        cell.get_or_try_init(|| source.bind(root, &self.modules))
+            .await
+            .cloned()
+            .map_err(CoreError::Invalid)
+    }
+
     /// Wait-free lookup of the [`ModelRouting`] belonging to `session`'s
     /// pinned generation (or the latest published generation when `None` or unpinned).
     #[must_use]
@@ -163,5 +181,82 @@ impl SessionEngine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::super::fixture;
+    use super::*;
+    use crate::modules::{EngineModules, ModuleSource, NoRetry};
+    use futures::future::BoxFuture;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Source {
+        calls: AtomicUsize,
+        enabled: AtomicBool,
+    }
+
+    impl ModuleSource for Source {
+        fn bind<'a>(
+            &'a self,
+            _: SessionId,
+            defaults: &'a Arc<EngineModules>,
+        ) -> BoxFuture<'a, Result<Arc<EngineModules>, String>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                if !self.enabled.load(Ordering::Relaxed) {
+                    return Err("retry: missing test/policy".into());
+                }
+                let mut table = defaults.clone();
+                Arc::make_mut(&mut table).retry = Some(Arc::new(NoRetry));
+                Ok(table)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn module_table_is_lazy_atomic_and_lives_until_root_close() {
+        let source = Arc::new(Source::default());
+        let engine = fixture::engine().await.with_module_source(source.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let create = |parent| {
+            engine.create(fixture::project(
+                parent,
+                "resident",
+                "fake",
+                dir.path().to_string_lossy(),
+            ))
+        };
+        let root = create(None).await.unwrap();
+        let child = create(Some(root)).await.unwrap();
+        assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+        assert!(engine.modules_for(child).await.is_err());
+        source.enabled.store(true, Ordering::Relaxed);
+        let (first, second) = tokio::join!(engine.modules_for(root), engine.modules_for(child));
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+        source.enabled.store(false, Ordering::Relaxed);
+        engine.rebind_session_generation(child).unwrap();
+        engine.refresh_session_bundles(root).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &engine.modules_for(child).await.unwrap()
+        ));
+        let old = Arc::downgrade(&first);
+        drop((first, second));
+        assert!(old.upgrade().is_some());
+        engine.archive_session(root).await.unwrap();
+        assert!(old.upgrade().is_none());
+        engine.unarchive_session(root).await.unwrap();
+        assert!(engine.modules_for(root).await.is_err());
+        source.enabled.store(true, Ordering::Relaxed);
+        let reopened = engine.modules_for(root).await.unwrap();
+        engine.forget_deleted_session_scopes(&[root, child]);
+        assert_eq!(Arc::strong_count(&reopened), 1);
     }
 }

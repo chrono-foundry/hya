@@ -39,6 +39,7 @@ type SpawnChild = fn(
 #[derive(Clone)]
 pub(super) struct TurnContext {
     pub(super) engine: SessionEngine,
+    pub(super) modules: Arc<crate::modules::EngineModules>,
     pub(super) spawn_child: SpawnChild,
     pub(super) session: SessionId,
     pub(super) message: MessageId,

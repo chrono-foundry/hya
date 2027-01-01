@@ -18,7 +18,17 @@ use std::sync::Arc;
 
 /// Fixed slots. An absent override takes the built-in path.
 #[derive(Clone, Default)]
-pub(crate) struct EngineModules {
+pub struct EngineModules {
     pub context: Option<Arc<dyn ContextBuilder>>,
     pub retry: Option<Arc<dyn RetryPolicy>>,
+}
+
+/// The host resolves all selected implementations in a single publication.
+/// Called only on first use in a session tree. A failed bind publishes nothing.
+pub trait ModuleSource: Send + Sync {
+    fn bind<'a>(
+        &'a self,
+        root: hya_domain::domain::SessionId,
+        defaults: &'a Arc<EngineModules>,
+    ) -> futures::future::BoxFuture<'a, Result<Arc<EngineModules>, String>>;
 }

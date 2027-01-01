@@ -1210,12 +1210,7 @@ impl EngineHarness<'_> {
                 .max(std::time::Duration::from_secs(60)),
             remaining_budget,
         };
-        let policy = self
-            .engine
-            .modules
-            .retry
-            .as_deref()
-            .unwrap_or(&BuiltinRetry);
+        let policy = self.modules.retry.as_deref().unwrap_or(&BuiltinRetry);
         let preempt = self.sampling_preempt();
         let decision = tokio::select! {
             biased;
@@ -1562,7 +1557,7 @@ impl Harness for EngineHarness<'_> {
                 .resolve(&self.model)
                 .as_deref()
                 .map(|route| rewrite_host::resolved_window(route, 0));
-            let messages = if let Some(builder) = self.tc.engine.modules.context.as_deref() {
+            let messages = if let Some(builder) = self.tc.modules.context.as_deref() {
                 let preempt = self.sampling_preempt();
                 let request = ContextRequest {
                     builder,

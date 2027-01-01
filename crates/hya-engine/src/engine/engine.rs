@@ -252,6 +252,7 @@ impl SessionEngine {
             executions,
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
+            module_source: None,
             modules: Arc::default(),
             round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
             event_observers: Arc::new(observers::EventObserverDispatcher::new()),
@@ -259,6 +260,7 @@ impl SessionEngine {
         }
     }
     setters! {
+        with_module_source(module_source: Arc<dyn crate::modules::ModuleSource>) => Some;
         with_runtime_owner(runtime_owner: OwnerRunId); with_pure_context(pure_context: bool);
         with_sidecar_environment(sidecar_environment: Arc<dyn SidecarEnvironment>) => Some; with_fenced_sidecars(fenced_sidecars: Arc<FencedSidecars>);
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);

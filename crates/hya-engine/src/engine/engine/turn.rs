@@ -918,6 +918,11 @@ impl SessionEngine {
             } else {
                 (agents, resources)
             };
+            let modules = if is_uc {
+                self.modules.clone()
+            } else {
+                self.modules_for(session).await?
+            };
             let mut effort_fb = TurnEffortFallback::default();
             let agents = if is_uc || agents.is_empty() {
                 agents
@@ -982,6 +987,7 @@ impl SessionEngine {
                 None => 0,
             };
             let tc = Arc::new(TurnContext {
+                modules,
                 engine: self.clone(),
                 steering: lease.steering(),
                 spawn_child,
