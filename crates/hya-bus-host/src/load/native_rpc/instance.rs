@@ -159,10 +159,11 @@ impl Instance {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn rotation_drains_pins_then_callbacks_and_stale_cannot_be_reused() {
+    async fn rotation_drains_pins_then_callbacks_and_stale_cannot_be_reused() -> anyhow::Result<()>
+    {
         let instance = Instance::default();
-        let first = instance.pin().unwrap();
-        let last = instance.pin().unwrap();
+        let first = instance.pin()?;
+        let last = instance.pin()?;
         instance.retire();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         instance
@@ -175,14 +176,15 @@ mod tests {
         drop(first);
         tokio::task::yield_now().await;
         assert!((&mut rx).now_or_never().is_none());
-        let call = instance.admit_pinned(&last).unwrap();
+        let call = instance.admit_pinned(&last)?;
         instance.invalidate();
         assert!(instance.admit_pinned(&last).is_err());
         drop(last);
         tokio::task::yield_now().await;
         assert!((&mut rx).now_or_never().is_none());
         drop(call);
-        rx.await.unwrap();
+        rx.await?;
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
