@@ -458,6 +458,16 @@ impl ProcessEndpoint {
 }
 
 impl Endpoint for ProcessEndpoint {
+    fn bind_pure(self: Arc<Self>) -> Result<Arc<dyn Endpoint>, Error> {
+        if self.mode != ExecutionMode::Pure {
+            return Err(Error::Incompatible);
+        }
+        if self.conn.strong_count() == 0 {
+            return Err(Error::Unavailable);
+        }
+        Ok(self)
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: CallContext,

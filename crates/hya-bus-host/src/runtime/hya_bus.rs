@@ -148,6 +148,12 @@ impl From<Vec<u8>> for Reply {
 /// validation of the provider response. It must not rebind by logical name.
 /// A system mount is called without a contract.
 pub trait Endpoint: Send + Sync {
+    /// Retain this exact implementation for host decisions. Only an adapter
+    /// that can attest pure execution can supply a binding.
+    fn bind_pure(self: Arc<Self>) -> Result<Arc<dyn Endpoint>, Error> {
+        Err(Error::Incompatible)
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: CallContext,

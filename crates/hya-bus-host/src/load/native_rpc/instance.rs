@@ -19,6 +19,7 @@ pub struct Instance {
     started: AtomicBool,
     stale: AtomicBool,
     active: TaskTracker,
+    pins: TaskTracker,
     attempt: Mutex<Option<WeakShared<Load>>>,
 }
 
@@ -56,6 +57,23 @@ impl Instance {
         Ok(token)
     }
 
+    /// A pin admits subsequent pure calls on this instance after rotation.
+    /// Revocation and a stale library still invalidate every call.
+    pub(crate) fn pin(&self) -> Result<TaskTrackerToken, Error> {
+        let token = self.pins.token();
+        if self.closed() {
+            return Err(Error::Unavailable);
+        }
+        Ok(token)
+    }
+
+    pub(crate) fn admit_pinned(&self, _pin: &TaskTrackerToken) -> Result<TaskTrackerToken, Error> {
+        if self.stale() {
+            return Err(Error::Unavailable);
+        }
+        Ok(self.active.token())
+    }
+
     /// Whether no call runs and no load is under way.
     pub fn drained(&self) -> bool {
         self.active.is_empty()
@@ -67,6 +85,7 @@ impl Instance {
 
     pub fn retire(&self) {
         self.retired.cancel();
+        self.pins.close();
         self.active.close();
     }
 
@@ -83,6 +102,15 @@ impl Instance {
     /// normal teardown budget, keeping its generation alive until the last
     /// callback. Never send STOP concurrently with an admitted execution.
     pub async fn after_drain(&self, cleanup: impl Future<Output = ()> + Send + 'static) {
+        if !self.pins.is_empty() {
+            let (pins, active) = (self.pins.clone(), self.active.clone());
+            tokio::spawn(async move {
+                pins.wait().await;
+                active.wait().await;
+                cleanup.await;
+            });
+            return;
+        }
         let wait = self.active.wait();
         if tokio::time::timeout(crate::tool_loader::TEARDOWN_DEADLINE, wait)
             .await
@@ -130,6 +158,33 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn rotation_drains_pins_then_callbacks_and_stale_cannot_be_reused() {
+        let instance = Instance::default();
+        let first = instance.pin().unwrap();
+        let last = instance.pin().unwrap();
+        instance.retire();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        instance
+            .after_drain(async move {
+                let _ = tx.send(());
+            })
+            .await;
+        assert!(instance.admit().is_err());
+        assert!(instance.pin().is_err());
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!((&mut rx).now_or_never().is_none());
+        let call = instance.admit_pinned(&last).unwrap();
+        instance.invalidate();
+        assert!(instance.admit_pinned(&last).is_err());
+        drop(last);
+        tokio::task::yield_now().await;
+        assert!((&mut rx).now_or_never().is_none());
+        drop(call);
+        rx.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stalled_execution_defers_cleanup_until_the_actual_terminal_callback() {
         let instance = Instance::default();

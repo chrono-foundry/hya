@@ -381,6 +381,16 @@ pub struct RuntimeSnapshot {
     stateful_hooks: Option<Arc<HookChain>>,
 }
 
+/// One exact pure operation and its owning instance. This lease survives
+/// catalog rotation without retaining unrelated providers or project state.
+pub struct BoundOperation {
+    instance: u64,
+    spec: crate::hya_bus::Spec,
+    endpoint: Arc<dyn crate::hya_bus::Endpoint>,
+    owner: Arc<dyn RuntimeSourceOwner>,
+    available: Arc<AtomicBool>,
+}
+
 /// A tool that a globally installed provider has, whether it is active or not.
 pub struct ToolOffer {
     /// Bundle ID or `plugin:<id>`.

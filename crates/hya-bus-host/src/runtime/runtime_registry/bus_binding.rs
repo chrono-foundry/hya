@@ -1,10 +1,17 @@
 //! Adapt runtime sources to the index and apply session visibility on lookup.
 use super::directory::{Resolution, SourceSlot};
-use super::{RefRes, RuntimeSource, RuntimeSourceKind, TurnBinding, inv};
+use super::{
+    BoundOperation, RefRes, RuntimeSnapshot, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
+    TurnBinding, inv,
+};
 use crate::hooks::HookChain;
-use crate::hya_bus::{Endpoint, Error, MAX_OFFERS, MountHandler, Offer, Spec, StreamHandler};
+use crate::hya_bus::{
+    CallContext, Endpoint, Error, MAX_OFFERS, MAX_PAYLOAD, MountHandler, Offer, Spec, StreamHandler,
+};
 use crate::mount_table::{MountNode, MountStatus};
+use hya_domain::domain::{SessionId, bus_mount::ScopeTier};
 use std::{collections::HashSet, sync::Arc};
+use tokio_util::sync::CancellationToken;
 
 impl RuntimeSource {
     pub(super) fn directory_slot(&self) -> Option<SourceSlot> {
@@ -86,6 +93,83 @@ fn check_offers(offers: Vec<Offer>, is_bundle: bool) -> Result<Arc<[Offer]>, &'s
         }
     }
     Ok(offers.into())
+}
+
+impl RuntimeSnapshot {
+    /// Resolve a host-selected operation in the global publication. A mount's
+    /// priority or replacement relationship confers no authority here.
+    pub fn bind_pure(&self, provider: &str, exact: &Spec) -> Result<BoundOperation, Error> {
+        let source = self
+            .sources
+            .get(&RuntimeSourceId::bundle(provider))
+            .ok_or(Error::Missing)?;
+        if !matches!(source.scope_tier, ScopeTier::Global | ScopeTier::Profile)
+            || source.project_plugin
+        {
+            return Err(Error::Denied);
+        }
+        let (_, offer) = self
+            .directory
+            .resolve(std::slice::from_ref(exact), Some(provider), |_| true)?
+            .single()?;
+        let operation = BoundOperation {
+            instance: source.bus_instance,
+            spec: offer.spec.clone(),
+            endpoint: Arc::clone(&offer.endpoint).bind_pure()?,
+            owner: Arc::clone(&source.owner),
+            available: Arc::clone(&source.available),
+        };
+        operation.check_live()?;
+        Ok(operation)
+    }
+}
+
+impl BoundOperation {
+    fn check_live(&self) -> Result<(), Error> {
+        if !self.available.load(std::sync::atomic::Ordering::Acquire) || self.owner.has_stopped() {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// The caller owns session admission, cancellation and the absolute deadline.
+    pub async fn invoke(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+        deadline_mono_ns: u64,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(Error::Limit);
+        }
+        self.check_live()?;
+        let mut ctx = CallContext::new(
+            session,
+            "hya/engine",
+            0,
+            deadline_mono_ns,
+            cancel.child_token(),
+        );
+        ctx.call_chain = ctx.call_chain.enter_hop(
+            self.instance,
+            format!("{}/{}", self.spec.namespace, self.spec.operation),
+        )?;
+        let _cancel_on_drop = ctx.cancel.clone().drop_guard();
+        let reply = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            result = self.endpoint.execute(ctx, Some(&self.spec), payload) => result?,
+        };
+        self.check_live()?;
+        if !reply.events.is_empty() {
+            return Err(Error::PureEvents);
+        }
+        if reply.payload.len() > MAX_PAYLOAD {
+            return Err(Error::Limit);
+        }
+        Ok(reply.payload)
+    }
 }
 
 impl TurnBinding {
