@@ -488,7 +488,7 @@ impl PluginClient {
                         if let Some(stream) =
                             lock(&bstreams).as_mut().and_then(|m| m.remove(stream_id))
                         {
-                            stream.close(code, reason);
+                            stream.close(code, reason, true);
                         }
                         return Ok(None);
                     }
@@ -637,7 +637,7 @@ impl PluginClient {
                     tx.finish(ProviderStreamFrame::Closed(reason.clone()));
                 }
                 for (_, tx) in lock(&close_bstreams).take().into_iter().flatten() {
-                    tx.close(codes::INTERNAL_ERROR, Some(reason.clone()));
+                    tx.close(codes::INTERNAL_ERROR, Some(reason.clone()), false);
                 }
             },
         );
@@ -1395,6 +1395,7 @@ mod tests {
             assert_eq!(
                 stream.recv().await,
                 Some(BusStreamEvent::Closed(BusStreamClosed {
+                    from_peer: true,
                     code: -32603,
                     reason: Some("done".into()),
                 }))
@@ -1698,7 +1699,7 @@ mod tests {
             let event = stream.recv().await;
             assert_eq!(event, Some(BusStreamEvent::Data(bus_frame(seq, 1))));
         }
-        assert_eq!(stream.recv().await, Some(BusStreamEvent::End));
+        assert_eq!(stream.recv().await, Some(BusStreamEvent::End(3)));
         // The host may still send, and ends its direction without credit.
         let (sender, mut receiver) = stream.split();
         for seq in 1..=2 {

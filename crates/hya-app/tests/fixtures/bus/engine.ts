@@ -1,7 +1,9 @@
 import { BusRpcError, ProcessBus, declareMounts, sendFrame } from "./process";
 
-const bus = new ProcessBus();
+const bus = new ProcessBus({ defaultStreamByteCredit: WINDOW });
 const mounts = declareMounts([
+  { point: "engine.test/records", topology: "exclusive", mode: MODE, supports_stream: true,
+    contract: { namespace: "engine.test", operation: "records", major: 1, revision: 1, schema_sha256: "07".repeat(32) } },
   { point: "engine.retry/decide", topology: "exclusive", mode: MODE, contract: RETRY_DECIDE },
 ]);
 
@@ -26,6 +28,24 @@ function retryFields(input: Uint8Array) {
 }
 
 await bus.serve({
+  async streamOpen(stream, p) {
+    if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point || p.metadata != null ||
+        p.exact?.schema_sha256 !== "07".repeat(32)) throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    stream.accept();
+    let seq = 0;
+    for await (const frame of stream) {
+      if (frame.seq !== ++seq || frame.payload_base64 == null) throw Error("bad frame");
+      const data = frame.payload_base64;
+      if (data === btoa("early")) return await stream.end();
+      if (data === btoa("delay")) await Bun.sleep(200);
+      if (data === btoa("wrong-seq")) {
+        sendFrame({ jsonrpc: "2.0", method: "bus/stream_frame", params: { stream_id: stream.streamId, seq: 2, payload_base64: data } });
+        return await stream.end();
+      }
+      await stream.sendFrame(undefined, { payload_base64: data });
+    }
+    await stream.end();
+  },
   invoke: async (p) => {
     if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point || p.exact?.schema_sha256 !== RETRY_DECIDE.schema_sha256)
       throw BusRpcError.fromBusStatus(7, "unexpected scope");

@@ -75,6 +75,12 @@ const CONDUIT_HEADER_BYTES: u64 = size_of::<hya_native_v3_wire::ffi::ConduitReco
 #[cfg(not(all(unix, feature = "native-v3")))]
 const CONDUIT_HEADER_BYTES: u64 = 64;
 
+static NEXT_PROCESS_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_stream_id() -> u64 {
+    (1u64 << 63) | NEXT_PROCESS_STREAM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -576,7 +582,69 @@ impl Endpoint for ProcessEndpoint {
     }
 }
 
+fn open_params(
+    ctx: &CallContext,
+    spec: Option<&Spec>,
+    request: &StreamRequest,
+    scoped: bool,
+) -> Result<BusStreamOpenParams, Error> {
+    let metadata = if request.metadata.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&request.metadata).map_err(|_| Error::Invalid)?
+    };
+    let frame_credit = process_frame_credit(&request.limits);
+    let byte_credit = process_byte_credit(&request.limits);
+    Ok(BusStreamOpenParams {
+        stream_id: Some(format!("host-stream:{}", request.stream_id)),
+        mount_point: ctx
+            .mount_point
+            .as_deref()
+            .map(MountPoint::parse)
+            .transpose()
+            .map_err(|_| Error::Invalid)?,
+        exact: spec.cloned().map(spec_to_wire),
+        preferred_provider: None,
+        initial_credit: frame_credit,
+        initial_byte_credit: Some(byte_credit),
+        metadata,
+        session: scoped.then_some(ctx.session),
+        host_capability: None,
+    })
+}
+
+impl StreamEndpoint for PureProcess {
+    fn open_stream<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: Option<&'a Spec>,
+        request: StreamRequest,
+    ) -> BoxFuture<'a, Result<StreamPeer, Error>> {
+        Box::pin(async move {
+            let budget = call_budget(ctx.deadline_mono_ns, ACCEPT_TIMEOUT)?;
+            let params = open_params(&ctx, spec, &request, false)?;
+            let opening = tokio::time::timeout(
+                budget,
+                self.0
+                    .open_bus_stream(params, process_record_bytes(&request.limits), budget),
+            );
+            let stream = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                opened = opening => opened
+                    .map_err(|_| Error::Deadline)?
+                    .map_err(|e| plugin_error_to_bus(e, true))?,
+            };
+            Ok(Box::new(bus_bridge::Provider::Process(stream)) as StreamPeer)
+        })
+    }
+}
+
 impl StreamEndpoint for ProcessEndpoint {
+    fn bind_pure_stream(self: Arc<Self>) -> Result<Arc<dyn StreamEndpoint>, Error> {
+        Ok(self.pin()?)
+    }
+
     fn open_stream<'a>(
         &'a self,
         ctx: CallContext,
@@ -588,31 +656,10 @@ impl StreamEndpoint for ProcessEndpoint {
                 return Err(Error::Cancelled);
             }
             let conn = self.conn.upgrade().ok_or(Error::Unavailable)?;
-            let metadata = if request.metadata.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&request.metadata).map_err(|_| Error::Invalid)?
-            };
-            let frame_credit = process_frame_credit(&request.limits);
-            let byte_credit = process_byte_credit(&request.limits);
+            let params = open_params(&ctx, spec, &request, self.mode == ExecutionMode::Scoped)?;
             let record_bytes = process_record_bytes(&request.limits);
+            let byte_credit = process_byte_credit(&request.limits);
             let scope = self.build_scope(&ctx, spec);
-            let params = BusStreamOpenParams {
-                stream_id: Some(format!("host-stream:{}", request.stream_id)),
-                mount_point: ctx
-                    .mount_point
-                    .as_deref()
-                    .map(MountPoint::parse)
-                    .transpose()
-                    .map_err(|_| Error::Invalid)?,
-                exact: spec.cloned().map(spec_to_wire),
-                preferred_provider: None,
-                initial_credit: frame_credit,
-                initial_byte_credit: Some(byte_credit),
-                metadata,
-                session: (self.mode == ExecutionMode::Scoped).then_some(ctx.session),
-                host_capability: None,
-            };
             let budget = call_budget(ctx.deadline_mono_ns, ACCEPT_TIMEOUT)?;
             let opening = tokio::time::timeout(
                 budget,

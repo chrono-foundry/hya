@@ -7,6 +7,7 @@ mod macros;
 pub mod builtin;
 pub mod bundle_runtime;
 pub mod bus_bridge;
+pub mod engine_stream;
 pub mod files;
 mod host;
 #[cfg(all(unix, feature = "native-v3"))]

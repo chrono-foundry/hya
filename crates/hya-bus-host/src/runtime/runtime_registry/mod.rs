@@ -383,13 +383,16 @@ pub struct RuntimeSnapshot {
 
 /// One exact pure operation and its owning instance. This lease survives
 /// catalog rotation without retaining unrelated providers or project state.
-pub struct BoundOperation {
+pub struct BoundOperation<E: ?Sized = dyn crate::hya_bus::Endpoint> {
     instance: u64,
     spec: crate::hya_bus::Spec,
-    endpoint: Arc<dyn crate::hya_bus::Endpoint>,
+    endpoint: Arc<E>,
     owner: Arc<dyn RuntimeSourceOwner>,
     available: Arc<AtomicBool>,
 }
+
+/// A lease that can only open the selected stream contract.
+pub type BoundStream = BoundOperation<dyn crate::hya_bus::StreamEndpoint>;
 
 /// A tool that a globally installed provider has, whether it is active or not.
 pub struct ToolOffer {

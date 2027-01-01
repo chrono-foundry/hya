@@ -181,7 +181,7 @@ pub enum BusStreamEvent {
     /// Binary payload frame with the child's sequence number and flags.
     Data(BusStreamFrame),
     /// The child sends no more records. The other direction stays open.
-    End,
+    End(u64),
     /// Stream closed by the child, by a protocol error or with the connection.
     Closed(BusStreamClosed),
 }
@@ -189,6 +189,9 @@ pub enum BusStreamEvent {
 /// Why a stream ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusStreamClosed {
+    /// A remote close can report a provider failure. Locally detected wire
+    /// errors and a lost connection have no such authority.
+    pub from_peer: bool,
     /// Zero for a normal close, otherwise a JSON-RPC error code.
     pub code: i64,
     pub reason: Option<String>,
@@ -420,7 +423,7 @@ impl ActiveBusStream {
             }
         };
         let event = if end {
-            BusStreamEvent::End
+            BusStreamEvent::End(frame.seq)
         } else {
             BusStreamEvent::Data(frame)
         };
@@ -444,8 +447,12 @@ impl ActiveBusStream {
         }
     }
 
-    pub(crate) fn close(self, code: i64, reason: Option<String>) {
-        let closed = BusStreamClosed { code, reason };
+    pub(crate) fn close(self, code: i64, reason: Option<String>, from_peer: bool) {
+        let closed = BusStreamClosed {
+            code,
+            reason,
+            from_peer,
+        };
         let _ = self.tx.try_send(BusStreamEvent::Closed(closed));
     }
 }
@@ -472,7 +479,7 @@ pub(crate) fn fail_stream(
     reason: &str,
 ) -> Option<JsonRpcNotification> {
     let stream = lock(streams).as_mut()?.remove(stream_id)?;
-    stream.close(codes::INTERNAL_ERROR, Some(reason.to_owned()));
+    stream.close(codes::INTERNAL_ERROR, Some(reason.to_owned()), false);
     Some(JsonRpcNotification::new(
         METHOD_BUS_STREAM_CLOSE,
         close_params(stream_id, codes::INTERNAL_ERROR, Some(reason)),
@@ -586,6 +593,18 @@ impl BusStreamHandle {
                 .set(Arc::new(ByteCredit::new(bytes)));
         }
         self.sender.send_credits.add_permits(credit as usize);
+    }
+
+    /// The largest record the peer can accept even before it grants more credit.
+    pub fn send_limit(&self) -> usize {
+        let sender = &self.sender;
+        let Some(bytes) = sender.send_byte_credits.get() else {
+            return sender.record_bytes;
+        };
+        let initial = lock(&bytes.state).initial;
+        sender
+            .record_bytes
+            .min(usize::try_from(initial).unwrap_or(usize::MAX))
     }
 
     /// See [`BusStreamSender::send`].

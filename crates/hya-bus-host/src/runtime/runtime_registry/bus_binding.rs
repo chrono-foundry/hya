@@ -1,12 +1,13 @@
 //! Adapt runtime sources to the index and apply session visibility on lookup.
 use super::directory::{Resolution, SourceSlot};
 use super::{
-    BoundOperation, RefRes, RuntimeSnapshot, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
-    TurnBinding, inv,
+    BoundOperation, BoundStream, RefRes, RuntimeSnapshot, RuntimeSource, RuntimeSourceId,
+    RuntimeSourceKind, TurnBinding, inv,
 };
 use crate::hooks::HookChain;
 use crate::hya_bus::{
-    CallContext, Endpoint, Error, MAX_OFFERS, MAX_PAYLOAD, MountHandler, Offer, Spec, StreamHandler,
+    CallContext, Endpoint, Error, MAX_OFFERS, MAX_PAYLOAD, MountHandler, Offer, Spec,
+    StreamHandler, StreamPeer, StreamRequest,
 };
 use crate::mount_table::{MountNode, MountStatus};
 use hya_domain::domain::{SessionId, bus_mount::ScopeTier};
@@ -96,9 +97,7 @@ fn check_offers(offers: Vec<Offer>, is_bundle: bool) -> Result<Arc<[Offer]>, &'s
 }
 
 impl RuntimeSnapshot {
-    /// Resolve a host-selected operation in the global publication. A mount's
-    /// priority or replacement relationship confers no authority here.
-    pub fn bind_pure(&self, provider: &str, exact: &Spec) -> Result<BoundOperation, Error> {
+    fn module_source(&self, provider: &str) -> Result<&RuntimeSource, Error> {
         let source = self
             .sources
             .get(&RuntimeSourceId::bundle(provider))
@@ -108,30 +107,94 @@ impl RuntimeSnapshot {
         {
             return Err(Error::Denied);
         }
+        Ok(source)
+    }
+
+    /// Resolve a host-selected operation in the global publication. A mount's
+    /// priority or replacement relationship confers no authority here.
+    pub fn bind_pure(&self, provider: &str, exact: &Spec) -> Result<BoundOperation, Error> {
+        let source = self.module_source(provider)?;
         let (_, offer) = self
             .directory
             .resolve(std::slice::from_ref(exact), Some(provider), |_| true)?
             .single()?;
+        source.bind(offer.spec.clone(), Arc::clone(&offer.endpoint).bind_pure()?)
+    }
+
+    /// A unary declaration may resolve the name. Require a stream handler
+    /// advertising that same point, revision, schema and pure execution mode.
+    pub fn bind_pure_stream(&self, provider: &str, exact: &Spec) -> Result<BoundStream, Error> {
+        let source = self.module_source(provider)?;
+        self.directory
+            .resolve_stream(exact, Some(provider), |_| true)?;
+        let point = format!("{}/{}", exact.namespace, exact.operation);
+        let handler = self
+            .directory
+            .streams(provider)
+            .iter()
+            .find(|h| h.point == point && h.spec.as_ref() == Some(exact))
+            .ok_or(Error::Unsupported)?;
+        source.bind(
+            exact.clone(),
+            Arc::clone(&handler.endpoint).bind_pure_stream()?,
+        )
+    }
+}
+
+impl RuntimeSource {
+    fn bind<E: ?Sized>(&self, spec: Spec, endpoint: Arc<E>) -> Result<BoundOperation<E>, Error> {
         let operation = BoundOperation {
-            instance: source.bus_instance,
-            spec: offer.spec.clone(),
-            endpoint: Arc::clone(&offer.endpoint).bind_pure()?,
-            owner: Arc::clone(&source.owner),
-            available: Arc::clone(&source.available),
+            instance: self.bus_instance,
+            spec,
+            endpoint,
+            owner: Arc::clone(&self.owner),
+            available: Arc::clone(&self.available),
         };
         operation.check_live()?;
         Ok(operation)
     }
 }
 
-impl BoundOperation {
-    fn check_live(&self) -> Result<(), Error> {
+impl<E: ?Sized> BoundOperation<E> {
+    pub(crate) fn check_live(&self) -> Result<(), Error> {
         if !self.available.load(std::sync::atomic::Ordering::Acquire) || self.owner.has_stopped() {
             return Err(Error::Unavailable);
         }
         Ok(())
     }
 
+    fn context(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+        deadline_mono_ns: u64,
+    ) -> Result<CallContext, Error> {
+        self.check_live()?;
+        let mut ctx = CallContext::new(session, "hya/engine", 0, deadline_mono_ns, cancel);
+        ctx.call_chain = ctx.call_chain.enter_hop(
+            self.instance,
+            format!("{}/{}", self.spec.namespace, self.spec.operation),
+        )?;
+        Ok(ctx)
+    }
+}
+
+impl BoundStream {
+    pub(crate) async fn open_peer(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+        deadline_mono_ns: u64,
+        request: StreamRequest,
+    ) -> Result<StreamPeer, Error> {
+        let ctx = self.context(session, cancel, deadline_mono_ns)?;
+        self.endpoint
+            .open_stream(ctx, Some(&self.spec), request)
+            .await
+    }
+}
+
+impl BoundOperation {
     /// The caller owns session admission, cancellation and the absolute deadline.
     pub async fn invoke(
         &self,
@@ -143,18 +206,7 @@ impl BoundOperation {
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::Limit);
         }
-        self.check_live()?;
-        let mut ctx = CallContext::new(
-            session,
-            "hya/engine",
-            0,
-            deadline_mono_ns,
-            cancel.child_token(),
-        );
-        ctx.call_chain = ctx.call_chain.enter_hop(
-            self.instance,
-            format!("{}/{}", self.spec.namespace, self.spec.operation),
-        )?;
+        let ctx = self.context(session, cancel.child_token(), deadline_mono_ns)?;
         let _cancel_on_drop = ctx.cancel.clone().drop_guard();
         let reply = tokio::select! {
             biased;

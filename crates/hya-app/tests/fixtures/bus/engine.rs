@@ -17,6 +17,11 @@ const PROCESS: &str = "test/js-engine";
 
 #[cfg(feature = "builtins")]
 fn process(f: &Fixture, mode: &str) -> PreparedCatalog {
+    process_with_window(f, mode, 2 << 20)
+}
+
+#[cfg(feature = "builtins")]
+fn process_with_window(f: &Fixture, mode: &str, window: usize) -> PreparedCatalog {
     let spec = crate::app::engine_modules::wire::retry_decide();
     let manifest = format!(
         r#"mounts:
@@ -30,11 +35,22 @@ fn process(f: &Fixture, mode: &str) -> PreparedCatalog {
         major: 1
         revision: 1
         schema_sha256: "{}"
+    - point: engine.test/records
+      topology: exclusive
+      mode: {mode}
+      streams: true
+      contract:
+        namespace: engine.test
+        operation: records
+        major: 1
+        revision: 1
+        schema_sha256: "{}"
 "#,
-        hex::encode(spec.schema_sha256)
+        hex::encode(spec.schema_sha256),
+        hex::encode([7; 32])
     );
     let script = format!(
-        "{}\nconst MODE = {mode:?}, MARKER = {:?};\n{}",
+        "{}\nconst WINDOW = {window}, MODE = {mode:?}, MARKER = {:?};\n{}",
         include_str!("../../../../../bundle/shared/hya-bus-process/engine.gen.ts"),
         f._dir.path().join("started"),
         include_str!("engine.ts")
@@ -181,7 +197,7 @@ async fn contract_cases(f: &Fixture, refresh: &InstalledBundleRefresh, id: &str)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_retry_uses_only_the_exact_pure_contract() {
     let f = Fixture::build_without_direct_load().await;
-    let (refresh, _) = install(&f, &prepare("engine", "apis")).await;
+    let (refresh, _) = install(&f, &prepare("engine", "apis, services")).await;
     contract_cases(&f, &refresh, NATIVE).await;
 }
 
@@ -349,7 +365,7 @@ async fn exercise_retry(f: &Fixture, refresh: &Arc<InstalledBundleRefresh>, id: 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_retry_notices_and_request_count_are_exact() {
     let f = Fixture::build_without_direct_load().await;
-    let (refresh, _) = install(&f, &prepare("engine", "apis")).await;
+    let (refresh, _) = install(&f, &prepare("engine", "apis, services")).await;
     exercise_retry(&f, &refresh, NATIVE).await;
 }
 
@@ -364,7 +380,7 @@ async fn js_retry_notices_and_request_count_are_exact() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_roots_follow_edits_and_existing_trees_keep_their_policy() {
     let f = Fixture::build_without_direct_load().await;
-    let (refresh, registry) = install(&f, &prepare("engine", "apis")).await;
+    let (refresh, registry) = install(&f, &prepare("engine", "apis, services")).await;
     let provider = Arc::new(FailFirst {
         status: 503,
         calls: AtomicUsize::new(0),
@@ -435,7 +451,7 @@ async fn fresh_roots_follow_edits_and_existing_trees_keep_their_policy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn explicit_provider_wins_even_with_competing_contracts_and_after_upgrade() {
     let f = Fixture::build_without_direct_load().await;
-    let (refresh, registry) = install(&f, &prepare("engine", "apis")).await;
+    let (refresh, registry) = install(&f, &prepare("engine", "apis, services")).await;
     install_host_peer(&registry, &process(&f, "pure"), 3).await;
     refresh
         .refresh_explicit(&f.engine.runtime_registry())
@@ -457,7 +473,12 @@ async fn explicit_provider_wins_even_with_competing_contracts_and_after_upgrade(
         })
     );
     registry.uninstall(NATIVE).await.unwrap();
-    install_host_peer(&registry, &prepare_revision("engine", "apis", "_new"), 4).await;
+    install_host_peer(
+        &registry,
+        &prepare_revision("engine", "apis, services", "_new"),
+        4,
+    )
+    .await;
     refresh
         .refresh_explicit(&f.engine.runtime_registry())
         .await
@@ -469,3 +490,6 @@ async fn explicit_provider_wins_even_with_competing_contracts_and_after_upgrade(
         })
     );
 }
+
+#[path = "record_streams.rs"]
+mod record_streams;

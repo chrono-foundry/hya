@@ -196,6 +196,14 @@ Advertise the unary `engine.retry/decide` major 1, revision 1 capability with `h
 
 Rust hosts can use `SessionEngine::with_retry_policy` and `with_context_builder` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
 
+### Pure decision streams
+
+For a streaming decision, expose the exact contract at the matching point. In Rust use `MountBuilder::exclusive(point, handle).contract(spec).pure_mode().with_streams()` and implement `CapabilityProvider.OpenStream` (112 revision 2). If a service owns the workers, declare it, add `.needs_start()`, hand off both conduit IDs and the stream ID to a running worker, then accept with the exact spec. In a process bundle use `streams: true` in the manifest and `supports_stream: true` in the pure mount returned by initialization. Check the exact spec and call `stream.accept()` before waiting for data. No callback token, session, cursor or opening metadata is supplied.
+
+Use lossless ordered DATA records with flags zero. Each direction starts at sequence 1. Native workers use the accepted stream ID and local conduit session number 1. ProcessBus uses `payload_base64` and numbers the end frame after the last data frame. Respect both byte and record credit. Hya targets 64 KiB or the peer's smaller record or initial byte limit. A slow reader stops the writer. The initial handshake allows at most 30 seconds and consumes the same deadline as all subsequent I/O.
+
+Send a complete terminal decision and finish the output direction before waiting for the host to finish sending. A process calls `stream.end()` and a native worker closes its send conduit. An early end, a missing record, a transport close without EOF or extra data after a terminal decision invalidates the operation. Dropping the call closes both directions.
+
 ## Decorator Delegation (`invoke_next`) & Effect Ceiling Guard
 
 - **Stack delegation (`bus::invoke_next`):** The owner of an `ExclusiveStack` layer passes a call to the layer directly below its own, in the **same session-pinned snapshot**. See [Calling and delegating](#calling-and-delegating).

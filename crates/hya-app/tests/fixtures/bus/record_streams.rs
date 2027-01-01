@@ -1,0 +1,245 @@
+use super::*;
+use crate::engine::hya_bus::{Error, Spec};
+use crate::engine::runtime_registry::BoundStream;
+use hya_bus_host::load::engine_stream::BATCH;
+use tokio::time::Instant;
+
+fn exact() -> Spec {
+    Spec {
+        namespace: "engine.test".into(),
+        operation: "records".into(),
+        major: 1,
+        revision: 1,
+        schema_sha256: [7; 32],
+    }
+}
+
+async fn duplex(f: &Fixture, binding: &BoundStream, bytes: usize, seed: u8) -> Result<(), Error> {
+    let start = Instant::now();
+    let cancel = CancellationToken::new();
+    let mut stream = binding
+        .open(f.root, &cancel, start + Duration::from_secs(20), bytes)
+        .await?;
+    let cap = stream.writer.record_bytes();
+    assert!(cap <= 65536);
+    let n = bytes.div_ceil(cap);
+    let len = |i: usize| cap.min(bytes - i * cap);
+    let marker = |i: usize| (i as u8).wrapping_add(seed);
+    let upload = async {
+        for start in (0..n).step_by(BATCH) {
+            let frames = (start..(start + BATCH).min(n)).map(|i| vec![marker(i); len(i)]);
+            stream.writer.send(frames).await?;
+        }
+        stream.writer.end().await
+    };
+    tokio::pin!(upload);
+    // A non-reading host fills both directions. Continue polling the same
+    // writer after the receiver starts returning credit.
+    if bytes > 16 << 20 {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut upload)
+                .await
+                .is_err()
+        );
+    }
+    let download = async {
+        for i in 0..n {
+            let data = stream.reader.recv().await?.ok_or(Error::BadReply)?;
+            assert_eq!(data.len(), len(i));
+            assert!(data.iter().all(|&b| b == marker(i)));
+        }
+        assert_eq!(stream.reader.recv().await?, None);
+        assert_eq!(stream.reader.remaining(), 0);
+        Ok(())
+    };
+    tokio::try_join!(upload, download)?;
+    Ok(())
+}
+
+async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
+    let runtime = f.engine.runtime_registry();
+    let publication = runtime.active_snapshot();
+    let mut wrong = exact();
+    wrong.schema_sha256[0] ^= 1;
+    assert_eq!(
+        publication.bind_pure_stream(id, &wrong).err(),
+        Some(Error::Incompatible)
+    );
+    let retry = crate::app::engine_modules::wire::retry_decide();
+    assert_eq!(
+        publication.bind_pure_stream(id, &retry).err(),
+        Some(Error::Unsupported)
+    );
+    let binding = publication.bind_pure_stream(id, &exact())?;
+    drop(publication);
+    let _work = f.engine.admit_session_scope_work(f.root).await?;
+    tokio::try_join!(
+        duplex(f, &binding, (20 << 20) + 17, 7),
+        duplex(f, &binding, (3 << 20) + 51, 29)
+    )?;
+
+    let cancel = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for (request, result) in [("wrong-seq", Err(Error::BadReply)), ("early", Ok(None))] {
+        let mut stream = binding.open(f.root, &cancel, deadline, 64).await?;
+        stream
+            .writer
+            .send(std::iter::once(request.as_bytes().to_vec()))
+            .await?;
+        assert_eq!(stream.reader.recv().await, result);
+    }
+    let mut stream = binding.open(f.root, &cancel, deadline, 7).await?;
+    stream
+        .writer
+        .send([vec![1; 4], vec![2; 4]].into_iter())
+        .await?;
+    assert_eq!(stream.reader.recv().await?, Some(vec![1; 4]));
+    assert_eq!(stream.reader.recv().await, Err(Error::Limit));
+    drop(stream);
+
+    let mut stream = binding
+        .open(
+            f.root,
+            &cancel,
+            Instant::now() + Duration::from_millis(60),
+            64,
+        )
+        .await?;
+    stream
+        .writer
+        .send(std::iter::once(b"delay".to_vec()))
+        .await?;
+    assert_eq!(stream.reader.recv().await, Err(Error::Deadline));
+    drop(stream);
+    let mut stream = binding.open(f.root, &cancel, deadline, 64).await?;
+    let (reply, ()) = tokio::join!(stream.reader.recv(), async {
+        tokio::task::yield_now().await;
+        cancel.cancel();
+    });
+    assert_eq!(reply, Err(Error::Cancelled));
+    assert_eq!(stream.writer.end().await, Err(Error::Cancelled));
+    drop(stream);
+    duplex(f, &binding, 17, 101).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn native_lossless_records() -> anyhow::Result<()> {
+    let f = Fixture::build_without_direct_load().await;
+    let (_refresh, _) = install(&f, &prepare("engine", "apis, services")).await;
+    records(&f, NATIVE).await
+}
+
+#[cfg(feature = "builtins")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn js_lossless_records() -> anyhow::Result<()> {
+    let f = Fixture::build_without_direct_load().await;
+    let (_refresh, _) = install(&f, &process(&f, "pure")).await;
+    records(&f, PROCESS).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pinned_native_streams_survive_provider_rotation_and_release_the_old_generation()
+-> anyhow::Result<()> {
+    let f = Fixture::build_without_direct_load().await;
+    let catalog = prepare("engine", "apis, services");
+    let (refresh, registry) = install(&f, &catalog).await;
+    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+    let bundle = &catalog.bundles()[0];
+    let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(NATIVE)?);
+    let key = (NATIVE.to_owned(), config.fingerprint(bundle, false)?, false);
+    let original = Arc::downgrade(
+        &refresh
+            .source_cache()
+            .get(&key)
+            .unwrap()
+            .bundle
+            .native
+            .unwrap(),
+    );
+    let runtime = f.engine.runtime_registry();
+    let publication = runtime.active_snapshot();
+    let binding = publication.bind_pure_stream(NATIVE, &exact())?;
+    let token = CancellationToken::new();
+    let mut active = binding
+        .open(
+            f.root,
+            &token,
+            Instant::now() + Duration::from_secs(10),
+            300,
+        )
+        .await?;
+    active
+        .writer
+        .send(std::iter::once(b"first".to_vec()))
+        .await?;
+    registry.uninstall(NATIVE).await?;
+    install_host_peer(
+        &registry,
+        &prepare_revision("engine", "apis, services", "_live"),
+        3,
+    )
+    .await;
+    refresh.refresh_explicit(&runtime).await?;
+    assert!(publication.bind_pure_stream(NATIVE, &exact()).is_err());
+    drop(publication);
+    let new = runtime
+        .active_snapshot()
+        .bind_pure_stream(NATIVE, &exact())?;
+    active
+        .writer
+        .send(std::iter::once(b"second".to_vec()))
+        .await?;
+    active.writer.end().await?;
+    assert_eq!(active.reader.recv().await?, Some(b"first".to_vec()));
+    assert_eq!(active.reader.recv().await?, Some(b"second".to_vec()));
+    assert_eq!(active.reader.recv().await?, None);
+    drop(active);
+    tokio::try_join!(duplex(&f, &binding, 17, 13), duplex(&f, &new, 23, 37))?;
+    assert!(original.upgrade().is_some());
+    drop(binding);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while original.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(feature = "builtins")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn process_rotation_keeps_each_connection_and_its_negotiated_byte_window()
+-> anyhow::Result<()> {
+    let f = Fixture::build_without_direct_load().await;
+    let (refresh, registry) = install(&f, &process_with_window(&f, "pure", 4096)).await;
+    let runtime = f.engine.runtime_registry();
+    let pinned = runtime
+        .active_snapshot()
+        .bind_pure_stream(PROCESS, &exact())?;
+    let cancel = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut active = pinned.open(f.root, &cancel, deadline, 32).await?;
+    assert_eq!(active.writer.record_bytes(), 4096);
+    registry.uninstall(PROCESS).await?;
+    install_host_peer(&registry, &process(&f, "pure"), 3).await;
+    refresh.refresh_explicit(&runtime).await?;
+    let new = runtime
+        .active_snapshot()
+        .bind_pure_stream(PROCESS, &exact())?;
+    active
+        .writer
+        .send(std::iter::once(b"pinned".to_vec()))
+        .await?;
+    active.writer.end().await?;
+    assert_eq!(active.reader.recv().await?, Some(b"pinned".to_vec()));
+    assert_eq!(active.reader.recv().await?, None);
+    drop(active);
+    for (binding, size) in [(&pinned, 4096), (&new, 65536)] {
+        let stream = binding.open(f.root, &cancel, deadline, 32).await?;
+        assert_eq!(stream.writer.record_bytes(), size);
+        drop(stream);
+        duplex(&f, binding, 65537, 239).await?;
+    }
+    Ok(())
+}

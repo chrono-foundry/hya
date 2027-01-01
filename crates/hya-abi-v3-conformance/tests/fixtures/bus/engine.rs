@@ -12,21 +12,27 @@ use hya_bus::status::*;
 use hya_bus::wire::handshake::DescribeResponse;
 use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
-struct Decisions;
+use hya_bus::bus::{AcceptBusStreamRequest, AcceptBusStreamResponse};
+use hya_bus::dispatch::bundle::service;
+
+mod decision_streams;
+use decision_streams::Decisions;
 
 impl BundleAuthor for Decisions {
     fn new() -> Self {
-        Self
+        Self::default()
     }
 
     fn describe(&self) -> DescribeResponse {
         let mut desc = DescribeResponse::default();
         bus::offer(&mut desc, 1, "retry", false, [retry_decide()]);
+        decision_streams::describe(&mut desc);
         desc
     }
 
     fn route(router: &mut Router<Self>) {
         hya_bus::register_interface!(router, provider);
+        hya_bus::register_interface!(router, service);
     }
 }
 
@@ -60,6 +66,19 @@ fn decide(bytes: &[u8]) -> Result<Vec<u8>, CallError> {
 }
 
 impl provider::Handler<CallContext<'_>, AttachmentData> for Decisions {
+    async fn open_stream(
+        &self,
+        _: &CallContext<'_>,
+        req: Packet<AcceptBusStreamRequest, AttachmentData>,
+    ) -> Result<Packet<AcceptBusStreamResponse, AttachmentData>, CallError> {
+        let exact = req.message.exact.clone();
+        self.accept(req.message)?;
+        Ok(Packet::new(AcceptBusStreamResponse {
+            accepted: true,
+            exact,
+        }))
+    }
+
     async fn execute(
         &self,
         _: &CallContext<'_>,

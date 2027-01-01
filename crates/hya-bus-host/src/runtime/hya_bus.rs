@@ -207,6 +207,11 @@ pub type StreamPeer = Box<dyn std::any::Any + Send>;
 /// owns activation and the checks at the dispatch boundary. It returns only
 /// after the provider has accepted.
 pub trait StreamEndpoint: Send + Sync {
+    /// Pin a pure stream handler. Ordinary mounts have no host authority.
+    fn bind_pure_stream(self: Arc<Self>) -> Result<Arc<dyn StreamEndpoint>, Error> {
+        Err(Error::Incompatible)
+    }
+
     fn open_stream<'a>(
         &'a self,
         ctx: CallContext,

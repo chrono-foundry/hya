@@ -345,6 +345,10 @@ fn options(
 }
 
 impl StreamEndpoint for Provider {
+    fn bind_pure_stream(self: Arc<Self>) -> Result<Arc<dyn StreamEndpoint>, Error> {
+        Ok(self.pin()?)
+    }
+
     fn open_stream<'a>(
         &'a self,
         ctx: CallContext,
@@ -378,7 +382,10 @@ impl Provider {
         let method = capability_provider::OPEN_STREAM;
         let encoding = loaded.encoding as u32;
         let client = loaded.client();
-        let in_flight = lazy.bus.admit()?;
+        let in_flight = match &self.pin {
+            Some(pin) => lazy.bus.admit_pinned(pin)?,
+            None => lazy.bus.admit()?,
+        };
         check_live(ctx)?;
         let open = |direction| {
             client
@@ -421,7 +428,7 @@ impl Provider {
         let reply = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
-            () = lazy.bus.retiring() => return Err(Error::Unavailable),
+            () = lazy.bus.retiring(), if self.pin.is_none() => return Err(Error::Unavailable),
             reply = reply => reply.map_err(|_| Error::Unavailable)?,
         };
         let response = Peer::decode_reply_raw(encoding, method, reply)
@@ -442,7 +449,11 @@ impl Provider {
                 to_bundle,
                 from_bundle,
             },
-            retired: lazy.bus.retirement(),
+            retired: if self.pin.is_some() {
+                ctx.cancel.clone()
+            } else {
+                lazy.bus.retirement()
+            },
         }))
     }
 }
