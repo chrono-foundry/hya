@@ -74,6 +74,7 @@ pub struct SessionEngine {
     pub(super) executions: Arc<super::executions::ExecutionSupervisor>,
     pub(super) stream_governor: Arc<stream_governor::StreamGovernor>,
     pub(super) permission_mode_revisions: permission_state::ModeRevisions,
+    pub(super) modules: Arc<crate::modules::EngineModules>,
     pub(super) round_retry_waits: &'static [Duration],
     pub(super) event_observers: Arc<observers::EventObserverDispatcher>,
     pub(super) job_sink: Arc<std::sync::OnceLock<Arc<dyn crate::tool::jobs::JobSink>>>,

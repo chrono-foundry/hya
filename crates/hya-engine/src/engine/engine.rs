@@ -250,6 +250,7 @@ impl SessionEngine {
             executions,
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
+            modules: Arc::default(),
             round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
             event_observers: Arc::new(observers::EventObserverDispatcher::new()),
             job_sink: Arc::default(),
@@ -261,6 +262,12 @@ impl SessionEngine {
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
         with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
+    /// Replace only the policy for retrying interrupted model rounds.
+    pub fn with_retry_policy(mut self, policy: Arc<dyn crate::modules::RetryPolicy>) -> Self {
+        Arc::make_mut(&mut self.modules).retry = Some(policy);
+        self
+    }
+
     fn sync_builder_generation(&self) {
         publish_generation!(
             self.generation,

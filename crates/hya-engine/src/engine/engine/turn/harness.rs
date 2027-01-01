@@ -35,8 +35,9 @@ use crate::engine::hooks::{
 use crate::engine::prompt::{
     PromptEnv, discover_context_files_async, render_environment_and_context, today,
 };
+use crate::modules::{BuiltinRetry, ModuleError, RetryDecision, RetryFailure, RetryInput};
 use crate::provider::{
-    CompletionRequest, ProviderError, ProviderRetryClass, ReasoningEffort, RequestBodyCache,
+    CompletionRequest, ProviderError, ReasoningEffort, RequestBodyCache,
     router::{BatchEventStream, CompletionRequestView},
 };
 use crate::tool::deadline::{self, Stage};
@@ -1159,19 +1160,70 @@ impl EngineHarness<'_> {
         }
     }
 
-    fn route_failed(
-        &mut self,
-        f: &Failure,
-        retry: &mut Option<std::time::Duration>,
-    ) -> Result<(), CoreError> {
-        if let Some(route) = self.explicit_route {
-            if !f.step_started {
-                *retry = None;
-            } else if retry.is_none() {
-                route.finalize(Some(core_route_failure_class(&f.error, &self.cancel)))?;
+    async fn retry_delay(&mut self, failure: &Failure) -> Option<std::time::Duration> {
+        let CoreError::Provider(error) = &failure.error else {
+            return None;
+        };
+        if failure.saw_text
+            || failure.saw_tool_call
+            || (self.explicit_route.is_some() && !failure.step_started)
+        {
+            return None;
+        }
+        let waits = self.engine.round_retry_waits;
+        let suggested_delay = *waits.get(self.s.retries)?;
+        let dl = deadline::current();
+        let remaining = || {
+            dl.as_ref()
+                .map(|d| d.remaining().saturating_sub(d.final_window()))
+        };
+        let remaining_budget = remaining();
+        if remaining_budget.is_some_and(|t| t.is_zero()) {
+            return None;
+        }
+        let input = RetryInput {
+            failure: RetryFailure::classify(error, failure.step_started)?,
+            retries_used: u32::try_from(self.s.retries).ok()?,
+            max_retries: u32::try_from(waits.len()).ok()?,
+            suggested_delay,
+            max_delay: waits
+                .iter()
+                .copied()
+                .max()?
+                .max(std::time::Duration::from_secs(60)),
+            remaining_budget,
+        };
+        let policy = self
+            .engine
+            .modules
+            .retry
+            .as_deref()
+            .unwrap_or(&BuiltinRetry);
+        let preempt = self.sampling_preempt();
+        let decision = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return None,
+            () = kernel::wait_preempt(preempt.as_ref()) => return None,
+            result = async {
+                let decide = policy.decide(&input);
+                match remaining_budget {
+                    Some(budget) => tokio::time::timeout(budget, decide).await.map_err(|_| ModuleError::Timeout)?,
+                    None => decide.await,
+                }
+            } => result,
+        };
+        match decision {
+            Ok(RetryDecision::Stop) => None,
+            Ok(RetryDecision::RetryAfter { delay }) if delay <= input.max_delay => (remaining()
+                .is_none_or(|time| delay < time)
+                && !preempt.is_some_and(|token| token.is_cancelled()))
+            .then_some(delay),
+            result => {
+                let error = result.err().unwrap_or(ModuleError::InvalidDecision);
+                tracing::warn!(%error, "retry policy stopped the round");
+                None
             }
         }
-        Ok(())
     }
 
     async fn open_explicit(
@@ -1717,31 +1769,7 @@ impl Harness for EngineHarness<'_> {
                 return Ok(true);
             }
             let dl = deadline::current();
-            let retryable = matches!(
-                &failure.error,
-                CoreError::Provider(e)
-                    if matches!(
-                        e.retry_class(),
-                        ProviderRetryClass::Transient
-                            | ProviderRetryClass::InterruptedBody
-                            | ProviderRetryClass::TruncatedBody
-                    )
-            );
-            let mut retry = self
-                .engine
-                .round_retry_waits
-                .get(self.s.retries)
-                .copied()
-                .filter(|&w| {
-                    !failure.saw_text
-                        && !failure.saw_tool_call
-                        && retryable
-                        && !self.cancel.is_cancelled()
-                        && dl
-                            .as_deref()
-                            .is_none_or(|d| d.remaining().saturating_sub(d.final_window()) > w)
-                });
-            self.route_failed(failure, &mut retry)?;
+            let retry = self.retry_delay(failure).await;
             if self.cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
@@ -1759,9 +1787,11 @@ impl Harness for EngineHarness<'_> {
                 );
                 self.emit_batch(vec![notice.event(self.session)]).await?;
                 tracing::warn!(name: "round_retry", session = %self.session, retry = self.s.retries, error = %failure.error, "provider round failed; waiting {wait:?} before retry");
+                let preempt = self.sampling_preempt();
                 tokio::select! {
                     biased;
                     () = self.cancel.cancelled() => {}
+                    () = kernel::wait_preempt(preempt.as_ref()) => return Ok(false),
                     () = tokio::time::sleep(wait) => {}
                 }
                 if self.cancel.is_cancelled() {
@@ -1770,7 +1800,11 @@ impl Harness for EngineHarness<'_> {
                 if dl.as_deref().is_none_or(|d| d.stage() < Stage::Final) {
                     return Ok(true);
                 }
-                self.route_failed(failure, &mut None)?;
+            }
+            if failure.step_started
+                && let Some(route) = self.explicit_route
+            {
+                route.finalize(Some(core_route_failure_class(&failure.error, &self.cancel)))?;
             }
             Ok(false)
         })

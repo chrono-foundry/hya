@@ -6,6 +6,7 @@ extern crate self as hya_engine;
 pub mod core_kernel;
 pub mod engine;
 pub mod jobs;
+pub mod modules;
 pub mod permission;
 
 pub(crate) use hya_bus_host::bundle;

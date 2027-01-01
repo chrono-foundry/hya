@@ -389,8 +389,13 @@ A failed model round can still retry independently if it produced no text or too
 If a model round still fails with a transient error, such as a connection that
 cannot be opened, a 5xx response, or an interrupted stream, Hya waits and sends
 the round again: after 5, 10, 20, and 40 seconds, then every minute, for up to
-8 retries per turn. A round that already produced text or a tool call is not
-retried. Each retry records a `hya/engine` `round_retry` event, so clients can
+8 retries after the initial attempt. The count resets when Hya receives a
+complete model response or starts a new message segment after a steering
+message. A single turn can therefore include more than 8 retries across
+multiple rounds. Hya stops retrying a round as soon as the model produces
+nonempty text or a complete tool call.
+
+Each retry records a `hya/engine` `round_retry` event, so clients can
 show why the turn is waiting: the TUI shows a countdown on its working line,
 ACP editors receive a warning notice, and `hya exec` prints a line to stderr.
 Errors that cannot succeed on retry, such as a 400 for insufficient credits,

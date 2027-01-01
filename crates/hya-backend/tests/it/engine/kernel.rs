@@ -1488,6 +1488,118 @@ async fn non_transient_and_deadline_blocked_failures_do_not_retry() {
     assert_eq!(deadline.stage(), Stage::Normal);
 }
 
+#[tokio::test]
+async fn round_retry_policy_controls_only_eligible_waits() {
+    use hya_engine::modules::{
+        BuiltinRetry, ModuleError, NoRetry, RetryDecision, RetryFailureClass, RetryInput,
+        RetryPhase, RetryPolicy,
+    };
+
+    enum Choice {
+        Hint,
+        Zero,
+        Over,
+        Remaining,
+        Slow,
+    }
+    impl RetryPolicy for Choice {
+        fn decide<'a>(
+            &'a self,
+            input: &'a RetryInput,
+        ) -> BoxFuture<'a, Result<RetryDecision, ModuleError>> {
+            Box::pin(async move {
+                assert_eq!(input.failure.phase, RetryPhase::BeforeStream);
+                assert_eq!(input.failure.class, RetryFailureClass::Transient);
+                assert_eq!(input.failure.http_status, Some(429));
+                assert_eq!(input.failure.retry_after, Some(Duration::from_secs(15)));
+                assert_eq!((input.retries_used, input.max_retries), (0, 8));
+                assert_eq!(input.suggested_delay, Duration::from_secs(5));
+                let delay = match self {
+                    Self::Hint => {
+                        assert!(input.remaining_budget.is_none());
+                        input.failure.retry_after.unwrap()
+                    }
+                    Self::Zero => Duration::ZERO,
+                    Self::Over => input.max_delay + Duration::from_millis(1),
+                    Self::Remaining => input.remaining_budget.unwrap(),
+                    Self::Slow => {
+                        deadline::current()
+                            .unwrap()
+                            .advance_clock(input.remaining_budget.unwrap());
+                        Duration::ZERO
+                    }
+                };
+                Ok(RetryDecision::RetryAfter { delay })
+            })
+        }
+    }
+
+    for (policy, timed, seconds) in [
+        (
+            Arc::new(BuiltinRetry) as Arc<dyn RetryPolicy>,
+            false,
+            Some(5),
+        ),
+        (Arc::new(NoRetry), false, None),
+        (Arc::new(Choice::Hint), false, Some(15)),
+        (Arc::new(Choice::Zero), true, Some(0)),
+        (Arc::new(Choice::Over), false, None),
+        (Arc::new(Choice::Remaining), true, None),
+        (Arc::new(Choice::Slow), true, None),
+    ] {
+        let (mut fx, flaky) = flaky_fixture(
+            "retry-policy",
+            vec![text("ok")],
+            vec![Attempt::Open(ProviderError::HttpStatus {
+                status: 429,
+                message: "original".into(),
+                retry_after: Some(Duration::from_secs(15)),
+            })],
+        )
+        .await;
+        let engine = fx.engine().await.clone().with_retry_policy(policy);
+        fx.engine = Arc::new(tokio::sync::OnceCell::new_with(Some(engine)));
+        let _deadline = timed.then(|| deadline::install_scoped(Duration::from_secs(94)));
+        let result = flaky.turn(&fx, "try").await;
+        match seconds {
+            None => assert_eq!(result.unwrap_err().to_string(), "http status 429: original"),
+            Some(_) => assert_eq!(result.unwrap(), FinishReason::Stop),
+        }
+        flaky.clock.assert_waits(seconds.as_slice());
+        assert_eq!(
+            flaky.requests.lock().unwrap().len(),
+            1 + usize::from(seconds.is_some())
+        );
+        let log = fx.log().await;
+        let retries: Vec<_> = log
+            .iter()
+            .filter_map(|event| match event {
+                Event::Extension {
+                    bundle,
+                    kind,
+                    payload,
+                    ..
+                } => kernel::round_retry::RoundRetry::parse(bundle, kind, payload),
+                _ => None,
+            })
+            .map(|r| r.wait.as_secs())
+            .collect();
+        assert_eq!(retries, seconds.as_slice());
+        assert_eq!(
+            log.iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::MessageFinished {
+                        role: Role::Assistant,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+}
+
 async fn retry_backoff_nine_attempt_bound_and_round_reset() {
     let backoff = [5, 10, 20, 40, 60, 60, 60, 60];
 

@@ -20,6 +20,22 @@ Find the part of Hya you need to change, build it locally and run the checks for
 
 **Keep execution authority in the host.** At the center of `crates/hya-engine/src/core_kernel` sits a tiny agent loop with only three context mutations (**Model append**, **Tool append**, and **Rewrite** auto-compaction at 80% context capacity) and a registry supplied at construction. By default the application installs the bare tools from `hya-builtins` (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, and `skill`). Everything else—LSP/formatters, web search, plan/goal/loop drivers, sleeping episodic subagents, channels, gentler compaction passes, and extra LLM provider codecs—ships as modular `.hyabundle` packages over [Native ABI v3](native-abi.md) while execution authority stays in the host planes.
 
+The Engine Bus fixes the decision points inside `SessionEngine`. An embedding
+application can supply a policy during construction. For example,
+`engine.with_retry_policy(Arc::new(hya_engine::modules::NoRetry))` disables
+round retries. The provider's transport retries and account handling still
+apply. The default `BuiltinRetry` follows the engine's wait table.
+
+Implement `hya_engine::modules::RetryPolicy::decide(&RetryInput)` to return
+`RetryDecision::Stop` or `RetryDecision::RetryAfter { delay }`. The input
+contains the failure class and phase, optional HTTP status and Retry-After,
+the number of consecutive retries used and allowed, suggested and maximum
+delays, and the time left before the final window when a deadline applies.
+The maximum delay is one minute or the longest configured wait, whichever
+is greater. Zero is valid. An invalid decision or a policy error ends the
+round with its original provider error. The engine alone waits, accounts
+for attempts and publishes [retry notices](../reference/configuration.md).
+
 </div>
 
 <div id="arch-server" data-tab="Server">

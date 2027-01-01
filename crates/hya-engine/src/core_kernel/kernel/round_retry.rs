@@ -17,9 +17,9 @@ const MAX_ERROR_CHARS: usize = 500;
 pub struct RoundRetry {
     /// Assistant message whose round is sent again.
     pub message: String,
-    /// 1-based number of this retry within the turn.
+    /// 1-based retry number in the current sequence of failed attempts.
     pub attempt: u32,
-    /// Retries the turn may make in total.
+    /// Maximum retries in this sequence, excluding the initial attempt.
     pub max_attempts: u32,
     /// How long the engine waits before sending the round again.
     pub wait: Duration,

@@ -220,7 +220,7 @@ fn interrupt(cancel: &CancellationToken, pre: Option<&CancellationToken>) -> Opt
         None
     }
 }
-async fn wait_preempt(pre: Option<&CancellationToken>) {
+pub(crate) async fn wait_preempt(pre: Option<&CancellationToken>) {
     match pre {
         Some(token) => token.cancelled().await,
         None => std::future::pending().await,
