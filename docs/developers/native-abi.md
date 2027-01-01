@@ -881,7 +881,9 @@ payloads in `payload_base64`.
 The source of these messages is `proto/hya/engine`. Run
 `cargo run -p xtask -- gen-api` to rebuild the Rust messages, offer
 constructors and TypeScript constants from a shared descriptor. With the pinned vendored
-compiler, hash the length-delimited method descriptor followed by its
+compiler, hash the length-delimited method descriptor. For a streaming
+method append the ASCII bytes `hya.engine.stream/v1:field-u8,length-u32le,body`
+to cover the [item framing](hya-bus.md#pure-decision-streams). Then hash its
 transitively referenced types in fully qualified name order. Each type
 contributes its name as a length-delimited protobuf string wrapper, a
 one-byte kind (1 for messages, 2 for enums) and its length-delimited

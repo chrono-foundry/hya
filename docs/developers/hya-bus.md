@@ -202,6 +202,8 @@ For a streaming decision, expose the exact contract at the matching point. In Ru
 
 Use lossless ordered DATA records with flags zero. Each direction starts at sequence 1. Native workers use the accepted stream ID and local conduit session number 1. ProcessBus uses `payload_base64` and numbers the end frame after the last data frame. Respect both byte and record credit. Hya targets 64 KiB or the peer's smaller record or initial byte limit. A slow reader stops the writer. The initial handshake allows at most 30 seconds and consumes the same deadline as all subsequent I/O.
 
+An item starts with the nonzero field number of the operation's protobuf `oneof` (one byte), followed by the body size (four bytes, unsigned little endian). For a message field the body is that message encoded as protobuf. A bytes field carries its raw bytes. Omit the outer protobuf key and length. For example, field 3 with an empty body is `03 00 00 00 00`. The protocol permits multiple items per record and arbitrary splits inside headers and bodies. Decode text and messages only after receiving the declared number of bytes. Flush the last partial record at each phase boundary. Count headers and bodies against the output limit across all phases.
+
 Send a complete terminal decision and finish the output direction before waiting for the host to finish sending. A process calls `stream.end()` and a native worker closes its send conduit. An early end, a missing record, a transport close without EOF or extra data after a terminal decision invalidates the operation. Dropping the call closes both directions.
 
 ## Decorator Delegation (`invoke_next`) & Effect Ceiling Guard

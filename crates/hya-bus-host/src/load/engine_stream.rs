@@ -1,5 +1,7 @@
 //! Host end of a pure decision stream. The caller holds its session work lease
 //! while awaiting this exchange. Dropping the exchange closes both directions.
+pub mod items;
+
 use super::bus_bridge::Provider;
 use super::process_bus::{
     STATUS_INTERNAL, next_stream_id, process_record_bytes, process_stream_limits,

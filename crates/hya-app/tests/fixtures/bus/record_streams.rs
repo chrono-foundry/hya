@@ -73,6 +73,7 @@ async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
     let binding = publication.bind_pure_stream(id, &exact())?;
     drop(publication);
     let _work = f.engine.admit_session_scope_work(f.root).await?;
+    framed(f, &binding).await?;
     tokio::try_join!(
         duplex(f, &binding, (20 << 20) + 17, 7),
         duplex(f, &binding, (3 << 20) + 51, 29)
@@ -241,5 +242,53 @@ async fn process_rotation_keeps_each_connection_and_its_negotiated_byte_window()
         drop(stream);
         duplex(&f, binding, 65537, 239).await?;
     }
+    Ok(())
+}
+
+async fn framed(f: &Fixture, binding: &BoundStream) -> anyhow::Result<()> {
+    use hya_bus_host::load::engine_stream::items::Items;
+
+    let token = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let body = "𐐷语言".repeat(1_700_003);
+    let raw = binding
+        .open(f.root, &token, deadline, body.len() + 66_000)
+        .await?;
+    let cap = raw.writer.record_bytes();
+    let padding = vec![7; cap - 10 - 5 - 5 - 2];
+    let mut exchange = Items::new(raw);
+    exchange.bytes(254, b"frame").await?;
+    exchange.encode(1, 0, |_| {}).await?;
+    exchange.bytes(2, &padding).await?;
+    // The first byte of this length fits the first record. The remaining
+    // three and the middle of a UTF-8 sequence land in later records.
+    exchange.bytes(3, body.as_bytes()).await?;
+    exchange.bytes(255, &[]).await?;
+    exchange.flush().await?;
+    assert_eq!(exchange.read().await?, (254, b"frame".as_slice()));
+    assert_eq!(exchange.read().await?, (1, [].as_slice()));
+    assert_eq!(exchange.read().await?, (2, padding.as_slice()));
+    assert_eq!(exchange.read().await?, (3, body.as_bytes()));
+    assert_eq!(exchange.read().await?, (255, [].as_slice()));
+    exchange.finish().await?;
+
+    for (invalid, error) in [
+        (vec![1, 255, 255, 255, 255], Error::Limit),
+        (vec![1, 0], Error::BadReply),
+        (vec![1, 5, 0, 0, 0, 3], Error::BadReply),
+        (vec![0, 0, 0, 0, 0], Error::BadReply),
+    ] {
+        let mut raw = binding.open(f.root, &token, deadline, 64).await?;
+        raw.writer.send(std::iter::once(invalid)).await?;
+        raw.writer.end().await?;
+        assert_eq!(Items::new(raw).read().await, Err(error));
+    }
+    let raw = binding.open(f.root, &token, deadline, 64).await?;
+    let mut exchange = Items::new(raw);
+    exchange.bytes(1, b"one").await?;
+    exchange.bytes(2, b"two").await?;
+    exchange.flush().await?;
+    assert_eq!(exchange.read().await?, (1, b"one".as_slice()));
+    assert_eq!(exchange.finish().await, Err(Error::BadReply));
     Ok(())
 }

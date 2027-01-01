@@ -80,6 +80,7 @@ impl Decisions {
 async fn serve(ctx: &CallContext<'_>, req: AcceptBusStreamRequest) -> Result<(), CallError> {
     let recv = ctx.conduit(req.recv_conduit.ok_or(STATUS_INVALID_ARGUMENT)?.id)?;
     let send = ctx.conduit(req.send_conduit.ok_or(STATUS_INVALID_ARGUMENT)?.id)?;
+    let mut held = hya_bus::conduit::ConduitBatch::new();
     let mut next = 1;
     while let Ok(mut batch) = recv.read(0, 8).await {
         for record in &mut batch {
@@ -101,7 +102,34 @@ async fn serve(ctx: &CallContext<'_>, req: AcceptBusStreamRequest) -> Result<(),
                 _ => {}
             }
         }
-        send.push(&mut batch).await?;
+        if !held.is_empty()
+            || batch
+                .front()
+                .is_some_and(|r| r.payload.starts_with(b"\xfe\x05\0\0\0frame"))
+        {
+            if held.is_empty()
+                && !batch.front().is_some_and(|r| {
+                    r.payload.len() == 65536
+                        && r.payload[10..15] == [1, 0, 0, 0, 0]
+                        && r.payload[15] == 2
+                        && r.payload[65534] == 3
+                })
+            {
+                send.close()?;
+                return Ok(());
+            }
+            held.append(&mut batch);
+            if held
+                .back()
+                .is_some_and(|r| r.payload.ends_with(b"\xff\0\0\0\0"))
+            {
+                send.push(&mut held).await?;
+                send.close()?;
+                return Ok(());
+            }
+        } else {
+            send.push(&mut batch).await?;
+        }
     }
     send.close()?;
     Ok(())

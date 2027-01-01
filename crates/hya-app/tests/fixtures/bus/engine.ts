@@ -33,9 +33,24 @@ await bus.serve({
         p.exact?.schema_sha256 !== "07".repeat(32)) throw BusRpcError.fromBusStatus(7, "unexpected scope");
     stream.accept();
     let seq = 0;
+    const held: string[] = [];
     for await (const frame of stream) {
       if (frame.seq !== ++seq || frame.payload_base64 == null) throw Error("bad frame");
       const data = frame.payload_base64;
+      if (held.length || data.startsWith("/gUAAABmcmFt")) {
+        if (!held.length) {
+          const first = Buffer.from(data, "base64");
+          if (first.length !== 65536 || first[10] !== 1 || first[15] !== 2 || first[65534] !== 3)
+            throw Error("expected packed items and a split header");
+        }
+        held.push(data);
+        const tail = Buffer.from(data, "base64").subarray(-5);
+        if (tail.equals(Buffer.from([255, 0, 0, 0, 0]))) {
+          for (const payload_base64 of held) await stream.sendFrame(undefined, { payload_base64 });
+          return await stream.end();
+        }
+        continue;
+      }
       if (data === btoa("early")) return await stream.end();
       if (data === btoa("delay")) await Bun.sleep(200);
       if (data === btoa("wrong-seq")) {

@@ -59,6 +59,9 @@ fn digest(schema: &FileDescriptorSet, method: &MethodDescriptorProto) -> Result<
     }
     let mut hash = Sha256::new();
     hash.update(method.encode_length_delimited_to_vec());
+    if method.client_streaming() || method.server_streaming() {
+        hash.update(b"hya.engine.stream/v1:field-u8,length-u32le,body");
+    }
     for name in used {
         hash.update(name.to_owned().encode_length_delimited_to_vec());
         if let Some(m) = messages.get(name) {
