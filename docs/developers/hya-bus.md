@@ -184,7 +184,20 @@ The bus changes no other check. Tool permissions, project trust, agent effect ce
 
 A [user-selected module](../reference/configuration.md#engine-modules) supplies decisions through pure operations. Hya matches the enabled bundle ID and exact operation contract in the global publication. Mount priority and `replaces` do not participate. The host keeps execution, cancellation, timing and event authority. Pure calls cannot use session callbacks, delegate or prepare events. Native code runs in the host process, so only install code you trust.
 
-Use the [generated Rust or TypeScript contracts](native-abi.md#engine-bus-contracts) from `proto/hya/engine/`. ProcessBus carries binary protobuf in `payload_base64`. Native providers echo the exact spec in the response.
+Bundle authors use the [generated Rust or TypeScript contracts](native-abi.md#engine-bus-contracts) from `proto/hya/engine/`. The Rust helpers require `hya-bus` 5.0.0. ProcessBus carries binary protobuf in `payload_base64`. Native providers echo the exact spec in the response.
+
+Rust applications embedding Hya can pass an `Arc` of a typed implementation directly to `SessionEngine`. Each method changes one slot and leaves the other slots intact. Choose either direct injection or a bundle for each slot. `with_continuation_policy` installs both decisions without granting access to answer text.
+
+| Slot | Bundle operations | `SessionEngine` method |
+| --- | --- | --- |
+| `model` | [`engine.model/select`](#routing) | `with_model_selector` |
+| `fallback` | [`engine.fallback/select`](#routing) | `with_fallback_policy` |
+| `reasoning` | [`engine.reasoning/resolve`](#reasoning) | `with_reasoning_policy` |
+| `tools` | [`engine.tools/select`](#tool-selection) | `with_tool_selector` |
+| `context` | [`engine.context/build`](#context-construction) | `with_context_builder` |
+| `compaction` | [`engine.compaction/decide` and `engine.compaction/plan`](#compaction) | `with_compaction` |
+| `retry` | [`engine.retry/decide`](#round-retry) | `with_retry_policy` |
+| `continuation` | [`engine.continuation/after_round` and `engine.continuation/after_turn`](#continuation) | `with_continuation_policy` |
 
 ### Round retry
 
@@ -194,7 +207,7 @@ Advertise the unary `engine.retry/decide` major 1, revision 1 capability with `h
 - `retries_used` starts at zero. `max_retries` counts extra attempts in the current sequence. `suggested_delay_ms` comes from the host schedule. The provider hint is advisory. `remaining_budget_ms` is absent without a deadline and excludes the final window.
 - Return `stop` or `retry_after` with an explicit `delay_ms` between zero and `max_delay_ms` inclusive. Hya rechecks that the wait fits strictly inside the remaining time. The policy never sleeps or sends requests. An accepted retry reuses the prepared model request and records a single `round_retry` event.
 
-Rust hosts can use `SessionEngine::with_retry_policy`, `with_model_selector`, `with_fallback_policy`, `with_reasoning_policy`, `with_context_builder` and `with_compaction` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
+The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
 
 ### Routing
 
@@ -314,6 +327,28 @@ Use lossless ordered DATA records with flags zero. Each direction starts at sequ
 An item starts with the nonzero field number of the operation's protobuf `oneof` (one byte), followed by the body size (four bytes, unsigned little endian). For a message field the body is that message encoded as protobuf. A bytes field carries its raw bytes. Omit the outer protobuf key and length. For example, field 3 with an empty body is `03 00 00 00 00`. The protocol permits multiple items per record and arbitrary splits inside headers and bodies. Decode text and messages only after receiving the declared number of bytes. Flush the last partial record at each phase boundary. Count headers and bodies against the output limit across all phases.
 
 Send a complete terminal decision and finish the output direction before waiting for the host to finish sending. A process calls `stream.end()` and a native worker closes its send conduit. An early end, a missing record, a transport close without EOF or extra data after a terminal decision invalidates the operation. Dropping the call closes both directions.
+
+### Context construction
+
+The [context slot](../reference/configuration.md#context-builder) uses the pure, bidirectional `engine.context/build` contract. Register `hya_bus::engine::context_build()` in Rust or `CONTEXT_BUILD` in ProcessBus. A Rust worker passes the stream and its [service cache](native-abi.md) to `engine_stream::context::serve(stream, &cache, build)`. A process handler calls `service.serve(stream, build)` on one `ContextService` per instance from `bundle/shared/hya-bus-process/context.ts`. Both receive complete authorized inputs, including inline media. They never resolve external URLs or expose hidden provider state.
+
+The request follows `proto/hya/engine/context.proto`. Use the generated field tags with the [stream framing rules](#pure-decision-streams).
+
+1. `begin` gives the model, the context and output budgets when known, the overhead in tokens (including system and tools), and the tool, unit and message counts. Its transport-only `sync` identifies the candidate snapshot. If `replace_prompt` is true, read one UTF-8 `system` and the specified number of `tool` definitions. Each schema is JSON.
+2. Each `unit` is followed by its declared number of `layout` items. A layout gives the original source, rendered role, zero-based batch in the original row and references for plain text results in order. A single assistant row may have several batches. A notice can have user role.
+3. Skip the first `keep` batch bodies. Each `message` starts the next batch body in layout order. Parts are UTF-8 `text`, replayable `reasoning`, `media` followed by `data`, or `call`. A completed call is followed by `output_text` or `output_json`. An error is followed by `error`. Structured inputs, results and error values use JSON bytes. `input_end` finishes this upload.
+4. On a cache miss, request the missing prefix once as described below. Validate all counts and pairings before calling the builder once.
+5. Return either a single `result` with `PRESERVE` or ordered `use` and `inject` items followed by a `result` with `COMPOSE`. Echo the 16-byte `target` and set `retained` only if the SDK kept this snapshot. An explicit execution failure is a single empty `failed` item. End the response direction after the terminal item.
+
+Each build opens a new stream. The first build in a turn, child or steering segment sends a full snapshot with `keep = 0`, no `base` and a complete prompt group. On later builds, `base` is an opaque 16-byte target from a previously acknowledged call in this scope. Take the matching snapshot when reading `begin`, keep its first `keep` bodies and append the new suffix. Reuse the prompt group unless replaced. Discard old references and layout even for an empty suffix.
+
+If the named snapshot is missing, finish reading the suffix first. Send and flush `need_base(target)` before any output. The host supplies the prompt group if omitted, then exactly the first `keep` bodies and `repair_end`. A peer cannot choose the range. Sending another item before the repair or requesting a second repair is invalid. A timeout, revocation, invalid plan or missing EOF discards the candidate. A valid decision with `retained = false` forces a full upload next time.
+
+The SDK keeps only immutable bodies and prompt groups, subject to [the configured budget](../reference/configuration.md#context-builder). Rust charges allocated capacities and JS counts UTF-16 strings plus object allowances. Identifiers stay inside the transport. Never log, persist or expose them through a lookup API.
+
+A plan can use a group once. Keep required groups in order, including the effective summary, notices, current input, steering and dependent tool batches. Reorder optional groups only between fixed boundaries. Only a referenced plain-text result within its own group accepts a positive token limit. Insertions precede the active input and follow any summary. Each contains nonempty text with optional group references, including references to omitted history. References are local to this call. Hya attributes material to the selected bundle and treats sources as reported claims. The builder cannot set roles, sign reasoning or authorize tools.
+
+The host fits tool feedback, runs the [scoped hook chain](plugins-and-hooks.md#scoped-chatparams-patches) once, estimates the edited request and checks each actual route's window. Retries reuse the request. The host discards the temporary view after the round. Replay recovers the original events. A request digest cannot reproduce temporary material.
 
 ### Compaction
 
@@ -830,25 +865,3 @@ Use [`hya.v2.Bus`](protocol-and-sdk.md#bus-inspection--logical-api-routing-bus) 
 </div>
 
 </div>
-
-### Context construction
-
-The [context slot](../reference/configuration.md#context-builder) uses the pure, bidirectional `engine.context/build` contract. Register `hya_bus::engine::context_build()` in Rust or `CONTEXT_BUILD` in ProcessBus. A Rust worker passes the stream and its [service cache](native-abi.md) to `engine_stream::context::serve(stream, &cache, build)`. A process handler calls `service.serve(stream, build)` on one `ContextService` per instance from `bundle/shared/hya-bus-process/context.ts`. Both receive complete authorized inputs, including inline media. They never resolve external URLs or expose hidden provider state.
-
-The request follows `proto/hya/engine/context.proto`. Use the generated field tags with the [stream framing rules](#pure-decision-streams).
-
-1. `begin` gives the model, the context and output budgets when known, the overhead in tokens (including system and tools), and the tool, unit and message counts. Its transport-only `sync` identifies the candidate snapshot. If `replace_prompt` is true, read one UTF-8 `system` and the specified number of `tool` definitions. Each schema is JSON.
-2. Each `unit` is followed by its declared number of `layout` items. A layout gives the original source, rendered role, zero-based batch in the original row and references for plain text results in order. A single assistant row may have several batches. A notice can have user role.
-3. Skip the first `keep` batch bodies. Each `message` starts the next batch body in layout order. Parts are UTF-8 `text`, replayable `reasoning`, `media` followed by `data`, or `call`. A completed call is followed by `output_text` or `output_json`. An error is followed by `error`. Structured inputs, results and error values use JSON bytes. `input_end` finishes this upload.
-4. On a cache miss, request the missing prefix once as described below. Validate all counts and pairings before calling the builder once.
-5. Return either a single `result` with `PRESERVE` or ordered `use` and `inject` items followed by a `result` with `COMPOSE`. Echo the 16-byte `target` and set `retained` only if the SDK kept this snapshot. An explicit execution failure is a single empty `failed` item. End the response direction after the terminal item.
-
-Each build opens a new stream. The first build in a turn, child or steering segment sends a full snapshot with `keep = 0`, no `base` and a complete prompt group. On later builds, `base` is an opaque 16-byte target from a previously acknowledged call in this scope. Take the matching snapshot when reading `begin`, keep its first `keep` bodies and append the new suffix. Reuse the prompt group unless replaced. Discard old references and layout even for an empty suffix.
-
-If the named snapshot is missing, finish reading the suffix first. Send and flush `need_base(target)` before any output. The host supplies the prompt group if omitted, then exactly the first `keep` bodies and `repair_end`. A peer cannot choose the range. Sending another item before the repair or requesting a second repair is invalid. A timeout, revocation, invalid plan or missing EOF discards the candidate. A valid decision with `retained = false` forces a full upload next time.
-
-The SDK keeps only immutable bodies and prompt groups, subject to [the configured budget](../reference/configuration.md#context-builder). Rust charges allocated capacities and JS counts UTF-16 strings plus object allowances. Identifiers stay inside the transport. Never log, persist or expose them through a lookup API.
-
-A plan can use a group once. Keep required groups in order, including the effective summary, notices, current input, steering and dependent tool batches. Reorder optional groups only between fixed boundaries. Only a referenced plain-text result within its own group accepts a positive token limit. Insertions precede the active input and follow any summary. Each contains nonempty text with optional group references, including references to omitted history. References are local to this call. Hya attributes material to the selected bundle and treats sources as reported claims. The builder cannot set roles, sign reasoning or authorize tools.
-
-The host fits tool feedback, runs the [scoped hook chain](plugins-and-hooks.md#scoped-chatparams-patches) once, estimates the edited request and checks each actual route's window. Retries reuse the request. The host discards the temporary view after the round. Replay recovers the original events. A request digest cannot reproduce temporary material.
