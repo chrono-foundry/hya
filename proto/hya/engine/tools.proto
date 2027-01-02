@@ -1,0 +1,47 @@
+syntax = "proto3";
+package hya.engine.tools.v1;
+
+message ToolCandidate {
+  uint32 tool_ref = 1;
+  string name = 2;
+  string description = 3;
+  uint64 estimated_tokens = 4;
+}
+message ToolSelectionInput {
+  string provider = 1;
+  string model = 2;
+  string agent = 3;
+  uint32 depth = 4;
+  bool interactive = 5;
+  bool actions = 6;
+  enum CodeMode {
+    DISABLED = 0;
+    SHARED = 1;
+    EXCLUSIVE = 2;
+  }
+  CodeMode code_mode = 7;
+  optional uint64 window_tokens = 8;
+  repeated ToolCandidate candidates = 9;
+}
+message ToolSelection {
+  message Preserve {}
+  message Select { repeated uint32 tool_refs = 1; }
+  oneof decision {
+    Preserve preserve = 1;
+    Select select = 2;
+  }
+}
+
+// Optional transport for the same operation. One item per direction.
+message SelectRequest {
+  ToolSelectionInput input = 1;
+}
+
+message SelectResponse {
+  ToolSelection decision = 1;
+}
+
+service Tools {
+  rpc Select(ToolSelectionInput) returns (ToolSelection);
+  rpc SelectStream(stream SelectRequest) returns (stream SelectResponse);
+}

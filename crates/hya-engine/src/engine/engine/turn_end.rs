@@ -74,7 +74,7 @@ impl SessionEngine {
     }
 
     pub fn cancel_turn(&self, s: SessionId, c: FinishCause) -> bool {
-        let cancelled = self.turn_gate.cancel_where(s, c, |_| true);
+        let cancelled = self.turn_gate.cancel_matching(s, c, |_| true);
         if c == FinishCause::UserCancel
             && self
                 .turn_gate

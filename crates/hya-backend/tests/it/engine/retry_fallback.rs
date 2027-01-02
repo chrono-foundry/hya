@@ -3,6 +3,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod routing;
+
 use crate::engine::support;
 use crate::fixtures::TestTurn as _;
 use futures::future::BoxFuture;
@@ -42,6 +44,7 @@ enum RetryItem {
     Tool,
     Error,
     Interrupted,
+    Pending,
     Fatal,
 }
 
@@ -149,6 +152,7 @@ impl Provider for ScriptedRetryProvider {
                     input: json!({}),
                     provider_data: None,
                 })),
+                RetryItem::Pending => return Ok(Box::pin(stream::pending())),
                 RetryItem::Interrupted => out.push(Err(ProviderError::StreamInterrupted(
                     "connection closed".into(),
                 ))),
@@ -465,6 +469,85 @@ async fn terminal_failure_and_retry_exhaustion_close_once() -> Result<(), Box<dy
     Ok(())
 }
 
+#[tokio::test]
+async fn steering_restarts_retry_count_without_completing_a_round() {
+    use hya_backend::tool::host_runtime::TurnStart;
+    let (engine, agent, session, opens) = retry_fixture(
+        vec![
+            vec![RetryItem::Interrupted],
+            vec![RetryItem::Pending],
+            vec![RetryItem::Interrupted],
+            vec![RetryItem::Text("redirected")],
+        ],
+        true,
+    )
+    .await;
+    let prompt = engine
+        .read_projection(session)
+        .await
+        .unwrap()
+        .session
+        .messages[0]
+        .id;
+    let cancel = CancellationToken::new();
+    let turn = engine
+        .admit_prompt_turn::<CoreError>(
+            session,
+            TurnStart::IfIdle,
+            &cancel,
+            prompt,
+            true,
+            None,
+            async { Ok(Some(prompt)) },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = engine.bus().subscribe();
+    let steer = async {
+        while !matches!(
+            events.recv().await.unwrap().event,
+            Event::StepStarted { step: 1, .. }
+        ) {}
+        engine
+            .steer_turn(session, prompt, "redirect".into(), vec![], None)
+            .await
+            .unwrap()
+    };
+    let run = engine.run_admitted_turn(turn, &agent, cancel, &[], None, None);
+    let (finish, outcome) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, steer) })
+            .await
+            .unwrap();
+    assert!(matches!(
+        outcome,
+        hya_backend::engine::SteerOutcome::Injected { .. }
+    ));
+    assert_eq!(finish.unwrap(), FinishReason::Stop);
+    assert_eq!(*opens.lock().unwrap(), 4);
+    let log = engine.replay(session).await.unwrap();
+    let retries = log
+        .iter()
+        .filter_map(|row| match &row.event {
+            Event::Extension {
+                bundle,
+                kind,
+                payload,
+                ..
+            } => kernel::round_retry::RoundRetry::parse(bundle, kind, payload),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 2);
+    assert_ne!(retries[0].message, retries[1].message);
+    for retry in retries {
+        assert_eq!(
+            (retry.attempt, retry.max_attempts, retry.wait),
+            (1, 8, Duration::ZERO)
+        );
+    }
+}
+
 async fn cancellation_during_backoff_is_prompt() -> Result<(), Box<dyn std::error::Error>> {
     // Uses the real default backoff schedule (5s) and cancels immediately once
     // the failed step's partial part is discarded, verifying prompt abort.
@@ -503,10 +586,31 @@ enum FallbackOutcome {
     PreStreamFailure(ProviderError),
     MidStreamFailure(ProviderError),
     Complete(&'static str),
+    Round(Vec<FakeStep>),
+}
+
+impl FallbackOutcome {
+    fn stream(self, session: SessionId, message: MessageId) -> Result<EventStream, ProviderError> {
+        let steps = match self {
+            Self::PreStreamFailure(error) => return Err(error),
+            Self::MidStreamFailure(error) => {
+                return Ok(Box::pin(stream::once(async move { Err(error) })));
+            }
+            Self::Complete(text) => vec![
+                FakeStep::Text(text.into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            Self::Round(steps) => steps,
+        };
+        let events = FakeProvider::materialize(&steps, session, message);
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
 }
 
 struct ScriptedModelProvider {
     claimed_model: &'static str,
+    image_input: Option<bool>,
+    cost: Option<hya_backend::provider::ModelCost>,
     max_context: u32,
     outcomes: Mutex<VecDeque<FallbackOutcome>>,
     attempts: Arc<Mutex<Vec<String>>>,
@@ -522,6 +626,8 @@ impl ScriptedModelProvider {
     ) -> Self {
         Self {
             claimed_model,
+            image_input: None,
+            cost: None,
             max_context: 200_000,
             outcomes: Mutex::new(outcomes.into()),
             attempts,
@@ -539,6 +645,8 @@ impl Provider for ScriptedModelProvider {
 
     fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
         (model.as_str() == self.claimed_model).then(|| Capabilities {
+            image_input: self.image_input,
+            cost: self.cost,
             streaming_tool_calls: true,
             usage_reporting: true,
             max_context: self.max_context,
@@ -570,25 +678,7 @@ impl Provider for ScriptedModelProvider {
                     "script exhausted".into(),
                 ))
             });
-        match outcome {
-            FallbackOutcome::PreStreamFailure(error) => Err(error),
-            FallbackOutcome::MidStreamFailure(error) => {
-                Ok(Box::pin(stream::once(async move { Err(error) })))
-            }
-            FallbackOutcome::Complete(text) => {
-                let events = FakeProvider::materialize(
-                    &[
-                        FakeStep::Text(text.into()),
-                        FakeStep::Finish(FinishReason::Stop),
-                    ],
-                    session,
-                    message,
-                );
-                Ok(Box::pin(stream::iter(
-                    events.into_iter().map(Ok::<Event, ProviderError>),
-                )))
-            }
-        }
+        outcome.stream(session, message)
     }
 }
 
@@ -1997,25 +2087,7 @@ impl Provider for EffortChainTestProvider {
             .unwrap()
             .pop_front()
             .expect("effort test outcomes exhausted");
-        match outcome {
-            FallbackOutcome::PreStreamFailure(err) => Err(err),
-            FallbackOutcome::MidStreamFailure(err) => {
-                Ok(Box::pin(stream::once(async move { Err(err) })))
-            }
-            FallbackOutcome::Complete(text) => {
-                let events = FakeProvider::materialize(
-                    &[
-                        FakeStep::Text(text.into()),
-                        FakeStep::Finish(FinishReason::Stop),
-                    ],
-                    session,
-                    message,
-                );
-                Ok(Box::pin(stream::iter(
-                    events.into_iter().map(Ok::<Event, ProviderError>),
-                )))
-            }
-        }
+        outcome.stream(session, message)
     }
 }
 

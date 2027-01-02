@@ -46,6 +46,22 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+fn binary_invoke_fits(
+    request: &JsonRpcRequest,
+    input_bytes: usize,
+    reply_bytes: usize,
+) -> Result<bool, PluginError> {
+    use crate::plugin::child_io::codec::encode_frame;
+    // The encoded alphabet needs no JSON escaping. Include base64 padding
+    // and the terminating newline in both directions.
+    let fits = |header: usize, bytes: usize| {
+        header <= MAX_LINE_BYTES && bytes.div_ceil(3) <= (MAX_LINE_BYTES - header) / 4
+    };
+    let reply = JsonRpcResponse::ok(request.id.clone(), json!({"payload_base64":""}));
+    Ok(fits(encode_frame(request)?.len(), input_bytes)
+        && fits(encode_frame(&reply)?.len(), reply_bytes))
+}
+
 /// Reverse handler attached to a [`PluginClient`] for JS -> host `bus/*` requests.
 #[async_trait]
 pub trait BusReverseHandler: Send + Sync {
@@ -488,7 +504,7 @@ impl PluginClient {
                         if let Some(stream) =
                             lock(&bstreams).as_mut().and_then(|m| m.remove(stream_id))
                         {
-                            stream.close(code, reason);
+                            stream.close(code, reason, true);
                         }
                         return Ok(None);
                     }
@@ -637,7 +653,7 @@ impl PluginClient {
                     tx.finish(ProviderStreamFrame::Closed(reason.clone()));
                 }
                 for (_, tx) in lock(&close_bstreams).take().into_iter().flatten() {
-                    tx.close(codes::INTERNAL_ERROR, Some(reason.clone()));
+                    tx.close(codes::INTERNAL_ERROR, Some(reason.clone()), false);
                 }
             },
         );
@@ -872,9 +888,35 @@ impl PluginClient {
         lock(&self.bus_handler).is_some()
     }
 
-    /// Invoke a mount point on this JS `ProcessBus` v2 child.
-    pub async fn bus_invoke(&self, params: Value, timeout: Duration) -> Result<Value, PluginError> {
-        self.call(METHOD_BUS_INVOKE, params, timeout).await
+    /// Run a pure decision. It has no time limit, and the caller drops the
+    /// future to stop it. It also takes no admission slot: a slot can belong to
+    /// a tool call that waits for this very decision.
+    pub async fn bus_invoke(&self, params: Value) -> Result<Value, PluginError> {
+        self.io
+            .request_once(METHOD_BUS_INVOKE, params, MAX_LINE_BYTES, MAX_LINE_BYTES)
+            .await
+    }
+
+    /// `bus_invoke`, after sizing the two complete JSON-RPC lines under the
+    /// actual reserved id. None is only returned before dispatch, without
+    /// materializing the body.
+    pub async fn try_bus_invoke_binary(
+        &self,
+        mut params: Value,
+        input_bytes: usize,
+        reply_bytes: usize,
+        encode_base64: impl FnOnce() -> String,
+    ) -> Result<Option<Value>, PluginError> {
+        params["payload_base64"] = Value::String(String::new());
+        let mut request = self.io.prepare_request(METHOD_BUS_INVOKE, params);
+        if !binary_invoke_fits(&request, input_bytes, reply_bytes)? {
+            return Ok(None);
+        }
+        request.params["payload_base64"] = Value::String(encode_base64());
+        self.io
+            .send_request(&request, MAX_LINE_BYTES, MAX_LINE_BYTES)
+            .await
+            .map(Some)
     }
 
     /// Invoke a mount point on this JS `ProcessBus` v2 child with a scoped
@@ -894,17 +936,17 @@ impl PluginClient {
         res
     }
 
-    /// Open a credit-windowed bidirectional bus stream with this JS child.
-    /// Returns once the child has accepted it. A record with more than
-    /// `record_bytes` of payload ends the stream and nothing else.
+    /// Open a credit-windowed bidirectional bus stream for a pure decision,
+    /// under the same rules as `bus_invoke`. Returns once the child has accepted
+    /// it. A record with more than `record_bytes` of payload ends the stream and
+    /// nothing else.
     pub async fn open_bus_stream(
         &self,
         params: BusStreamOpenParams,
         record_bytes: usize,
-        timeout: Duration,
     ) -> Result<BusStreamHandle, PluginError> {
         let byte_window = params.initial_byte_credit;
-        self.open_bus_stream_scoped(params, None, record_bytes, byte_window, timeout)
+        self.open_stream(params, None, record_bytes, byte_window, None)
             .await
     }
 
@@ -913,11 +955,23 @@ impl PluginClient {
     /// dual frame + byte flow control.
     pub async fn open_bus_stream_scoped(
         &self,
-        mut params: BusStreamOpenParams,
+        params: BusStreamOpenParams,
         scope: Option<BusCallScope>,
         record_bytes: usize,
         byte_window: Option<u64>,
         timeout: Duration,
+    ) -> Result<BusStreamHandle, PluginError> {
+        self.open_stream(params, scope, record_bytes, byte_window, Some(timeout))
+            .await
+    }
+
+    async fn open_stream(
+        &self,
+        mut params: BusStreamOpenParams,
+        scope: Option<BusCallScope>,
+        record_bytes: usize,
+        byte_window: Option<u64>,
+        timeout: Option<Duration>,
     ) -> Result<BusStreamHandle, PluginError> {
         let record_bytes = record_bytes.min(BUS_STREAM_RECORD_BYTES);
         self.io
@@ -941,20 +995,26 @@ impl PluginClient {
             lease,
         );
         register_stream(&self.bus_streams, stream_id.clone(), active)?;
-        let res = self
-            .call(METHOD_BUS_STREAM_OPEN, to_json(params)?, timeout)
-            .await
-            .and_then(|reply| {
-                let reply: BusStreamOpenResult = serde_json::from_value(reply)
-                    .map_err(|e| PluginError::Json(format!("invalid bus stream reply: {e}")))?;
-                if reply.stream_id == stream_id {
-                    Ok((reply.initial_credit, reply.initial_byte_credit))
-                } else {
-                    Err(PluginError::Json(
-                        "bus stream reply names another stream".into(),
-                    ))
-                }
-            });
+        let (method, body) = (METHOD_BUS_STREAM_OPEN, to_json(params)?);
+        let reply = match timeout {
+            Some(limit) => self.call(method, body, limit).await,
+            None => {
+                self.io
+                    .request_once(method, body, MAX_LINE_BYTES, MAX_LINE_BYTES)
+                    .await
+            }
+        };
+        let res = reply.and_then(|reply| {
+            let reply: BusStreamOpenResult = serde_json::from_value(reply)
+                .map_err(|e| PluginError::Json(format!("invalid bus stream reply: {e}")))?;
+            if reply.stream_id == stream_id {
+                Ok((reply.initial_credit, reply.initial_byte_credit))
+            } else {
+                Err(PluginError::Json(
+                    "bus stream reply names another stream".into(),
+                ))
+            }
+        });
         // Dropping the handle on failure removes the stream and tells the child.
         let (peer_credit, peer_byte_credit) = res?;
         handle.grant_initial_send_credit(peer_credit, peer_byte_credit);
@@ -1148,6 +1208,38 @@ mod tests {
     use super::PluginClient;
 
     crate::plugin::stdio_tests::common_stdio_cases!(PluginClient, PluginError);
+
+    #[test]
+    fn binary_invoke_counts_rpc_id_padding_and_newline_in_both_directions() {
+        use super::{JsonRpcRequest, JsonRpcResponse, METHOD_BUS_INVOKE, binary_invoke_fits};
+        use crate::plugin::child_io::codec::{MAX_LINE_BYTES, encode_frame};
+        for id in [9, 10, 999, u64::MAX] {
+            let mut req = JsonRpcRequest::new(
+                id,
+                METHOD_BUS_INVOKE,
+                json!({
+                    "exact":{"namespace":"engine.tools","operation":"select","major":1,"revision":1,"schema_sha256":"ab".repeat(32)},
+                    "call_chain_id":"12345678-1234-1234-1234-123456789abc",
+                    "payload_base64":""
+                }),
+            );
+            let mut reply = JsonRpcResponse::ok(id, json!({"payload_base64":""}));
+            let capacity = |header: usize| (MAX_LINE_BYTES - header) / 4 * 3;
+            let input = capacity(encode_frame(&req).unwrap().len());
+            let output = capacity(encode_frame(&reply).unwrap().len());
+            assert!(binary_invoke_fits(&req, input, output).unwrap());
+            assert!(!binary_invoke_fits(&req, input + 1, output).unwrap());
+            assert!(!binary_invoke_fits(&req, input, output + 1).unwrap());
+            req.params["payload_base64"] = json!("AQID".repeat(input / 3));
+            reply.result.as_mut().unwrap()["payload_base64"] = json!("AQID".repeat(output / 3));
+            for len in [
+                encode_frame(&req).unwrap().len(),
+                encode_frame(&reply).unwrap().len(),
+            ] {
+                assert!((MAX_LINE_BYTES - 3..=MAX_LINE_BYTES).contains(&len));
+            }
+        }
+    }
 
     async fn oversized_tail_id_fails_only_its_pipelined_plugin_call() {
         use std::time::{Duration, Instant};
@@ -1369,7 +1461,6 @@ mod tests {
                         host_capability: None,
                     },
                     1024,
-                    Duration::from_secs(2),
                 )
                 .await
                 .unwrap();
@@ -1395,6 +1486,7 @@ mod tests {
             assert_eq!(
                 stream.recv().await,
                 Some(BusStreamEvent::Closed(BusStreamClosed {
+                    from_peer: true,
                     code: -32603,
                     reason: Some("done".into()),
                 }))
@@ -1429,18 +1521,15 @@ mod tests {
             session: None,
             host_capability: None,
         };
-        let (stream, ()) = tokio::join!(
-            client.open_bus_stream(params, 1024, Duration::from_secs(5)),
-            async {
-                let open: Value =
-                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-                let reply = json!({"jsonrpc":"2.0","id":open["id"],
+        let (stream, ()) = tokio::join!(client.open_bus_stream(params, 1024), async {
+            let open: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let reply = json!({"jsonrpc":"2.0","id":open["id"],
                     "result":{"stream_id":"s","initial_credit":1000}});
-                peer.write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-        );
+            peer.write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
         let stream = stream.unwrap();
         let frame = BusStreamFrame {
             seq: 1,
@@ -1509,11 +1598,7 @@ mod tests {
                 let reply = json!({ "jsonrpc": "2.0", "id": open["id"], "result": result });
                 self.write(&reply.to_string()).await;
             };
-            let open = client.open_bus_stream(
-                bus_params(id, credit),
-                record_bytes,
-                Duration::from_secs(5),
-            );
+            let open = client.open_bus_stream(bus_params(id, credit), record_bytes);
             tokio::join!(open, accept).0.unwrap()
         }
     }
@@ -1540,13 +1625,41 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_pure_decision_needs_no_admission_slot_and_has_no_time_limit() {
+        let (client, mut child) = Child::connect();
+        let day = Duration::from_secs(86_400);
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..crate::plugin::child_io::rpc::REQUEST_CAPACITY {
+            let client = client.clone();
+            calls.spawn(async move {
+                client
+                    .call("tool/call", serde_json::Value::Null, 9 * day)
+                    .await
+            });
+            assert_eq!(child.next().await["method"], "tool/call");
+        }
+        let full = client.call("tool/call", serde_json::Value::Null, day).await;
+        assert!(matches!(full, Err(PluginError::Overloaded)));
+
+        let answer = async {
+            let request = child.next().await;
+            tokio::time::sleep(day).await;
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"n":1}});
+            child.write(&reply.to_string()).await;
+        };
+        let (reply, ()) = tokio::join!(client.bus_invoke(json!({})), answer);
+        assert_eq!(reply.unwrap()["n"], 1);
+        child.open(&client, "s", 1, 1024).await;
+    }
+
     #[tokio::test]
     async fn reusing_a_bus_stream_id_leaves_the_open_stream_alone() {
         let (client, mut child) = Child::connect();
         let first = child.open(&client, "s", 1, 1024).await;
         first.send(&bus_frame(1, 1)).await.unwrap();
         assert_eq!(child.next().await["params"]["seq"], 1);
-        let again = client.open_bus_stream(bus_params("s", 1), 1024, Duration::from_secs(5));
+        let again = client.open_bus_stream(bus_params("s", 1), 1024);
         assert!(matches!(again.await, Err(PluginError::Json(_))));
 
         // Credit still reaches the first stream, and so does its end.
@@ -1698,7 +1811,7 @@ mod tests {
             let event = stream.recv().await;
             assert_eq!(event, Some(BusStreamEvent::Data(bus_frame(seq, 1))));
         }
-        assert_eq!(stream.recv().await, Some(BusStreamEvent::End));
+        assert_eq!(stream.recv().await, Some(BusStreamEvent::End(3)));
         // The host may still send, and ends its direction without credit.
         let (sender, mut receiver) = stream.split();
         for seq in 1..=2 {

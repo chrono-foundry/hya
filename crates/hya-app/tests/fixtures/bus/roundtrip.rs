@@ -12,8 +12,12 @@ const READ: &str = r#"{
 }"#;
 
 fn prepare(name: &str, capabilities: &str) -> PreparedCatalog {
+    prepare_revision(name, capabilities, "")
+}
+
+fn prepare_revision(name: &str, capabilities: &str, suffix: &str) -> PreparedCatalog {
     let file = format!(
-        "{}test_bus_{name}{}",
+        "{}test_bus_{name}{suffix}{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     );
@@ -50,6 +54,100 @@ runtime:
         .collect(),
     ))
     .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hya_bus_pure_binding_keeps_the_exact_native_instance_across_rotation() {
+    let f = Fixture::build_without_direct_load().await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = test_registry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(test_registry::source(path))
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone());
+    let runtime = f.engine.runtime_registry();
+    let id = "test/bus-a";
+    let catalog = prepare("a", "apis, hooks");
+    install_host_peer(&registry, &catalog, 1).await;
+    refresh.refresh_explicit(&runtime).await.unwrap();
+    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+    let bundle = &catalog.bundles()[0];
+    let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(id).unwrap());
+    let key = (
+        id.to_owned(),
+        config.fingerprint(bundle, false).unwrap(),
+        false,
+    );
+    let original = Arc::downgrade(
+        &refresh
+            .source_cache()
+            .get(&key)
+            .unwrap()
+            .bundle
+            .native
+            .unwrap(),
+    );
+    let publication = runtime.active_snapshot();
+    let exact = runtime.bind_turn(f._dir.path()).unwrap().bus_offers(id)[0]
+        .spec
+        .clone();
+    let mut wrong = exact.clone();
+    wrong.schema_sha256[0] ^= 1;
+    assert!(publication.bind_pure(id, &wrong).is_err());
+    let selected = publication.bind_pure(id, &exact).unwrap();
+    let invoke = || selected.invoke(f.root, CancellationToken::new(), 1024, b" trim ".to_vec());
+    assert_eq!(invoke().await.unwrap(), b"trim");
+    let short = selected.invoke(f.root, CancellationToken::new(), 3, b"trim".to_vec());
+    assert_eq!(short.await, Err(crate::engine::hya_bus::Error::Limit));
+
+    registry.uninstall(id).await.unwrap();
+    install_host_peer(&registry, &prepare_revision("a", "apis, hooks", "_v2"), 2).await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    assert!(publication.bind_pure(id, &exact).is_err());
+    drop(publication);
+    assert_eq!(invoke().await.unwrap(), b"trim");
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(
+        selected
+            .invoke(f.root, cancel, 1024, Vec::new())
+            .await
+            .is_err()
+    );
+    let marker = f._dir.path().join("callback");
+    let payload = format!("slow:{}", marker.display()).into_bytes();
+    let cancel = CancellationToken::new();
+    let call = selected.invoke(f.root, cancel.clone(), 1024, payload);
+    let (result, ()) = tokio::join!(call, async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !marker.is_dir() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+    });
+    assert!(result.is_err());
+    drop(selected);
+    assert!(!original.upgrade().unwrap().loaded.bus.drained());
+    std::fs::create_dir(marker.join("release")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while original.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(marker.join("drained").is_dir());
+    let next = runtime.active_snapshot().bind_pure(id, &exact).unwrap();
+    assert_eq!(
+        next.invoke(f.root, CancellationToken::new(), 1024, b" now ".to_vec())
+            .await
+            .unwrap(),
+        b"now"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -297,6 +395,9 @@ mod layers;
 #[cfg(feature = "builtins")]
 #[path = "process_v2.rs"]
 mod process_v2;
+
+#[path = "engine.rs"]
+mod engine_decisions;
 
 #[path = "streams.rs"]
 mod streams;

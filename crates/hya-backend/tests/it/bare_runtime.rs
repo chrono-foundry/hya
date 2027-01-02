@@ -31,13 +31,14 @@ impl Drop for RecordingProvider {
 
 impl RecordingProvider {
     async fn start(reply_text: &'static str) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::scripted(reply_text, false, "stop").await
+        Self::scripted(reply_text, false, "stop", reply_text).await
     }
 
     async fn scripted(
         reply_text: &'static str,
         request_write: bool,
         finish_reason: &'static str,
+        summary: &'static str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base_url = format!("http://{}/v1", listener.local_addr()?);
@@ -56,7 +57,8 @@ impl RecordingProvider {
                             "function": {"name": "write", "arguments": r#"{"path":"proof.txt","content":"checked"}"#}
                         }]})
                     } else {
-                        json!({"role": "assistant", "content": reply_text})
+                        let text = if offered_tool_names(&body).is_empty() { summary } else { reply_text };
+                        json!({"role": "assistant", "content": text})
                     };
                     if let Ok(mut guard) = recorded.lock() {
                         guard.push(body);
@@ -184,7 +186,7 @@ async fn headless_write_uses_a_process_local_fallback_and_respects_policy() -> T
     let scratch = Scratch::new("hya-headless-permissions")?;
     let work = scratch.0.join("work");
     fs::create_dir_all(&work)?;
-    let provider = RecordingProvider::scripted("finished", true, "stop").await?;
+    let provider = RecordingProvider::scripted("finished", true, "stop", "done").await?;
     write_fake_provider_config(&scratch, &provider.base_url)?;
     let path = scratch.0.join("config/hya/permissions.toml");
     for (policy, yolo, expected) in [
@@ -236,7 +238,7 @@ async fn headless_write_uses_a_process_local_fallback_and_respects_policy() -> T
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_flushes_finish_events_before_failing_on_provider_error() -> TestResult {
     let scratch = Scratch::new("hya-exec-provider-error")?;
-    let provider = RecordingProvider::scripted("partial answer", false, "error").await?;
+    let provider = RecordingProvider::scripted("partial answer", false, "error", "done").await?;
     write_fake_provider_config(&scratch, &provider.base_url)?;
 
     let mut cmd = scratch.hya();
@@ -733,5 +735,115 @@ fn config_flag_overrides_environment() -> TestResult {
         "#:schema https://hya.ed-aisys.com/schema/v3/config.json\nschema_version = 3\n"
     ));
     assert!(!default_dir.join("config.toml").exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_folds_without_a_bundle_and_only_bare_ignores_missing_modules() -> TestResult {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let post = async |url: &str, body| {
+        client
+            .post(url)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    for (flags, config, summary) in [
+        (
+            &["--bare"][..],
+            "[engine.modules]\ncompaction = 'acme/missing'",
+            "bare summary",
+        ),
+        (&["--pure"], "", "   "),
+        (
+            &[],
+            "[bundles.builtin]\ndisable = ['hya/compaction']",
+            "ordinary summary",
+        ),
+    ] {
+        let scratch = Scratch::new("compaction-cli")?;
+        let work = scratch.0.join("work");
+        fs::create_dir_all(&work)?;
+        let provider = RecordingProvider::scripted("answer", false, "stop", summary).await?;
+        write_fake_provider_config(&scratch, &provider.base_url)?;
+        let file = scratch.0.join("config/hya/config.toml");
+        fs::write(
+            &file,
+            format!(
+                "{}[context]\ncompact_max_context = 16000\ntoken_accounting = 'estimate'\n{config}\n",
+                fs::read_to_string(&file)?
+            ),
+        )?;
+        if flags.contains(&"--bare") {
+            let output = run_bounded(
+                scratch.hya().current_dir(&work).args(["exec", "ping"]),
+                Duration::from_secs(15),
+            )?;
+            assert!(!output.status.success());
+            let error = combined_text(&output);
+            assert!(
+                error.contains("engine.modules.compaction") && error.contains("acme/missing"),
+                "{error}"
+            );
+            assert!(provider.take_requests().is_empty());
+        }
+        let db = scratch.0.join("fold.db");
+        create_db(&db)?;
+        let mut cmd = scratch.hya();
+        cmd.current_dir(&work)
+            .args(flags)
+            .args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&db);
+        let disc = scratch.0.join("fold.db.server.json");
+        let server = ForegroundServer::start(cmd, "hya server listening on ", Some(&disc))?;
+        let sessions = format!("{}/v2/sessions", server.url);
+        let created = post(&sessions, json!({"workdir":work})).await?;
+        let id = created["session"]["id"].as_str().ok_or("missing session")?;
+        let url = format!("{sessions}/{id}");
+        // Exceed the configured cap but stay below the actual model window.
+        for prompt in ["first ".repeat(20_000), "second".to_owned()] {
+            let response = post(&format!("{url}/turns"), json!({"prompt":{"text":prompt}})).await?;
+            let turn = response["turn"]["id"].as_str().ok_or("missing turn")?;
+            let waited = post(&format!("{url}/turns/{turn}/wait"), json!({})).await?;
+            assert_eq!(
+                waited["state"], "TURN_STATE_FINISHED",
+                "{flags:?}: {waited}"
+            );
+        }
+        let requests = provider.take_requests();
+        let automatic = requests
+            .iter()
+            .position(|r| offered_tool_names(r).is_empty())
+            .ok_or("missing automatic summary")?;
+        assert!(
+            requests[automatic]["messages"]
+                .to_string()
+                .contains("first ")
+        );
+        let next = requests[automatic + 1..]
+            .iter()
+            .find(|r| !offered_tool_names(r).is_empty())
+            .ok_or("missing ordinary request after summary")?;
+        let folded = next["messages"].to_string();
+        assert!(folded.contains("HYA_COMPACTED_CONTEXT"), "{flags:?}");
+        assert_eq!(
+            folded.contains("<summary>"),
+            !summary.trim().is_empty(),
+            "{flags:?}"
+        );
+        if !summary.trim().is_empty() {
+            assert!(folded.contains(summary));
+        }
+        let manual = post(&format!("{url}/compact"), json!({})).await?;
+        assert_eq!(manual["strategy"], "rewrite");
+        let after = provider.take_requests();
+        assert_eq!(after.len(), requests.len() + 1);
+        assert!(offered_tool_names(&after[requests.len()]).is_empty());
+    }
     Ok(())
 }

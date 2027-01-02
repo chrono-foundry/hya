@@ -25,9 +25,6 @@ use hya_backend::provider::{
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::deadline::{self, Stage};
-use hya_backend::tool::rewrite::{
-    ModelWindow, Pressure, RewriteCtx, Rewriter, SessionLog, Transcript,
-};
 use hya_backend::tool::{Tool, ToolCtx, ToolError};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_native_v3_wire::domain::{
@@ -120,25 +117,6 @@ impl Fixture {
         cancel: &CancellationToken,
     ) -> Result<FinishReason, CoreError> {
         self.turn_with_publish(prompt, cancel, &|_| {}).await
-    }
-
-    async fn begin(&self, prompt: &str) -> MessageId {
-        let session = self.session;
-        let (user, part, message) = (MessageId::new(), PartId::new(), MessageId::new());
-        self.store
-            .append_batch_ok(
-                session,
-                vec![
-                    crate::events::started(session, user, Role::User),
-                    crate::events::text_start(session, user, part),
-                    crate::events::text_delta(session, user, part, prompt.to_string()),
-                    crate::events::text_end(session, user, part),
-                    crate::events::finished(session, user, Role::User, FinishReason::Stop),
-                    crate::events::started(session, message, Role::Assistant),
-                ],
-            )
-            .await;
-        message
     }
 
     async fn turn_with_publish(
@@ -1488,6 +1466,118 @@ async fn non_transient_and_deadline_blocked_failures_do_not_retry() {
     assert_eq!(deadline.stage(), Stage::Normal);
 }
 
+#[tokio::test]
+async fn round_retry_policy_controls_only_eligible_waits() {
+    use hya_engine::modules::{
+        BuiltinRetry, ModuleError, NoRetry, RetryDecision, RetryFailureClass, RetryInput,
+        RetryPhase, RetryPolicy,
+    };
+
+    enum Choice {
+        Hint,
+        Zero,
+        Over,
+        Remaining,
+        Slow,
+    }
+    impl RetryPolicy for Choice {
+        fn decide<'a>(
+            &'a self,
+            input: &'a RetryInput,
+        ) -> BoxFuture<'a, Result<RetryDecision, ModuleError>> {
+            Box::pin(async move {
+                assert_eq!(input.failure.phase, RetryPhase::BeforeStream);
+                assert_eq!(input.failure.class, RetryFailureClass::Transient);
+                assert_eq!(input.failure.http_status, Some(429));
+                assert_eq!(input.failure.retry_after, Some(Duration::from_secs(15)));
+                assert_eq!((input.retries_used, input.max_retries), (0, 8));
+                assert_eq!(input.suggested_delay, Duration::from_secs(5));
+                let delay = match self {
+                    Self::Hint => {
+                        assert!(input.remaining_budget.is_none());
+                        input.failure.retry_after.unwrap()
+                    }
+                    Self::Zero => Duration::ZERO,
+                    Self::Over => input.max_delay + Duration::from_millis(1),
+                    Self::Remaining => input.remaining_budget.unwrap(),
+                    Self::Slow => {
+                        deadline::current()
+                            .unwrap()
+                            .advance_clock(input.remaining_budget.unwrap());
+                        Duration::ZERO
+                    }
+                };
+                Ok(RetryDecision::RetryAfter { delay })
+            })
+        }
+    }
+
+    for (policy, timed, seconds) in [
+        (
+            Arc::new(BuiltinRetry) as Arc<dyn RetryPolicy>,
+            false,
+            Some(5),
+        ),
+        (Arc::new(NoRetry), false, None),
+        (Arc::new(Choice::Hint), false, Some(15)),
+        (Arc::new(Choice::Zero), true, Some(0)),
+        (Arc::new(Choice::Over), false, None),
+        (Arc::new(Choice::Remaining), true, None),
+        (Arc::new(Choice::Slow), true, None),
+    ] {
+        let (mut fx, flaky) = flaky_fixture(
+            "retry-policy",
+            vec![text("ok")],
+            vec![Attempt::Open(ProviderError::HttpStatus {
+                status: 429,
+                message: "original".into(),
+                retry_after: Some(Duration::from_secs(15)),
+            })],
+        )
+        .await;
+        let engine = fx.engine().await.clone().with_retry_policy(policy);
+        fx.engine = Arc::new(tokio::sync::OnceCell::new_with(Some(engine)));
+        let _deadline = timed.then(|| deadline::install_scoped(Duration::from_secs(94)));
+        let result = flaky.turn(&fx, "try").await;
+        match seconds {
+            None => assert_eq!(result.unwrap_err().to_string(), "http status 429: original"),
+            Some(_) => assert_eq!(result.unwrap(), FinishReason::Stop),
+        }
+        flaky.clock.assert_waits(seconds.as_slice());
+        assert_eq!(
+            flaky.requests.lock().unwrap().len(),
+            1 + usize::from(seconds.is_some())
+        );
+        let log = fx.log().await;
+        let retries: Vec<_> = log
+            .iter()
+            .filter_map(|event| match event {
+                Event::Extension {
+                    bundle,
+                    kind,
+                    payload,
+                    ..
+                } => kernel::round_retry::RoundRetry::parse(bundle, kind, payload),
+                _ => None,
+            })
+            .map(|r| r.wait.as_secs())
+            .collect();
+        assert_eq!(retries, seconds.as_slice());
+        assert_eq!(
+            log.iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::MessageFinished {
+                        role: Role::Assistant,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+}
+
 async fn retry_backoff_nine_attempt_bound_and_round_reset() {
     let backoff = [5, 10, 20, 40, 60, 60, 60, 60];
 
@@ -1553,6 +1643,29 @@ async fn retry_backoff_nine_attempt_bound_and_round_reset() {
         .clock
         .assert_waits(&[5, 10, 20, 40, 60, 60, 60, 60, 5, 10, 20, 40, 60, 60, 60, 60]);
     assert_eq!(flaky.requests.lock().unwrap().len(), 18);
+    let notices: Vec<_> = fx
+        .log()
+        .await
+        .iter()
+        .filter_map(|event| {
+            let Event::Extension {
+                bundle,
+                kind,
+                payload,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            let retry = kernel::round_retry::RoundRetry::parse(bundle, kind, payload)?;
+            Some((retry.attempt, retry.max_attempts, retry.wait.as_secs()))
+        })
+        .collect();
+    let sequence: Vec<_> = (1..=8)
+        .zip(backoff)
+        .map(|(attempt, wait)| (attempt, 8, wait))
+        .collect();
+    assert_eq!(notices, sequence.repeat(2));
 }
 
 async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhaustion() {
@@ -4242,169 +4355,12 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
     assert_eq!(zero_compacted, vec![(CompactionStrategy::Rewrite, 320_000)]);
 }
 
-struct Probe {
-    fold: bool,
-    seen: Mutex<Vec<Option<Pressure>>>,
-}
-
-impl Rewriter for Probe {
-    fn before_round<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
-        Box::pin(async move {
-            self.seen.lock().unwrap().push(cx.pressure);
-            if !cx.pressure.is_some_and(Pressure::over) {
-                return Ok(false);
-            }
-            let session = cx.session;
-            let messages = &cx.projection.session.messages;
-            let head = messages.iter().rposition(|m| m.role == Role::User).unwrap();
-            let (marker, part) = (MessageId::new(), PartId::new());
-            let mut events = vec![
-                crate::events::started(session, marker, Role::System),
-                crate::events::text_start(session, marker, part),
-                crate::events::text_delta(
-                    session,
-                    marker,
-                    part,
-                    if self.fold {
-                        format!("{COMPACT_CONTEXT_MARKER}\nfolded by the probe")
-                    } else {
-                        "a note from the probe".to_string()
-                    },
-                ),
-                crate::events::text_end(session, marker, part),
-                crate::events::finished(session, marker, Role::System, FinishReason::Stop),
-            ];
-            if self.fold {
-                events.push(Event::ContextCompacted {
-                    session,
-                    message: marker,
-                    strategy: CompactionStrategy::Native,
-                    from_message: messages[0].id,
-                    to_message: messages[head - 1].id,
-                    folded_count: u32::try_from(head).unwrap(),
-                    input_tokens_est: 0,
-                    threshold: 0,
-                    step_cut: None,
-                });
-            }
-            cx.log.append(session, events).await?;
-            Ok(true)
-        })
-    }
-
-    fn rewrite_now<'a>(&'a self, _cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
-        Box::pin(async move { Ok(false) })
-    }
-}
-
-struct StoreLog<'a>(&'a SessionStore);
-
-impl SessionLog for StoreLog<'_> {
-    fn projection<'a>(
-        &'a self,
-        session: SessionId,
-    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
-        Box::pin(async move { Ok(self.0.read_projection_shared(session).await.unwrap()) })
-    }
-
-    fn append<'a>(
-        &'a self,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> BoxFuture<'a, Result<(), ToolError>> {
-        Box::pin(async move {
-            self.0.append_events(session, events).await.unwrap();
-            Ok(())
-        })
-    }
-}
-
-struct KernelTranscript(ModelRef);
-
-impl Transcript for KernelTranscript {
-    fn messages<'a>(
-        &'a self,
-        projection: &'a Projection,
-    ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
-        Box::pin(async move {
-            Ok(kernel::request::projection_to_messages(
-                &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                projection,
-                &self.0,
-                &AttachmentData::new(),
-            ))
-        })
-    }
-}
-
-async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrite() {
-    for (name, fold) in [("extension-enough", true), ("extension-short", false)] {
-        let fx = scripted(name, vec![text(&"earlier detail ".repeat(5_000))]).await;
-        fx.finish("first").await;
-        let message = fx.begin("second").await;
-        let projection = fx.store.read_projection_shared(fx.session).await.unwrap();
-        let log = StoreLog(&fx.store);
-        let transcript = KernelTranscript(fx.model.clone());
-        let probe = Arc::new(Probe {
-            fold,
-            seen: Default::default(),
-        });
-        let rewriter: Arc<dyn hya_backend::tool::rewrite::Rewriter> = probe.clone();
-        let changed = kernel::before_round(
-            RewriteCtx {
-                session: fx.session,
-                message,
-                model: &fx.model,
-                projection: &projection,
-                window: Some(ModelWindow {
-                    max_context: 10_000,
-                    usage_reporting: false,
-                    reasoning_replay:
-                        hya_native_v3_wire::domain::context::ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                overhead_tokens: 0,
-                pressure: None,
-                workdir: &fx.dir,
-                token_accounting:
-                    hya_native_v3_wire::domain::context_tokens::TokenAccountingMode::Auto,
-                log: &log,
-                transcript: &transcript,
-                models: None,
-                hooks: None,
-                todo_offered: true,
-                contracts: &|_| None,
-            },
-            std::slice::from_ref(&rewriter),
-        )
-        .await
-        .unwrap();
-        assert!(changed, "{name}");
-        let seen = probe.seen.lock().unwrap().clone();
-        let pressure = seen[0].expect("pressure");
-        assert_eq!(pressure.threshold, 8_000);
-        assert!(pressure.over());
-        let events = fx.log().await;
-        if fold {
-            assert_eq!(compactions(&events), [CompactionStrategy::Native]);
-        } else {
-            assert_eq!(compactions(&events), [CompactionStrategy::Rewrite]);
-            let probe_pos = events
-                .iter()
-                .position(|e| matches!(e, Event::TextDelta { delta, .. } if delta == "a note from the probe"))
-                .unwrap();
-            let rewrite_pos = events
-                .iter()
-                .position(|e| matches!(e, Event::ContextCompacted { .. }))
-                .unwrap();
-            assert!(probe_pos < rewrite_pos);
-        }
-    }
-}
-
 async fn a6_harness_rewrite_and_restart() {
-    let fx = fixture(
-        "a6",
+    let dir = super::support::TestDir::new("a6");
+    let db = dir.path().join("session.db");
+    let db = db.to_str().unwrap();
+    let fx = fixture_with_store(
+        dir.path().to_path_buf(),
         FakeProvider::scripted_turns(vec![
             vec![
                 FakeStep::Reasoning("look before acting".into()),
@@ -4421,6 +4377,7 @@ async fn a6_harness_rewrite_and_restart() {
             text("checked"),
         ])
         .with_max_context(4_000),
+        SessionStore::connect(db).await.unwrap(),
     )
     .await;
     fx.expect_stop("go").await;
@@ -4511,6 +4468,50 @@ async fn a6_harness_rewrite_and_restart() {
         attempts += 1;
     }
     assert_eq!(attempts, turn_requests.len());
+    let trace: Vec<_> = log
+        .iter()
+        .filter_map(|event| {
+            Some(match event {
+                Event::StepStarted { .. } => "start",
+                Event::ToolCallRequested { .. } => "call",
+                Event::StepFinished { .. } => "end",
+                Event::PermissionBatchDecided { batch, .. } => {
+                    assert_eq!(
+                        (batch.allowed_count, batch.denied_count, batch.pending_count),
+                        (1, 0, 0)
+                    );
+                    "allow"
+                }
+                Event::ToolResult {
+                    authorization: None,
+                    ..
+                } => "result",
+                Event::UsageRecorded { .. } => "usage",
+                Event::ContextCompacted {
+                    step_cut: Some(_), ..
+                } => "fold",
+                Event::MessageFinished {
+                    role: Role::Assistant,
+                    finish: FinishReason::Stop,
+                    ..
+                } => "stop",
+                _ => return None,
+            })
+        })
+        .collect();
+    assert_eq!(
+        trace,
+        [
+            "start", "call", "usage", "end", "allow", "result", "fold", "start", "end", "stop"
+        ]
+    );
+    let expected = Projection::from_events(&envelopes);
+    let usage = expected.session.usage.total();
+    assert_eq!((usage.input, usage.output), (3600, 20));
+    let session = fx.session;
+    drop(fx);
+    let reopened = SessionStore::connect(db).await.unwrap();
+    assert_eq!(reopened.read_projection(session).await.unwrap(), expected);
 }
 
 async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
@@ -5997,7 +5998,6 @@ async fn kernel_suite_6() {
     a4_a5_model_rewrite_and_nothing_to_remove().await;
     goal_checkpoint_asked_once_and_stays_out_after_rewrite().await;
     auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context().await;
-    before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrite().await;
     a6_harness_rewrite_and_restart().await;
 }
 

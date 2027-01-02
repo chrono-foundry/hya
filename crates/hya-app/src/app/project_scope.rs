@@ -955,6 +955,11 @@ impl ProjectScopeRefresh {
             } else {
                 settings.models
             },
+            model_role: if self.launch_model {
+                None
+            } else {
+                settings.model_role
+            },
             agent: settings.agent,
         };
         changed |= state.defaults != defaults;

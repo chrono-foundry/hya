@@ -102,7 +102,7 @@ macro_rules! route_operations {
         }
         #[must_use]
         pub fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
-            self.route(m)?.provider.supports_reasoning_effort(m, e)
+            self.route(m)?.supports_reasoning_effort(m, e)
         }
         fn require_route(&self, m: &ModelRef) -> Result<Arc<ResolvedRoute>, ProviderError> {
             self.route(m)
@@ -256,6 +256,14 @@ impl ResolvedRoute {
     }
     pub fn reasoning_default(&self) -> Option<ReasoningEffort> {
         self.reasoning_default
+    }
+    /// Check candidate levels against this provider without resolving the route again.
+    pub fn supports_reasoning_effort(
+        &self,
+        model: &ModelRef,
+        effort: ReasoningEffort,
+    ) -> Option<bool> {
+        self.provider.supports_reasoning_effort(model, effort)
     }
 
     fn prepare(&self, mut req: CompletionRequest) -> Result<CompletionRequest, ProviderError> {

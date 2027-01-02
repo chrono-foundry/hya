@@ -1,0 +1,172 @@
+syntax = "proto3";
+package hya.engine.compaction.v1;
+
+message DecideRequest {
+  enum Accounting {
+    AUTO = 0;
+    PROVIDER = 1;
+    ESTIMATE = 2;
+  }
+  enum Replay {
+    NONE = 0;
+    PROVIDER_DATA = 1;
+    SIGNED_CURRENT_TURN = 2;
+    REASONING_CONTENT = 3;
+    GOOGLE_THOUGHT = 4;
+  }
+  message Window {
+    uint32 effective_tokens = 1;
+    optional uint32 physical_tokens = 2;
+    Accounting accounting = 3;
+    bool usage_reporting = 4;
+    Replay reasoning_replay = 5;
+    bool sends_tool_images = 6;
+  }
+  string model = 1;
+  Window window = 2;
+  // Includes overhead and the applicable last-round usage floor.
+  uint64 used = 3;
+  uint64 overhead_tokens = 4;
+  bytes options_json = 5;
+}
+
+message DecideResponse {
+  // Required, including when the threshold is zero.
+  optional uint64 compact_above = 1;
+  optional uint64 checkpoint_at = 2;
+}
+
+// Begin, visible history, cuts, optional previous summary, todos and
+// file facts, then InputEnd. Each later phase carries only one attempt.
+message PlanRequest {
+  enum Trigger {
+    TRIGGER_UNSPECIFIED = 0;
+    AUTOMATIC = 1;
+    MANUAL = 2;
+    MODEL = 3;
+  }
+  message Pressure {
+    uint64 used = 1;
+    uint64 threshold = 2;
+  }
+  message Begin {
+    Trigger trigger = 1;
+    string model = 2;
+    DecideRequest.Window window = 3;
+    Pressure pressure = 4;
+    uint64 overhead_tokens = 5;
+    bool todo_offered = 6;
+    optional uint64 current_ref = 7;
+    bytes options_json = 8;
+  }
+  enum Role {
+    ROLE_UNSPECIFIED = 0;
+    USER = 1;
+    ASSISTANT = 2;
+    SYSTEM = 3;
+  }
+  message Row {
+    uint64 message_ref = 1;
+    Role role = 2;
+  }
+  // Followed by text, or a tool and its input and result.
+  message Part {
+    uint64 part_ref = 1;
+    uint64 step = 2;
+  }
+  enum Result {
+    RESULT_UNSPECIFIED = 0;
+    PENDING = 1;
+    RUNNING = 2;
+    OUTPUT_TEXT = 3;
+    OUTPUT_JSON = 4;
+    EVICTED = 5;
+    ERROR = 6;
+  }
+  message Tool {
+    string name = 1;
+    Result result = 2;
+  }
+  message Cut {
+    uint64 cut_ref = 1;
+    uint64 kept_head = 2;
+    optional uint64 through_part = 3;
+    uint64 retained_tokens = 4;
+  }
+  message Todo {
+    string id = 1;
+    string content = 2;
+    string status = 3;
+  }
+  enum Access {
+    ACCESS_UNSPECIFIED = 0;
+    READ = 1;
+    MODIFIED = 2;
+  }
+  message File {
+    uint64 file_ref = 1;
+    uint64 message_ref = 2;
+    optional uint64 part_ref = 3;
+    Access access = 4;
+    string path = 5;
+  }
+  message Empty {}
+  message Attempt {
+    uint64 cut_ref = 1;
+    // Only true is followed by a summary_text item.
+    bool has_text = 2;
+  }
+  oneof item {
+    Begin begin = 1;
+    Row row = 2;
+    Part part = 3;
+    bytes text = 4;
+    Tool tool = 5;
+    bytes input_json = 6;
+    // Absent for pending and running. UTF-8 except for OUTPUT_JSON.
+    bytes output = 7;
+    Cut cut = 8;
+    bytes previous_summary = 9;
+    Todo todo = 10;
+    File file = 11;
+    Empty input_end = 12;
+    Attempt attempt = 13;
+    bytes summary_text = 14;
+  }
+}
+
+message PlanResponse {
+  message Empty {}
+  message NeedSummary {
+    uint64 cut_ref = 1;
+    string system = 2;
+    string user = 3;
+  }
+  enum Summary {
+    SUMMARY_UNSPECIFIED = 0;
+    NONE = 1;
+    PREVIOUS = 2;
+    GENERATED = 3;
+    EXTRACT = 4;
+  }
+  message Fold {
+    uint64 cut_ref = 1;
+    Summary summary = 2;
+    // Required exactly for EXTRACT.
+    optional string extract = 3;
+    repeated uint64 user_refs = 4;
+    repeated uint64 file_refs = 5;
+  }
+  // NeedSummary requests another phase. Every other reply must end with EOF.
+  oneof item {
+    Empty no_change = 1;
+    NeedSummary need_summary = 2;
+    Fold fold = 3;
+    Empty failed = 4;
+  }
+}
+
+service Compaction {
+  rpc Decide(DecideRequest) returns (DecideResponse);
+  rpc Plan(stream PlanRequest) returns (stream PlanResponse);
+}

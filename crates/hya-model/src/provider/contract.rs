@@ -27,9 +27,11 @@ pub trait Provider: Send + Sync {
     fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
         Vec::new()
     }
+    /// Return Some(true) for Off only when the adapter can send a disable
+    /// instruction or knows that omitting the level leaves reasoning off.
     fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
-        self.capabilities(m)
-            .map(|c| e == ReasoningEffort::Off || c.reasoning_request)
+        let caps = self.capabilities(m)?;
+        (e != ReasoningEffort::Off).then_some(caps.reasoning_request)
     }
     async fn stream(
         &self,

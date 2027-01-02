@@ -157,6 +157,11 @@ impl TokenAccounting {
     pub fn estimate(&self, msgs: &[Message]) -> usize {
         self.est_range(msgs, 0..msgs.len(), None)
     }
+    /// The declaration's share of the request estimate.
+    #[must_use]
+    pub fn estimate_tool(&self, tool: &ToolSchema) -> usize {
+        self.ct(tool.name.as_str()) + self.ct(&tool.description) + self.json(&tool.input_schema)
+    }
     /// Estimate a composed request from messages, system instructions, and tool schemas.
     #[must_use]
     pub fn estimate_request(
@@ -168,12 +173,7 @@ impl TokenAccounting {
     ) -> usize {
         self.estimate_with_reasoning_policy(msgs, pol)
             + sys.map_or(0, |s| self.ct(s))
-            + tools
-                .iter()
-                .map(|t| {
-                    self.ct(t.name.as_str()) + self.ct(&t.description) + self.json(&t.input_schema)
-                })
-                .sum::<usize>()
+            + tools.iter().map(|t| self.estimate_tool(t)).sum::<usize>()
     }
     /// Best available window occupancy for `msgs`.
     #[must_use]

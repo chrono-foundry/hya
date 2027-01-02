@@ -1,7 +1,7 @@
 //! Test transcripts and rewrite plans shared by the pure kernel and the session tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
-use crate::tool::rewrite::{ModelHost, SessionLog, Summary, Transcript};
+use crate::tool::rewrite::{ModelHost, SessionLog, Transcript};
 use futures::future::BoxFuture;
 use hya_domain::domain::context::ReasoningReplayPolicy;
 use hya_domain::domain::{
@@ -10,6 +10,20 @@ use hya_domain::domain::{
 use serde_json::json;
 use std::path::Path;
 use std::sync::Mutex;
+
+pub(crate) async fn before_round(
+    cx: RewriteCtx<'_>,
+    exts: &[Arc<dyn Rewriter>],
+) -> Result<bool, ToolError> {
+    run_rewrite(cx, exts, None, false, None, None, None).await
+}
+
+pub(crate) async fn rewrite_now(
+    cx: RewriteCtx<'_>,
+    exts: &[Arc<dyn Rewriter>],
+) -> Result<bool, ToolError> {
+    run_rewrite(cx, exts, None, true, None, None, None).await
+}
 
 pub(crate) fn model_window(max_context: u32, usage_reporting: bool) -> ModelWindow {
     ModelWindow {
@@ -107,10 +121,11 @@ impl ModelHost for FakeSummarizer {
     fn summarize_window<'a>(
         &'a self,
         _: &'a ModelRef,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<Summary, ToolError>> {
-        Box::pin(async move { Ok((self.0.clone(), None)) })
+        _: String,
+        _: String,
+        _: &'a mut Option<hya_domain::domain::TokenUsage>,
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async move { Ok(self.0.clone()) })
     }
 }
 pub(crate) fn seed_two_turns(session: SessionId, log: &MemLog) -> (MessageId, MessageId) {
@@ -187,22 +202,13 @@ impl Rewriter for NativeRewriter {
                 .unwrap()
                 .compact_window(cx.model, &messages)
                 .await?;
-            let plan = plan_rewrite(
+            let (mut events, _) = staged(
                 cx.projection,
-                cx.message,
-                Initiator::Harness,
-                true,
-                cx.todo_offered,
-            )
-            .unwrap()
-            .unwrap();
-            let (mut events, _, _) = build_events(
                 cx.session,
-                Initiator::Harness,
+                cx.message,
+                FoldTrigger::Manual,
                 cx.pressure,
-                &plan,
-                summary.as_deref().map(|text| (false, text)),
-                None,
+                summary,
             );
             for event in &mut events {
                 if let Event::ContextCompacted { strategy, .. } = event {
@@ -219,10 +225,11 @@ pub(crate) fn summary(marker: &MessageProjection) -> Option<String> {
     extract_prior_summary(marker)
 }
 pub(crate) async fn pressure(ctx: &RewriteCtx<'_>) -> Pressure {
-    measure(ctx, ctx.projection, false, None)
-        .await
-        .unwrap()
-        .unwrap()
+    let w = ctx.window.unwrap();
+    Pressure {
+        used: measure(ctx, ctx.projection, w, false).await.unwrap(),
+        threshold: BuiltinCompaction::thresholds(w.max_context).compact_above,
+    }
 }
 pub(crate) fn recorded_usage(projection: &Projection) -> Option<u64> {
     recorded_pressure(projection, Some(10_000)).map(|p| p.used)
@@ -232,8 +239,82 @@ pub(crate) fn compact_events(
     session: SessionId,
     message: MessageId,
 ) -> Vec<Event> {
-    rewrite_events(projection, session, message, Initiator::Model, None, true)
-        .unwrap()
-        .unwrap()
-        .0
+    staged(projection, session, message, FoldTrigger::Model, None, None).0
+}
+
+pub(super) async fn measure(
+    ctx: &RewriteCtx<'_>,
+    p: &Projection,
+    w: ModelWindow,
+    stale: bool,
+) -> Result<u64, ToolError> {
+    Ok(usage(ctx, p, w, stale, &ctx.transcript.messages(p).await?))
+}
+
+pub(super) fn preview(
+    proj: &Projection,
+    session: SessionId,
+    message: MessageId,
+) -> (String, String) {
+    let (prompt, body, _) = planned(proj, session, message, FoldTrigger::Manual, None, None);
+    (prompt.unwrap(), body)
+}
+
+pub(super) fn staged(
+    proj: &Projection,
+    session: SessionId,
+    message: MessageId,
+    trigger: FoldTrigger,
+    pressure: Option<Pressure>,
+    summary: Option<String>,
+) -> (Vec<Event>, u32) {
+    let (_, body, removal) = planned(proj, session, message, trigger, pressure, summary);
+    let count = removal.count;
+    (fold::events(session, pressure, removal, body), count)
+}
+
+fn planned(
+    proj: &Projection,
+    session: SessionId,
+    message: MessageId,
+    trigger: FoldTrigger,
+    pressure: Option<Pressure>,
+    summary: Option<String>,
+) -> (Option<String>, String, snapshot::Removal) {
+    let snapshot = Snapshot::new(
+        proj,
+        message,
+        trigger,
+        &hya_bus_host::builtin_contracts::contract,
+    )
+    .unwrap()
+    .unwrap();
+    let model = ModelRef::new("p/m");
+    let log = MemLog(Mutex::default());
+    let host = FoldHost {
+        session,
+        model: &model,
+        pressure,
+        trigger,
+        window: None,
+        overhead_tokens: 0,
+        todo_offered: true,
+        module: None,
+        models: None,
+        log: &log,
+        cancel: None,
+    };
+    let input = host.input(&snapshot, &[]);
+    let (cut_ref, prompt) = match BuiltinCompaction::fold(&input).unwrap() {
+        crate::modules::FoldDecision::NeedSummary { cut_ref, user, .. } => (cut_ref, Some(user)),
+        crate::modules::FoldDecision::Fold { cut_ref, .. } => (cut_ref, None),
+        crate::modules::FoldDecision::NoChange => panic!("expected a cut"),
+    };
+    let cut = *input.cuts.iter().find(|c| c.cut_ref == cut_ref).unwrap();
+    let mut content = BuiltinCompaction::content(&input, cut);
+    if let Some(text) = summary {
+        content.summary = crate::modules::FoldSummary::Extract(text);
+    }
+    let body = input.marker(cut, &content).unwrap();
+    (prompt, body, snapshot.removal(cut))
 }

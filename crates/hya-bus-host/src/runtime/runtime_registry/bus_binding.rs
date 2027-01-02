@@ -1,10 +1,18 @@
 //! Adapt runtime sources to the index and apply session visibility on lookup.
 use super::directory::{Resolution, SourceSlot};
-use super::{RefRes, RuntimeSource, RuntimeSourceKind, TurnBinding, inv};
+use super::{
+    BoundOperation, BoundStream, RefRes, RuntimeSnapshot, RuntimeSource, RuntimeSourceId,
+    RuntimeSourceKind, TurnBinding, inv,
+};
 use crate::hooks::HookChain;
-use crate::hya_bus::{Endpoint, Error, MAX_OFFERS, MountHandler, Offer, Spec, StreamHandler};
+use crate::hya_bus::{
+    CallContext, Endpoint, Error, MAX_OFFERS, MAX_PAYLOAD, MountHandler, Offer, Spec,
+    StreamHandler, StreamPeer, StreamRequest,
+};
 use crate::mount_table::{MountNode, MountStatus};
+use hya_domain::domain::{SessionId, bus_mount::ScopeTier};
 use std::{collections::HashSet, sync::Arc};
+use tokio_util::sync::CancellationToken;
 
 impl RuntimeSource {
     pub(super) fn directory_slot(&self) -> Option<SourceSlot> {
@@ -86,6 +94,164 @@ fn check_offers(offers: Vec<Offer>, is_bundle: bool) -> Result<Arc<[Offer]>, &'s
         }
     }
     Ok(offers.into())
+}
+
+impl RuntimeSnapshot {
+    fn module_source(&self, provider: &str) -> Result<&RuntimeSource, Error> {
+        let source = self
+            .sources
+            .get(&RuntimeSourceId::bundle(provider))
+            .ok_or(Error::Missing)?;
+        if !matches!(source.scope_tier, ScopeTier::Global | ScopeTier::Profile)
+            || source.project_plugin
+        {
+            return Err(Error::Denied);
+        }
+        Ok(source)
+    }
+
+    /// Resolve a host-selected operation in the global publication. A mount's
+    /// priority or replacement relationship confers no authority here.
+    pub fn bind_pure(&self, provider: &str, exact: &Spec) -> Result<BoundOperation, Error> {
+        let source = self.module_source(provider)?;
+        let (_, offer) = self
+            .directory
+            .resolve(std::slice::from_ref(exact), Some(provider), |_| true)?
+            .single()?;
+        source.bind(offer.spec.clone(), Arc::clone(&offer.endpoint).bind_pure()?)
+    }
+
+    /// A unary declaration may resolve the name. Require a stream handler
+    /// advertising that same point, revision, schema and pure execution mode.
+    pub fn bind_pure_stream(&self, provider: &str, exact: &Spec) -> Result<BoundStream, Error> {
+        let source = self.module_source(provider)?;
+        self.directory
+            .resolve_stream(exact, Some(provider), |_| true)?;
+        let point = format!("{}/{}", exact.namespace, exact.operation);
+        let handler = self
+            .directory
+            .streams(provider)
+            .iter()
+            .find(|h| h.point == point && h.spec.as_ref() == Some(exact))
+            .ok_or(Error::Unsupported)?;
+        source.bind(
+            exact.clone(),
+            Arc::clone(&handler.endpoint).bind_pure_stream()?,
+        )
+    }
+}
+
+impl RuntimeSource {
+    fn bind<E: ?Sized>(&self, spec: Spec, endpoint: Arc<E>) -> Result<BoundOperation<E>, Error> {
+        let operation = BoundOperation {
+            instance: self.bus_instance,
+            spec,
+            endpoint,
+            owner: Arc::clone(&self.owner),
+            available: Arc::clone(&self.available),
+        };
+        operation.check_live()?;
+        Ok(operation)
+    }
+}
+
+impl<E: ?Sized> BoundOperation<E> {
+    /// A compound decision must retain the same published instance for
+    /// every operation, even when its methods have different handles.
+    pub fn same_instance<T: ?Sized>(&self, other: &BoundOperation<T>) -> bool {
+        self.instance == other.instance && Arc::ptr_eq(&self.available, &other.available)
+    }
+
+    pub fn check_live(&self) -> Result<(), Error> {
+        if !self.available.load(std::sync::atomic::Ordering::Acquire) || self.owner.has_stopped() {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn context(&self, session: SessionId, cancel: CancellationToken) -> Result<CallContext, Error> {
+        self.check_live()?;
+        let mut ctx = CallContext::new(session, "hya/engine", 0, 0, cancel);
+        ctx.call_chain = ctx.call_chain.enter_hop(
+            self.instance,
+            format!("{}/{}", self.spec.namespace, self.spec.operation),
+        )?;
+        Ok(ctx)
+    }
+}
+
+impl BoundStream {
+    pub(crate) async fn open_peer(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+        request: StreamRequest,
+    ) -> Result<StreamPeer, Error> {
+        let ctx = self.context(session, cancel)?;
+        self.endpoint
+            .open_stream(ctx, Some(&self.spec), request)
+            .await
+    }
+}
+
+impl BoundOperation {
+    /// None means no call was made and the operation requires a stream.
+    pub async fn invoke_if_fits(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+        max_reply_bytes: usize,
+        body: crate::hya_bus::UnaryPayload<'_>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if body.input_bytes.max(body.reply_bytes) > MAX_PAYLOAD {
+            return Ok(None);
+        }
+        let mut ctx = self.context(session, cancel.child_token())?;
+        let max = max_reply_bytes.min(MAX_PAYLOAD);
+        ctx.max_reply_bytes = max;
+        let _cancel_on_drop = ctx.cancel.clone().drop_guard();
+        let result = tokio::select! {
+            biased;
+            ()=cancel.cancelled()=>return Err(Error::Cancelled),
+            result=self.endpoint.execute_if_fits(ctx,&self.spec,body)=>result?,
+        };
+        self.check_live()?;
+        result.map(|r| Self::pure_reply(r, max)).transpose()
+    }
+
+    /// The caller owns session admission and cancellation. There is no time limit.
+    pub async fn invoke(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+        max_reply_bytes: usize,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(Error::Limit);
+        }
+        let mut ctx = self.context(session, cancel.child_token())?;
+        let max = max_reply_bytes.min(MAX_PAYLOAD);
+        ctx.max_reply_bytes = max;
+        let _cancel_on_drop = ctx.cancel.clone().drop_guard();
+        let reply = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            result = self.endpoint.execute(ctx, Some(&self.spec), payload) => result?,
+        };
+        self.check_live()?;
+        Self::pure_reply(reply, max)
+    }
+
+    fn pure_reply(reply: crate::hya_bus::Reply, max: usize) -> Result<Vec<u8>, Error> {
+        if !reply.events.is_empty() {
+            return Err(Error::PureEvents);
+        }
+        if reply.payload.len() > max {
+            return Err(Error::Limit);
+        }
+        Ok(reply.payload)
+    }
 }
 
 impl TurnBinding {

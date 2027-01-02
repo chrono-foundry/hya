@@ -1,5 +1,48 @@
 # 5.0.0 (major)
 
+- Offer `engine.continuation/after_round` and `engine.continuation/after_turn`
+  together with `continuation_after_round()` and `continuation_after_turn()`
+  from `hya_bus::engine`. Use the `continuation` messages for separate
+  completion and headless decisions. Process bundles can import
+  `CONTINUATION_AFTER_ROUND` and `CONTINUATION_AFTER_TURN`.
+
+- Offer `engine.tools/select` using `hya_bus::engine::tools_select()` with
+  the `tools` messages. Return `Preserve` or a set of request-local references.
+  An optional stream on the same provider accepts larger candidate lists via
+  `engine_stream::serve_tools`. Process providers can use `toolInput`,
+  `selection` and `serveTools` from `tools.ts`.
+
+- Offer `engine.reasoning/resolve` with `hya_bus::engine::reasoning_resolve()`
+  and the `reasoning` messages to choose an allowed default. Use the
+  canonical label `none` for explicit disablement or the separate `omit` arm
+  to leave the provider default in effect. Process bundles can import
+  `REASONING_RESOLVE` from `engine.gen.ts`.
+
+- A bundle can independently offer `engine.model/select` and
+  `engine.fallback/select` using `model_select()` and `fallback_select()`
+  from `hya_bus::engine`. Both use `hya_bus::engine::routing` messages.
+  Select one host-issued candidate ID per call or stop failover.
+
+- Event readers can receive `SessionModelRoleRecorded` as an attached
+  `session_model_role_recorded` event after session creation. It records the
+  role used for the default model. An explicit switch or clear ends that role.
+
+- A Rust bundle can provide the pure `engine.compaction/decide` and
+  `engine.compaction/plan` contracts together using `compaction_decide()`
+  and `compaction_plan()` from `hya_bus::engine`. The
+  `hya_bus::engine_stream::compaction::serve` worker receives one authorized
+  history per fold and reuses it across up to two host summary requests.
+
+- Rust bundles can offer `engine.context/build` with `hya_bus::engine::context_build()`.
+  The `engine_stream` module handles ordered native streams. Its `context`
+  module supplies the authorized input and returns a temporary request plan.
+  Start one `context::Cache` per service and pass it to `context::serve` for
+  bounded reuse of acknowledged input across rounds in the same turn.
+
+- Rust bundles can use `hya_bus::engine::retry_decide()` and the protobuf
+  messages in `hya_bus::engine::retry` for a pure round retry policy. These
+  are independent Bus contracts. Existing ABI v3 bundles need no changes.
+
 - The Rust SDK adds `Sdk::health()` to read daemon health and capabilities
   without loading the full bootstrap response. `Sdk::for_local_daemon` and
   `RemoteTarget::new` skip loading system trust roots for direct `http://`

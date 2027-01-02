@@ -157,6 +157,8 @@ pub_struct! {
     #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
     SessionProjection {
         id: Option<SessionId>, parent: Option<SessionId>, agent: Option<AgentName>, model: Option<ModelRef>, workdir: Option<String>,
+        /// Provenance of the initial model. A concrete switch removes it, even for the same model.
+        #[serde(default, skip_serializing_if = "Option::is_none")] model_role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] initial_context: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] instructions: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] project: Option<ProjectId>,
@@ -472,6 +474,7 @@ impl Projection {
                 parent: s.parent,
                 agent: s.agent.clone(),
                 model: s.model.clone(),
+                model_role: s.model_role.clone(),
                 workdir: s.workdir.clone(),
                 initial_context: s.initial_context.clone(),
                 instructions: s.instructions.clone(),
@@ -703,8 +706,17 @@ impl Projection {
             E::SessionEphemeralSet { ephemeral, .. } => self.session.ephemeral = *ephemeral,
             E::SessionRootsSet { roots, .. } => self.session.additional_roots.clone_from(roots),
             E::AgentSwitched { agent, .. } => self.session.agent = Some(agent.clone()),
-            E::ModelSwitched { model, .. } => self.session.model = Some(model.clone()),
-            E::ModelCleared { .. } => self.session.model = None,
+            E::SessionModelRoleRecorded { role, .. } => {
+                self.session.model_role = Some(role.clone())
+            }
+            E::ModelSwitched { model, .. } => {
+                self.session.model = Some(model.clone());
+                self.session.model_role = None;
+            }
+            E::ModelCleared { .. } => {
+                self.session.model = None;
+                self.session.model_role = None;
+            }
             E::SessionForked {
                 source,
                 before_message,

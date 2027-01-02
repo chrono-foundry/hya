@@ -523,6 +523,7 @@ pub fn event_kind(event: &p::Event) -> &'static str {
         InitialContextInvalidated => "initial_context_invalidated", SessionAgentModelOverrideSet => "session_agent_model_override_set",
         SessionPermissionModeSet => "session_permission_mode_set", SessionTitled => "session_titled",
         SessionMetadataSet => "session_metadata_set", SessionInstructionsSet => "session_instructions_set",
+        SessionModelRoleRecorded => "session_model_role_recorded",
         InteractionStarterRecorded => "interaction_starter_recorded", SessionArchived => "session_archived",
         SessionUnarchived => "session_unarchived", SessionEphemeralSet => "session_ephemeral_set",
         SessionRootsSet => "session_roots_set",

@@ -88,6 +88,88 @@ impl Default for BundlesConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ModuleSlot {
+    Compaction,
+    Context,
+    Continuation,
+    Model,
+    Fallback,
+    Reasoning,
+    Retry,
+    Tools,
+}
+
+impl ModuleSlot {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Compaction => "compaction",
+            Self::Context => "context",
+            Self::Continuation => "continuation",
+            Self::Model => "model",
+            Self::Fallback => "fallback",
+            Self::Reasoning => "reasoning",
+            Self::Retry => "retry",
+            Self::Tools => "tools",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OnFailure {
+    #[default]
+    Error,
+    Builtin,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ModulePolicy {
+    pub on_failure: OnFailure,
+    pub max_output_bytes: Option<NonZeroUsize>,
+    pub cache_bytes: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContentScope {
+    Context,
+    History,
+    AnswerTail,
+}
+
+#[derive(Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ContentGrants {
+    pub official: BTreeMap<String, BTreeSet<ContentScope>>,
+    pub by_id: BTreeMap<String, BTreeSet<ContentScope>>,
+}
+
+impl ContentGrants {
+    pub(crate) fn allows(&self, id: &str, official: bool, scope: ContentScope) -> bool {
+        let grants = if official {
+            &self.official
+        } else {
+            &self.by_id
+        };
+        grants.get(id).is_some_and(|set| set.contains(&scope))
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct EngineConfig {
+    pub modules: BTreeMap<ModuleSlot, String>,
+    pub module_policy: BTreeMap<ModuleSlot, ModulePolicy>,
+    pub grants: ContentGrants,
+}
+
+pub(in crate::app) fn user_profile_config(cfg: &Path, profile: &str) -> anyhow::Result<FileConfig> {
+    Ok(load_layers_for_profile(cfg, &[], Some(profile))?.file)
+}
+
 toml_structs! {
     pub(super) struct ProviderRetryFile {
         pub(super) max_attempts: Option<usize>,
@@ -108,6 +190,7 @@ toml_structs! {
         pub(super) provider_retry: Option<ProviderRetryFile>, catalog_scopes: Option<CatalogScopesFile>,
         context: Option<ContextFile>, pub(crate) projection_cache_budget_bytes: Option<NonZeroUsize>,
         admission: AdmissionFile,
+        pub(crate) engine: EngineConfig,
     }
     struct CatalogScopesFile { directory_max: Option<usize>, project_max: Option<usize>, idle_ttl_secs: Option<u64> }
     struct ToolsConfig { code: CodeToolConfig, builtin: BuiltinToolsConfig }
@@ -255,22 +338,17 @@ impl FileConfig {
     }
     pub(in crate::app) fn configured_agents(
         &self,
-        servable: impl Fn(&hya_domain::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
-        self.agents(&resolve_categories(self)?, servable)
+        self.agents(&resolve_categories(self)?)
     }
     fn agents(
         &self,
         cats: &CategoryRegistry,
-        servable: impl Fn(&hya_domain::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
-        let (mut ms, eff) = agent_configuration(&self.agents)?;
-        for m in ms.builtin.values_mut() {
+        let (ms, eff) = agent_configuration(&self.agents)?;
+        for m in ms.builtin.values() {
             if let Some(r) = m.as_str().strip_prefix('@') {
-                *m = cats
-                    .resolve_servable(r, &servable)
-                    .with_context(|| format!("unknown agent model role @{r}"))?
-                    .model;
+                ensure!(cats.contains(r), "unknown agent model role @{r}");
             }
         }
         Ok((ms, eff))
@@ -315,10 +393,7 @@ pub fn configured_builtin_bundles_for_profile(
     cfg: &Path,
     profile: &str,
 ) -> anyhow::Result<BuiltinBundleSelection> {
-    Ok(load_layers_for_profile(cfg, &[], Some(profile))?
-        .file
-        .bundles
-        .builtin)
+    Ok(user_profile_config(cfg, profile)?.bundles.builtin)
 }
 
 fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
@@ -327,7 +402,27 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
         f.schema_version == Some(CONFIG_SCHEMA_VERSION),
         "config.toml requires schema_version = 3"
     );
-    for id in f.bundles.inline.keys().chain(&f.bundles.full_tool_plane) {
+    for (slot, policy) in &f.engine.module_policy {
+        ensure!(
+            *slot == ModuleSlot::Context || policy.cache_bytes.is_none(),
+            "engine.module_policy.{} does not support cache_bytes",
+            slot.name()
+        );
+    }
+    for (slot, id) in &f.engine.modules {
+        if id != "builtin" {
+            split_bundle_id(id)
+                .with_context(|| format!("engine.modules.{} = {id:?}", slot.name()))?;
+        }
+    }
+    for id in f
+        .bundles
+        .inline
+        .keys()
+        .chain(&f.bundles.full_tool_plane)
+        .chain(f.engine.grants.official.keys())
+        .chain(f.engine.grants.by_id.keys())
+    {
         split_bundle_id(id)?;
     }
     if let Some(j) = f.tools.as_ref().and_then(|t| t.code.judge.as_ref()) {
@@ -626,6 +721,18 @@ fn merge_from_base(
         }
     }
     let (name, src) = profile_override(profile).unwrap_or(active);
+    // A project can name a settings overlay, never the source of module authority.
+    let project_profile = matches!(src, CS::ProjectShared(_) | CS::ProjectLocal(_));
+    let user_profile = base
+        .as_ref()
+        .and_then(|b| b.get("profile"))
+        .and_then(TV::as_str)
+        .unwrap_or("default");
+    let engine_layers = if project_profile {
+        profile_chain(cfg, user_profile, true)?
+    } else {
+        Vec::new()
+    };
     let (mut table, mut prov) = (toml::Table::new(), LayerProvenance::new());
     if let Some(b) = base {
         merge_layer(&mut table, b, &mut prov, &base_src);
@@ -633,7 +740,24 @@ fn merge_from_base(
     // Keep the paths even for profiles that only declare an inheritance
     // relationship or whose values have all been overridden by a child.
     let mut profile_files = Vec::new();
-    for (p, layer) in profile_chain(cfg, &name, true)? {
+    for (p, mut layer) in engine_layers {
+        profile_files.push(p.path.clone());
+        if let Some(engine) = layer.remove("engine") {
+            merge_layer(
+                &mut table,
+                toml::Table::from_iter([("engine".into(), engine)]),
+                &mut prov,
+                &CS::Profile {
+                    name: p.name,
+                    path: p.path,
+                },
+            );
+        }
+    }
+    for (p, mut layer) in profile_chain(cfg, &name, true)? {
+        if project_profile {
+            layer.remove("engine");
+        }
         profile_files.push(p.path.clone());
         merge_layer(
             &mut table,
@@ -714,4 +838,124 @@ pub(in crate::app) fn split_bundle_id(id: &str) -> anyhow::Result<(&str, &str)> 
         return Ok((ns, n));
     }
     anyhow::bail!("invalid bundle identity `{id}`; expected ASCII <namespace>/<name>")
+}
+
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+
+    #[test]
+    fn agent_role_keeps_its_name_through_nested_aliases() -> anyhow::Result<()> {
+        let config = parse_config(
+            r#"schema_version = 3
+[roles]
+coding = ["p/a", "p/b"]
+initial = "p/a"
+review = ["@initial", "p/c#high"]
+[agents.hya-main]
+model = "@review"
+"#,
+        )?;
+        let (agents, _) = config.configured_agents()?;
+        assert_eq!(agents.builtin["hya-main"].as_str(), "@review");
+        let roles = resolve_categories(&config)?;
+        let review = roles.resolve("review").context("missing review")?;
+        assert_eq!(
+            review
+                .fallback_chain
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>(),
+            ["p/a", "p/c#high"]
+        );
+        let bad = parse_config("schema_version=3\n[agents.hya-main]\nmodel='@unknown'")?;
+        assert!(bad.configured_agents().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn engine_policy_inherits_fields_and_project_profiles_cannot_choose_it() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let cfg = home.path().join("config.toml");
+        std::fs::create_dir(home.path().join("profiles"))?;
+        std::fs::write(
+            &cfg,
+            r#"schema_version = 3
+profile = "work"
+[engine.modules]
+retry = "acme/one"
+[engine.module_policy.retry]
+max_output_bytes = 100
+on_failure = "builtin"
+"#,
+        )?;
+        std::fs::write(
+            profile_path(&cfg, "team")?,
+            r#"[engine.modules]
+retry = "acme/two"
+[engine.module_policy.retry]
+max_output_bytes = 200
+"#,
+        )?;
+        std::fs::write(
+            profile_path(&cfg, "work")?,
+            r#"extends = "team"
+[engine.module_policy.retry]
+on_failure = "error"
+"#,
+        )?;
+        std::fs::write(
+            profile_path(&cfg, "other")?,
+            r#"extends = "work"
+[engine.modules]
+retry = "builtin"
+[engine.module_policy.retry]
+max_output_bytes = 300
+"#,
+        )?;
+        let work = user_profile_config(&cfg, "work")?.engine;
+        let slot = ModuleSlot::Retry;
+        assert_eq!(work.modules[&slot], "acme/two");
+        let policy = work.module_policy[&slot];
+        assert_eq!(policy.max_output_bytes, NonZeroUsize::new(200));
+        assert_eq!(policy.on_failure, OnFailure::Error);
+        assert_eq!(
+            user_profile_config(&cfg, "other")?.engine.modules[&slot],
+            "builtin"
+        );
+        let project = home.path().join("proj");
+        std::fs::create_dir_all(project.join(".hya"))?;
+        let shared = project.join(".hya/config.toml");
+        std::fs::write(&shared, "profile = \"other\"")?;
+        let layers = load_layers_for_profile(&cfg, std::slice::from_ref(&project), None)?;
+        assert_eq!(layers.file.engine, work);
+        assert_eq!(
+            layers.table["engine"]["modules"]["retry"].as_str(),
+            Some("acme/two")
+        );
+        std::fs::write(&shared, "[engine.modules]\nretry = \"builtin\"")?;
+        assert!(load_layers_for_profile(&cfg, &[project], None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn engine_rejects_unknown_slots_and_invalid_limits() {
+        for key in [
+            r#"engine = "acme/core""#,
+            r#"engine.modules.bus = "acme/all""#,
+            r#"engine.modules.loop_driver = "acme/driver""#,
+            r#"engine.modules.retry = "unqualified""#,
+            r#"engine.module_policy.retry.on_failure = "other""#,
+            "engine.module_policy.retry.timeout_ms = 1000",
+            "engine.module_policy.retry.max_output_bytes = 0",
+            "engine.module_policy.retry.cache_bytes = 10",
+            "engine.grants.by_id.acme = ['context']",
+            "engine.grants.official.'acme/all' = ['everything']",
+        ] {
+            assert!(
+                parse_config(&format!("schema_version = 3\n{key}")).is_err(),
+                "{key}"
+            );
+        }
+    }
 }

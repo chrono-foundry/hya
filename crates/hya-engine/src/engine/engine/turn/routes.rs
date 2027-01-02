@@ -1,11 +1,15 @@
 //! One turn's route choices and failure policy. Policy is independent of the kernel loop.
 //! A final outcome is published once, after all attempts in one step have finished.
 use super::super::locks::lock;
+use super::rewrite_host;
 use crate::core_kernel::CoreError;
+use crate::core_kernel::kernel::request::RequestTokenEstimate;
 use crate::engine::hooks::NativeProviderAttemptError;
-use crate::provider::{ModelRouting, ProviderError, ReasoningEffort, router::ResolvedRoute};
+use crate::provider::{
+    CompletionRequest, ModelRouting, ProviderError, ReasoningEffort, router::ResolvedRoute,
+};
 use crate::tool::host_runtime::{TurnRouteFailureClass, TurnRouteOutcome};
-use hya_domain::domain::ModelRef;
+use hya_domain::domain::{Message, ModelRef, Part};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -227,10 +231,58 @@ impl TurnRoutes {
         if let Some(r) = self.resolved.get(model) {
             return r.clone();
         }
+        self.refresh(model)
+    }
+
+    pub(super) fn refresh(&mut self, model: &ModelRef) -> Option<Arc<ResolvedRoute>> {
         let r = self.router.route(model);
-        self.resolved.insert(model.clone(), r.clone());
+        if let Some(entry) = self.resolved.get_mut(model) {
+            entry.clone_from(&r);
+        } else {
+            self.resolved.insert(model.clone(), r.clone());
+        }
         r
     }
+}
+
+pub(super) fn check_request(
+    tokens: &mut RequestTokenEstimate,
+    req: &CompletionRequest,
+    model: &ModelRef,
+    route: &ResolvedRoute,
+    requires_image: bool,
+) -> Result<(), ProviderError> {
+    let caps = route.capabilities();
+    crate::provider::preflight(caps, req)?;
+    if caps.image_input == Some(false)
+        && (requires_image
+            || req.messages.iter().any(|msg| match msg {
+                Message::User { parts, .. } => {
+                    parts.iter().any(|p| matches!(p, Part::Media { .. }))
+                }
+                _ => false,
+            }))
+    {
+        return Err(ProviderError::Incompatible(format!(
+            "model {model} does not accept image input"
+        )));
+    }
+    let reserve = req.max_output_tokens.unwrap_or_default();
+    if caps.max_output != 0 && reserve > caps.max_output {
+        return Err(ProviderError::Incompatible(format!(
+            "model {model} cannot reserve {reserve} output tokens"
+        )));
+    }
+    if caps.max_context != 0 {
+        let est = tokens.estimate(req, rewrite_host::resolved_window(route, 0));
+        if est.saturating_add(reserve as usize) > caps.max_context as usize {
+            return Err(ProviderError::Incompatible(format!(
+                "final request for {model} exceeds context window: estimated {est} input tokens + {reserve} output tokens > {} tokens after context reduction",
+                caps.max_context
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

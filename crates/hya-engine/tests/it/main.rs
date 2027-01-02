@@ -8,6 +8,7 @@ mod fake;
 mod fixtures;
 #[path = "../../../../tests/fixtures/memory_journal.rs"]
 pub mod journal;
+mod policies;
 
 use fake::{FakeProvider, FakeStep};
 use hya_bus_host::bundle::BundleCatalog;

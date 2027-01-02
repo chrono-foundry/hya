@@ -933,7 +933,7 @@ impl Provider for ProcessProvider {
 
     fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
         self.route
-            .supports_reasoning_effort(m, e, || self.kind.reasoning_variant_labels())
+            .supports_reasoning_effort(m, e, false, || self.kind.reasoning_variant_labels())
     }
 
     fn catalog(&self) -> Vec<ProviderModel> {

@@ -284,17 +284,22 @@ pub struct RouteModel {
 }
 
 impl RouteModel {
+    fn registry_compat(kind: &str, model: &str) -> Option<&'static ModelCompat> {
+        let reg = crate::provider::registry::embedded_registry();
+        reg.get(kind, model)
+            .or_else(|| reg.get_by_model_id(model))
+            .map(|m| &m.compat)
+    }
+
     pub(super) fn apply_compat(
         &self,
         kind: &str,
         model: &ModelRef,
         headers: &mut BTreeMap<String, String>,
     ) -> ModelCompat {
-        let reg = crate::provider::registry::embedded_registry();
-        let mut compat = reg
-            .get(kind, model.as_str())
-            .or_else(|| reg.get_by_model_id(model.as_str()))
-            .map_or_else(ModelCompat::default, |m| m.compat.clone());
+        let mut compat = Self::registry_compat(kind, model.as_str())
+            .cloned()
+            .unwrap_or_default();
         compat.overlay(&self.metadata.compat);
         let orig = std::mem::take(headers);
         *headers = compat.headers.clone();
@@ -438,13 +443,27 @@ impl RouteModels {
         &self,
         m: &ModelRef,
         e: ReasoningEffort,
+        chat: bool,
         defaults: impl FnOnce() -> &'a [T],
     ) -> Option<bool> {
-        let (_, row) = self.served(m)?;
-        if e == ReasoningEffort::Off {
-            return Some(true);
-        }
+        let (name, row) = self.served(m)?;
         let ok = |v: &str| ReasoningEffort::parse(v) == Some(e);
+        if e == ReasoningEffort::Off {
+            if row.reasoning_declared == Some(false) || row.reasoning_default == Some(e) {
+                return Some(true);
+            }
+            // Chat encodes Off only with this switch. A catalog label alone
+            // cannot change what the adapter puts on the wire.
+            if chat {
+                return row.metadata.compat.disable_thinking_on_off.or_else(|| {
+                    RouteModel::registry_compat(super::CORE_PROTOCOL, name)?.disable_thinking_on_off
+                });
+            }
+            return defaults().iter().any(|s| ok(s.as_ref())).then_some(true);
+        }
+        if row.reasoning_declared == Some(false) || (chat && e.openai_label(name).is_none()) {
+            return Some(false);
+        }
         Some(match &row.reasoning_variants {
             Some(labels) => labels.iter().any(|s| ok(s)),
             None => defaults().iter().any(|s| ok(s.as_ref())),

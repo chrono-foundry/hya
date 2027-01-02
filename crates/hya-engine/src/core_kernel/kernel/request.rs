@@ -1,3 +1,5 @@
+pub(crate) mod context;
+
 use super::transcript::{
     AGENT, CRITERIA_CHECKPOINT, View, is_completion_check, is_empty_turn_notice,
 };
@@ -441,10 +443,14 @@ pub fn map_parts(parts: &[PP]) -> Vec<P> {
                 eviction_notice,
                 provider_data,
             } => {
-                let mut state = state.clone();
-                if let (TS::Completed { output, .. }, Some(n)) = (&mut state, eviction_notice) {
-                    *output = Value::String(n.clone());
-                }
+                let state = match (state, eviction_notice) {
+                    (TS::Completed { input, time_ms, .. }, Some(notice)) => TS::Completed {
+                        input: input.clone(),
+                        output: Value::String(notice.clone()),
+                        time_ms: *time_ms,
+                    },
+                    _ => state.clone(),
+                };
                 P::Tool {
                     id: *id,
                     call_id: *call,
@@ -795,11 +801,20 @@ impl RequestHashCache {
     }
 }
 
+struct ContextBaseline {
+    id: [u8; 16],
+    keep: usize,
+    prompt_rev: u64,
+    replay: ReasoningReplayPolicy,
+    turn: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct RenderedTranscriptCache {
     messages: Vec<Message>,
     seq: Option<u64>,
     unchanged_prefix: usize,
+    context_base: Option<ContextBaseline>,
     action_views: ActionViews,
     globals: Option<RenderGlobals>,
     rows: Vec<RowMeta>,
@@ -1112,6 +1127,11 @@ impl RenderedTranscriptCache {
                     .take_while(|(x, y)| same_message(x, y))
                     .count()
         };
+        // Several refreshes can occur between decisions. An append after
+        // an edit must never make the edited prefix reusable again.
+        if let Some(base) = &mut self.context_base {
+            base.keep = base.keep.min(self.unchanged_prefix);
+        }
         for entry in &mut self.token_prefixes {
             entry.truncate(self.unchanged_prefix);
         }
@@ -1430,42 +1450,60 @@ impl RequestTokenEstimate {
         let overhead = self
             .overhead
             .unwrap_or_else(|| a.estimate_request(&[], req.system.as_deref(), &req.tools, p));
-        let entry_idx = if let Some(idx) = self
-            .prefixes
-            .iter()
-            .position(|e| e.policy == p && e.sends_tool_images == img)
-        {
-            idx
-        } else {
-            self.prefixes.push(TokenPrefixCache::new(p, img));
-            self.prefixes.len() - 1
-        };
-        let entry = &mut self.prefixes[entry_idx];
-        let msgs = &req.messages;
-        let (turn, last_a) = entry.clamp_for_messages(msgs);
-        let mut prefix = entry.cumulative.last().copied().unwrap_or_default();
-        for (i, msg) in msgs.iter().enumerate().skip(entry.cumulative.len()) {
+        let entry = score_prefixes(
+            &mut self.prefixes,
+            &req.messages,
+            &a,
+            p,
+            img,
             #[cfg(test)]
-            {
-                self.scored_messages += 1;
-            }
-            let cost = score_alone(&a, p, msg, i, turn, img && last_a != Some(i));
-            let provider = p == ReasoningReplayPolicy::ProviderData;
-            prefix = prefix.append(cost, provider && i > 0 && same_assistant(msgs, i - 1, i));
-            if provider && let Message::Assistant { parts, tokens, .. } = msg {
-                prefix.apply_provider_usage(&a, parts, *tokens);
-            }
-            entry.cumulative.push(prefix);
-        }
-        let c = overhead + prefix.total;
+            &mut self.scored_messages,
+        );
+        let c = overhead + entry.cumulative.last().map_or(0, |prefix| prefix.total);
         self.cached.push((p, img, c));
         c
     }
 }
 
+fn score_prefixes<'a>(
+    prefixes: &'a mut Vec<TokenPrefixCache>,
+    msgs: &[Message],
+    a: &TokenAccounting,
+    p: ReasoningReplayPolicy,
+    img: bool,
+    #[cfg(test)] scored_messages: &mut usize,
+) -> &'a TokenPrefixCache {
+    let entry_idx = if let Some(idx) = prefixes
+        .iter()
+        .position(|e| e.policy == p && e.sends_tool_images == img)
+    {
+        idx
+    } else {
+        prefixes.push(TokenPrefixCache::new(p, img));
+        prefixes.len() - 1
+    };
+    let entry = &mut prefixes[entry_idx];
+    let (turn, last_a) = entry.clamp_for_messages(msgs);
+    let mut prefix = entry.cumulative.last().copied().unwrap_or_default();
+    for (i, msg) in msgs.iter().enumerate().skip(entry.cumulative.len()) {
+        #[cfg(test)]
+        {
+            *scored_messages += 1;
+        }
+        let cost = score_alone(a, p, msg, i, turn, img && last_a != Some(i));
+        let provider = p == ReasoningReplayPolicy::ProviderData;
+        prefix = prefix.append(cost, provider && i > 0 && same_assistant(msgs, i - 1, i));
+        if provider && let Message::Assistant { parts, tokens, .. } = msg {
+            prefix.apply_provider_usage(a, parts, *tokens);
+        }
+        entry.cumulative.push(prefix);
+    }
+    entry
+}
+
 /// Give the domain estimator one batch with the same replay context it
 /// would have in the full request. Normal transcript batches are borrowed.
-fn score_alone(
+pub(super) fn score_alone(
     a: &TokenAccounting,
     policy: ReasoningReplayPolicy,
     msg: &Message,
@@ -1563,6 +1601,255 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[tokio::test]
+    async fn context_tracks_the_confirmed_prefix_across_refreshes_and_failed_calls() {
+        use crate::events::{started, text_delta, text_start};
+        use crate::modules::{
+            ContextBuilder, ContextInput, ContextPlan, ModuleBinding, ModuleError,
+        };
+        struct Peer(ModuleBinding, std::sync::Mutex<Vec<(usize, bool)>>);
+        impl ContextBuilder for Peer {
+            fn binding(&self) -> Option<&ModuleBinding> {
+                Some(&self.0)
+            }
+            fn build<'a>(
+                &'a self,
+                input: &'a ContextInput<'_>,
+            ) -> futures::future::BoxFuture<'a, Result<ContextPlan, ModuleError>> {
+                Box::pin(async move {
+                    let transfer = input.transfer.as_ref().unwrap();
+                    assert_eq!(transfer.base.is_some(), transfer.keep > 0);
+                    assert_ne!(transfer.base, Some(transfer.target));
+                    self.1
+                        .lock()
+                        .unwrap()
+                        .push((transfer.keep, transfer.replace_prompt));
+                    if input.system != "drop" {
+                        transfer.confirm_retained();
+                    }
+                    match input.system {
+                        "fail" => Err(ModuleError::ExecutionFailed),
+                        "omit" => Ok(ContextPlan::Compose { items: vec![] }),
+                        _ => Ok(ContextPlan::Preserve),
+                    }
+                })
+            }
+        }
+        let peer = Peer(
+            ModuleBinding {
+                provider: "test/context".into(),
+                max_output_bytes: 1024,
+                fallback: false,
+                revoked: Default::default(),
+            },
+            std::sync::Mutex::default(),
+        );
+        let s = SessionId::new();
+        let (agent, model, att) = (
+            AgentName::new("build"),
+            ModelRef::new("p/m"),
+            AttachmentData::new(),
+        );
+        let mut p = Projection::default();
+        let mut cache = RenderedTranscriptCache::default();
+        let append = |p: &mut Projection, value: &str| {
+            let (m, t) = (MessageId::new(), PartId::new());
+            for event in [
+                started(s, m, Role::User),
+                text_start(s, m, t),
+                text_delta(s, m, t, value.into()),
+            ] {
+                apply_ev(p, event);
+            }
+            (m, t)
+        };
+        append(&mut p, "A");
+        let (message, part) = append(&mut p, "B");
+        append(&mut p, "C");
+        cache.update(&agent, &p, &model, &att, None);
+        let mut window = all_windows()[0];
+        macro_rules! check {
+            ($revision:expr, $system:literal, $keep:expr, $replace:expr) => {{
+                let decision = cache
+                    .build_context(context::ContextRequest {
+                        builder: &peer,
+                        projection: &p,
+                        model: &model,
+                        window: Some(window),
+                        prompt_rev: $revision,
+                        overhead: 0,
+                        system: $system,
+                        tools: &[],
+                    })
+                    .await;
+                assert_eq!(peer.1.lock().unwrap().pop(), Some(($keep, $replace)));
+                match $system {
+                    "fail" => assert!(matches!(decision, Err(ModuleError::ExecutionFailed))),
+                    "omit" => assert!(matches!(decision, Err(ModuleError::InvalidDecision))),
+                    _ => {
+                        let (messages, edits) = decision.unwrap();
+                        assert!(edits.is_none());
+                        cache.reclaim_messages(messages);
+                    }
+                }
+            }};
+        }
+        check!(0, "sys", 0, true);
+        let change = Event::TextReplace {
+            session: s,
+            message,
+            part,
+            text: "X".into(),
+        };
+        apply_ev(&mut p, change);
+        cache.update(
+            &agent,
+            &p,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Part(message, part)]),
+        );
+        assert_eq!(cache.unchanged_prefix(), 1);
+        let (last, text) = append(&mut p, "D");
+        cache.update(
+            &agent,
+            &p,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Part(last, text)]),
+        );
+        assert_eq!(cache.unchanged_prefix(), 3);
+        check!(0, "sys", 1, false);
+        check!(1, "", 4, true);
+        check!(1, "", 4, false);
+        p.session.messages.pop();
+        cache.update(
+            &agent,
+            &p,
+            &model,
+            &att,
+            Some(&[TranscriptChange::PartDeleted(last, text)]),
+        );
+        check!(1, "", 3, false);
+        window.reasoning_replay = ReasoningReplayPolicy::SignedCurrentTurn;
+        check!(1, "", 0, true);
+        let (m, t) = append(&mut p, "new active turn");
+        cache.update(
+            &agent,
+            &p,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Part(m, t)]),
+        );
+        check!(1, "", 0, true);
+        check!(2, "drop", 4, true);
+        check!(3, "sys", 0, true);
+        check!(4, "fail", 4, true);
+        check!(5, "sys", 0, true);
+        check!(6, "omit", 4, true);
+        check!(7, "sys", 0, true);
+        cache.update(
+            &agent,
+            &p,
+            &model,
+            &att,
+            Some(&[TranscriptChange::Extension]),
+        );
+        check!(7, "sys", 0, true);
+        cache.update(&agent, &p, &model, &att, None);
+        check!(7, "sys", 0, true);
+    }
+
+    #[tokio::test]
+    async fn a_steer_keeps_its_opener_across_an_intervening_user_row() {
+        use crate::events::{extension, finished, started};
+        use crate::modules::{
+            ContextBuilder, ContextInput, ContextItem, ContextKind, ContextOrigin, ContextPlan,
+            ModuleError,
+        };
+        struct Current;
+        impl ContextBuilder for Current {
+            fn build<'a>(
+                &'a self,
+                input: &'a ContextInput<'_>,
+            ) -> futures::future::BoxFuture<'a, Result<ContextPlan, ModuleError>> {
+                Box::pin(async move {
+                    let active = input.units.last().unwrap();
+                    assert_eq!(active.kind, ContextKind::ActiveTurn);
+                    assert_eq!(
+                        active.messages.last().unwrap().origin,
+                        ContextOrigin::Steering
+                    );
+                    Ok(ContextPlan::Compose {
+                        items: vec![ContextItem::Use {
+                            unit_ref: active.unit_ref,
+                            limits: Vec::new(),
+                        }],
+                    })
+                })
+            }
+        }
+        let session = SessionId::new();
+        let [history, opener, aside, steer] = [(); 4].map(|()| MessageId::new());
+        let mut p = Projection::default();
+        for message in [history, opener, aside, steer] {
+            if message == steer {
+                apply_ev(
+                    &mut p,
+                    extension(
+                        session,
+                        "hya.steer".into(),
+                        "applied".into(),
+                        json!({"turnId":opener.to_string(),"messageId":steer.to_string()}),
+                    ),
+                );
+            }
+            let part = PartId::new();
+            for e in [
+                started(session, message, Role::User),
+                Event::TextStart {
+                    session,
+                    message,
+                    part,
+                },
+                Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta: "prompt".into(),
+                },
+                Event::TextEnd {
+                    session,
+                    message,
+                    part,
+                },
+                finished(session, message, Role::User, FinishReason::Stop),
+            ] {
+                apply_ev(&mut p, e);
+            }
+        }
+        let model = ModelRef::new("fake");
+        let mut cache = RenderedTranscriptCache::default();
+        cache.update(&"build".into(), &p, &model, &AttachmentData::new(), None);
+        let (messages, _) = cache
+            .build_context(context::ContextRequest {
+                builder: &Current,
+                prompt_rev: 0,
+                projection: &p,
+                model: &model,
+                window: None,
+                overhead: 0,
+                system: "",
+                tools: &[],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            messages.iter().map(Message::id).collect::<Vec<_>>(),
+            [opener, aside, steer]
+        );
     }
 
     #[test]
@@ -3513,6 +3800,82 @@ mod tests {
         serial_steps(Some(&encrypted), 1);
         serial_steps(Some(&encrypted), 25);
         serial_steps(Some(&signed), 10);
+    }
+
+    #[tokio::test]
+    async fn a_context_builder_sees_reported_reasoning_once() {
+        struct Sum(std::sync::Mutex<usize>);
+        impl crate::modules::ContextBuilder for Sum {
+            fn binding(&self) -> Option<&crate::modules::ModuleBinding> {
+                None
+            }
+            fn build<'a>(
+                &'a self,
+                input: &'a crate::modules::ContextInput<'_>,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<crate::modules::ContextPlan, crate::modules::ModuleError>,
+            > {
+                *self.0.lock().unwrap() = input.units.iter().map(|u| u.estimated_tokens).sum();
+                Box::pin(async { Ok(crate::modules::ContextPlan::Preserve) })
+            }
+        }
+        let model = ModelRef::new("p/m");
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        for (role, text) in [
+            (Role::User, "go"),
+            (Role::Assistant, "reply"),
+            (Role::User, "more"),
+        ] {
+            let (message, part) = (MessageId::new(), PartId::new());
+            for event in [
+                crate::events::started(session, message, role),
+                crate::events::text_start(session, message, part),
+                crate::events::text_delta(session, message, part, text.into()),
+            ] {
+                apply_ev(&mut proj, event);
+            }
+        }
+        let mut cache = RenderedTranscriptCache::default();
+        cache.update(&"build".into(), &proj, &model, &AttachmentData::new(), None);
+        let Message::Assistant { parts, tokens, .. } = &mut cache.messages[1] else {
+            panic!("expected the reply")
+        };
+        parts[0] = P::Reasoning {
+            id: PartId::new(),
+            text: String::new(),
+            provider_data: Some(
+                json!({"type": "reasoning", "encrypted_content": "e1".repeat(400), "summary": []}),
+            ),
+        };
+        *tokens = Some(TokenUsage {
+            reasoning: 7,
+            ..Default::default()
+        });
+        let replay = ReasoningReplayPolicy::ProviderData;
+        let expected =
+            TokenAccounting::default().estimate_with_reasoning_policy(&cache.messages, replay);
+        let builder = Sum(Default::default());
+        cache
+            .build_context(context::ContextRequest {
+                builder: &builder,
+                prompt_rev: 0,
+                projection: &proj,
+                model: &model,
+                window: Some(ModelWindow {
+                    max_context: 100_000,
+                    usage_reporting: true,
+                    reasoning_replay: replay,
+                    sends_tool_images: false,
+                }),
+                overhead: 0,
+                system: "",
+                tools: &[],
+            })
+            .await
+            .unwrap();
+        assert_eq!(*builder.0.lock().unwrap(), expected);
     }
 
     #[test]

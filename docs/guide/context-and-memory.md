@@ -92,11 +92,14 @@ The `ctx` indicator in the status bar shows how much of the model's context budg
 
 <div id="automatic-compaction-at-80" data-tab="Automatic">
 
-Hya starts compaction when usage exceeds **80% of the effective context budget**. By default, the budget is capped at 400,000 tokens. You can keep working in the same conversation.
+The built-in planner starts compaction when usage exceeds **80% of the effective context budget**. The default budget cap is 400,000 tokens. You can keep working in the same conversation.
 
-1. Hya moves older tool output to local storage and keeps references in context.
-2. If usage still exceeds 80%, Hya uses native folding when the provider supports it.
-3. Otherwise, Hya summarizes completed work and changed paths, keeping recent prompts and the active checklist.
+1. Enabled rewriters run in order. The official `hya/compaction` bundle can move older tool output to local storage and use native folding on supported providers.
+2. Hya checks the updated conversation after each change. If it still exceeds the threshold, the built-in planner summarizes earlier work and changed paths, keeping recent prompts and the active checklist.
+
+To change the threshold and the final fold, [select a compaction planner](../reference/configuration.md#compaction-planner) and grant it access to history. It also handles manual and model-initiated folds. Enabled rewriters still run on the automatic and manual paths.
+
+Automatic and manual summaries also work in [`--bare` and `--pure` modes](../reference/cli.md) and with `hya/compaction` disabled. Without that bundle, Hya skips its storage and native folding steps. If the model returns no summary text, Hya carries forward an existing summary when available and still records the fold and its retained context.
 
 </div>
 
@@ -108,7 +111,7 @@ When you finish a milestone and want to continue related work, enter the followi
 /compact
 ```
 
-The alias `/summarize` does the same thing. The TUI refreshes the transcript when compaction finishes. After `/undo`, run `/redo` or start another prompt or shell turn before compacting.
+The alias `/summarize` does the same thing. Hya uses the first rewriter that handles the request. If none does, it runs the planner immediately, regardless of the automatic threshold. The TUI refreshes the transcript when compaction finishes. After `/undo`, run `/redo` or start another prompt or shell turn before compacting.
 
 For an unrelated task, start a separate session with `/new`.
 

@@ -1,0 +1,67 @@
+syntax = "proto3";
+package hya.engine.routing.v1;
+
+message Candidate {
+  bytes id = 1;
+  string provider_id = 2;
+  string model_id = 3;
+  optional string configured_effort = 4;
+  uint32 config_index = 5;
+  optional uint32 context_tokens = 6;
+  optional uint32 output_tokens = 7;
+  optional bool image_input = 8;
+  optional bool streaming_tool_calls = 9;
+  optional bool reasoning_request = 10;
+  optional bool prompt_caching = 11;
+  optional bool usage_reporting = 12;
+  Price price = 13;
+}
+message Price {
+  double input = 1;
+  double output = 2;
+  optional double cache_read = 3;
+  optional double cache_write = 4;
+}
+message ModelSelectionInput {
+  string agent_id = 1;
+  string role = 2;
+  uint32 depth = 3;
+  repeated Candidate candidates = 4;
+  bytes default_id = 5;
+  bool requires_image = 6;
+}
+message ModelSelection {
+  bytes candidate_id = 1;
+}
+enum FailureClass {
+  FAILURE_CLASS_UNSPECIFIED = 0;
+  TRANSPORT = 1;
+  RATE_LIMITED = 2;
+  SERVER = 3;
+  UNKNOWN_MODEL = 4;
+}
+message FallbackInput {
+  string agent_id = 1;
+  optional string role = 2;
+  uint32 depth = 3;
+  repeated Candidate tried = 4;
+  repeated Candidate available = 5;
+  FailureClass failure = 6;
+  optional uint32 http_status = 7;
+  uint32 remaining_attempts = 8;
+}
+message FallbackDecision {
+  message Stop {}
+  oneof decision {
+    Stop stop = 1;
+    bytes candidate_id = 2;
+  }
+}
+
+// Each pure operation has a separate spec and binding.
+service Model {
+  rpc Select(ModelSelectionInput) returns (ModelSelection);
+}
+service Fallback {
+  rpc Select(FallbackInput) returns (FallbackDecision);
+}

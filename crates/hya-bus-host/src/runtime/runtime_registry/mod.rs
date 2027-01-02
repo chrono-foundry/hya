@@ -296,6 +296,7 @@ pub struct RuntimeSource {
 pub struct ScopeDefaults {
     /// The default model: the first of these that a provider serves.
     pub models: Vec<ModelRef>,
+    pub model_role: Option<String>,
     pub agent: Option<String>,
 }
 #[derive(Clone)]
@@ -380,6 +381,19 @@ pub struct RuntimeSnapshot {
     native_hooks: Option<Arc<HookChain>>,
     stateful_hooks: Option<Arc<HookChain>>,
 }
+
+/// One exact pure operation and its owning instance. This lease survives
+/// catalog rotation without retaining unrelated providers or project state.
+pub struct BoundOperation<E: ?Sized = dyn crate::hya_bus::Endpoint> {
+    instance: u64,
+    spec: crate::hya_bus::Spec,
+    endpoint: Arc<E>,
+    owner: Arc<dyn RuntimeSourceOwner>,
+    available: Arc<AtomicBool>,
+}
+
+/// A lease that can only open the selected stream contract.
+pub type BoundStream = BoundOperation<dyn crate::hya_bus::StreamEndpoint>;
 
 /// A tool that a globally installed provider has, whether it is active or not.
 pub struct ToolOffer {
@@ -3357,7 +3371,13 @@ impl TurnBinding {
             return d;
         };
         let mut p = d.model_policy.into_owned();
-        p.model = Some(m.as_str().into());
+        if let Some(role) = m.as_str().strip_prefix('@') {
+            p.model = None;
+            p.category = Some(role.into());
+        } else {
+            p.model = Some(m.as_str().into());
+            p.category = None;
+        }
         AgentDefinition {
             model_policy: std::borrow::Cow::Owned(p),
             ..d
@@ -4716,8 +4736,17 @@ impl CompiledResourceView {
     pub const fn effect_ceiling(&self) -> Option<EffectClass> {
         self.effect_ceiling
     }
+    pub fn is_undeniable(&self, name: &str) -> bool {
+        self.undeniable.contains(name)
+    }
+    pub fn has_code_only_tools(&self) -> bool {
+        self.tools.values().any(|tool| tool.is_code_only())
+    }
     pub fn advertises(&self, n: &str) -> bool {
         self.advertise.is_empty() || self.advertise.contains(n) || self.undeniable.contains(n)
+    }
+    pub fn tool_declarations(&self) -> &[ToolSchema] {
+        &self.schemas
     }
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.schemas.clone()
@@ -4732,8 +4761,11 @@ impl CompiledResourceView {
         let first = names.clone().next();
         names.find(|name| contract(name).is_some()).or(first)
     }
+    pub fn tool(&self, n: &str) -> Option<&ResolvedTool> {
+        self.tools.get(n)
+    }
     pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
-        self.tools.get(n).cloned()
+        self.tool(n).cloned()
     }
     /// The providers of a tool that may serve this agent, highest first. Empty
     /// when there is no choice: the tool has one provider, or the agent names it.

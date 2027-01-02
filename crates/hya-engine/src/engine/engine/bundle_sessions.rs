@@ -1,9 +1,11 @@
 use crate::engine::generation::RuntimeGeneration;
 use crate::engine::runtime_registry::BundleSelection;
+use crate::modules::EngineModules;
 use hya_domain::domain::SessionId;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
+use tokio::sync::OnceCell;
 
 pub(crate) const DEFAULT_IDLE_SECS: u64 = 3600;
 type RotatedGeneration = (Arc<RuntimeGeneration>, Vec<SessionId>);
@@ -20,6 +22,8 @@ struct Sessions {
 struct Root {
     generation: Option<Arc<RuntimeGeneration>>,
     pin: Option<Arc<BundleSelection>>,
+    // Independent of the refreshable bundle pin and model generation.
+    modules: Option<Arc<OnceCell<Arc<EngineModules>>>>,
     pending: bool,
     active: usize,
     quiescent_since: Instant,
@@ -31,6 +35,7 @@ impl Default for Root {
         Self {
             generation: None,
             pin: None,
+            modules: None,
             pending: false,
             active: 0,
             quiescent_since: Instant::now(),
@@ -62,6 +67,25 @@ impl BundleSessions {
 
     pub(super) fn register(&self, s: SessionId, root: SessionId) {
         self.lock().lineage.insert(s, root);
+    }
+
+    pub(super) fn modules(&self, root: SessionId) -> Arc<OnceCell<Arc<EngineModules>>> {
+        self.lock()
+            .roots
+            .entry(root)
+            .or_default()
+            .modules
+            .get_or_insert_default()
+            .clone()
+    }
+
+    pub(super) fn close_modules(&self, session: SessionId) {
+        let old = self
+            .lock()
+            .roots
+            .get_mut(&session)
+            .and_then(|r| r.modules.take());
+        drop(old);
     }
 
     pub(super) fn pin(&self, root: SessionId) -> Option<Arc<BundleSelection>> {

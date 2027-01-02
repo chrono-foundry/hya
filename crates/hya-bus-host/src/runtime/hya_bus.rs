@@ -91,6 +91,8 @@ pub struct CallContext {
     pub session: SessionId,
     pub cancel: CancellationToken,
     pub deadline_mono_ns: u64,
+    /// The caller refuses a longer reply payload.
+    pub max_reply_bytes: usize,
     pub caller: String,
     /// Host-local identity of the calling instance for call-chain cycle detection.
     pub caller_instance: u64,
@@ -117,6 +119,7 @@ impl CallContext {
             session,
             cancel,
             deadline_mono_ns,
+            max_reply_bytes: MAX_PAYLOAD,
             caller: caller.into(),
             caller_instance,
             call_chain: CallChain::new(),
@@ -144,10 +147,39 @@ impl From<Vec<u8>> for Reply {
     }
 }
 
+/// Reserve enough wire space for the request and any legal selection
+/// before choosing unary. The payload stays borrowed until dispatch.
+pub struct UnaryPayload<'a> {
+    pub input_bytes: usize,
+    pub reply_bytes: usize,
+    pub encode: &'a (dyn Fn() -> Vec<u8> + Sync),
+}
+
 /// An adapter owns activation, the checks at the dispatch boundary and
 /// validation of the provider response. It must not rebind by logical name.
 /// A system mount is called without a contract.
 pub trait Endpoint: Send + Sync {
+    /// Retain this exact implementation for host decisions. Only an adapter
+    /// that can attest pure execution can supply a binding.
+    fn bind_pure(self: Arc<Self>) -> Result<Arc<dyn Endpoint>, Error> {
+        Err(Error::Incompatible)
+    }
+
+    /// Only a pre-dispatch size check may return None. In particular, never
+    /// turn a provider error into a second invocation over a stream.
+    fn execute_if_fits<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: &'a Spec,
+        body: UnaryPayload<'a>,
+    ) -> BoxFuture<'a, Result<Option<Reply>, Error>> {
+        Box::pin(async move {
+            self.execute(ctx, Some(spec), (body.encode)())
+                .await
+                .map(Some)
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
@@ -201,6 +233,11 @@ pub type StreamPeer = Box<dyn std::any::Any + Send>;
 /// owns activation and the checks at the dispatch boundary. It returns only
 /// after the provider has accepted.
 pub trait StreamEndpoint: Send + Sync {
+    /// Pin a pure stream handler. Ordinary mounts have no host authority.
+    fn bind_pure_stream(self: Arc<Self>) -> Result<Arc<dyn StreamEndpoint>, Error> {
+        Err(Error::Incompatible)
+    }
+
     fn open_stream<'a>(
         &'a self,
         ctx: CallContext,

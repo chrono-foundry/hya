@@ -562,7 +562,9 @@ impl JobHub {
         self.changed.send_modify(|g| *g += 1);
     }
 
-    fn has_pending(&self, session: SessionId) -> bool {
+    /// Inspect readiness without consuming a notice or recording delivery.
+    #[must_use]
+    pub fn has_pending(&self, session: SessionId) -> bool {
         self.lock()
             .get(&session)
             .is_some_and(|s| s.jobs.values().any(Job::pending))
@@ -628,6 +630,25 @@ impl JobHub {
                 .await;
             }
         }
+    }
+
+    /// A headless driver can lose admission between seeing a ready job and
+    /// appending its notice. Only acknowledge a committed prompt.
+    pub(crate) async fn deliver_notices<E>(
+        &self,
+        session: SessionId,
+        send: impl AsyncFnOnce(String) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let taken = self.take(session, None);
+        if taken.is_empty() {
+            return Ok(false);
+        }
+        if let Err(err) = send(join(&taken)).await {
+            self.restore(session, taken);
+            return Err(err);
+        }
+        self.record_notified(session, &taken).await;
+        Ok(true)
     }
 
     /// Take the notices (finished jobs and matching output lines) not yet

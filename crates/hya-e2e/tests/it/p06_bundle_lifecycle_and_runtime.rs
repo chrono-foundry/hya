@@ -771,6 +771,7 @@ for line in sys.stdin:
     uninstall(&env, "acme/team");
 
     // Phase E: plugin `model.fallback` recovers pre-stream `unknown_model` from `chat.params`.
+    let fallback_log = tmp.path().join("fallback-called");
     let fallback_source = BundleSource::new(
         "fallback",
         vec![
@@ -802,26 +803,43 @@ for line in sys.stdin:
  elif m == 'hook/model.fallback':
   p=r['params']
   if p['model']=='ghost/unrouted' and p['error']['class']=='unknown_model' and p['attempt']==1 and p['tried']==['ghost/unrouted']:
-   result={'outcome':'retry','model':'fake/model'}
+   open('FALLBACK_LOG','w').close(); result={'outcome':'retry','model':'fake/model'}
   else: result={'outcome':'give_up'}
  else: result={}
  if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
-"#,
+"#
+                .replace("FALLBACK_LOG", fallback_log.to_str().unwrap()),
             ),
             SourceFile::new("hook.json", "{}"),
         ],
     );
     write_and_install(&env, tmp.path(), "fallback.hyabundle", &fallback_source);
     let before = env.fake.request_count();
-    env.fake.push_scripts([text_step("RECOVERED")]);
-    let s_fb = env.create_session().await.unwrap();
-    let turn = env.prompt(s_fb, "route me").await.unwrap();
-    assert!(turn.error_message.is_empty(), "{}", turn.error_message);
+    // An explicit model is fixed, even when it matches the server default. The
+    // hook's other edits still apply.
+    env.fake
+        .push_scripts([text_step("PINNED"), text_step("RECOVERED")]);
+    let fixed = env.create_session_with_model("fake/model").await.unwrap();
+    let pinned = env.prompt(fixed, "keep my model").await.unwrap();
+    assert!(pinned.error_message.is_empty(), "{pinned:?}");
+    assert_eq!(env.fake.request_count(), before + 1);
     assert!(
         env.fake.requests()[before]
             .to_string()
             .contains("ORIGINAL_MODEL=fake/model")
     );
+
+    assert!(!fallback_log.exists(), "the hook routed a pinned model");
+
+    let s_fb = env.create_session_with_model("").await.unwrap();
+    let turn = env.prompt(s_fb, "route me").await.unwrap();
+    assert!(turn.error_message.is_empty(), "{}", turn.error_message);
+    assert!(
+        env.fake.requests()[before + 1]
+            .to_string()
+            .contains("ORIGINAL_MODEL=fake/model")
+    );
+    assert!(fallback_log.exists());
     uninstall(&env, "acme/fallback");
 
     // Phase F: live `config.toml` plugin edit publishes tools + hooks without restarting backend.

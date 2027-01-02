@@ -7,7 +7,7 @@ mod recovery;
 pub mod request;
 #[cfg(test)]
 pub(crate) use rewrite::fixture as rewrite_fixture;
-mod rewrite;
+pub(crate) mod rewrite;
 pub mod round;
 pub mod round_retry;
 pub mod tools;
@@ -31,8 +31,8 @@ use hya_domain::domain::{
     },
     event::ViewRef,
 };
-use rewrite::Initiator;
 use round::step_finished;
+pub(crate) use round::wait_preempt;
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -44,7 +44,6 @@ pub use transcript::{
 };
 pub(crate) use transcript::{empty_turn_notice, format_reasoning_excerpt};
 pub use {
-    rewrite::{before_round, before_round_cached, rewrite_now},
     round::{CompleteText, DeadlineCut, Failure, Round, ToolCall},
     workspace::{ToolFileCheckpoint, WorkspaceWatches},
 };
@@ -140,6 +139,10 @@ pub trait ToolGate: Send {
 }
 pub trait Harness: ToolGate {
     fn offered_tools(&self) -> &[hya_domain::domain::ToolSchema];
+    /// Exact display names sent on the successful request, after all edits.
+    fn direct_tools(&self) -> Result<Option<&[hya_domain::domain::ToolSchema]>, CoreError> {
+        Ok(None)
+    }
     fn before_round<'a>(&'a mut self, projection: &'a Projection) -> Res<'a, bool>;
     fn request<'a, 'b>(&'a mut self, view: &'a View<'b>) -> Res<'a, CompletionRequest>;
     fn open<'a>(
@@ -166,6 +169,20 @@ pub trait Harness: ToolGate {
     fn served_route(&self, model: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)>;
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError>;
     fn compact_max_context(&self) -> u32;
+    fn compaction(&self) -> Option<&crate::modules::CompactionModule> {
+        None
+    }
+    fn compaction_prompt(
+        &self,
+    ) -> (
+        usize,
+        hya_domain::domain::context_tokens::TokenAccountingMode,
+    ) {
+        (0, Default::default())
+    }
+    fn tool_contract(&self, _name: &str) -> Option<Arc<crate::tool::ToolContract>> {
+        None
+    }
     /// Token cancelled when a new user input arrives while this segment is
     /// still sampling. Distinct from the turn cancel token.
     fn sampling_preempt(&self) -> Option<CancellationToken> {
@@ -218,12 +235,6 @@ fn interrupt(cancel: &CancellationToken, pre: Option<&CancellationToken>) -> Opt
         Some(FR::Stop)
     } else {
         None
-    }
-}
-async fn wait_preempt(pre: Option<&CancellationToken>) {
-    match pre {
-        Some(token) => token.cancelled().await,
-        None => std::future::pending().await,
     }
 }
 async fn seal_preempt(
@@ -279,16 +290,32 @@ async fn execute_calls(
     preempt: Option<&CancellationToken>,
     finish: E,
 ) -> Result<(), CoreError> {
-    let (emit, session, compact_max) = (scope.emit, scope.session, gate.compact_max_context());
+    let (emit, session) = (scope.emit, scope.session);
     let mut before = vec![finish];
-    // A kernel tool that this round did not offer goes to the harness, which
-    // knows no tool of that name.
+    // Reject unoffered names before kernel dispatch, provider probes or
+    // batching. Other calls in the same response still run in their order.
+    let direct = gate.direct_tools()?;
+    let unavailable = direct.map(|offered| {
+        calls
+            .iter()
+            .filter(|c| !tools::is_offered(offered, &c.name))
+            .map(|c| c.call)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    let blocked = |c: &ToolCall| {
+        unavailable
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&c.call))
+    };
+    let offered = direct.unwrap_or_else(|| gate.offered_tools());
     let kernel: Vec<&str> = tools::RESERVED
         .into_iter()
-        .filter(|name| tools::is_offered(gate.offered_tools(), name))
+        .filter(|name| tools::is_offered(offered, name))
         .collect();
     let del = |c: &ToolCall| {
-        !kernel.contains(&c.name.as_str()) && invalid_tool_arguments(&c.input).is_none()
+        !blocked(c)
+            && !kernel.contains(&c.name.as_str())
+            && invalid_tool_arguments(&c.input).is_none()
     };
     let mut rem = calls.iter().filter(|c| del(c)).count();
     let mixed = (rem != 0 && rem < calls.len()).then(|| calls.iter().map(|c| c.call).collect());
@@ -329,7 +356,20 @@ async fn execute_calls(
             break;
         }
         let (started, mut events) = (Instant::now(), Vec::with_capacity(2));
-        let outcome = if let Some(err) = invalid_tool_arguments(&call.input) {
+        if unavailable.is_some() {
+            gate.direct_tools()?;
+        }
+        let outcome = if blocked(&call) {
+            Err(ToolFailure::new(
+                FailureKind::Input,
+                "TOOL_UNAVAILABLE",
+                format!(
+                    "Tool {} was not offered on this request. Nothing was run.",
+                    call.name
+                ),
+            )
+            .retryable(false))
+        } else if let Some(err) = invalid_tool_arguments(&call.input) {
             Err(ToolFailure::new(
                 FailureKind::Input,
                 "INVALID_JSON",
@@ -341,7 +381,8 @@ async fn execute_calls(
             model_rewrite(
                 scope,
                 model,
-                compact_max,
+                gate,
+                cancel,
                 &call,
                 kernel.contains(&tools::TODO),
             )
@@ -761,31 +802,82 @@ pub async fn drive(
         step += 1;
     }
 }
+async fn model_fold(
+    scope: &Scope<'_>,
+    model: &ModelRef,
+    gate: &mut dyn Harness,
+    cancel: &CancellationToken,
+    todo_offered: bool,
+) -> Result<Option<u32>, CoreError> {
+    use crate::modules::{CompactionWindow, FoldTrigger};
+    use rewrite::{fold::FoldHost, snapshot::Snapshot};
+    let proj = scope.store.read_projection_shared(scope.session).await?;
+    let trigger = FoldTrigger::Model;
+    let Some(mut snapshot) =
+        Snapshot::new(&proj, scope.message, trigger, &|n| gate.tool_contract(n))?
+    else {
+        return Ok(None);
+    };
+    let (overhead_tokens, accounting) = gate.compaction_prompt();
+    let (reasoning_replay, sends_tool_images) = gate.served_route(model).unwrap_or((
+        hya_domain::domain::context::ReasoningReplayPolicy::None,
+        false,
+    ));
+    let window = scope.provider.capabilities(model).and_then(|caps| {
+        let effective_tokens = crate::tool::rewrite::effective_compact_window(
+            caps.max_context,
+            gate.compact_max_context(),
+        );
+        (effective_tokens > 0).then_some(CompactionWindow {
+            effective_tokens,
+            physical_tokens: (caps.max_context > 0).then_some(caps.max_context),
+            accounting,
+            usage_reporting: caps.usage_reporting,
+            reasoning_replay,
+            sends_tool_images,
+        })
+    });
+    if gate.compaction().is_some() {
+        let messages = request::projection_to_transcript(
+            &hya_domain::domain::AgentName::new(AGENT),
+            &proj,
+            model,
+            &Default::default(),
+        );
+        snapshot.estimate(&messages, model, window);
+    }
+    let host = FoldHost {
+        session: scope.session,
+        model,
+        trigger,
+        window,
+        cancel: Some(cancel),
+        pressure: rewrite::recorded_pressure(&proj, window.map(|w| w.effective_tokens)),
+        overhead_tokens,
+        todo_offered,
+        module: gate.compaction(),
+        models: None,
+        log: scope,
+    };
+    match host.execute(&snapshot).await {
+        Ok(folded) => Ok(folded.map(|(n, _)| n)),
+        Err(ToolError::Cancelled) => Err(CoreError::Cancelled),
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn model_rewrite(
     scope: &Scope<'_>,
     model: &ModelRef,
-    compact_max: u32,
+    gate: &mut dyn Harness,
+    cancel: &CancellationToken,
     call: &ToolCall,
     todo_offered: bool,
 ) -> Result<Result<Value, ToolFailure>, CoreError> {
     if let Err(e) = tools::check_rewrite_input(&call.input) {
         return Ok(Err(e.failure()));
     }
-    let proj = scope.store.read_projection_shared(scope.session).await?;
-    let cap = scope
-        .provider
-        .capabilities(model)
-        .map(|c| crate::tool::rewrite::effective_compact_window(c.max_context, compact_max));
-    let (pressure, s) = (rewrite::recorded_pressure(&proj, cap), scope.session);
-    let evs = rewrite::rewrite_events(
-        &proj,
-        s,
-        scope.message,
-        Initiator::Model,
-        pressure,
-        todo_offered,
-    )?;
-    let Some((events, removed)) = evs else {
+    let Some(removed) = model_fold(scope, model, gate, cancel, todo_offered).await? else {
         return Ok(Err(ToolFailure::new(
             FailureKind::Conflict,
             "NOTHING_TO_REMOVE",
@@ -793,7 +885,6 @@ async fn model_rewrite(
         )
         .retryable(false)));
     };
-    scope.emit.emit(s, events).await?;
     let note = "The summary in this call is your own text, not an observation.";
     Ok(Ok(json!({ "removed_messages": removed, "note": note })))
 }

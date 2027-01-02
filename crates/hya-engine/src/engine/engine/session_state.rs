@@ -45,6 +45,18 @@ pub struct CreateSession {
     pub kind: SessionKind,
 }
 
+/// Additional facts committed atomically with session creation.
+#[derive(Default)]
+pub struct SessionInit<'a> {
+    pub metadata: Option<serde_json::Value>,
+    pub ephemeral: bool,
+    pub interaction_starter: Option<&'a str>,
+    pub instructions: Option<String>,
+    pub model_role: Option<String>,
+    /// The user named this model explicitly when opening a root session.
+    pub pin_agent_model: bool,
+}
+
 macro_rules! emit_events {
     ($(pub async fn $fn:ident(&$self:ident, $s:ident: SessionId $(, $a:ident: $t:ty)*) $([$check:ident])? => $ev:expr;)*) => {
         $(pub async fn $fn(&$self, $s: SessionId $(, $a: $t)*) -> Result<(), CoreError> {
@@ -211,27 +223,33 @@ impl SessionEngine {
         ephemeral: bool,
         interaction_starter: Option<&str>,
     ) -> Result<SessionId, CoreError> {
-        self.create_with_instructions(
+        self.create_initialized(
             id,
             spec,
-            initial_metadata,
-            ephemeral,
-            interaction_starter,
-            None,
+            SessionInit {
+                metadata: initial_metadata,
+                ephemeral,
+                interaction_starter,
+                ..Default::default()
+            },
         )
         .await
     }
 
-    /// Create a session and record its initial instructions in the same event batch.
-    pub async fn create_with_instructions(
+    pub async fn create_initialized(
         &self,
         id: Option<SessionId>,
         spec: CreateSession,
-        initial_metadata: Option<serde_json::Value>,
-        ephemeral: bool,
-        interaction_starter: Option<&str>,
-        instructions: Option<String>,
+        init: SessionInit<'_>,
     ) -> Result<SessionId, CoreError> {
+        let SessionInit {
+            metadata: initial_metadata,
+            ephemeral,
+            interaction_starter,
+            instructions,
+            model_role,
+            pin_agent_model,
+        } = init;
         Self::validate_session_instructions(instructions.as_deref())?;
         let id = id.unwrap_or_default();
         if self.store.session_exists(id).await? {
@@ -255,6 +273,11 @@ impl SessionEngine {
         }
         let roots =
             self.normalize_additional_roots(&workdir, &project_roots, &spec.additional_roots)?;
+        let pin = (is_root && pin_agent_model).then(|| Event::SessionAgentModelOverrideSet {
+            session: id,
+            agent: spec.agent.clone(),
+            model: Some(spec.model.clone()),
+        });
         let mut events = vec![Event::SessionCreated {
             session: id,
             parent: spec.parent,
@@ -264,6 +287,11 @@ impl SessionEngine {
             project,
             kind,
         }];
+        if let Some(pin) = pin {
+            events.push(pin);
+        } else if let Some(role) = model_role {
+            events.push(Event::SessionModelRoleRecorded { session: id, role });
+        }
         if !roots.is_empty() {
             events.push(Event::SessionRootsSet { session: id, roots });
         }
@@ -415,6 +443,7 @@ impl SessionEngine {
         deleted: bool,
     ) {
         for &r in removed {
+            self.turn_gate.stop_lead(r);
             self.executions.forget_session(r);
             self.runtime.set_session_sources(r, Vec::new());
             self.fenced_sidecars.close_session(r).await;

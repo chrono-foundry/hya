@@ -4,6 +4,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod tool_selection;
+
 use crate::engine::support;
 use crate::fixtures::TestTurn as _;
 use crate::test_store::TestLog as _;

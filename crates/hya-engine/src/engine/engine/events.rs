@@ -176,7 +176,11 @@ impl SessionEngine {
         let del = self.publish_committed(envs);
         self.deliver_committed(del).await;
     }
-    fn record_mode_if_set(&self, env: &Envelope) {
+    fn apply_session_event(&self, env: &Envelope) {
+        if let Event::SessionArchived { session, .. } = &env.event {
+            self.turn_gate.stop_lead(*session);
+            self.turn_gate.bundle_sessions.close_modules(*session);
+        }
         if let Event::SessionPermissionModeSet { session, mode } = &env.event {
             self.session_permissions
                 .recorded
@@ -186,7 +190,7 @@ impl SessionEngine {
     fn publish_committed(&self, envs: Vec<Envelope>) -> Vec<(ObserverChains, Envelope)> {
         envs.into_iter()
             .filter_map(|env| {
-                self.record_mode_if_set(&env);
+                self.apply_session_event(&env);
                 let mut chains = self.observer_chains(env.event.session(), false);
                 chains.enqueue_scoped_events(&env);
                 if chains.is_empty() {
@@ -222,7 +226,7 @@ impl SessionEngine {
         self.event_observers.publish(&self.bus, env, chains);
     }
     pub(crate) fn publish_envelope(&self, env: Envelope) {
-        self.record_mode_if_set(&env);
+        self.apply_session_event(&env);
         let chains = self.observer_chains(env.event.session(), env.seq == EventSeq(0));
         self.event_observers.publish(&self.bus, env, chains);
     }

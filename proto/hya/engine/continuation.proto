@@ -1,0 +1,79 @@
+syntax = "proto3";
+package hya.engine.continuation.v1;
+
+enum Finish {
+  FINISH_UNSPECIFIED = 0;
+  STOP = 1;
+  LENGTH = 2;
+}
+
+enum Budget {
+  BUDGET_UNSPECIFIED = 0;
+  UNTIMED = 1;
+  NORMAL = 2;
+  WRAP_UP = 3;
+  FINAL = 4;
+}
+
+enum Signal {
+  NONE = 0;
+  EMPTY = 1;
+  TRUNCATED = 2;
+  MALFORMED_TOOL_MARKUP = 3;
+  SPURIOUS_SUMMARY = 4;
+  ANNOUNCES_NEXT_STEP = 5;
+  NO_TOOL_RAN = 6;
+}
+
+message EndContext {
+  Finish finish = 1;
+  Signal signal = 2;
+  Budget budget = 3;
+  string provider = 4;
+  string model = 5;
+  string agent = 6;
+  uint32 depth = 7;
+  optional string answer_tail = 8;
+}
+
+message RoundEndInput {
+  EndContext context = 1;
+  bool has_visible_text = 2;
+  bool has_reasoning = 3;
+  uint32 requests_used = 4;
+  uint32 requests_left = 5;
+}
+
+message TurnEndInput {
+  EndContext context = 1;
+  bool hook_work = 2;
+  bool missing_deliverables = 3;
+  bool running_finite_jobs = 4;
+  bool known_tool_requested = 5;
+  uint32 reminders_sent = 6;
+  uint32 ignored = 7;
+  repeated TurnAction allowed = 8;
+}
+
+enum RoundAction {
+  ROUND_UNSPECIFIED = 0;
+  ROUND_FINISH = 1;
+  REQUEST_COMPLETION = 2;
+}
+
+enum TurnAction {
+  TURN_UNSPECIFIED = 0;
+  TURN_FINISH = 1;
+  CHECK_COMPLETION = 2;
+  REMIND = 3;
+  WAIT_FOR_JOBS = 4;
+}
+
+message RoundDecision { RoundAction action = 1; }
+
+message TurnDecision { TurnAction action = 1; }
+
+service Continuation {
+  rpc AfterRound(RoundEndInput) returns (RoundDecision);
+  rpc AfterTurn(TurnEndInput) returns (TurnDecision);
+}

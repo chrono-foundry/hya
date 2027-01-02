@@ -706,6 +706,7 @@ impl Composition {
 // under the same lock. A failed publication is never marked as applied.
 #[derive(Default)]
 struct RefreshState {
+    module_grants: super::engine_modules::Grants,
     current: Option<PreloadedRegistry>,
     applied: Option<u64>,
     watched: WatchedConfigs,
@@ -937,6 +938,9 @@ impl InstalledBundleRefresh {
     ) -> Result<bool, CoreError> {
         let resolver = BundleConfigResolver::new(self.config_file.clone(), BTreeMap::new());
         let mut state = self.state.lock().await;
+        if inspect_configs {
+            self.recheck_module_grants(&mut state);
+        }
         let reverify = explicit && !self.base_catalogs().unreadable_errors.is_empty();
         if reverify {
             state.applied = None;
@@ -1430,6 +1434,7 @@ impl InstalledBundleRefresh {
             });
         }
         self.sources.lock().startup_providers.take();
+        state.module_grants.refresh(&runtime.active_snapshot());
         state.applied = Some(generation);
         #[cfg(all(unix, feature = "native-v3"))]
         {
@@ -1462,6 +1467,82 @@ impl InstalledBundleRefresh {
         } else {
             Err(CoreError::BundleRefresh(errors))
         }
+    }
+}
+
+impl InstalledBundleRefresh {
+    /// Apply user revocations even when a separate config error prevents
+    /// publication of the new catalog.
+    pub async fn refresh_module_grants(&self) {
+        let mut state = self.state.lock().await;
+        self.recheck_module_grants(&mut state);
+    }
+
+    fn recheck_module_grants(&self, state: &mut RefreshState) {
+        if state.module_grants.tracks_content() {
+            match super::config::user_profile_config(&self.config_file, &self.profile) {
+                Ok(cfg) => state.module_grants.apply_permissions(&cfg.engine.grants),
+                Err(_) => state.module_grants.apply_permissions(&Default::default()),
+            }
+        }
+    }
+
+    pub(super) async fn validate_modules(
+        &self,
+        runtime: &RuntimeRegistry,
+        config: &super::config::FileConfig,
+    ) -> Result<(), CoreError> {
+        if self.builtin_selection.is_bare() {
+            for (slot, id) in &config.engine.modules {
+                if id != "builtin" {
+                    eprintln!("hya: --bare skipped engine.modules.{} ({id})", slot.name());
+                }
+            }
+            return Ok(());
+        }
+        self.state
+            .lock()
+            .await
+            .module_grants
+            .resolve(
+                &runtime.active_snapshot(),
+                &self.config_file,
+                config,
+                None,
+                &Arc::default(),
+            )
+            .map_err(CoreError::Invalid)?;
+        Ok(())
+    }
+}
+
+impl hya_engine::modules::ModuleSource for InstalledBundleRefresh {
+    fn bind<'a>(
+        &'a self,
+        root: hya_domain::domain::SessionId,
+        defaults: &'a Arc<hya_engine::modules::EngineModules>,
+    ) -> BoxFuture<'a, Result<Arc<hya_engine::modules::EngineModules>, String>> {
+        Box::pin(async move {
+            if self.builtin_selection.is_bare() {
+                return Ok(defaults.clone());
+            }
+            let engine = self
+                .host_runtime()
+                .ok_or("missing module host")?
+                .engine()
+                .map_err(|e| e.to_string())?;
+            // Serialize against catalog publication, not inference or other turns.
+            let mut state = self.state.lock().await;
+            let config = super::config::user_profile_config(&self.config_file, &self.profile)
+                .map_err(|e| format!("load engine modules: {e:#}"))?;
+            state.module_grants.resolve(
+                &engine.runtime_registry().active_snapshot(),
+                &self.config_file,
+                &config,
+                Some(root),
+                defaults,
+            )
+        })
     }
 }
 

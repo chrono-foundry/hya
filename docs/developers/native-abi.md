@@ -476,6 +476,11 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 
 <div id="abi-observe" data-tab="Observe">
 
+The host records a session's default role as a `session_model_role_recorded`
+attached event with a string `role` (without the leading `@`). `SessionCreated`
+still names the concrete model. A model switch or clear removes the role.
+This event is host-owned.
+
 **Observations (`OBSERVE` mode):** Bind a `HookInterest` (such as `event`, `session.idle`, `session.error`, `provider.attempt`, or `compaction.after`, filtered by `tools`, `agents`, or `event_kinds`) to a declared `HookObservation` conduit (`LOSSLESS_ORDERED` or `CONFLATABLE`). The host filters events before buffering and wakes your bundle via `conduit_notify` to drain batches. If the host has not loaded your library yet (it defers loading bundles whose descriptor is cached), the first observation starts the load in the background, and observations raised before the load finishes are dropped.
 
 **Filtered live & replay feeds (`host.EventBus.Subscribe`):** Open a `HOST_TO_BUNDLE` conduit filtered by `sessions`, `event_kinds`, and `owner_bundles`. Pass `after_seq` on a single session to replay durable events from SQLite and seamlessly tail live events.
@@ -864,6 +869,78 @@ id = "acme-coder-1"
 </div>
 
 </div>
+
+### Engine Bus contracts
+
+A bundle offers one exact business contract per operation. The user must
+select its bundle ID. Use the generated `hya_bus::engine::retry_decide()`
+specification to register `engine.retry/decide` with `hya_bus::offer`.
+Implement `CapabilityProvider.Execute` in pure mode and echo the exact
+specification. Decode `retry::RetryRequest` and encode
+`retry::RetryResponse` using `hya_bus::engine::Message`. An explicit
+`RetryAfter { delay_ms: Some(0) }` means retry immediately. An absent delay
+is invalid. A ProcessBus provider can import `RETRY_DECIDE` from
+`bundle/shared/hya-bus-process/engine.gen.ts` and use the same protobuf
+payloads in `payload_base64`.
+
+For [routing](hya-bus.md#routing), register either or both pure unary
+specifications `hya_bus::engine::model_select()` and
+`hya_bus::engine::fallback_select()`. Their message types live in
+`hya_bus::engine::routing`. ProcessBus providers can use `MODEL_SELECT`
+and `FALLBACK_SELECT` with the same protobufs.
+
+For [reasoning](hya-bus.md#reasoning), register the pure unary
+`hya_bus::engine::reasoning_resolve()` or `REASONING_RESOLVE` in ProcessBus.
+Use `reasoning::ReasoningInput` and `reasoning::ReasoningDecision`. Select
+an allowed label, or return the separate `Omit` arm when permitted.
+
+For [continuation](hya-bus.md#continuation), offer both
+`hya_bus::engine::continuation_after_round()` and
+`hya_bus::engine::continuation_after_turn()` on the same pure provider.
+Decode `RoundEndInput` or `TurnEndInput` from `hya_bus::engine::continuation`
+and return `RoundDecision` or `TurnDecision` respectively. ProcessBus
+providers use `CONTINUATION_AFTER_ROUND` and `CONTINUATION_AFTER_TURN`.
+
+For [tool selection](hya-bus.md#tool-selection), offer
+`hya_bus::engine::tools_select()` and use `tools::ToolSelectionInput` and
+`tools::ToolSelection` in `Execute`. To accept larger inputs, also enable
+streams on that mount and call `hya_bus::engine_stream::serve_tools(io, select)`
+in a worker. A ProcessBus provider uses `TOOLS_SELECT` and imports `toolInput`,
+`selection` and `serveTools` from `bundle/shared/hya-bus-process/tools.ts`.
+
+For [context construction](hya-bus.md#context-construction), use
+`hya_bus::engine::context_build()` with a pure stream mount. In the service
+start handler, call `hya_bus::engine_stream::context::Cache::start(ctx)?` once.
+Share the cache among workers and stop the returned `ServiceTask` when stopping
+the service. Each worker binds both conduits with
+`hya_bus::engine_stream::DecisionStream::new(ctx, &request)`
+and calls `hya_bus::engine_stream::context::serve(stream, &cache, build).await`. The
+builder receives `&Input` and returns `Result<Plan, CallError>`. The SDK
+reassembles the stream before calling it and reports a builder error without
+forwarding the diagnostic.
+
+For [compaction](hya-bus.md#compaction), export the pure unary
+`hya_bus::engine::compaction_decide()` and the pure stream
+`hya_bus::engine::compaction_plan()` from one instance. Decode
+`compaction::DecideRequest` and return `compaction::DecideResponse`.
+A service worker calls `hya_bus::engine_stream::compaction::serve(stream, plan).await`.
+Its callback takes `&Input`, including any completed summary attempts, and
+returns `Result<Decision, CallError>`. Each stream owns one input. Workers
+can run folds concurrently without a session lookup or a shared cache.
+
+The source of these messages is `proto/hya/engine`. Run
+`cargo run -p xtask -- gen-api` to rebuild the Rust messages, offer
+constructors and TypeScript constants from a shared descriptor. With the pinned vendored
+compiler, hash the length-delimited method descriptor. For a streaming
+method append the ASCII bytes `hya.engine.stream/v1:field-u8,length-u32le,body`
+to cover the [item framing](hya-bus.md#pure-decision-streams). Then hash its
+transitively referenced types in fully qualified name order. Each type
+contributes its name as a length-delimited protobuf string wrapper, a
+one-byte kind (1 for messages, 2 for enums) and its length-delimited
+descriptor. Declaration order within a type matters. File paths, comments
+and unrelated methods are excluded. Change the affected business revision
+when publishing an incompatible contract. The native dispatch table and
+`hya.v2` protocol have separate version rules.
 
 ## Verifying & Checking Compatibility
 

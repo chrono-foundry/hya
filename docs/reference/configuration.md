@@ -130,6 +130,7 @@ reasoning = "medium"
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `context` | `{token_accounting?, compact_max_context?}` | `{token_accounting = "auto", compact_max_context = 400000}` | Context window occupancy accounting and auto-compaction window cap. |
+| [`engine`](#engine-modules) | `{ modules?, module_policy?, grants? }` | Built-in | Choose a policy bundle by ID in user settings or a user-selected profile. |
 | `provider_retry` | `{max_attempts?, backoff_base_ms?, backoff_max_ms?}` | Engine defaults | Global retry budget for upstream provider routes. |
 | `catalog_scopes` | `{directory_max?, project_max?, max?, idle_ttl_secs?}` | `{directory_max = 1024, project_max = 32, idle_ttl_secs = 1800}` | Cached Directory and Project catalog overlay limits. |
 | `projection_cache_budget_bytes` | `u64` (`>= 1`) | `1610612736` (1.5 GiB) | In-memory byte budget for folded session projections. |
@@ -216,6 +217,23 @@ reasoning = "low"
 ```
 
 </details>
+
+When you use a role as the default, a new session records both the role name
+and the concrete model it resolved to. Forks keep that choice. Switching or
+clearing the session model ends the role selection, even if you pick the same
+model. An agent's own model or role still takes precedence over the session
+default unless you override that agent's model. A model supplied with
+`--model` or when creating a root session overrides the agent's choice.
+
+Hya keeps each role's own order, including when roles share a first model.
+It skips unavailable entries and exact duplicates. A different `#effort`
+suffix counts as a separate candidate. For an image, Hya skips models
+known to reject images. If a provider cannot open the response stream
+because of a transport failure, HTTP 429, a server error or an unknown
+model, Hya tries the remaining eligible models in order. It checks the
+final request against each model's capabilities and window. The assistant
+message shows the requested model. Usage and cost follow the model that
+served the request. A switch for one request leaves your settings intact.
 
 ### `mcp.<server>`
 
@@ -359,9 +377,167 @@ max_files = 500
 
 </details>
 
+### Engine modules
+
+An enabled bundle can supply a particular decision to Hya's engine. For example, use an installed `acme/retry` bundle to decide whether to retry an interrupted model round.
+
+```toml
+[engine.modules]
+retry = "acme/retry"
+
+[engine.module_policy.retry]
+on_failure = "builtin"
+max_output_bytes = 1024
+```
+
+Omit a slot to inherit its implementation. Set it to `"builtin"` to restore Hya's implementation. Policy fields inherit individually from the user file through the selected profile's ancestors to the profile itself. Edit the files directly. Projects, profiles chosen by a project and client settings edits cannot set these values. The engine and its main loop are fixed. `--bare` skips bundle selections with a warning.
+
+Hya checks every selection at startup. A missing, disabled, scoped or incompatible provider fails validation. The first operation that needs a module binds all slots for the root session and its children. Edit your settings to change the selection for sessions that have yet to use a module. Existing bindings survive `/reload` and upgrades until the root session closes. Archiving and reopening the root makes a fresh selection. Disabling a provider revokes access immediately on publication and cancels calls in flight. A lost instance cannot be replaced within its binding.
+
+| Slot | Input and decision | Default output limit |
+| --- | --- | ---: |
+| `compaction` | Automatic pressure thresholds and a plan for folding earlier history. Requires the `history` grant. | 8388608 bytes |
+| `context` | The authorized model view, including system, tool schemas, rendered history and attachments. Preserve or compose a temporary request. Requires the `context` grant. | 8388608 bytes |
+| `continuation` | Decide whether to ask for another answer step or continue a headless run. Optional `answer_tail` grant. | 1024 bytes |
+| `model` | Choose one of two or more eligible models in a role for this turn. | 1024 bytes |
+| `fallback` | Choose an eligible untried model after an opening failure, or stop switching. | 1024 bytes |
+| `reasoning` | Select an authorized default for the actual model or leave the field out. | 1024 bytes |
+| `tools` | Narrow optional tool declarations before building the request. | 1048576 bytes |
+| `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1024 bytes |
+
+Each slot accepts a positive `max_output_bytes`. Transport limits still apply. A module has no time limit: a decision may take as long as it needs. You can cancel the turn at any time, and the end of a [`--time-budget`](../advanced/automation.md) run stops a pending decision. The default `on_failure = "error"` ends the operation on failure. A failed retry policy preserves the original model error. With `"builtin"`, Hya can recompute a failed decision once on the same input while the run budget and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+
+#### Continuation
+
+```toml
+[engine.modules]
+continuation = "acme/finish"
+
+[engine.module_policy.continuation]
+on_failure = "builtin"
+```
+
+A [continuation policy](../developers/hya-bus.md#continuation) can ask the
+model to finish an incomplete response in the same turn. Each extra request
+incurs its own usage. In `hya exec` it can also choose whether to remind the
+lead, wait for a finite job or check completion, whenever Hya offers that
+choice. Hya supplies the prompts, applies the limits and delivers ready job
+notices. An early exit can leave work unfinished. Check stderr for the reasons.
+
+By default the policy gets structured signals only. The optional
+[content grant](#access-to-conversation-content) `answer_tail` allows up to
+200 Unicode characters from the final visible step. Hya omits the field
+unless it can recognize a single plain-text answer made up of supported
+English or Chinese progress phrases. Removing the grant cancels in-flight
+decisions and invalidates the affected binding.
+
+#### Tool selection
+
+```toml
+[engine.modules]
+tools = "acme/tools"
+```
+
+The [selector](../developers/hya-bus.md#tool-selection) sees the model, agent,
+mode flags, window size and the names, descriptions and estimated token costs of
+eligible optional tools. This metadata needs no content grant. Required tools
+stay available. A selector can hide optional tools, including all of them.
+The final list still goes through chat parameter hooks and ordinary permission
+checks. Install a provider with stream support for large tool catalogs.
+If the request or its complete reply cannot fit a unary call and the provider
+has no matching stream, the turn stops before sending the request.
+
+#### Reasoning policy
+
+```toml
+[engine.modules]
+reasoning = "acme/reasoning"
+
+[engine.module_policy.reasoning]
+on_failure = "builtin"
+```
+
+[Reasoning providers](../developers/hya-bus.md#reasoning) receive model and agent
+identifiers, an adjustable suggestion and the available levels. No content
+grant is needed. Saved choices, explicit levels, fixed routes and
+[subagent limits](../guide/models-and-auth.md#reasoning-limits-for-subagents)
+remain under host control. Choosing a level does not update saved preferences.
+
+#### Model selection and failover
+
+Select either slot or both. The two slots can come from different bundles.
+
+```toml
+[engine.modules]
+model = "acme/selector"
+fallback = "acme/failover"
+```
+
+Both receive model metadata, including known capabilities and prices. They
+have no access to prompts or attachments through these calls. If the role
+lists A, B and C and the selector chooses B, the default failover order is
+A then C. A fallback policy can choose either or stop. Stopping skips
+`model.fallback` for this attempt. The independent retry policy still applies.
+After a stream opens, a retry stays on the serving model for that round.
+
+#### Context builder
+
+For ordinary prompt changes, use [scoped chat.params hooks](../developers/plugins-and-hooks.md#scoped-chatparams-patches). To let a bundle choose the underlying model view, select it explicitly and authorize its access. For a trusted local bundle with ID `acme/context`, add the following to the user file or profile.
+
+```toml
+[engine.modules]
+context = "acme/context"
+
+[engine.grants.by_id]
+"acme/context" = ["context"]
+```
+
+During a turn, the SDK can keep the last acknowledged system prompt, tool definitions and message bodies in memory. Each request still has fresh references, layout and budget. Set `cache_bytes` under `[engine.module_policy.context]` to change the default of 67108864 bytes (64 MiB). Set it to `0` to send the full input every round. A session tree keeps the limit it bound on first use. The SDK skips entries too large to retain, evicts older entries to stay within the current insertion budget, and expires idle entries after 60 seconds. An eviction can require one extra exchange on the same stream. The limit covers retained input. It does not constrain in-flight requests or the bundle process's memory.
+
+The builder can read every visible message, tool argument and result, replayable reasoning, media and system instruction on each model round. It can omit or reorder optional history and insert attributed reference material. It has no storage or model callback. Pure mode cannot prevent a bundle from retaining the data. Hooks still run once after the builder. The resulting view is temporary and does not change the session log or compaction policy.
+
+If the builder fails, the default is to stop before hooks and model execution. Set `on_failure = "builtin"` in `[engine.module_policy.context]` to allow recovery from an execution failure using the untouched view. A malformed or oversized plan always stops the request.
+
+#### Compaction planner
+
+Choose a trusted provider to control automatic thresholds and how Hya folds history. For example, a local bundle might support a `keep_turns` option.
+
+```toml
+[engine.modules]
+compaction = "acme/extractive"
+
+[engine.grants.by_id]
+"acme/extractive" = ["history"]
+
+[bundles."acme/extractive".compaction]
+keep_turns = 3
+```
+
+The planner can see visible text, tool inputs and results, the previous summary, file paths and tasks. It can supply a new summary or ask Hya to generate one using the current model. These requests can incur charges. Hya records reported usage even if no fold commits. A model-initiated fold cannot request another model call.
+
+The bundle defines the options. Hya merges its user file (here `bundles/acme/extractive.toml`), inline settings and the user-selected profile when binding. Only the `compaction` table is passed to the two operations. Use non-sensitive values. File and environment placeholders in these options stay literal. Project settings have no effect. The official rewriter's `keep_recent` setting remains independent.
+
+Hya checks the threshold before running rewriters. If pressure remains high, the planner selects a prefix to fold. Manual compaction tries the rewriters first and skips the threshold. The same provider handles both decisions. The output limit covers the entire exchange, including up to two summary requests. With `on_failure = "builtin"`, only an execution failure before the first summary request can cause the host to run the built-in planner. See [compaction](../guide/context-and-memory.md#automatic-compaction-at-80) for the default behavior.
+
+#### Access to conversation content
+
+Selecting a module grants no access to sensitive content. Grant each bundle only the data it needs. The independent scopes are `context` for the model context, `history` for history to compact, and `answer_tail` for the end of an answer. Retry decisions need none of these.
+
+```toml
+[engine.grants.official]
+"hya/example" = ["context"]
+
+[engine.grants.by_id]
+"acme/id" = ["history", "answer_tail"]
+```
+
+Hya verifies the official origin and matches the full ID for `official` grants. The two tables never share grants. **Use `by_id` at your own risk.** For local and third-party bundles Hya checks only the full ID and scope. It cannot authenticate the publisher. An upgrade or replacement with the same ID can read the granted data even if a different person supplied it. Remove the grant and reload before installing a replacement you do not trust.
+
+[Implement a policy using hya-bus](../developers/hya-bus.md#engine-decisions).
+
 ### `context` & `provider_retry`
 
-Control context window occupancy accounting, automatic compaction thresholds (60% Goal checkpoint, 80% auto-compaction), and upstream provider retry budgets:
+Control context window occupancy accounting, the budget for automatic compaction (default 60% Goal checkpoint, 80% auto-compaction), and upstream provider retry budgets:
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
@@ -389,8 +565,13 @@ A failed model round can still retry independently if it produced no text or too
 If a model round still fails with a transient error, such as a connection that
 cannot be opened, a 5xx response, or an interrupted stream, Hya waits and sends
 the round again: after 5, 10, 20, and 40 seconds, then every minute, for up to
-8 retries per turn. A round that already produced text or a tool call is not
-retried. Each retry records a `hya/engine` `round_retry` event, so clients can
+8 retries after the initial attempt. The count resets when Hya receives a
+complete model response or starts a new message segment after a steering
+message. A single turn can therefore include more than 8 retries across
+multiple rounds. Hya stops retrying a round as soon as the model produces
+nonempty text or a complete tool call.
+
+Each retry records a `hya/engine` `round_retry` event, so clients can
 show why the turn is waiting: the TUI shows a countdown on its working line,
 ACP editors receive a warning notice, and `hya exec` prints a line to stderr.
 Errors that cannot succeed on retry, such as a 400 for insufficient credits,
@@ -420,8 +601,19 @@ Creating or updating a session with an effort its model does not list records
 it too. `PUT /v2/model-effort-preferences/{provider_id}/{model_id}` records no
 event: its response has the level that was saved. In Rust, read the event with
 `hya_engine::core_kernel::kernel::effort_fallback::EffortFallback::parse`.
+For a bounded child, the optional `refused_levels` array lists actual refusals
+so replay can distinguish them from gaps in the model's catalog.
 
 </details>
+
+#### `effort_adjusted` event
+
+When Hya limits a [subagent request](../guide/models-and-auth.md#reasoning-limits-for-subagents),
+the child session records `hya/engine` `effort_adjusted`. The payload has the
+base `model`, `requested_effort`, a display string `limits`, `effective_effort`
+and `reason`. Here `none` means an explicit request to disable reasoning.
+Clients show the adjustment without rewriting the session's effort selector.
+The event supplies no evidence of provider rejection.
 
 ### `catalog_scopes`
 

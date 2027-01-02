@@ -287,9 +287,11 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         lifecycle.io_tasks.clone(),
         Arc::new(super::bundle_config::for_sidecar),
     ));
-    let (agent_cfg, agent_efforts) =
-        settings.agents(&categories, |m| router.resolve(m).is_some())?;
+    let (agent_cfg, agent_efforts) = settings.agents(&categories)?;
     let mut engine = SessionEngine::new(store.clone(), router, runtime, permission, bus);
+    if !installed_refresh.builtin_selection().is_bare() {
+        engine = engine.with_module_source(installed_refresh.clone());
+    }
     if settings.follow_default_model {
         engine = engine.with_configured_default_model(settings.default_model());
     }
@@ -341,6 +343,9 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         }
         Err(e) => return Err(e.into()),
     }
+    installed_refresh
+        .validate_modules(&engine.runtime_registry(), &settings.file)
+        .await?;
     #[cfg(all(unix, feature = "native-v3"))]
     let deferred_services_ready = {
         let deferred = installed_refresh.take_deferred_services();
@@ -556,6 +561,36 @@ mod tests {
     use super::*;
 
     use hya_store::store::SessionStore;
+
+    #[tokio::test]
+    async fn startup_rejects_missing_policy_unless_bare() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "schema_version = 3\n[engine.modules]\nretry = 'acme/missing'\n[engine.module_policy.retry]\non_failure = 'builtin'\n",
+        )?;
+        for bare in [false, true] {
+            let flags = RuntimeFlags {
+                bare,
+                pure: true,
+                ..Default::default()
+            };
+            let runtime = resolve_runtime_at(&path, None, flags, Default::default()).await?;
+            let result =
+                PreparedServer::build(SessionStore::connect_memory().await?, runtime).await;
+            if bare {
+                result?.built.shutdown().await?;
+            } else {
+                let error = result.err().unwrap().to_string();
+                assert!(
+                    error.contains("engine.modules.retry") && error.contains("acme/missing"),
+                    "{error}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_launches_keep_separate_trust_across_policy_reloads() -> anyhow::Result<()> {

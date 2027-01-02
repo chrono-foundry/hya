@@ -181,12 +181,28 @@ pub fn update_user_file(
     let _config_lock = lock_for(&ctx.config)?;
     match file {
         UserFile::Config => {
+            ensure!(
+                !edits.iter().any(|(path, _)| path[0] == "engine"),
+                "edit engine modules and permissions in the user configuration file"
+            );
             let mut doc = super::read_document(&ctx.config)?;
             let before = doc.to_string();
             apply_edits(&mut doc, edits)?;
             let raw = super::validate_user_config_document(&doc)?;
             if raw == before {
                 return Ok(false);
+            }
+            if edits.iter().any(|(path, _)| path[0] == "profile") {
+                let next = super::load_layers_from_base(
+                    &ctx.config,
+                    &[],
+                    None,
+                    Some(super::parse_toml_err(&raw, "config.toml")?),
+                )?;
+                ensure!(
+                    super::user_layers(&ctx.config)?.file.engine == next.settings.file.engine,
+                    "select a profile that changes engine modules in the user configuration file"
+                );
             }
             validate_candidate(ctx, &raw, projects)?;
             super::save_doc(&ctx.config, &raw)?;
@@ -299,9 +315,7 @@ fn validate_candidate(
     let path = &ctx.config;
     let base: toml::Table = super::parse_toml_err(raw, "config.toml")?;
     let report = super::load_layers_from_base(path, &[], None, Some(base.clone()))?;
-    report
-        .settings
-        .agents(&report.settings.categories()?, |_| true)?;
+    report.settings.agents(&report.settings.categories()?)?;
     let pending = super::permissions_path_from_report(path, &report);
     if pending != ctx.permissions {
         // A malformed old file leaves the daemon on its last valid snapshot.
@@ -530,6 +544,30 @@ mod tests {
         let mut doc: DocumentMut = raw.parse().unwrap();
         apply_edits(&mut doc, &edits(xs)).unwrap();
         doc.to_string()
+    }
+
+    #[test]
+    fn client_edits_cannot_switch_engine_policy_directly_or_by_profile() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = dir.path().join("config.toml");
+        let text = "schema_version = 3\n[engine.modules]\nretry = 'acme/one'\n";
+        std::fs::write(&cfg, text)?;
+        std::fs::create_dir(dir.path().join("profiles"))?;
+        std::fs::write(
+            dir.path().join("profiles/next.toml"),
+            "[engine.modules]\nretry = 'acme/two'",
+        )?;
+        let ctx = SettingsContext::for_application(cfg.clone(), "default".into(), None);
+        for input in [
+            edits(&[(&["engine", "modules", "retry"], Some(json!("acme/two")))]),
+            edits(&[(&["engine"], None)]),
+            edits(&[(&["profile"], Some(json!("next")))]),
+        ] {
+            let error = update_user_file(&ctx, UserFile::Config, &input, &[]).unwrap_err();
+            assert!(error.to_string().contains("engine"), "{error:#}");
+            assert_eq!(std::fs::read_to_string(&cfg)?, text);
+        }
+        Ok(())
     }
 
     #[test]

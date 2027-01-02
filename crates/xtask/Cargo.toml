@@ -24,9 +24,11 @@ codegen = [
     "dep:mio",
     "dep:prost",
     "dep:prost-types",
+    "dep:prost-build",
     "dep:hya-proto-build",
     "dep:regex",
     "dep:semver",
+    "dep:sha2",
     "dep:slab",
     "dep:syn",
 ]
@@ -66,10 +68,12 @@ hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"], optional
 log = { workspace = true, optional = true }
 mio = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
+prost-build = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }
 hya-proto-build = { workspace = true, features = ["native", "v2"], optional = true }
 regex = { workspace = true, optional = true }
 semver = { version = "1", optional = true }
+sha2 = { workspace = true, optional = true }
 slab = { workspace = true, optional = true }
 syn = { version = "2.0.119", features = ["extra-traits", "full", "parsing", "visit", "visit-mut"], optional = true }
 

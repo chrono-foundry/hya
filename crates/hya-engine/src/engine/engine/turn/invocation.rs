@@ -19,6 +19,7 @@ use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::FileCapture;
 use crate::engine::store_bridge::SessionStoreExt as _;
 use crate::engine::{TurnBinding, hooks::HookChain, runtime_registry::CompiledResourceView};
+use crate::modules::{ModuleBinding, ModuleError};
 use crate::tool::blocking_mutation::track;
 use crate::tool::effects::{
     EffectClass, Exclusivity, ReportedEffects, ResourceKey, ToolCallEffects, WriteTracking,
@@ -33,12 +34,24 @@ type SpawnChild = fn(
     &TurnContext,
     TurnLease,
     AgentSpec,
+    bool,
+    Option<crate::provider::ReasoningEffort>,
     CancellationToken,
 ) -> JoinHandle<Result<FinishReason, CoreError>>;
 
+/// A delegated turn is distinct from a user opening a descendant session.
+#[derive(Clone, Copy)]
+pub(super) struct ChildCall {
+    pub(super) requested: Option<crate::provider::ReasoningEffort>,
+    /// The session's stored model, which no caller named for this turn.
+    pub(super) inherited_model: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct TurnContext {
+    pub(super) child: Option<ChildCall>,
     pub(super) engine: SessionEngine,
+    pub(super) modules: Arc<crate::modules::EngineModules>,
     pub(super) spawn_child: SpawnChild,
     pub(super) session: SessionId,
     pub(super) message: MessageId,
@@ -66,6 +79,28 @@ impl TurnContext {
 
     pub(super) async fn validate(&self) -> Result<(), CoreError> {
         self.engine.validate_actor_claim(self.claim()).await
+    }
+
+    /// Run a pure decision with one deadline. Only execution failures may
+    /// use a local decision computed from the same input.
+    pub(super) async fn decide<T>(
+        &self,
+        slot: &str,
+        binding: Option<&ModuleBinding>,
+        select: impl Future<Output = Result<T, ModuleError>>,
+        builtin: impl FnOnce() -> T,
+    ) -> Result<T, CoreError> {
+        self.engine
+            .decide_module(
+                self.session,
+                self.claim(),
+                &self.cancel,
+                slot,
+                binding,
+                select,
+                builtin,
+            )
+            .await
     }
 
     /// The provider of the tool `name` that can take a call now, with its place

@@ -47,6 +47,8 @@ pub struct EffortFallback {
     pub effective_effort: String,
     /// Diagnostic reason from capabilities or the remote provider response.
     pub reason: String,
+    /// Exact refusals when a bounded child walks a different chain.
+    pub refused_levels: Vec<ReasoningEffort>,
 }
 
 impl EffortFallback {
@@ -68,6 +70,7 @@ impl EffortFallback {
             requested_effort: requested.as_str().into(),
             effective_effort: effective.map_or("none", ReasoningEffort::as_str).into(),
             reason,
+            refused_levels: Vec::new(),
         }
     }
 
@@ -102,16 +105,25 @@ impl EffortFallback {
     /// The extension event that records this effort fallback.
     #[must_use]
     pub fn event(&self, session: SessionId) -> Event {
+        let mut payload = json!({
+            "model": self.model,
+            "requested_effort": self.requested_effort,
+            "effective_effort": self.effective_effort,
+            "reason": self.reason,
+        });
+        if !self.refused_levels.is_empty() {
+            payload["refused_levels"] = Value::Array(
+                self.refused_levels
+                    .iter()
+                    .map(|e| Value::from(e.as_str()))
+                    .collect(),
+            );
+        }
         Event::Extension {
             session,
             bundle: BUNDLE.into(),
             kind: KIND.into(),
-            payload: json!({
-                "model": self.model,
-                "requested_effort": self.requested_effort,
-                "effective_effort": self.effective_effort,
-                "reason": self.reason,
-            }),
+            payload,
         }
     }
 
@@ -127,6 +139,13 @@ impl EffortFallback {
             requested_effort: text("requested_effort")?,
             effective_effort: text("effective_effort")?,
             reason: text("reason").unwrap_or_default(),
+            refused_levels: payload
+                .get("refused_levels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| ReasoningEffort::parse(v.as_str()?))
+                .collect(),
         })
     }
 
@@ -223,13 +242,33 @@ impl EffortLimits {
         let (model, effective) = (&fallback.model, fallback.effective());
         self.announced.record(model, requested, effective);
         if ![NOT_ADVERTISED, NO_REASONING].contains(&fallback.reason.as_str()) {
-            self.refused.record(model, requested, effective);
+            if fallback.refused_levels.is_empty() {
+                self.refused.record(model, requested, effective);
+            } else {
+                for &level in &fallback.refused_levels {
+                    self.refuse_level(model, level);
+                }
+            }
         }
+    }
+
+    pub(crate) fn is_refused(&self, model: &ModelRef, effort: ReasoningEffort) -> bool {
+        self.refused.resolve(split_effort(model).0, effort) != Some(effort)
+    }
+
+    /// A child can step from low to minimal, which is outside the ordinary
+    /// fallback chain. Mark only the exact refusal and never add a reverse edge.
+    pub(crate) fn refuse_level(&mut self, model: &str, effort: ReasoningEffort) {
+        self.refused
+            .0
+            .entry(model.to_owned())
+            .or_default()
+            .insert(effort, None);
     }
 
     fn allows(&self, router: &dyn ModelRouting, model: &ModelRef, effort: ReasoningEffort) -> bool {
         router.supports_reasoning_effort(model, effort) != Some(false)
-            && self.refused.resolve(split_effort(model).0, effort) == Some(effort)
+            && !self.is_refused(model, effort)
     }
 
     /// The effort to send to `model`: the one its rejections and its advertised
@@ -290,7 +329,21 @@ impl EffortLimits {
         // A rejection is always news: a known one would not have been sent.
         let known = rejection.is_none() && self.announced.resolve(base, requested) == sent;
         (sent != Some(requested) && !known).then(|| {
-            EffortFallback::new(base, requested, sent, rejection.unwrap_or(NOT_ADVERTISED))
+            let mut fb =
+                EffortFallback::new(base, requested, sent, rejection.unwrap_or(NOT_ADVERTISED));
+            // Bounded rejections are terminal entries, not edges. Retain
+            // exactly these levels so a missing catalog level can reappear.
+            if rejection.is_some()
+                && sent.is_some()
+                && let Some(steps) = self.refused.0.get(base)
+                && steps.get(&requested) == Some(&None)
+            {
+                fb.refused_levels = steps
+                    .iter()
+                    .filter_map(|(&e, to)| to.is_none().then_some(e))
+                    .collect();
+            }
+            fb
         })
     }
 

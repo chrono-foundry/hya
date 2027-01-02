@@ -3,7 +3,7 @@ use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use hya_domain::domain::{AgentName, ModelRef};
 use std::{path::PathBuf, sync::Arc};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CodeTool {
     pub(crate) name: Arc<str>,
     pub(crate) exclusive: bool,

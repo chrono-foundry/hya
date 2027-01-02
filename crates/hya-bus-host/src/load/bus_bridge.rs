@@ -207,7 +207,7 @@ async fn forward_process_direction(
                     break;
                 }
             }
-            BusStreamEvent::End => {
+            BusStreamEvent::End(_) => {
                 if let Some(flag) = mark_end {
                     flag.store(true, Ordering::Release);
                 }
@@ -239,7 +239,7 @@ async fn forward_process_to_native(
                     break;
                 }
             }
-            BusStreamEvent::End => {
+            BusStreamEvent::End(_) => {
                 caller_sent_end.store(true, Ordering::Release);
                 provider.to_bundle.wait_drained().await;
                 provider.to_bundle.close();
@@ -441,7 +441,7 @@ async fn receive_frames(
                     }
                 }
             }
-            Some(BusStreamEvent::End) => ended = true,
+            Some(BusStreamEvent::End(_)) => ended = true,
             Some(BusStreamEvent::Closed(end)) => {
                 // Conduits carry no close reason, so the log is its only place.
                 if end.code == 0 {

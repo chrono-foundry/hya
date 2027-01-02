@@ -25,6 +25,7 @@ use hya_native_v3_wire::{
     },
 };
 use std::sync::{Arc, Weak};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 const _: () = assert!(bus::MAX_PAYLOAD == BUS_MAX_PAYLOAD);
 
@@ -43,6 +44,7 @@ struct Provider {
     generation: Weak<NativeGeneration>,
     handle: u64,
     mode: ExecutionMode,
+    pin: Option<TaskTrackerToken>,
 }
 
 /// Callable endpoints of one generation.
@@ -71,6 +73,7 @@ pub fn offers(generation: &Arc<NativeGeneration>) -> Result<Offers, Error> {
             generation: Arc::downgrade(generation),
             handle,
             mode,
+            pin: None,
         })
     };
     let mut out = Offers::default();
@@ -123,6 +126,19 @@ pub fn offers(generation: &Arc<NativeGeneration>) -> Result<Offers, Error> {
 }
 
 impl Provider {
+    fn pin(&self) -> Result<Arc<Self>, Error> {
+        if self.mode != ExecutionMode::Pure {
+            return Err(Error::Incompatible);
+        }
+        let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
+        Ok(Arc::new(Self {
+            generation: self.generation.clone(),
+            handle: self.handle,
+            mode: self.mode,
+            pin: Some(generation.loaded.bus.pin()?),
+        }))
+    }
+
     async fn load(
         &self,
         generation: &NativeGeneration,
@@ -140,13 +156,18 @@ impl Provider {
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => Err(Error::Cancelled),
-            () = lazy.bus.retiring() => Err(Error::Unavailable),
+            () = lazy.bus.retiring(), if self.pin.is_none() => Err(Error::Unavailable),
             result = async {
                 lazy.wait_services_ready().await;
                 if !generation.services.is_empty() && !lazy.bus.ready() {
                     return Err(Error::Unavailable)
                 }
-                lazy.load_for_bus().await
+                if self.pin.is_some() {
+                    if lazy.bus.stale() { return Err(Error::Unavailable); }
+                    lazy.get_or_load_async().await.map_err(|_| Error::Unavailable)
+                } else {
+                    lazy.load_for_bus().await
+                }
             } => result,
         }
     }
@@ -210,7 +231,59 @@ fn echoes(exact: Option<hya_native_v3_wire::wire::CapabilitySpec>, spec: Option<
     matches!(exact.map(read_spec).transpose(), Ok(reply) if reply.as_ref() == spec)
 }
 
+// A dropped host waiter must not release admission while a native callback
+// still runs. Only cancellation needs a separate drain task.
+struct EngineCall<'a> {
+    client: &'a V3Client,
+    pending: Option<(Call, TaskTrackerToken)>,
+}
+
+impl Drop for EngineCall<'_> {
+    fn drop(&mut self) {
+        if let Some((call, admission)) = self.pending.take() {
+            self.client.cancel(call.id());
+            tokio::spawn(async move {
+                let _admission = admission;
+                call.wait().await;
+            });
+        }
+    }
+}
+
+// A validated spec has at most two 64-byte names and one 32-byte digest.
+// Both protobuf and protojson fit the control frame even at the inline
+// binary limit. Larger bodies require a negotiated opaque attachment.
+const _: () = assert!(BINARY_MAX_PAYLOAD.div_ceil(3) * 4 + 4096 <= HOST_MESSAGE_BYTES);
+
 impl Endpoint for Provider {
+    fn execute_if_fits<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: &'a Spec,
+        body: bus::UnaryPayload<'a>,
+    ) -> BoxFuture<'a, Result<Option<Reply>, Error>> {
+        Box::pin(async move {
+            if body.input_bytes.max(body.reply_bytes) > BINARY_MAX_PAYLOAD
+                && !self
+                    .generation
+                    .upgrade()
+                    .ok_or(Error::Unavailable)?
+                    .loaded
+                    .description
+                    .bus_attachments
+            {
+                return Ok(None);
+            }
+            self.execute(ctx, Some(spec), (body.encode)())
+                .await
+                .map(Some)
+        })
+    }
+
+    fn bind_pure(self: Arc<Self>) -> Result<Arc<dyn Endpoint>, Error> {
+        Ok(self.pin()?)
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
@@ -242,11 +315,27 @@ impl Endpoint for Provider {
             }
             let opts = options(method.id, encoding, &ctx);
             let client = loaded.client();
-            let _in_flight = lazy.bus.admit()?;
+            let in_flight = match &self.pin {
+                Some(pin) => lazy.bus.admit_pinned(pin)?,
+                None => lazy.bus.admit()?,
+            };
             check_live(&ctx)?;
             let cancel = ctx.cancel.clone();
             let call = self.start(&client, ctx, spec, opts, packet)?;
-            let reply = Peer::wait_with(&client, call, Some(&cancel)).await;
+            let reply = if self.pin.is_some() {
+                let mut running = EngineCall {
+                    client: &client,
+                    pending: Some((call, in_flight)),
+                };
+                let Some((call, _)) = &mut running.pending else {
+                    unreachable!()
+                };
+                let reply = call.wait_ref().await;
+                running.pending = None;
+                reply
+            } else {
+                Peer::wait_with(&client, call, Some(&cancel)).await
+            };
             let response = Peer::decode_reply_raw(encoding, method, reply)
                 .and_then(transport::unpack_packet)
                 .map_err(|err| failure(&err))?;
@@ -285,6 +374,10 @@ fn options(
 }
 
 impl StreamEndpoint for Provider {
+    fn bind_pure_stream(self: Arc<Self>) -> Result<Arc<dyn StreamEndpoint>, Error> {
+        Ok(self.pin()?)
+    }
+
     fn open_stream<'a>(
         &'a self,
         ctx: CallContext,
@@ -292,13 +385,16 @@ impl StreamEndpoint for Provider {
         request: StreamRequest,
     ) -> BoxFuture<'a, Result<StreamPeer, Error>> {
         Box::pin(async move {
-            let budget = accept_budget(&ctx)?;
             let accept = async {
                 let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
                 let loaded = self.load(&generation, &ctx).await?;
                 self.accept(&generation, &loaded, &ctx, spec, request).await
             };
-            tokio::time::timeout(budget, accept)
+            // A pinned engine decision may take as long as it needs.
+            if self.pin.is_some() {
+                return accept.await;
+            }
+            tokio::time::timeout(accept_budget(&ctx)?, accept)
                 .await
                 .unwrap_or(Err(Error::Deadline))
         })
@@ -318,7 +414,10 @@ impl Provider {
         let method = capability_provider::OPEN_STREAM;
         let encoding = loaded.encoding as u32;
         let client = loaded.client();
-        let in_flight = lazy.bus.admit()?;
+        let in_flight = match &self.pin {
+            Some(pin) => lazy.bus.admit_pinned(pin)?,
+            None => lazy.bus.admit()?,
+        };
         check_live(ctx)?;
         let open = |direction| {
             client
@@ -361,7 +460,7 @@ impl Provider {
         let reply = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return Err(Error::Cancelled),
-            () = lazy.bus.retiring() => return Err(Error::Unavailable),
+            () = lazy.bus.retiring(), if self.pin.is_none() => return Err(Error::Unavailable),
             reply = reply => reply.map_err(|_| Error::Unavailable)?,
         };
         let response = Peer::decode_reply_raw(encoding, method, reply)
@@ -382,7 +481,11 @@ impl Provider {
                 to_bundle,
                 from_bundle,
             },
-            retired: lazy.bus.retirement(),
+            retired: if self.pin.is_some() {
+                ctx.cancel.clone()
+            } else {
+                lazy.bus.retirement()
+            },
         }))
     }
 }

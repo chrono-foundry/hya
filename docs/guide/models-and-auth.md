@@ -331,8 +331,10 @@ the same for every provider, for failover models and for host model calls.
   error. So does a provider that refuses the effort parameter itself.
 - `reasoning = true` in `models.toml` outranks a catalog that lists no level for
   the model: Hya then offers the default levels.
-- `none` is never raised to an active level. If the model refuses it, Hya sends
-  no effort.
+- `none` never becomes an active level. A saved preference, a one-turn
+  request to turn thinking off, or a bounded child call requires a model that
+  can reliably disable thinking. Hya stops if it cannot honor that request.
+  On an unconstrained default path a refused level can still be omitted.
 - `#default` on a model reference is the same as no suffix.
 - An unknown label is refused.
 
@@ -363,10 +365,27 @@ receive no budget.
   example after a catalog refresh.
 - A model or effort you pick during the turn always wins, and the failover
   models configured for the original reference still apply.
-- When the `task` tool asks for an effort the subagent's model does not list, the
-  subagent starts at the lower level and the tool result says so.
 
 Clients can read each downgrade from the
 [`effort_fallback` event](../reference/configuration.md#effort_fallback-event).
 
 </details>
+
+### Reasoning limits for subagents
+
+Use `/agent` to set the target agent's thinking effort. A parent can request a
+lower level for one child call. Inheriting the parent's model keeps only its
+base ID. A nonempty `effort` argument takes precedence over a model suffix.
+
+Hya checks the request, the target's saved agent and model preferences, and the
+actual model's supported levels, including after failover. For example, given
+a `medium` limit and a `high` request, a model supporting only `low` and `high`
+gets `low`. The child session shows the adjustment without changing preferences.
+A child without a request keeps its own preferences.
+
+The active levels run from `minimal` through `low`, `medium`, `high`, `xhigh` and
+`max`. Both `ultra` and `persistent` allow levels through `max` and their own
+level. Neither allows the other. An explicit `none` or a limit of `none`
+requires reliable disablement. If the model has no verified option within
+the limits, the call fails. This constrains what Hya sends. Remote providers
+control the actual amount of reasoning.

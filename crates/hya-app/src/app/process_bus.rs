@@ -5,10 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -44,12 +41,6 @@ use crate::tool::NextToolError;
 use crate::tool::host_runtime::{BundleApiInvocation, HostError, ports::ExtensionDispatch as _};
 
 use hya_bus_host::load::process_bus::*;
-
-static NEXT_PROCESS_STREAM_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_stream_id() -> u64 {
-    (1u64 << 63) | NEXT_PROCESS_STREAM_ID.fetch_add(1, Ordering::Relaxed)
-}
 
 fn bus_error_status(error: &Error) -> u32 {
     match error {
@@ -1419,7 +1410,7 @@ mod tests {
     #[tokio::test]
     async fn invoke_api_mount_skips_skill_discovery() {
         use std::path::{Path, PathBuf};
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use crate::engine::{
             AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeRegistry, SessionEngine,

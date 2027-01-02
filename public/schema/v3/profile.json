@@ -207,6 +207,9 @@
           "type": "null"
         }
       ]
+    },
+    "engine": {
+      "$ref": "#/$defs/EngineConfig"
     }
   },
   "$defs": {
@@ -727,6 +730,152 @@
           "minimum": 1,
           "description": "Maximum wait for a step or stream slot in milliseconds.",
           "maximum": 4294967295
+        }
+      }
+    },
+    "EngineModule": {
+      "type": "string",
+      "pattern": "^(builtin|[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+)$"
+    },
+    "EnginePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "on_failure": {
+          "enum": [
+            "error",
+            "builtin"
+          ],
+          "default": "error"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "EngineConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "modules": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "retry": {
+              "$ref": "#/$defs/EngineModule"
+            },
+            "context": {
+              "$ref": "#/$defs/EngineModule"
+            },
+            "compaction": {
+              "$ref": "#/$defs/EngineModule"
+            },
+            "model": {
+              "$ref": "#/$defs/EngineModule"
+            },
+            "fallback": {
+              "$ref": "#/$defs/EngineModule"
+            },
+            "reasoning": {
+              "$ref": "#/$defs/EngineModule"
+            },
+            "tools": {
+              "$ref": "#/$defs/EngineModule"
+            },
+            "continuation": {
+              "$ref": "#/$defs/EngineModule"
+            }
+          }
+        },
+        "module_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "retry": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "context": {
+              "$ref": "#/$defs/EngineCachePolicy"
+            },
+            "compaction": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "model": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "fallback": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "reasoning": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "tools": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "continuation": {
+              "$ref": "#/$defs/EnginePolicy"
+            }
+          }
+        },
+        "grants": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "official": {
+              "type": "object",
+              "propertyNames": {
+                "pattern": "^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "context",
+                    "history",
+                    "answer_tail"
+                  ]
+                }
+              }
+            },
+            "by_id": {
+              "type": "object",
+              "propertyNames": {
+                "pattern": "^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "context",
+                    "history",
+                    "answer_tail"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "EngineCachePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "on_failure": {
+          "enum": [
+            "error",
+            "builtin"
+          ],
+          "default": "error"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cache_bytes": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     }

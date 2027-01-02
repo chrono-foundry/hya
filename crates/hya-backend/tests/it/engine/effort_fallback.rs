@@ -3,6 +3,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod reasoning;
+
 use crate::engine::support;
 use crate::fixtures::TestTurn as _;
 use crate::provider_test_support::{FakeProvider, FakeStep};
@@ -38,6 +40,7 @@ enum Refusal {
     Mixed,
     Local,
     Parameter,
+    Unknown,
 }
 
 /// One scripted reply, used before the model starts to answer normally.
@@ -83,6 +86,9 @@ impl Provider for Model {
         })
     }
     fn supports_reasoning_effort(&self, model: &ModelRef, effort: E) -> Option<bool> {
+        if matches!(self.refusal, Refusal::Unknown) {
+            return None;
+        }
         (base_of(model) == self.base).then(|| effort == E::Off || self.advertises.contains(&effort))
     }
     async fn stream(
@@ -107,7 +113,7 @@ impl Provider for Model {
                 effort.as_str()
             );
             return match self.refusal {
-                Refusal::Status => Err(status(level)),
+                Refusal::Status | Refusal::Unknown => Err(status(level)),
                 Refusal::Mixed if effort == E::Max => Err(status(level)),
                 Refusal::InStream | Refusal::Mixed => {
                     let error = ProviderError::Http(level);
@@ -216,20 +222,22 @@ impl Rig {
         self
     }
     async fn start(self, agent: &str, model: &str) -> Fixture {
-        let engine = support::engine_with_router_and_runtime(
+        let (engine, store) = support::engine_and_store(
             Arc::new(self.router),
             support::builtin_test_runtime(),
             crate::common::policy(&["Read"], &[]),
         )
-        .await
-        .with_global_reasoning(self.global)
-        .with_model_fallbacks(self.fallbacks);
+        .await;
+        let engine = engine
+            .with_global_reasoning(self.global)
+            .with_model_fallbacks(self.fallbacks);
         assert!(self.engine.set(engine.clone()).is_ok());
         let dir = support::TestDir::new("effort-fallback");
         let session = support::create_root_session(&engine, agent, model, dir.path()).await;
         Fixture {
             agent: support::agent_spec(agent, model, dir.path()),
             _dir: dir,
+            store,
             engine,
             session,
             calls: self.calls,
@@ -239,6 +247,7 @@ impl Rig {
 
 struct Fixture {
     _dir: support::TestDir,
+    store: hya_backend::store::SessionStore,
     engine: SessionEngine,
     session: SessionId,
     agent: AgentSpec,
@@ -348,6 +357,7 @@ async fn explicit_route_candidate_steps_down_in_stream() {
         reasoning: E::Max,
     };
     let turn = DrivenTurn {
+        explicit_model: false,
         agent: fx.agent.clone(),
         binding,
         resolved: None,

@@ -20,7 +20,7 @@ use crate::app::{
     BuiltSessionEngine, LeadPrompt, RunFlags, open_store, prepare_driver, run_headless_lead,
 };
 use crate::cli_args::Cli;
-use crate::engine::{AgentSpec, CreateSession, SessionEngine};
+use crate::engine::{AgentSpec, CreateSession, SessionEngine, SessionInit};
 use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::tool::deadline::shutdown_background_jobs;
@@ -181,20 +181,28 @@ impl HeadlessRt {
             if !self.explicit_model {
                 a.model = model;
             }
-            let model = if self.explicit_model {
-                a.model.clone()
+            let (model, model_role) = if self.explicit_model {
+                (a.model.clone(), None)
             } else {
                 self.built.effective_root_model(a, &a.workdir).await?
             };
-            eng.create(CreateSession {
-                parent: None,
-                agent: a.name.clone(),
-                model,
-                workdir: a.workdir.to_string_lossy().into_owned(),
-                project: Some(proj.id),
-                kind: hya_domain::domain::SessionKind::Project,
-                additional_roots: Vec::new(),
-            })
+            eng.create_initialized(
+                None,
+                CreateSession {
+                    parent: None,
+                    agent: a.name.clone(),
+                    model,
+                    workdir: a.workdir.to_string_lossy().into_owned(),
+                    project: Some(proj.id),
+                    kind: hya_domain::domain::SessionKind::Project,
+                    additional_roots: Vec::new(),
+                },
+                SessionInit {
+                    pin_agent_model: self.explicit_model,
+                    model_role,
+                    ..Default::default()
+                },
+            )
             .await?
         };
         eng.headless_run_lines(s, crate::tool::host_runtime::HeadlessRunPhase::Start)
@@ -656,7 +664,10 @@ fn retry_line(env: &Envelope, session: SessionId) -> Option<String> {
     if let Some(r) = RoundRetry::parse(bundle, kind, payload) {
         return Some(retry_text(r));
     }
-    EffortFallback::parse(bundle, kind, payload).map(|fb| format!("hya: {}", fb.summary()))
+    EffortFallback::parse(bundle, kind, payload)
+        .map(|fb| fb.summary())
+        .or_else(|| hya_engine::modules::engine_notice_summary(bundle, kind, payload))
+        .map(|summary| format!("hya: {summary}"))
 }
 
 fn remote_retry_line(ev: &pb::StreamEvent) -> Option<String> {
@@ -671,7 +682,8 @@ fn remote_retry_line(ev: &pb::StreamEvent) -> Option<String> {
         return EffortFallback::parse(&x.bundle, &x.kind, &payload)
             .map(|fb| format!("hya: {}", fb.summary()));
     }
-    None
+    hya_engine::modules::engine_notice_summary(&x.bundle, &x.kind, &payload)
+        .map(|summary| format!("hya: {summary}"))
 }
 
 /// Prints retry lines for `session` from the live bus until `done`, then the

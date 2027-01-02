@@ -18,10 +18,13 @@ use tokio_util::task::TaskTracker;
 use super::super::executions::{ExecutionSupervisor, FootprintGuard};
 use super::super::locks::lock;
 use super::super::stream_governor::Permit;
-use super::super::{AgentSpec, authorize_tool_call, session_state::CreateSession};
+use super::super::{
+    AgentSpec, authorize_tool_call,
+    session_state::{CreateSession, SessionInit},
+};
 use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_capture};
 use crate::core_kernel::CoreError;
-use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
+use crate::engine::category::{eligible_agent_model_preference, resolve_configured_agent_model};
 use crate::engine::hooks::{HookChain, ToolVisibilityOutcome, TurnHookGrants};
 use crate::engine::mount_table::effect_allowed;
 use crate::engine::store_bridge::ToolResultBatch;
@@ -813,7 +816,10 @@ impl TurnNestedTools {
             model: parent_proj
                 .session
                 .model
-                .clone()
+                .as_ref()
+                .map(|m| {
+                    ModelRef::new(crate::core_kernel::kernel::effort_fallback::split_effort(m).0)
+                })
                 .unwrap_or_else(|| ModelRef::new("hya/offline")),
             system_prompt: String::new(),
             workdir: workdir.clone(),
@@ -825,12 +831,14 @@ impl TurnNestedTools {
             .map_err(core_err)?;
         let gen_ = self.engine.generation_for_session(Some(self.session));
         let servable = |m: &ModelRef| gen_.provider_router().resolve(m).is_some();
-        spec = apply_agent_model_preference(
-            spec,
+        let preference = eligible_agent_model_preference(
             &def,
             self.binding.agent_model_preference(&sid),
             &servable,
         );
+        if let Some(m) = preference {
+            spec.model.clone_from(m);
+        }
         if let Some(m) =
             resolve_configured_agent_model(&def.model_policy, gen_.model_categories(), &servable)
         {
@@ -839,27 +847,53 @@ impl TurnNestedTools {
             }
             spec.model = m;
         }
-        if let Some(m) = req.model.as_deref().and_then(non_empty) {
+        let explicit_model = req.model.as_deref().and_then(non_empty);
+        let (model, suffix) = explicit_model.map_or((None, None), |m| match m.rsplit_once('#') {
+            Some((base, suffix)) => (Some(base), Some(suffix)),
+            None => (Some(m), None),
+        });
+        if let Some(m) = model {
             spec.model = ModelRef::new(m);
         }
-        if let Some(e) = req.effort.as_deref().and_then(non_empty) {
-            spec.reasoning = Some(
+        let requested = req
+            .effort
+            .as_deref()
+            .and_then(non_empty)
+            .or(suffix)
+            .filter(|s| *s != "default")
+            .map(|e| {
                 ReasoningEffort::parse(e)
-                    .ok_or_else(|| ToolError::Input(format!("invalid reasoning effort `{e}`")))?,
-            );
-        }
+                    .ok_or_else(|| ToolError::Input(format!("invalid reasoning effort `{e}`")))
+            })
+            .transpose()?;
+        let model_role = if explicit_model.is_none()
+            && preference.is_none()
+            && def.model_policy.model.is_none()
+            && def.model_policy.category.is_none()
+        {
+            parent_proj.session.model_role.clone()
+        } else {
+            None
+        };
         self.release_leaf();
         let child = self
             .engine
-            .create(CreateSession {
-                parent: Some(self.session),
-                agent: AgentName::new(&sid),
-                model: spec.model.clone(),
-                workdir: workdir.to_string_lossy().into_owned(),
-                additional_roots: Vec::new(),
-                project: None,
-                kind: SessionKind::Project,
-            })
+            .create_initialized(
+                None,
+                CreateSession {
+                    parent: Some(self.session),
+                    agent: AgentName::new(&sid),
+                    model: spec.model.clone(),
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    additional_roots: Vec::new(),
+                    project: None,
+                    kind: SessionKind::Project,
+                },
+                SessionInit {
+                    model_role,
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(core_err)?;
         let out = |status: &str, report: String| NestedAgentRunOutcome {
@@ -896,7 +930,14 @@ impl TurnNestedTools {
             .map_err(core_err)?;
         let child_cancel = self.base.cancel.child_token();
         let _guard = child_cancel.clone().drop_guard();
-        let handle = (self.spawn_child)(&self.tc, lease, spec, child_cancel.clone());
+        let handle = (self.spawn_child)(
+            &self.tc,
+            lease,
+            spec,
+            explicit_model.is_some(),
+            requested,
+            child_cancel.clone(),
+        );
         let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(600).min(1800));
         let res = match tokio::time::timeout(timeout, handle).await {
             Ok(Ok(r)) => r,

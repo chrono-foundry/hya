@@ -181,7 +181,7 @@ pub enum BusStreamEvent {
     /// Binary payload frame with the child's sequence number and flags.
     Data(BusStreamFrame),
     /// The child sends no more records. The other direction stays open.
-    End,
+    End(u64),
     /// Stream closed by the child, by a protocol error or with the connection.
     Closed(BusStreamClosed),
 }
@@ -189,6 +189,9 @@ pub enum BusStreamEvent {
 /// Why a stream ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusStreamClosed {
+    /// A remote close can report a provider failure. Locally detected wire
+    /// errors and a lost connection have no such authority.
+    pub from_peer: bool,
     /// Zero for a normal close, otherwise a JSON-RPC error code.
     pub code: i64,
     pub reason: Option<String>,
@@ -420,7 +423,7 @@ impl ActiveBusStream {
             }
         };
         let event = if end {
-            BusStreamEvent::End
+            BusStreamEvent::End(frame.seq)
         } else {
             BusStreamEvent::Data(frame)
         };
@@ -444,8 +447,12 @@ impl ActiveBusStream {
         }
     }
 
-    pub(crate) fn close(self, code: i64, reason: Option<String>) {
-        let closed = BusStreamClosed { code, reason };
+    pub(crate) fn close(self, code: i64, reason: Option<String>, from_peer: bool) {
+        let closed = BusStreamClosed {
+            code,
+            reason,
+            from_peer,
+        };
         let _ = self.tx.try_send(BusStreamEvent::Closed(closed));
     }
 }
@@ -472,7 +479,7 @@ pub(crate) fn fail_stream(
     reason: &str,
 ) -> Option<JsonRpcNotification> {
     let stream = lock(streams).as_mut()?.remove(stream_id)?;
-    stream.close(codes::INTERNAL_ERROR, Some(reason.to_owned()));
+    stream.close(codes::INTERNAL_ERROR, Some(reason.to_owned()), false);
     Some(JsonRpcNotification::new(
         METHOD_BUS_STREAM_CLOSE,
         close_params(stream_id, codes::INTERNAL_ERROR, Some(reason)),
@@ -588,6 +595,18 @@ impl BusStreamHandle {
         self.sender.send_credits.add_permits(credit as usize);
     }
 
+    /// The largest record the peer can accept even before it grants more credit.
+    pub fn send_limit(&self) -> usize {
+        let sender = &self.sender;
+        let Some(bytes) = sender.send_byte_credits.get() else {
+            return sender.record_bytes;
+        };
+        let initial = lock(&bytes.state).initial;
+        sender
+            .record_bytes
+            .min(usize::try_from(initial).unwrap_or(usize::MAX))
+    }
+
     /// See [`BusStreamSender::send`].
     pub async fn send(&self, frame: &BusStreamFrame) -> Result<(), PluginError> {
         self.sender.send(frame).await
@@ -642,6 +661,28 @@ impl BusStreamReceiver {
     }
 }
 
+/// Credit already taken for one frame.
+pub struct BusStreamPermit<'a> {
+    sender: &'a BusStreamSender,
+    _guard: SendDrainGuard<'a>,
+}
+
+impl BusStreamPermit<'_> {
+    /// Write the frame whose size was reserved. The child can read and answer
+    /// it before this returns.
+    pub async fn send(self, frame: &BusStreamFrame) -> Result<(), PluginError> {
+        let mut params = json!({
+            "stream_id": self.sender.stream_id,
+            "seq": frame.seq,
+            "payload_base64": encode_base64(&frame.payload),
+        });
+        if frame.flags != 0 {
+            params["flags"] = frame.flags.into();
+        }
+        self.sender.io.notify(METHOD_BUS_STREAM_FRAME, params).await
+    }
+}
+
 impl BusStreamSender {
     #[must_use]
     pub fn stream_id(&self) -> &str {
@@ -652,7 +693,12 @@ impl BusStreamSender {
     /// its window is full. A frame over the stream's record limit is refused
     /// and never written.
     pub async fn send(&self, frame: &BusStreamFrame) -> Result<(), PluginError> {
-        if frame.payload.len() > self.record_bytes {
+        self.reserve(frame.payload.len()).await?.send(frame).await
+    }
+
+    /// Await the credit for one frame with a payload of `len` bytes.
+    pub async fn reserve(&self, len: usize) -> Result<BusStreamPermit<'_>, PluginError> {
+        if len > self.record_bytes {
             return Err(PluginError::OversizedLine(frame_line_bytes(
                 self.record_bytes,
             )));
@@ -664,24 +710,16 @@ impl BusStreamSender {
             .await
             .map_err(|_| PluginError::Closed)?;
         if let Some(bc) = self.send_byte_credits.get() {
-            bc.acquire(frame.payload.len() as u64, self.record_bytes)
-                .await?;
+            bc.acquire(len as u64, self.record_bytes).await?;
         }
         if self.send_drain.is_aborted() {
             return Err(PluginError::Closed);
         }
         permit.forget();
-        let mut params = json!({
-            "stream_id": self.stream_id,
-            "seq": frame.seq,
-            "payload_base64": encode_base64(&frame.payload),
-        });
-        if frame.flags != 0 {
-            params["flags"] = frame.flags.into();
-        }
-        let res = self.io.notify(METHOD_BUS_STREAM_FRAME, params).await;
-        drop(guard);
-        res
+        Ok(BusStreamPermit {
+            sender: self,
+            _guard: guard,
+        })
     }
 
     /// Tell the JS child that no more frames follow. It may keep sending.

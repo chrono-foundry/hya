@@ -315,6 +315,83 @@ fn served(provider: &str) -> Vec<Result<Value, String>> {
 }
 
 #[tokio::test]
+async fn removed_mounted_names_never_probe_the_stack_and_cannot_use_an_alias() {
+    use crate::modules::{ModuleError, ToolSelection, ToolSelectionInput, ToolSelector};
+    struct OnlyOuter;
+    impl ToolSelector for OnlyOuter {
+        fn select<'a>(
+            &'a self,
+            input: &'a ToolSelectionInput<'_>,
+        ) -> BoxFuture<'a, Result<ToolSelection, ModuleError>> {
+            Box::pin(async move {
+                let shown = input
+                    .candidates
+                    .iter()
+                    .filter(|c| c.name == "peek")
+                    .map(|c| c.description)
+                    .collect::<Vec<_>>();
+                assert_eq!(shown, [A]);
+                if input.agent == "reader" {
+                    assert_eq!(input.candidates.len(), 1);
+                }
+                Ok(ToolSelection::Select(
+                    input
+                        .candidates
+                        .iter()
+                        .filter(|c| c.name == "outer")
+                        .map(|c| c.tool_ref)
+                        .collect(),
+                ))
+            })
+        }
+    }
+    for (native, agent) in [(false, "main"), (true, "main"), (true, "reader")] {
+        let a = Peek::new(A, Run::Answer, 10);
+        let b = Peek::new(B, Run::Answer, 10);
+        let canonical = format!("{}__peek", A.split_once('/').unwrap().1);
+        let permission = if agent == "reader" {
+            ToolPermission::ReadOnly
+        } else {
+            ToolPermission::Tool
+        };
+        let mut t = Turns::new(
+            agent,
+            bundle(&a, native, permission),
+            bundle(&b, native, permission),
+            vec![
+                vec![
+                    FakeStep::tool("peek", json!({})),
+                    FakeStep::tool(canonical, json!({})),
+                    FakeStep::Finish(hya_domain::domain::FinishReason::ToolCalls),
+                ],
+                FakeStep::text_round("done"),
+            ],
+        )
+        .await;
+        t.engine = Arc::new((*t.engine).clone().with_tool_selector(Arc::new(OnlyOuter)));
+        assert_eq!(t.shown(), A);
+        let results = t.turn().await;
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|r| r.as_ref().is_err_and(|e| e.contains("not offered")))
+        );
+        assert_eq!(
+            (
+                a.ready.load(Ordering::SeqCst),
+                b.ready.load(Ordering::SeqCst)
+            ),
+            (10, 10)
+        );
+        assert_eq!(
+            (a.runs(), b.runs(), t.builtin.runs(), t.asks()),
+            (0, 0, 0, 0)
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unavailable_provider_yields_until_it_is_retried() {
     for native in [false, true] {
         let a = Peek::new(A, Run::Answer, 0);

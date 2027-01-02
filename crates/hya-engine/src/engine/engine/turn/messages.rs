@@ -17,6 +17,61 @@ use crate::provider::ReasoningEffort;
 use crate::tool::{NAMESPACE_SEPARATOR, TargetAction, TargetSource, ToolPermission};
 use hya_domain::domain::{AgentName, ConfigGeneration, Event, MessageId, SessionId};
 
+/// The history hook owns the edited suffix, including deletion of the
+/// original input. Each tool part encodes a call and its paired outcome.
+pub(super) fn validate_hook_history(
+    messages: &[hya_domain::domain::Message],
+    start: usize,
+) -> Result<(), crate::core_kernel::CoreError> {
+    use hya_domain::domain::{Message, Part, ToolPartState};
+    let invalid = || crate::core_kernel::CoreError::Invalid("invalid chat.params history".into());
+    if messages.is_empty() {
+        return Err(invalid());
+    }
+    for message in &messages[start..] {
+        match message {
+            Message::System { .. } => {}
+            Message::User { parts, .. } => {
+                if parts.is_empty()
+                    || parts
+                        .iter()
+                        .any(|p| !matches!(p, Part::Text { .. } | Part::Media { .. }))
+                {
+                    return Err(invalid());
+                }
+            }
+            Message::Assistant {
+                parts,
+                last_step_start,
+                ..
+            } => {
+                if last_step_start.is_some_and(|i| i > parts.len()) {
+                    return Err(invalid());
+                }
+                let mut calls = std::collections::HashSet::new();
+                for part in parts {
+                    if let Part::Tool {
+                        call_id,
+                        name,
+                        state,
+                        ..
+                    } = part
+                        && (name.as_str().is_empty()
+                            || !calls.insert(call_id)
+                            || !matches!(
+                                state,
+                                ToolPartState::Completed { .. } | ToolPartState::Error { .. }
+                            ))
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn delivery_tool<'a>(
     res: &CompiledResourceView,
     offered: &'a [ToolSchema],
@@ -24,7 +79,7 @@ pub(super) fn delivery_tool<'a>(
     offered
         .iter()
         .map(|s| s.name.as_str())
-        .find(|n| res.resolve_tool(n).is_some_and(|t| t.tool.ends_turn()))
+        .find(|n| res.tool(n).is_some_and(|t| t.tool.ends_turn()))
 }
 
 impl crate::engine::SessionEngine {
@@ -38,16 +93,16 @@ impl crate::engine::SessionEngine {
         let Some(hooks) = self.active_hook_dispatcher(session) else {
             return ToolVisibilityOutcome::Preserve;
         };
-        let mut tools = Vec::new();
-        for s in res.tool_schemas() {
-            let c = res.resolve_tool(s.name.as_str()).map_or_else(
-                || s.name.as_str().to_string(),
-                |r| r.tool.name().to_string(),
-            );
-            if !tools.contains(&c) {
-                tools.push(c);
-            }
-        }
+        let mut seen = std::collections::HashSet::new();
+        let tools = res
+            .tool_declarations()
+            .iter()
+            .filter_map(|s| {
+                let name = s.name.as_str();
+                let canonical = res.tool(name).map_or(name, |r| r.tool.name());
+                seen.insert(canonical).then(|| canonical.to_owned())
+            })
+            .collect();
         hooks
             .tool_visibility(ToolVisibilityInput {
                 session,
@@ -143,7 +198,7 @@ pub(super) fn attachment_blobs(proj: &Projection) -> impl Iterator<Item = (Strin
 fn shell_rule(res: &CompiledResourceView, tools: &[ToolSchema]) -> Option<String> {
     let offered = tools.iter().filter_map(|s| {
         let name = s.name.as_str();
-        Some((name, res.resolve_tool(name)?))
+        Some((name, res.tool(name)?))
     });
     // The names that hya knows come before those that only a bundle has.
     let (known, others): (Vec<_>, Vec<_>) =
@@ -171,22 +226,20 @@ pub(super) fn system_prompt(
     init: Option<&str>,
     tools: &[ToolSchema],
 ) -> String {
-    let (reg, host) = (tc.binding.tools(), tc.binding.host_tools());
-    let offered = |n: &str| tools.iter().any(|s| s.name.as_str() == n);
-    let lines: Vec<_> = tools
-        .iter()
-        .filter_map(|s| {
-            let n = s.name.as_str();
-            let line = reg.prompt_line(n).or_else(|| host.prompt_line(n));
-            line.map(|l| (n, l))
-        })
-        .collect();
+    let dynamic = tc.modules.tools.is_some();
     let kernel = if tc.engine.action_mode.is_some() {
-        prompt::actions(wd)
+        prompt::actions(wd, !dynamic)
+    } else if dynamic {
+        prompt::compose(wd, |_| false, &[], &[], None)
     } else {
-        let rule = reg.file_operations_rule(offered).map(str::to_owned);
-        let rule = rule.or_else(|| shell_rule(&tc.resources, tools));
-        prompt::compose(wd, offered, host.lead_lines(), &lines, rule.as_deref())
+        let (lines, rule) = guidance(tc, tools);
+        prompt::compose(
+            wd,
+            |n| crate::core_kernel::kernel::tools::is_offered(tools, n),
+            tc.binding.host_tools().lead_lines(),
+            &lines,
+            rule.as_deref(),
+        )
     };
     [
         Some(kernel.as_str()),
@@ -199,6 +252,91 @@ pub(super) fn system_prompt(
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join("\n\n")
+}
+
+type ToolLines<'a> = Vec<(&'a str, &'a str)>;
+
+fn guidance<'a>(tc: &'a TurnContext, tools: &'a [ToolSchema]) -> (ToolLines<'a>, Option<String>) {
+    let (reg, host) = (tc.binding.tools(), tc.binding.host_tools());
+    let lines = tools
+        .iter()
+        .filter_map(|s| {
+            let n = s.name.as_str();
+            let line = reg.prompt_line(n).or_else(|| host.prompt_line(n))?;
+            Some((n, line))
+        })
+        .collect();
+    let rule = reg
+        .file_operations_rule(|n| crate::core_kernel::kernel::tools::is_offered(tools, n))
+        .map(str::to_owned)
+        .or_else(|| shell_rule(&tc.resources, tools));
+    (lines, rule)
+}
+
+fn artifact_writer<'a>(tc: &TurnContext, tools: &'a [ToolSchema]) -> Option<&'a str> {
+    tools.iter().map(|s| s.name.as_str()).find(|n| {
+        tc.resources
+            .tool(n)
+            .is_some_and(|r| r.contract.action() == Some(TargetAction::Write))
+    })
+}
+
+/// Budget only. The writable prompt omits the actual tool-dependent text.
+pub(super) fn guidance_estimate(tc: &TurnContext, tools: &[ToolSchema]) -> usize {
+    let tokenizer = tc.engine.token_accounting.tokenizer();
+    if tc.engine.action_mode.is_some() {
+        return artifact_writer(tc, tools).map_or(0, |n| {
+            tokenizer.count_text(n) + tokenizer.count_text(prompt::WRITE_GUIDANCE)
+        });
+    }
+    let (reg, host) = (tc.binding.tools(), tc.binding.host_tools());
+    let lines: usize = tools
+        .iter()
+        .filter_map(|s| {
+            let n = s.name.as_str();
+            let line = host
+                .lead_lines()
+                .iter()
+                .find(|(name, _)| name == n)
+                .map(|(_, line)| line.as_str())
+                .or_else(|| {
+                    prompt::KERNEL_TOOLS
+                        .iter()
+                        .find(|(name, _)| *name == n)
+                        .map(|(_, line)| *line)
+                })
+                .or_else(|| reg.prompt_line(n))
+                .or_else(|| host.prompt_line(n))?;
+            Some(4 + tokenizer.count_text(n) + tokenizer.count_text(line))
+        })
+        .sum();
+    // Allow for section markers and the file-operation rule.
+    if tools.is_empty() { 0 } else { lines + 40 }
+}
+
+pub(super) fn append_guidance(tc: &TurnContext, tools: &[ToolSchema], system: &mut Option<String>) {
+    let offered = |n: &str| crate::core_kernel::kernel::tools::is_offered(tools, n);
+    let mut append = |text: &str| {
+        if !text.is_empty() {
+            let system = system.get_or_insert_with(String::new);
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(text);
+        }
+    };
+    if tc.engine.action_mode.is_some() {
+        if let Some(name) = artifact_writer(tc, tools) {
+            append(&format!("Use {name} {}", prompt::WRITE_GUIDANCE));
+        }
+    } else {
+        let (lines, rule) = guidance(tc, tools);
+        let section = prompt::tool_lines(offered, tc.binding.host_tools().lead_lines(), &lines);
+        append(section.trim_end());
+        if let Some(rule) = rule {
+            append(&rule);
+        }
+    }
 }
 
 pub(super) fn prompt_digests(
@@ -246,14 +384,15 @@ pub(super) fn filtered_tool_schemas(
 ) -> Vec<ToolSchema> {
     let model = bare_model_name(model);
     let offered: Vec<_> = res
-        .tool_schemas()
-        .into_iter()
+        .tool_declarations()
+        .iter()
         .filter(|s| {
             let n = s.name.as_str();
-            res.resolve_tool(n).is_some_and(|r| {
+            res.tool(n).is_some_and(|r| {
                 r.contract.serves_model(&model) && tool_visible_by_outcome(n, r.tool.name(), vis)
             }) && res.advertises(n)
         })
+        .cloned()
         .collect();
     let Some(code) = code.filter(|c| offered.iter().any(|s| s.name.as_str() == &*c.name)) else {
         return offered;
@@ -261,7 +400,7 @@ pub(super) fn filtered_tool_schemas(
     let (mut shown, mut names, mut namespaces) = (Vec::new(), Vec::new(), BTreeMap::new());
     for s in offered {
         let n = s.name.as_str();
-        match res.resolve_tool(n) {
+        match res.tool(n) {
             Some(r) if n != &*code.name && !r.tool.ends_turn() => {
                 if r.is_code_only() {
                     let ns = n.rsplit_once(NAMESPACE_SEPARATOR).map_or(n, |(ns, _)| ns);
@@ -316,7 +455,7 @@ pub(super) fn hidden_behind<'a>(
 }
 
 /// The name of a model without its vendor and effort, in lower case.
-fn bare_model_name(model: &ModelRef) -> String {
+pub(super) fn bare_model_name(model: &ModelRef) -> String {
     let id = model.as_str();
     let id = id.split_once('#').map_or(id, |(id, _)| id);
     let name = id.rsplit_once('/').map_or(id, |(_, name)| name);

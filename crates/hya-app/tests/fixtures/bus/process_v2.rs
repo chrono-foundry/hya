@@ -15,12 +15,34 @@ const PURE_CALC_SHA: &str = "050505050505050505050505050505050505050505050505050
 
 const PROCESS_TS: &str = include_str!("../../../../../bundle/shared/hya-bus-process/process.ts");
 
-fn js_bundle_catalog(
+pub(super) fn js_bundle_catalog(
     id: &str,
     namespace: &str,
     extra_manifest: &str,
     script: &str,
 ) -> PreparedCatalog {
+    js_bundle_with_assets(id, namespace, extra_manifest, script, &[])
+}
+
+pub(super) fn js_bundle_with_assets(
+    id: &str,
+    namespace: &str,
+    extra_manifest: &str,
+    script: &str,
+    assets: &[(&str, &str)],
+) -> PreparedCatalog {
+    let mut files = vec![
+        SourceFile::new("main.ts", script),
+        SourceFile::new("process.ts", PROCESS_TS),
+    ];
+    let mut extra_assets = String::new();
+    for &(path, source) in assets {
+        files.push(SourceFile::new(path, source));
+        extra_assets.push_str(&format!(
+            "  - {{ id: {}, path: {path} }}\n",
+            path.replace('.', "-")
+        ));
+    }
     let manifest = format!(
         r#"kind: Bundle
 schema_version: 2
@@ -33,17 +55,10 @@ runtime:
 assets:
   - {{ id: main-ts, path: main.ts }}
   - {{ id: process-ts, path: process.ts }}
-{extra_manifest}"#
+{extra_assets}{extra_manifest}"#
     );
-    crate::bundle::prepare::prepare_package(BundleSource::new(
-        namespace,
-        vec![
-            SourceFile::new("bundle.yaml", manifest),
-            SourceFile::new("main.ts", script),
-            SourceFile::new("process.ts", PROCESS_TS),
-        ],
-    ))
-    .unwrap()
+    files.push(SourceFile::new("bundle.yaml", manifest));
+    crate::bundle::prepare::prepare_package(BundleSource::new(namespace, files)).unwrap()
 }
 
 fn js_base_catalog() -> PreparedCatalog {

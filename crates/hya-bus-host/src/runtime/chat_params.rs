@@ -2,7 +2,9 @@ pub use crate::bundle::ChatParamsScope;
 use crate::provider::{CompletionRequest, ReasoningEffort};
 use crate::tool::host_runtime::HostError;
 use futures::future::BoxFuture;
-use hya_domain::domain::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
+use hya_domain::domain::{
+    AgentName, Message, MessageId, ModelRef, SessionId, ToolName, ToolSchema,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -26,6 +28,12 @@ pub struct ChatParamsScalarPatch {
 pub struct ChatParamsState<'a> {
     request: &'a mut CompletionRequest,
     edits: ChatParamsEdits,
+    pub(super) fixed_model: bool,
+    pub(super) ignored_model: bool,
+    pub(super) protect_effort: bool,
+    pub(super) ignored_effort: bool,
+    pub(super) required_tools: Option<&'a [ToolName]>,
+    pub(super) ignored_tools: bool,
 }
 #[derive(Default)]
 pub struct ChatParamsEdits {
@@ -60,6 +68,12 @@ impl<'a> ChatParamsState<'a> {
         Self {
             request,
             edits: ChatParamsEdits::default(),
+            fixed_model: false,
+            ignored_model: false,
+            protect_effort: false,
+            ignored_effort: false,
+            required_tools: None,
+            ignored_tools: false,
         }
     }
     pub fn request(&self) -> &CompletionRequest {
@@ -84,14 +98,71 @@ impl<'a> ChatParamsState<'a> {
         }
     }
     pub fn replace_tools(&mut self, repl: Vec<ToolSchema>) {
+        if let Some(required) = self.required_tools {
+            if !valid_tool_reduction(&self.request.tools, &repl, required) {
+                self.ignored_tools = true;
+                return;
+            }
+            if repl.len() == self.request.tools.len() {
+                return;
+            }
+        }
         self.edits
             .tools
             .get_or_insert(std::mem::replace(&mut self.request.tools, repl));
     }
+    pub(crate) fn restrict_tools(&self) -> bool {
+        self.required_tools.is_some()
+    }
+
+    /// Decode tools separately so a malformed declaration cannot discard
+    /// independent fields (including the hook's system prompt).
+    pub(crate) fn take_tool_patch(
+        &mut self,
+        fields: &mut Map<String, Value>,
+    ) -> Option<Vec<ToolSchema>> {
+        let value = fields.remove("tools")?;
+        match serde_json::from_value(value) {
+            Ok(tools) => Some(tools),
+            Err(_) => {
+                self.ignored_tools = true;
+                None
+            }
+        }
+    }
+    /// Filter before decoding, so an invalid protected field cannot discard
+    /// independent edits from the same hook.
+    pub(crate) fn ignore_effort_patch(&mut self) -> bool {
+        self.ignored_effort |= self.protect_effort;
+        self.protect_effort
+    }
+
     pub fn patch_scalars(&mut self, p: ChatParamsScalarPatch) {
         let r = &mut self.request;
-        if let Some(v) = p.model {
-            r.model = v;
+        if let Some(v) = p.model
+            && v != r.model
+        {
+            if self.fixed_model {
+                self.ignored_model = true;
+            } else if !self.protect_effort {
+                r.model = v;
+            } else {
+                let split = v.as_str().split_once('#');
+                let base = split.map_or(v.as_str(), |(m, _)| m);
+                let same = r
+                    .model
+                    .as_str()
+                    .split_once('#')
+                    .map_or(r.model.as_str(), |(m, _)| m)
+                    == base;
+                self.ignored_effort |= split.is_some() || same;
+                if !same {
+                    r.model = match split {
+                        Some((m, _)) => ModelRef::new(m),
+                        None => v,
+                    };
+                }
+            }
         }
         if let Some(v) = p.system {
             r.system = v;
@@ -101,7 +172,11 @@ impl<'a> ChatParamsState<'a> {
         }
         r.temperature = p.temperature.unwrap_or(r.temperature);
         r.max_output_tokens = p.max_output_tokens.unwrap_or(r.max_output_tokens);
-        r.reasoning = p.reasoning.unwrap_or(r.reasoning);
+        if self.protect_effort {
+            self.ignored_effort |= p.reasoning.is_some_and(|next| next != r.reasoning);
+        } else {
+            r.reasoning = p.reasoning.unwrap_or(r.reasoning);
+        }
     }
     pub fn project(&self, scope: ChatParamsScope, fields: &[String]) -> Value {
         let mut m = self.scalar_params();
@@ -171,6 +246,9 @@ impl<'a> ChatParamsState<'a> {
         {
             p.remove("tools");
         }
+        if p.contains_key("reasoning_effort") && self.ignore_effort_patch() {
+            p.remove("reasoning_effort");
+        }
         let reasoning = take::<Option<String>>(&mut p, "reasoning_effort")?
             .map(|o| {
                 o.map(|l| {
@@ -191,8 +269,12 @@ impl<'a> ChatParamsState<'a> {
             reasoning,
             headers: take(&mut p, "extra")?,
         };
-        let (messages, tools): (Option<Vec<Message>>, Option<Vec<ToolSchema>>) =
-            (take(&mut p, "messages")?, take(&mut p, "tools")?);
+        let messages: Option<Vec<Message>> = take(&mut p, "messages")?;
+        let tools = if self.restrict_tools() {
+            self.take_tool_patch(&mut p)
+        } else {
+            take(&mut p, "tools")?
+        };
         if scope == ChatParamsScope::LastMessage && messages.as_ref().is_some_and(|m| m.len() > 1) {
             return Err(HostError::InvalidInput(
                 "last_message patch exceeds one message".into(),
@@ -208,6 +290,24 @@ impl<'a> ChatParamsState<'a> {
         Ok(())
     }
 }
+/// The writable view can only shrink. Compare whole declarations so a
+/// matching name cannot smuggle in a different schema or description.
+pub fn valid_tool_reduction(
+    before: &[ToolSchema],
+    after: &[ToolSchema],
+    required: &[ToolName],
+) -> bool {
+    let mut rest = after;
+    for declaration in before {
+        if rest.first() == Some(declaration) {
+            rest = &rest[1..];
+        } else if required.contains(&declaration.name) {
+            return false;
+        }
+    }
+    rest.is_empty()
+}
+
 fn same_slice<T: Serialize>(v: Option<&Value>, orig: &[T]) -> bool {
     v.and_then(Value::as_array).is_some_and(|xs| {
         xs.len() == orig.len() && xs.iter().zip(orig).all(|(a, b)| *a == json!(b))

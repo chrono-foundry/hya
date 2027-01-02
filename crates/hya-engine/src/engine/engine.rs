@@ -3,6 +3,8 @@ mod additional_roots_tests;
 mod admission;
 pub(crate) mod bundle_sessions;
 #[cfg(test)]
+mod context_tests;
+#[cfg(test)]
 mod event_publication_tests;
 mod events;
 mod executions;
@@ -14,6 +16,7 @@ mod handle;
 mod hook_captures;
 mod host_runtime;
 mod hya_bus;
+mod lead;
 mod lineage;
 mod locks;
 mod observers;
@@ -95,6 +98,7 @@ pub use {
     crate::engine::catalog_scope::RuntimeCatalogRefresh,
     admission::AdmittedTurn,
     host_runtime::{BACKGROUND_WORK_KEY, StoreHostAdapter},
+    lead::{HeadlessLead, HeadlessStatus},
     permission_state::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig},
     scope_work::SessionScopeWorkLease,
@@ -250,17 +254,81 @@ impl SessionEngine {
             executions,
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
+            module_source: None,
+            modules: Arc::default(),
             round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
             event_observers: Arc::new(observers::EventObserverDispatcher::new()),
             job_sink: Arc::default(),
         }
     }
     setters! {
+        with_module_source(module_source: Arc<dyn crate::modules::ModuleSource>) => Some;
         with_runtime_owner(runtime_owner: OwnerRunId); with_pure_context(pure_context: bool);
         with_sidecar_environment(sidecar_environment: Arc<dyn SidecarEnvironment>) => Some; with_fenced_sidecars(fenced_sidecars: Arc<FencedSidecars>);
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
         with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
+    /// Replace both continuation decisions without granting access to answer text.
+    pub fn with_continuation_policy(
+        mut self,
+        policy: Arc<dyn crate::modules::ContinuationPolicy>,
+    ) -> Self {
+        Arc::make_mut(&mut self.modules).continuation = Some(crate::modules::Continuation {
+            policy,
+            answer_tail: false,
+        });
+        self
+    }
+
+    /// Select optional tools after visibility and model filtering.
+    pub fn with_tool_selector(mut self, selector: Arc<dyn crate::modules::ToolSelector>) -> Self {
+        Arc::make_mut(&mut self.modules).tools = Some(selector);
+        self
+    }
+
+    /// Adjust an unprotected reasoning default for one actual candidate.
+    pub fn with_reasoning_policy(
+        mut self,
+        policy: Arc<dyn crate::modules::ReasoningPolicy>,
+    ) -> Self {
+        Arc::make_mut(&mut self.modules).reasoning = Some(policy);
+        self
+    }
+
+    /// Choose the first model from a named role.
+    pub fn with_model_selector(mut self, selector: Arc<dyn crate::modules::ModelSelector>) -> Self {
+        Arc::make_mut(&mut self.modules).model = Some(selector);
+        self
+    }
+
+    /// Choose whether and where to switch after a pre-stream failure.
+    pub fn with_fallback_policy(mut self, policy: Arc<dyn crate::modules::FallbackPolicy>) -> Self {
+        Arc::make_mut(&mut self.modules).fallback = Some(policy);
+        self
+    }
+
+    /// Replace only the policy for retrying interrupted model rounds.
+    pub fn with_retry_policy(mut self, policy: Arc<dyn crate::modules::RetryPolicy>) -> Self {
+        Arc::make_mut(&mut self.modules).retry = Some(policy);
+        self
+    }
+
+    /// Replace automatic thresholds and the final fold independently of rewriters.
+    pub fn with_compaction(mut self, module: Arc<dyn crate::modules::Compaction>) -> Self {
+        Arc::make_mut(&mut self.modules).compaction =
+            Some(crate::modules::CompactionModule::Direct(module));
+        self
+    }
+
+    /// Select the temporary base request independently of the chat.params chain.
+    pub fn with_context_builder(
+        mut self,
+        builder: Arc<dyn crate::modules::ContextBuilder>,
+    ) -> Self {
+        Arc::make_mut(&mut self.modules).context = Some(builder);
+        self
+    }
+
     fn sync_builder_generation(&self) {
         publish_generation!(
             self.generation,

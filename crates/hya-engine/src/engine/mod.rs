@@ -38,12 +38,14 @@ pub use {
     engine::{
         AdmittedTurn, AgentSpec, BACKGROUND_WORK_KEY, BundleActivityGuard, BundleRefresh,
         CatalogScopeCacheConfig, DepthAdmissionMetrics, DrivenTurnEnd, FencedSidecars, ForkAt,
-        ForkError, ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome, RevertTarget,
-        RuntimeCatalogRefresh, ServiceLease, SessionEngine, SessionGrantChange,
-        SessionGrantChangeKind, SessionScopeWorkLease, SideCallOptions, SteerOutcome,
-        StepApprovalBatch, StoreHostAdapter, StreamGovernorPolicy, TurnLease, TurnOutcome,
-        TurnOutcomeWatch, fork_cut,
-        session_state::{CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES},
+        ForkError, HeadlessLead, HeadlessStatus, ModelProbeReply, ProviderSnapshot, RevertError,
+        RevertOutcome, RevertTarget, RuntimeCatalogRefresh, ServiceLease, SessionEngine,
+        SessionGrantChange, SessionGrantChangeKind, SessionScopeWorkLease, SideCallOptions,
+        SteerOutcome, StepApprovalBatch, StoreHostAdapter, StreamGovernorPolicy, TurnLease,
+        TurnOutcome, TurnOutcomeWatch, fork_cut,
+        session_state::{
+            CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES, SessionInit,
+        },
         shell::{ClaimedUserTool, SHELL_NOTE, ShellTurnOutcome},
         turn::{
             DrivenTurn, DrivenTurnAdmission, ExplicitModelRoute, ExplicitModelRouteCandidate,

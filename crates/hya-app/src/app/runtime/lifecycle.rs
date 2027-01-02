@@ -183,14 +183,18 @@ impl<S: RuntimeLifecycle> BuiltSessionEngine<S> {
         &self,
         agent: &AgentSpec,
         workdir: &Path,
-    ) -> anyhow::Result<ModelRef> {
+    ) -> anyhow::Result<(ModelRef, Option<String>)> {
         let binding = self
             .engine
             .bind_root_runtime(workdir)
             .await
             .context("bind root runtime for Agent model resolution")?;
         self.agent_model_control
-            .effective_model(&binding, agent.name.as_str(), &agent.model)
+            .initial_model(
+                &binding,
+                agent.name.as_str(),
+                self.engine.default_model_with_role(&agent.model),
+            )
             .context("resolve effective root Agent model")
     }
 

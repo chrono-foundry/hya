@@ -47,6 +47,11 @@ name = "test_bus_stream"
 path = "tests/fixtures/bus/stream.rs"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "test_bus_engine"
+path = "tests/fixtures/bus/engine.rs"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
 

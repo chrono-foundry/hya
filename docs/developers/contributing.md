@@ -20,6 +20,110 @@ Find the part of Hya you need to change, build it locally and run the checks for
 
 **Keep execution authority in the host.** At the center of `crates/hya-engine/src/core_kernel` sits a tiny agent loop with only three context mutations (**Model append**, **Tool append**, and **Rewrite** auto-compaction at 80% context capacity) and a registry supplied at construction. By default the application installs the bare tools from `hya-builtins` (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, and `skill`). Everything else—LSP/formatters, web search, plan/goal/loop drivers, sleeping episodic subagents, channels, gentler compaction passes, and extra LLM provider codecs—ships as modular `.hyabundle` packages over [Native ABI v3](native-abi.md) while execution authority stays in the host planes.
 
+The Engine Bus fixes the decision points inside `SessionEngine`. An embedding
+application can supply a policy during construction. For example,
+`engine.with_retry_policy(Arc::new(hya_engine::modules::NoRetry))` disables
+round retries. The provider's transport retries and account handling still
+apply. The default `BuiltinRetry` follows the engine's wait table.
+
+Implement `hya_engine::modules::RetryPolicy::decide(&RetryInput)` to return
+`RetryDecision::Stop` or `RetryDecision::RetryAfter { delay }`. The input
+contains the failure class and phase, optional HTTP status and Retry-After,
+the number of consecutive retries used and allowed, suggested and maximum
+delays, and the time left before the final window when a deadline applies.
+The maximum delay is one minute or the longest configured wait, whichever
+is greater. Zero is valid. An invalid decision or a policy error ends the
+round with its original provider error. The engine alone waits, accounts
+for attempts and publishes [retry notices](../reference/configuration.md).
+
+Set `engine.with_model_selector(Arc::new(selector))` and
+`engine.with_fallback_policy(Arc::new(policy))` independently. Implement
+`ModelSelector::select(&ModelSelectionInput)` to return a `ModelSelection`
+from a role with two or more eligible candidates. The host reuses the
+selection until the inputs change. `FallbackPolicy::select(&FallbackInput)`
+runs after an eligible pre-stream failure, even when only one alternative
+remains. Return `FallbackDecision::Select(id)` from `available`, or
+`FallbackDecision::Stop` to keep the error and skip the fallback hook.
+Each `CandidateId` expires after that call. Use `SessionInit::model_role`
+to carry a resolved default's original role into `create_initialized`,
+or set `pin_agent_model` for a user's explicit root model. In a `DrivenTurn`,
+set `explicit_model` when the caller specified the agent's concrete model.
+
+Use `engine.with_tool_selector(Arc::new(selector))` to implement
+`hya_engine::modules::ToolSelector::select(&ToolSelectionInput)`. The input
+borrows optional tool names and descriptions after visibility, model and
+mode filtering. It includes each declaration's estimated token cost and
+the model's context capacity when known. Return `ToolSelection::Preserve`
+or `ToolSelection::Select(Vec<ToolRef>)`. An empty vector removes every
+optional tool. Use distinct references from this call only. Hya keeps the
+original order and protects the required declarations. It reuses a valid
+choice within the turn while the input stays the same.
+
+With a selector installed, each `chat.params` hook may only remove optional
+tools from the list it receives. Hya adds tool guidance to the edited system
+prompt after the last hook. Only the exact names sent to the provider are
+available for direct calls in that round. Permissions, approval, nested
+calls and host operations retain their own checks. Without a selector Hya
+keeps the original prompt and hook behavior.
+
+Use `engine.with_context_builder(Arc::new(builder))` to supply a
+`hya_engine::modules::ContextBuilder`. Its `build(&ContextInput)` receives
+the system prompt, tool schemas, model, budget and ordered units of rendered
+messages. `ContextMessage::parts()` exposes authorized text, replayable
+reasoning, media and tool state. Provider metadata stays with the original
+parts. Return `ContextPlan::Preserve` or `ContextPlan::Compose { items }`.
+Each `ContextItem::Use { unit_ref, limits }` keeps one whole unit.
+A `ResultLimit { result_ref, max_tokens }` can shorten a plain text tool
+result with a positive token limit. References expire after each build.
+Keep the required units in order. Reorder or omit independent history
+between them. Add `ContextItem::Inject { text, sources }` before the active
+turn for attributed reference material. Sources can name omitted units.
+
+The host checks the plan, applies tool feedback and then runs the existing
+`chat.params` hook chain once. Retries reuse that request. The next build
+starts from the session projection, without temporary references or patches.
+The default engine sends the original view through the same hook chain.
+
+Use `engine.with_compaction(Arc::new(planner))` to replace
+`hya_engine::modules::BuiltinCompaction` without installing a bundle. Implement
+either or both methods of `Compaction`. The default methods retain the built-in
+behavior. `decide(&CompactionInput)` receives counts and route capabilities
+once per automatic check. Return `CompactionDecision { compact_above,
+checkpoint_at }` in tokens. The engine runs the configured rewriters in
+order, remeasures any changed messages, and calls the planner only if usage
+still exceeds the threshold. The default threshold is 80% rounded down.
+An optional goal checkpoint starts at 60% rounded up.
+
+`plan(&FoldInput)` sees the trigger, visible history, legal prefix cuts,
+prior summary, todos, file facts and earlier attempts. Read visible text and
+tool results with `FoldMessage::parts()`. References expire at the end of
+this fold. Return `FoldDecision::NoChange`, `NeedSummary { cut_ref, system,
+user }` or `Fold { cut_ref, content }`. A second summary must cover more
+history. `FoldContent` selects folded user and file references and one
+`FoldSummary` of `None`, `Previous`, `Generated` (the last nonempty result
+at the selected cut), or `Extract(String)`. The host owns model calls,
+billing, marker formatting and journal writes. Manual compaction skips
+`decide` and stops at the first rewriter that makes a change. The model's
+`rewrite` tool bypasses the chain and can only keep its own summary in
+the retained step. Its plan must use `None` or return `NoChange`.
+
+Test a policy without an engine. `FoldInput::new`, `FoldMessage::new` and
+`ContextMessage::new` build the inputs that carry private host state. Set the
+public fields your policy reads.
+
+A host implementing `hya_tool_api::tool::rewrite::ModelHost` receives owned
+system and user strings in `summarize_window`. Write usage into the supplied
+`&mut Option<TokenUsage>` as soon as the provider reports it. The engine
+settles that usage even if the operation is cancelled before stream EOF.
+Return the optional summary text separately.
+
+A planner that runs outside the host implements `ExternalCompaction`
+instead. A `ModuleSource` binds it as `CompactionModule::External`. It supplies
+a `ModuleBinding`, checks the pinned instance in `check_live`, and opens a
+fresh `FoldExchange` in `open_plan`.
+The exchange lives on the stack of one fold. Its `plan` calls share the same
+snapshot. The host sets no time limit for them.
+
 </div>
 
 <div id="arch-server" data-tab="Server">
@@ -175,6 +279,7 @@ glob imports, expanded macros, method calls or type aliases.
 
 - For a standalone engine, pass storage capabilities, a `ModelRouting` implementation and a runtime input to `SessionEngine::new`. The input can be a shared `RuntimeRegistry` or a `CatalogPublisher`. The caller chooses the tool registry. The engine keeps ownership of admission, catalog authorization and generation lifetimes.
 - For a complete application, `PreparedServer::build` accepts an `ApplicationStorage` adapter and a `RuntimeConfig`. Clones of one adapter must share the log and owner claim. A failed startup releases that claim. On success call `built.shutdown().await` to drain work and release it. Use `build_with_handoff` to exclude sessions still pinned by a predecessor.
+- Implement `Provider::supports_reasoning_effort` for the levels the adapter can send. For `ReasoningEffort::Off`, report `Some(true)` only when the protocol can disable thinking or the model is known to default to no reasoning. Return `None` for unknown support. The engine checks the selected provider through `ResolvedRoute::supports_reasoning_effort`.
 - Use `provider_catalog::ProviderCatalog::capture(&engine)` to list providers and models against one discovery snapshot. `with_settings` overlays redacted settings for this view only. `provider_catalog::test_model` checks that the model is registered before making its request.
 - To edit providers without running a session engine, implement `hya_app::app::provider_control::ProviderCatalogHost`. Pass the host, provider kinds and a config file path to `ProviderManager::with_host`. Return the router and catalog from one generation in `snapshot`. Replace both together in `publish` and mark cached bindings stale in `invalidate_catalog_inputs`. Initialize the host from the same configuration before constructing the manager. An unchanged file does not trigger a reload. See `provider_edits_publish_to_an_independent_host` in `crates/hya-app/tests/it/main.rs`. Existing engines can use `ProviderManager::new`.
 - Configuration reads resolve relative model and permission files against the layer that set each path. Provider startup retains negotiated bundle hosts for the first refresh. A catalog reader keeps its generation alive during replacement.

@@ -21,8 +21,8 @@ use crate::{
     },
     engine::{
         AgentSpec, CatalogScope, CreateSession, ForkAt, ForkError, RevertError, RevertTarget,
-        SessionEngine, SessionPermissionMode, TurnBinding, catalog_scope::canonical_project_path,
-        fork_cut,
+        SessionEngine, SessionInit, SessionPermissionMode, TurnBinding,
+        catalog_scope::canonical_project_path, fork_cut,
     },
     provider::ReasoningEffort,
 };
@@ -51,6 +51,16 @@ impl SessionDefaults<'_> {
         requested: Option<&str>,
         explicit: Option<ModelRef>,
     ) -> Result<(AgentName, ModelRef), ApiError> {
+        let (agent, model, _) = self.initial_model(engine, binding, requested, explicit)?;
+        Ok((agent, model))
+    }
+    fn initial_model(
+        &self,
+        engine: &SessionEngine,
+        binding: &TurnBinding,
+        requested: Option<&str>,
+        explicit: Option<ModelRef>,
+    ) -> Result<(AgentName, ModelRef, Option<String>), ApiError> {
         let cand = requested
             .map(str::to_owned)
             .or_else(|| binding.scope_default_agent().map(str::to_owned))
@@ -62,28 +72,16 @@ impl SessionDefaults<'_> {
             }))
         })?;
         let agent = AgentName::new(def.stable_id);
-        let model = match (explicit, self.models) {
-            (Some(m), _) => m,
-            (None, None) => engine.default_model(&self.fallback.model),
-            (None, Some(ctrl)) => {
-                let row = ctrl
-                    .states(binding, &engine.default_model(&self.fallback.model))
-                    .into_iter()
-                    .find(|s| s.agent_id == agent.as_str())
-                    .ok_or_else(|| {
-                        ApiError::unavailable(
-                            "Agent model control returned no state for the resolved Agent",
-                        )
-                    })?;
-                let id = row.effective.unwrap_or_default();
-                ModelRef::new(if id.provider_id == "hya" && id.model_id != "offline" {
-                    id.model_id
-                } else {
-                    format!("{}/{}", id.provider_id, id.model_id)
-                })
+        let (model, role) = if let Some(m) = explicit {
+            (m, None)
+        } else {
+            let base = engine.default_model_with_role(&self.fallback.model);
+            match self.models {
+                Some(ctrl) => ctrl.initial_model(binding, agent.as_str(), base)?,
+                None => base,
             }
         };
-        Ok((agent, model))
+        Ok((agent, model, role))
     }
 }
 
@@ -210,8 +208,9 @@ impl Sessions<'_> {
             .engine
             .bind_scope_runtime(&scope, Path::new(&workdir))
             .await?;
-        let (agent, model) =
-            defaults.resolve_agent_model(self.engine, &binding, requested, explicit)?;
+        let pin_agent_model = explicit.is_some();
+        let (agent, model, model_role) =
+            defaults.initial_model(self.engine, &binding, requested, explicit)?;
         drop(binding);
         let (temp_chat, ephemeral) = (
             req.temp_chat && parent.is_none(),
@@ -219,7 +218,7 @@ impl Sessions<'_> {
         );
         let session = self
             .engine
-            .create_with_instructions(
+            .create_initialized(
                 Some(session_id),
                 CreateSession {
                     parent,
@@ -230,10 +229,14 @@ impl Sessions<'_> {
                     kind,
                     additional_roots: req.additional_roots,
                 },
-                temp_chat.then(|| serde_json::json!({ TEMP_CHAT: true })),
-                ephemeral,
-                None,
-                req.instructions,
+                SessionInit {
+                    metadata: temp_chat.then(|| serde_json::json!({ TEMP_CHAT: true })),
+                    ephemeral,
+                    instructions: req.instructions,
+                    pin_agent_model,
+                    model_role,
+                    ..Default::default()
+                },
             )
             .await?;
         if let Some(fb) = effort_fallback {
@@ -580,7 +583,7 @@ impl Sessions<'_> {
             .collect();
         let target = self
             .engine
-            .create_with_instructions(
+            .create_initialized(
                 None,
                 CreateSession {
                     parent: None,
@@ -599,10 +602,11 @@ impl Sessions<'_> {
                     kind: proj.session.kind,
                     additional_roots,
                 },
-                None,
-                false,
-                None,
-                proj.session.instructions.clone(),
+                SessionInit {
+                    instructions: proj.session.instructions.clone(),
+                    model_role: proj.session.model_role.clone(),
+                    ..Default::default()
+                },
             )
             .await?;
         self.engine.set_session_ephemeral(src, false).await?;

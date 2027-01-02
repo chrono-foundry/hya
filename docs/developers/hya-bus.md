@@ -180,6 +180,196 @@ The bus changes no other check. Tool permissions, project trust, agent effect ce
 
 </details>
 
+## Engine decisions
+
+A [user-selected module](../reference/configuration.md#engine-modules) supplies decisions through pure operations. Hya matches the enabled bundle ID and exact operation contract in the global publication. Mount priority and `replaces` do not participate. The host keeps execution, cancellation, timing and event authority. Pure calls cannot use session callbacks, delegate or prepare events. Native code runs in the host process, so only install code you trust.
+
+Bundle authors use the [generated Rust or TypeScript contracts](native-abi.md#engine-bus-contracts) from `proto/hya/engine/`. The Rust helpers require `hya-bus` 5.0.0. ProcessBus carries binary protobuf in `payload_base64`. Native providers echo the exact spec in the response.
+
+Rust applications embedding Hya can pass an `Arc` of a typed implementation directly to `SessionEngine`. Each method changes one slot and leaves the other slots intact. Choose either direct injection or a bundle for each slot. `with_continuation_policy` installs both decisions without granting access to answer text.
+
+| Slot | Bundle operations | `SessionEngine` method |
+| --- | --- | --- |
+| `model` | [`engine.model/select`](#routing) | `with_model_selector` |
+| `fallback` | [`engine.fallback/select`](#routing) | `with_fallback_policy` |
+| `reasoning` | [`engine.reasoning/resolve`](#reasoning) | `with_reasoning_policy` |
+| `tools` | [`engine.tools/select`](#tool-selection) | `with_tool_selector` |
+| `context` | [`engine.context/build`](#context-construction) | `with_context_builder` |
+| `compaction` | [`engine.compaction/decide` and `engine.compaction/plan`](#compaction) | `with_compaction` |
+| `retry` | [`engine.retry/decide`](#round-retry) | `with_retry_policy` |
+| `continuation` | [`engine.continuation/after_round` and `engine.continuation/after_turn`](#continuation) | `with_continuation_policy` |
+
+### Round retry
+
+Advertise the unary `engine.retry/decide` major 1, revision 1 capability with `hya_bus::offer(&mut desc, 1, "retry", false, [hya_bus::engine::retry_decide()])`. A process bundle declares the same pure contract using `RETRY_DECIDE`. Decode `RetryRequest` and return one `RetryResponse` decision.
+
+- `failure_class` is transient, interrupted body or truncated body. `failure_phase` is before the stream or in the stream. `http_status` and `retry_after_ms` are optional. Credentials, route details and raw errors stay with Hya.
+- `retries_used` starts at zero. `max_retries` counts extra attempts in the current sequence. `suggested_delay_ms` comes from the host schedule. The provider hint is advisory. `remaining_budget_ms` is absent without a deadline and excludes the final window.
+- Return `stop` or `retry_after` with an explicit `delay_ms` between zero and `max_delay_ms` inclusive. Hya rechecks that the wait fits strictly inside the remaining time. The policy never sleeps or sends requests. An accepted retry reuses the prepared model request and records a single `round_retry` event.
+
+The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
+
+### Routing
+
+The independent pure unary operations in `proto/hya/engine/routing.proto` use major 1, revision 1. Each request identifies the agent, role when known and nesting depth. Each candidate carries an opaque 16-byte ID, provider and model identifiers, optional configured effort, original zero-based configuration index, known capabilities and any known prices in USD per million tokens. Absent prices and limits are unknown. IDs expire at the end of each call.
+
+- For `engine.model/select`, decode `ModelSelectionInput`. The host sets `requires_image` and supplies eligible candidates with the first as `default_id`. Return a `ModelSelection` with one of their IDs. The host skips this call for an explicit model, an explicit route or fewer than two eligible candidates.
+- For `engine.fallback/select`, decode `FallbackInput`. The last of the ordered `tried` candidates failed before the stream opened. The request gives a failure class, optional HTTP status, remaining attempt count and eligible alternatives in configuration order. Return a `FallbackDecision` with a `candidate_id` from `available` or an explicit `stop`. The host calls this operation even for a single alternative. Authentication failures skip the ordinary chain. A missing, stale or tried ID terminates the decision.
+
+These operations receive no endpoint, account, raw error, tool arguments or conversation data. The host validates the final request and permission for each actual open. The host alone accounts for provider calls and invokes [fallback hooks](plugins-and-hooks.md#scoped-chatparams-patches).
+
+### Reasoning
+
+Register the pure unary `engine.reasoning/resolve` (major 1, revision 1) using
+`hya_bus::engine::reasoning_resolve()` or `REASONING_RESOLVE`. Decode
+`ReasoningInput` and return one `ReasoningDecision` from
+`proto/hya/engine/reasoning.proto`. For `use_effort`, copy a canonical label
+from `allowed` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
+`ultra`, `persistent`). For `omit`, return the empty submessage in field 2.
+A missing decision, an input alias, `default` or a value outside the allowed
+set fails validation.
+
+Use `SessionEngine::with_reasoning_policy` with an implementation of
+`hya_engine::modules::ReasoningPolicy`. The host calls `resolve` for an
+adjustable default after `chat.params` and before hashing the request. It
+passes the actual provider, base model and agent, the target kind, the
+suggestion and its source, declared support, unknown support, previous
+refusals and the permitted choices. An absent suggestion means no default.
+
+Return `ReasoningDecision::Use(level)` for an entry in `allowed`, or
+`ReasoningDecision::Omit` when `allow_omit` is true. `Use(Off)` explicitly
+disables reasoning. Omission leaves the provider default in effect.
+A user choice, a saved preference, an explicit route and a constrained
+[child request](../guide/models-and-auth.md#reasoning-limits-for-subagents)
+stay with the host. Account changes, retries and finite effort downgrades
+reuse the decision for this round. A failover candidate gets its own check
+when reached. A policy choice alone never rewrites a preference or emits a
+provider rejection. Probes, summary generation and standalone model calls
+keep their own effort handling.
+
+### Continuation
+
+Offer both pure unary operations on one instance at major 1, revision 1.
+Use `proto/hya/engine/continuation.proto`. Each request has an `EndContext`
+with the serving provider and base model, agent, depth, `STOP` or `LENGTH`,
+ending signal and budget stage. `NONE` is a valid signal. Answer text is
+absent by default. Even with an [`answer_tail` grant](../reference/configuration.md#continuation),
+only a single eligible visible text part from the last step can contribute.
+Hya checks the whole part before taking up to 200 trailing Unicode scalars.
+Reasoning, tool data, system messages, hook text and earlier steps stay out.
+
+- `engine.continuation/after_round` accepts `RoundEndInput` after an
+  incomplete step without pending tools, before the final window. It reports
+  visible text, reasoning evidence, `requests_used` and `requests_left`.
+  Answer with `RoundDecision`. `ROUND_FINISH` ends this phase.
+  `REQUEST_COMPLETION` adds a host prompt and makes a separately billed
+  request in the same turn. Empty answers with reasoning, length limits,
+  malformed tool markup, spurious summaries and announcements of a next
+  step share two requests per stretch without progress. Hya never executes
+  markup from the text. Complete answers and plain empty stops without
+  reasoning bypass this operation.
+- `engine.continuation/after_turn` accepts `TurnEndInput` only for a
+  headless lead. After `run.headless(TurnEnded)`, Hya combines work reported
+  by hooks, missing deliverables, the last step, job status, known tool
+  requests and reminder counts. Return a `TurnDecision` from `allowed`.
+  `TURN_FINISH` ends active continuation. The other choice is `REMIND` for
+  unfinished work, `WAIT_FOR_JOBS` for running finite jobs before the final
+  window, or `CHECK_COMPLETION` for a timed run with a known tool request,
+  no earlier check and more than two final windows left. The driver sends
+  at most 12 reminders without a time budget. It stops reminding after two
+  ignored prompts, or one in the final window.
+
+The host delivers ready job notices once at the waiting point and rechecks
+them before honoring an early finish.
+A new choice after a wait uses the same turn end. Hya sends no RPC for a
+forced action. A zero, unknown or disallowed action fails validation.
+A driver error preserves the committed turn. Explicit user stop still
+dispatches `turn.stop` independently. A policy cannot cancel work, provide
+prompt text, set a delay or reopen a cancelled turn.
+
+### Tool selection
+
+Offer the pure unary `engine.tools/select` (major 1, revision 1). Decode
+`ToolSelectionInput` from `proto/hya/engine/tools.proto`. The provider,
+base model, agent, depth, interaction and Actions flags, effective Code Mode and
+optional context capacity describe the request. The capacity is the whole
+window. Each optional candidate has an opaque nonzero `tool_ref`, displayed
+name, description and estimated cost including its input schema. The schema,
+history, arguments and tool results stay out of this call.
+
+Return `ToolSelection.Preserve` to keep the list or `Select` with a set of
+references from this call. An empty set removes every optional tool. The host
+keeps its original order and mandatory declarations. A missing decision or a
+zero, duplicate or unknown reference fails the decision. With no candidates
+the host skips the call. It can reuse a successful selection within a turn
+while its inputs and authorization stay valid.
+
+For large catalogs, offer a [stream](#pure-decision-streams) on the same mount
+with the same exact specification. Hya checks the encoded request and room for
+a complete reply before dispatch, including the process envelope and base64.
+If either exceeds unary capacity, the stream carries one `SelectRequest.input`
+and one `SelectResponse.decision` across as many records as needed. Unsupported
+streaming stops that request. A dispatched unary call never retries as a stream.
+
+Each [chat parameter hook](plugins-and-hooks.md#lifecycle-hooks-reference)
+can further reduce this round's tools. A direct call from the model must match
+a displayed name in the actual request. An unoffered call gets a paired
+`TOOL_UNAVAILABLE` result before provider lookup or tool hooks. Offered calls
+still undergo normal permission checks. Subsequent rounds start from the
+selector's result and run the hooks again.
+
+### Pure decision streams
+
+For a streaming decision, expose the exact contract at the matching point. In Rust use `MountBuilder::exclusive(point, handle).contract(spec).pure_mode().with_streams()` and implement `CapabilityProvider.OpenStream` (112 revision 2). If a service owns the workers, declare it, add `.needs_start()`, hand off both conduit IDs and the stream ID to a running worker, then accept with the exact spec. In a process bundle use `streams: true` in the manifest and `supports_stream: true` in the pure mount returned by initialization. Check the exact spec and call `stream.accept()` before waiting for data. No callback token, session, cursor or opening metadata is supplied.
+
+Use lossless ordered DATA records with flags zero. Each direction starts at sequence 1. Native workers use the accepted stream ID and local conduit session number 1. ProcessBus uses `payload_base64` and numbers the end frame after the last data frame. Respect both byte and record credit. Hya targets 64 KiB or the peer's smaller record or initial byte limit. A slow reader stops the writer. The host sets no time limit for the handshake or the decision. It ends a call early only when the user cancels, the grant is revoked or the run's time budget ends.
+
+An item starts with the nonzero field number of the operation's protobuf `oneof` (one byte), followed by the body size (four bytes, unsigned little endian). For a message field the body is that message encoded as protobuf. A bytes field carries its raw bytes. Omit the outer protobuf key and length. For example, field 3 with an empty body is `03 00 00 00 00`. The protocol permits multiple items per record and arbitrary splits inside headers and bodies. Decode text and messages only after receiving the declared number of bytes. Flush the last partial record at each phase boundary. Count headers and bodies against the output limit across all phases.
+
+Send a complete terminal decision and finish the output direction before waiting for the host to finish sending. A process calls `stream.end()` and a native worker closes its send conduit. An end without any reply reports an execution failure, as an `INTERNAL` error does, so `on_failure = "builtin"` can recover it. A truncated reply, a missing record, a transport close without EOF or extra data after a terminal decision invalidates the operation. Dropping the call closes both directions.
+
+### Context construction
+
+The [context slot](../reference/configuration.md#context-builder) uses the pure, bidirectional `engine.context/build` contract. Register `hya_bus::engine::context_build()` in Rust or `CONTEXT_BUILD` in ProcessBus. A Rust worker passes the stream and its [service cache](native-abi.md) to `engine_stream::context::serve(stream, &cache, build)`. A process handler calls `service.serve(stream, build)` on one `ContextService` per instance from `bundle/shared/hya-bus-process/context.ts`. Both receive complete authorized inputs, including inline media. They never resolve external URLs or expose hidden provider state.
+
+The request follows `proto/hya/engine/context.proto`. Use the generated field tags with the [stream framing rules](#pure-decision-streams).
+
+1. `begin` gives the model, the context and output budgets when known, the overhead in tokens (including system and tools), and the tool, unit and message counts. Its transport-only `sync` identifies the candidate snapshot. If `replace_prompt` is true, read one UTF-8 `system` and the specified number of `tool` definitions. Each schema is JSON.
+2. Each `unit` is followed by its declared number of `layout` items. A layout gives the original source, rendered role, zero-based batch in the original row and references for plain text results in order. A single assistant row may have several batches. A notice can have user role.
+3. Skip the first `keep` batch bodies. Each `message` starts the next batch body in layout order. Parts are UTF-8 `text`, replayable `reasoning`, `media` followed by `data`, or `call`. A completed call is followed by `output_text` or `output_json`. An error is followed by `error`. Structured inputs, results and error values use JSON bytes. `input_end` finishes this upload.
+4. On a cache miss, request the missing prefix once as described below. Validate all counts and pairings before calling the builder once.
+5. Return either a single `result` with `PRESERVE` or ordered `use` and `inject` items followed by a `result` with `COMPOSE`. Echo the 16-byte `target` and set `retained` only if the SDK kept this snapshot. An explicit execution failure is a single empty `failed` item. End the response direction after the terminal item.
+
+Each build opens a new stream. The first build in a turn, child or steering segment sends a full snapshot with `keep = 0`, no `base` and a complete prompt group. On later builds, `base` is an opaque 16-byte target from a previously acknowledged call in this scope. Take the matching snapshot when reading `begin`, keep its first `keep` bodies and append the new suffix. Reuse the prompt group unless replaced. Discard old references and layout even for an empty suffix.
+
+If the named snapshot is missing, finish reading the suffix first. Send and flush `need_base(target)` before any output. The host supplies the prompt group if omitted, then exactly the first `keep` bodies and `repair_end`. A peer cannot choose the range. Sending another item before the repair or requesting a second repair is invalid. A cancellation, revocation, invalid plan or missing EOF discards the candidate. A valid decision with `retained = false` forces a full upload next time.
+
+The SDK keeps only immutable bodies and prompt groups, subject to [the configured budget](../reference/configuration.md#context-builder). Rust charges allocated capacities and JS counts UTF-16 strings plus object allowances. Identifiers stay inside the transport. Never log, persist or expose them through a lookup API.
+
+A plan can use a group once. Keep required groups in order, including the effective summary, notices, current input, steering and dependent tool batches. Reorder optional groups only between fixed boundaries. Only a referenced plain-text result within its own group accepts a positive token limit. Insertions precede the active input and follow any summary. Each contains nonempty text with optional group references, including references to omitted history. References are local to this call. Hya attributes material to the selected bundle. It checks that the sources exist in this call but does not show them to the model. The builder cannot set roles, sign reasoning or authorize tools.
+
+The host fits tool feedback, runs the [scoped hook chain](plugins-and-hooks.md#scoped-chatparams-patches) once, estimates the edited request and checks each actual route's window. Retries reuse the request. The host discards the temporary view after the round. Replay recovers the original events. A request digest cannot reproduce temporary material.
+
+### Compaction
+
+Select one [compaction planner](../reference/configuration.md#compaction-planner) for two pure operations from `proto/hya/engine/compaction.proto`. Both require major 1, revision 1 and the exact generated digest. The host matches both to the same running instance. The native v3 and Bun ProcessBus test providers in `crates/hya-abi-v3-conformance/tests/fixtures/bus/` and `crates/hya-app/tests/fixtures/bus/engine.ts` exercise both operations.
+
+| Operation | Native | ProcessBus |
+| --- | --- | --- |
+| `engine.compaction/decide` | Offer `engine::compaction_decide()` and implement `Execute`. | Declare `COMPACTION_DECIDE`. Decode with `decideInput(bytes)` and reply with `thresholds(compact_above, checkpoint_at?)`. |
+| `engine.compaction/plan` | Mount `engine::compaction_plan()` with streams, accept in `OpenStream` and run `engine_stream::compaction::serve(io, plan)` in the worker. | Declare `COMPACTION_PLAN` with stream support. Pass the stream and callback to `servePlan(stream, plan)` from `bundle/shared/hya-bus-process/compaction.ts`. |
+
+The automatic check sends only the model, window, usage, overhead and algorithm settings. Both operations receive the bound `options_json` object or `{}` as UTF-8 bytes. The effective window accounts for the configured cap. The physical window is optional. Usage includes overhead and any last-round usage floor. Return a required `compact_above` in tokens and optionally `checkpoint_at`, each from zero through the effective window. Usage must strictly exceed the first threshold to trigger compaction. Reaching the second permits a goal reminder. Omit it to disable the reminder.
+
+The planner runs after ordinary rewriters when a legal cut remains. A manual request stops at the first successful rewriter. A model request skips the rewriters. Neither invokes `decide`. Use [pure decision stream framing](#pure-decision-streams) even for a small input.
+
+1. Read `begin`, then one `row` per visible message in order. Each `part` gives a reference and step. Read either a UTF-8 `text` item or a `tool` header, JSON `input_json` and its visible `output`. Pending and running tools have no output. A JSON result carries JSON bytes. All other outputs are UTF-8, including eviction notices. Hidden reasoning, signatures and refused turns are excluded.
+2. Read `cut` items in order of increasing removal, optional `previous_summary`, then `todo` and `file` items through `input_end`. References belong to this snapshot. A cut keeps the row at `kept_head` and later rows, and can also remove a completed prefix through `through_part` of the current assistant row. `retained_tokens` estimates the remaining context.
+3. Optionally send `need_summary` with a cut reference and system and user prompts. Flush the request and wait. Hya checks the window, authorization and budget, then runs the current model without tools. Read one `attempt` for this cut, followed by `summary_text` only when `has_text` is true. A second request must choose a strictly larger removal. The SDK calls the planner again with the same snapshot and appended attempts.
+4. Return one `no_change`, `fold` or explicit execution failure (`failed`) and finish sending. Only `fold` can change history. Select an offered cut and unique user and file references within the removed prefix. For the summary, choose `NONE`, `PREVIOUS` when present, `GENERATED` for the last nonempty attempt at that same cut, or `EXTRACT` with new text. Model-triggered folds require `NONE` and forbid `need_summary`. The model's own tool input stays in the retained step.
+
+The host verifies EOF, live authority, references and unchanged history before recording a marker. It escapes summary tags, applies the user-message and file limits and carries the active checklist. A failed exchange cannot commit a partial marker. Reported model usage is settled independently, including when the provider subsequently fails or returns `no_change`.
+
 ## Decorator Delegation (`invoke_next`) & Effect Ceiling Guard
 
 - **Stack delegation (`bus::invoke_next`):** The owner of an `ExclusiveStack` layer passes a call to the layer directly below its own, in the **same session-pinned snapshot**. See [Calling and delegating](#calling-and-delegating).
@@ -589,7 +779,7 @@ JS `mode: process` bundles speak full bidirectional `ProcessBus` v2 over stdio J
 <div id="bus-js-stream" data-tab="Streaming">
 
 - **Refuse (`streamOpen`):** Throw or reject before accepting. A `BusRpcError` sets the error reply (`data.bus_status` preserves `1..16`; `-32601` means unsupported).
-- **Accept (`streamOpen`):** Call `stream.accept()`, use the stream, or return. Accept explicitly before slow work, because the host waits a limited time.
+- **Accept (`streamOpen`):** Call `stream.accept()`, use the stream, or return. Accept explicitly before slow work, because the host waits a limited time unless the stream carries an [engine decision](#pure-decision-streams).
 - **End:** `for await (const frame of stream)` ends when the peer has sent its last frame. `await stream.end()` ends only the bundle's own direction, and `stream.close()` ends both.
 
 <details class="guide-detail">

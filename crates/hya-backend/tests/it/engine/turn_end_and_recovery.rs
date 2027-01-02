@@ -1544,6 +1544,7 @@ async fn spawn_fenced_turn(
     let e = Arc::clone(&engine);
     let turn = tokio::spawn(async move {
         let turn = DrivenTurn {
+            explicit_model: false,
             agent,
             binding,
             resolved: Some((agents, resources)),
@@ -1782,6 +1783,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
                     .run_driven_turn(
                         child,
                         DrivenTurn {
+                            explicit_model: false,
                             agent,
                             binding,
                             resolved: Some((agents, resources)),

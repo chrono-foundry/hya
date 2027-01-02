@@ -962,21 +962,30 @@ impl<E: RpcError> StdioTransport<E> {
         req_lim: usize,
         rep_lim: usize,
     ) -> Result<Value, E> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = self.prepare_request(method, params);
+        self.send_request(&request, req_lim, rep_lim).await
+    }
+
+    pub(crate) fn prepare_request(&self, method: &str, params: Value) -> JsonRpcRequest {
+        JsonRpcRequest::new(self.next_id.fetch_add(1, Ordering::SeqCst), method, params)
+    }
+
+    pub(crate) async fn send_request(
+        &self,
+        request: &JsonRpcRequest,
+        req_lim: usize,
+        rep_lim: usize,
+    ) -> Result<Value, E> {
+        let Some(id) = request.id.as_u64() else {
+            unreachable!("numeric client id")
+        };
         let (tx, rx) = oneshot::channel();
         let _p = self
             .closer
             .pending
             .register_with_limit(id, tx, rep_lim)
             .ok_or(codec::FrameError::Closed)?;
-        self.writer
-            .request(
-                &JsonRpcRequest::new(id, method, params),
-                rx,
-                req_lim,
-                Into::into,
-            )
-            .await
+        self.writer.request(request, rx, req_lim, Into::into).await
     }
 
     pub(crate) async fn call_with_limit(

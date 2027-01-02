@@ -2,13 +2,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::{fixture::engine, handle::SessionEngine};
 use crate::core_kernel::kernel::{
-    before_round, request::compacted_messages, rewrite_fixture::*, rewrite_now,
-    round::system_message_events,
+    request::compacted_messages, rewrite_fixture::*, round::system_message_events,
 };
 use crate::engine::bus::BusFrame;
-use crate::tool::rewrite::{
-    ModelHost, RewriteCtx, Rewriter, SessionLog, Summary, ToolError, Transcript,
-};
+use crate::tool::rewrite::{ModelHost, RewriteCtx, Rewriter, SessionLog, ToolError, Transcript};
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     AgentName, CompactionStrategy, Event, EventSeq, Message, MessageId, ModelRef, Part, PartId,
@@ -100,7 +97,13 @@ async fn slow_summary_respects_turn_cancellation_and_the_run_budget() {
         cancel: Some(&cancel),
         errors: &HostErrors::default(),
     };
-    let summarize = || models.summarize_window(&model, "system", "history");
+    let summarize = async || {
+        let mut reported = None;
+        models
+            .summarize_window(&model, "system".into(), "history".into(), &mut reported)
+            .await
+            .map(|text| (text, reported))
+    };
     for budget in [None, Some(Duration::from_secs(800))] {
         let summary = RunContext::new(budget).scope(summarize()).await.unwrap();
         assert_eq!(summary, (Some("handoff".into()), Some(usage)));
@@ -113,7 +116,7 @@ async fn slow_summary_respects_turn_cancellation_and_the_run_budget() {
         assert_eq!(start.elapsed().as_secs(), wait);
     }
 
-    let mut pending = summarize();
+    let mut pending = std::pin::pin!(summarize());
     assert!(futures::poll!(&mut pending).is_pending());
     cancel.cancel();
     assert!(matches!(
@@ -134,9 +137,10 @@ impl ModelHost for StalledSummarizer {
     fn summarize_window<'a>(
         &'a self,
         _: &'a ModelRef,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<Summary, ToolError>> {
+        _: String,
+        _: String,
+        _: &'a mut Option<TokenUsage>,
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
         Box::pin(std::future::pending())
     }
 }
@@ -666,3 +670,5 @@ async fn assert_fork_usage_after_harness_compaction(
         assert_eq!(accounting.tokens_in_use(&fork_messages, true), source_use);
     }
 }
+
+mod injected;

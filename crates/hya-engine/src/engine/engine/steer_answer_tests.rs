@@ -136,15 +136,15 @@ impl Tool for SpawnChild {
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
-        _: serde_json::Value,
+        input: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<serde_json::Value, ToolError>> {
         Box::pin(async move {
             let req = NestedAgentRunRequest {
                 agent: "reviewer".into(),
                 prompt: "start".into(),
                 description: None,
-                model: None,
-                effort: None,
+                model: input["model"].as_str().map(str::to_owned),
+                effort: input["effort"].as_str().map(str::to_owned),
                 timeout_secs: None,
             };
             let out = ctx.nested.run_agent(req).await?;
@@ -290,6 +290,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
             })
         });
         let turn = DrivenTurn {
+            explicit_model: false,
             agent: agent.clone(),
             binding,
             resolved: None,
@@ -737,4 +738,66 @@ async fn a_nested_child_refused_for_capacity_makes_the_parent_back_off() {
         matches!(&res, Err(CoreError::Tool(t)) if matches!(&**t, ToolError::Overloaded(_))),
         "{res:?}"
     );
+}
+
+#[tokio::test]
+async fn nested_effort_parameter_wins_and_inheritance_keeps_only_the_parent_model() {
+    use crate::provider::ReasoningEffort as E;
+    for (input, expected) in [
+        (json!({}), E::Medium),
+        (json!({"model":"fake/a#low"}), E::Low),
+        (
+            json!({"model":"fake/a#high","effort":"minimal"}),
+            E::Minimal,
+        ),
+        (json!({"model":"fake/a#low","effort":"ultra"}), E::Medium),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = stand_in_registry();
+        registry
+            .register_with_permission(Arc::new(SpawnChild), ToolPermission::Task)
+            .unwrap();
+        let provider = Arc::new(
+            FakeProvider::scripted_turns(vec![
+                FakeStep::tool_round("spawn_child", input.clone()),
+                FakeStep::text_round("reviewed"),
+                FakeStep::text_round("done"),
+            ])
+            .with_reasoning_default(E::High),
+        );
+        let engine = SessionEngine::new(
+            crate::store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(provider.clone())),
+            runtime(registry),
+            PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0,
+            EventBus::default(),
+        );
+        engine
+            .runtime_registry()
+            .publish_agent_effort_configuration(
+                [("reviewer".into(), E::Medium)].into_iter().collect(),
+            );
+        let agent = fixture::agent("resident", "fake/a#max", dir.path().to_path_buf());
+        let s = engine
+            .create(fixture::project(
+                None,
+                agent.name.clone(),
+                agent.model.clone(),
+                agent.workdir.to_string_lossy().into_owned(),
+            ))
+            .await
+            .unwrap();
+        let parent = admit_prompt(&engine, s, "spawn").await;
+        engine
+            .run_admitted_turn(parent, &agent, CancellationToken::new(), &[], None, None)
+            .await
+            .unwrap();
+        let requests = provider.requests();
+        assert_eq!(
+            requests.iter().map(|r| r.reasoning).collect::<Vec<_>>(),
+            [Some(E::Max), Some(expected), Some(E::Max)],
+            "{input}"
+        );
+        assert_eq!(requests[1].model.as_str(), "fake/a");
+    }
 }

@@ -1025,14 +1025,21 @@ impl HookChain {
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
     ) {
-        self.chat_params_with_edits(ctx, req).await;
+        self.chat_params_with_edits(ctx, req, false, false, None)
+            .await;
     }
     pub async fn chat_params_with_edits(
         &self,
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
+        fixed_model: bool,
+        protect_effort: bool,
+        required_tools: Option<&[hya_domain::domain::ToolName]>,
     ) -> chat_params::ChatParamsEdits {
         let mut st = ChatParamsState::new(req);
+        st.fixed_model = fixed_model;
+        st.protect_effort = protect_effort;
+        st.required_tools = required_tools;
         for &idx in self.subscribed(HookPoint::ChatParams) {
             let e = &self.entries[idx];
             if let Some(h) = e
@@ -1041,25 +1048,46 @@ impl HookChain {
                 .or_else(|| e._owner.as_deref().and_then(|o| o.chat_params_hook()))
             {
                 h.patch_chat_params(&ctx, &mut st).await;
-                continue;
+            } else {
+                let (scope, scalars) = (e.chat_params_scope, st.scalar_params());
+                let mut params = scalars.clone();
+                st.add_history_if(scope, &mut params, |_| true);
+                let inp = NativeChatParamsInput {
+                    session: ctx.session,
+                    root_session: ctx.root_session,
+                    agent: ctx.agent.clone(),
+                    message: ctx.message,
+                    params: Value::Object(params),
+                };
+                if let Err(err) = e
+                    .hook
+                    .chat_params(inp)
+                    .await
+                    .and_then(|o| st.apply_native_patch(scope, &scalars, o))
+                {
+                    warn_id(e.hook.id(), "chat.params", &err);
+                }
             }
-            let (scope, scalars) = (e.chat_params_scope, st.scalar_params());
-            let mut params = scalars.clone();
-            st.add_history_if(scope, &mut params, |_| true);
-            let inp = NativeChatParamsInput {
-                session: ctx.session,
-                root_session: ctx.root_session,
-                agent: ctx.agent.clone(),
-                message: ctx.message,
-                params: Value::Object(params),
-            };
-            if let Err(err) = e
-                .hook
-                .chat_params(inp)
-                .await
-                .and_then(|o| st.apply_native_patch(scope, &scalars, o))
-            {
-                warn_id(e.hook.id(), "chat.params", &err);
+            if std::mem::take(&mut st.ignored_tools) {
+                tracing::warn!(
+                    hook_id = e.hook.id(),
+                    point = "chat.params",
+                    "ignored a tool patch that changed a declaration, order or required tool"
+                );
+            }
+            if std::mem::take(&mut st.ignored_model) {
+                tracing::warn!(
+                    hook_id = e.hook.id(),
+                    point = "chat.params",
+                    "ignored a change to a fixed model"
+                );
+            }
+            if std::mem::take(&mut st.ignored_effort) {
+                tracing::warn!(
+                    hook_id = e.hook.id(),
+                    point = "chat.params",
+                    "ignored a change to protected reasoning effort"
+                );
             }
         }
         st.finish()
@@ -1862,6 +1890,132 @@ mod tests {
                 "{out:?}"
             );
         }
+    }
+
+    #[test]
+    fn protected_chat_effort_survives_each_scalar_and_history_patch() {
+        use crate::provider::ReasoningEffort::{High, Low};
+        let mut req = crate::provider::CompletionRequest {
+            model: ModelRef::new("p/a#high"),
+            reasoning: Some(High),
+            system: None,
+            tools: vec![],
+            messages: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let mut state = ChatParamsState::new(&mut req);
+        state.protect_effort = true;
+        state.patch_scalars(ChatParamsScalarPatch {
+            model: Some(ModelRef::new("p/a")),
+            reasoning: Some(None),
+            temperature: Some(Some(0.25)),
+            ..Default::default()
+        });
+        assert_eq!(state.request().model.as_str(), "p/a#high");
+        assert_eq!(state.request().reasoning, Some(High));
+        state
+            .apply_patch(
+                ChatParamsScope::FullHistory,
+                json!({"model":"p/b#low","reasoning_effort":"bogus","system":"kept"}),
+            )
+            .unwrap();
+        assert_eq!(state.request().model.as_str(), "p/b");
+        state.patch_scalars(ChatParamsScalarPatch {
+            reasoning: Some(Some(Low)),
+            ..Default::default()
+        });
+        assert_eq!(state.request().reasoning, Some(High));
+        assert_eq!(state.request().temperature, Some(0.25));
+        assert_eq!(state.request().system.as_deref(), Some("kept"));
+        assert!(state.ignored_effort);
+    }
+
+    #[test]
+    fn a_fixed_model_survives_a_patch_that_keeps_its_other_fields() {
+        let mut req = crate::provider::CompletionRequest {
+            model: ModelRef::new("p/a"),
+            reasoning: None,
+            system: None,
+            tools: vec![],
+            messages: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let mut state = ChatParamsState::new(&mut req);
+        state.fixed_model = true;
+        for model in ["p/b", "p/a#high"] {
+            state
+                .apply_patch(
+                    ChatParamsScope::ParamsOnly,
+                    json!({"model":model,"system":"kept"}),
+                )
+                .unwrap();
+            assert!(std::mem::take(&mut state.ignored_model));
+            assert_eq!(state.request().model.as_str(), "p/a");
+            assert_eq!(state.request().system.as_deref(), Some("kept"));
+        }
+    }
+
+    #[test]
+    fn protected_tools_can_only_shrink_and_a_bad_patch_keeps_other_fields() {
+        let schema = |n: &str| crate::fixtures::object_tool(n, n);
+        let original = vec![schema("read"), schema("todo"), schema("glob")];
+        let mut req = crate::provider::CompletionRequest {
+            tools: original.clone(),
+            model: ModelRef::new("test/model"),
+            system: None,
+            messages: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            reasoning: None,
+            headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let required = [original[1].name.clone()];
+        let mut state = ChatParamsState::new(&mut req);
+        state.required_tools = Some(&required);
+        let keep = &original[1..];
+        state.replace_tools(keep.to_vec());
+        let mut changed = keep.to_vec();
+        changed[1].input_schema = json!({"type":"number"});
+        for invalid in [
+            original.clone(),
+            vec![schema("glob")],
+            vec![schema("glob"), schema("todo")],
+            vec![schema("todo"), schema("glob"), schema("glob")],
+            changed,
+        ] {
+            state.replace_tools(invalid);
+            assert!(std::mem::take(&mut state.ignored_tools));
+            assert_eq!(state.request().tools, keep);
+        }
+        for value in [json!([{"bad":true}]), json!(original)] {
+            state
+                .apply_patch(
+                    ChatParamsScope::FullHistory,
+                    json!({"system":"ok","tools":value}),
+                )
+                .unwrap();
+            assert_eq!(state.request().tools, keep);
+            assert_eq!(state.request().system.as_deref(), Some("ok"));
+            assert!(std::mem::take(&mut state.ignored_tools));
+        }
+        state
+            .apply_patch(
+                ChatParamsScope::FullHistory,
+                json!({"tools":[schema("todo")]}),
+            )
+            .unwrap();
+        assert_eq!(state.request().tools, [schema("todo")]);
+        assert_eq!(state.finish().tools.unwrap(), original);
     }
 
     #[test]

@@ -677,6 +677,10 @@ struct EffortProvider(Arc<Mutex<Vec<CompletionRequest>>>);
 #[async_trait]
 impl Provider for EffortProvider {
     crate::doubles::provider!("effort", streaming_tool_calls: true, reasoning_request: true);
+    fn supports_reasoning_effort(&self, _: &ModelRef, _: ReasoningEffort) -> Option<bool> {
+        // This recorder handles Off explicitly, separately from an absent field.
+        Some(true)
+    }
     fn reasoning_default(&self, model: &ModelRef) -> Option<ReasoningEffort> {
         let base = model
             .as_str()
@@ -756,6 +760,10 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
         (&json!("none"), &json!("EFFORT_SOURCE_SUFFIX"))
     );
 
+    assert_eq!(
+        requests.lock().unwrap().last().unwrap().reasoning,
+        Some(ReasoningEffort::Off)
+    );
     let _ = ok_patch(&app, &uri, json!({"model": "effort/fake#bogus"})).await;
     run_prompt(&app, &session, "go").await;
     assert_eq!(requests.lock().unwrap().last().unwrap().reasoning, None);

@@ -6,7 +6,7 @@ use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     ActorClaim, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Projection,
-    SessionId,
+    SessionId, TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -21,19 +21,11 @@ use crate::engine::hooks::{
 };
 use crate::provider::{CompletionRequest, ModelRouting, ProviderError, router::ResolvedRoute};
 use crate::tool::rewrite::{
-    CompactionEnd, CompactionHooks, ModelHost, ModelWindow, SessionLog, Summary, ToolError,
-    Transcript, effective_compact_window,
+    CompactionEnd, CompactionHooks, ModelHost, ModelWindow, SessionLog, ToolError, Transcript,
+    effective_compact_window,
 };
 
-pub(in crate::engine::engine) fn model_window(
-    r: &dyn ModelRouting,
-    m: &ModelRef,
-    cap: u32,
-) -> Option<ModelWindow> {
-    r.route(m).as_deref().map(|r| resolved_window(r, cap))
-}
-
-pub(super) fn resolved_window(route: &ResolvedRoute, cap: u32) -> ModelWindow {
+pub(in crate::engine::engine) fn resolved_window(route: &ResolvedRoute, cap: u32) -> ModelWindow {
     let c = route.capabilities();
     ModelWindow {
         max_context: effective_compact_window(c.max_context, cap),
@@ -55,7 +47,10 @@ impl HostErrors {
         self.0
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
-            .unwrap_or_else(|| e.into())
+            .unwrap_or_else(|| match e {
+                ToolError::Cancelled => CoreError::Cancelled,
+                other => other.into(),
+            })
     }
 }
 
@@ -79,7 +74,18 @@ impl SessionLog for TurnLog<'_> {
         Box::pin(async move {
             // A cancelled summarizer can return no summary; do not persist the
             // fallback compaction (or a bundle's staged rewrite) for that turn.
-            if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+            if self.cancel.is_some_and(CancellationToken::is_cancelled)
+                && !evs.iter().all(|e| {
+                    matches!(
+                        e,
+                        Event::UsageRecorded {
+                            purpose: hya_domain::domain::UsagePurpose::Compaction,
+                            message: None,
+                            ..
+                        }
+                    )
+                })
+            {
                 return Err(self.errors.record(CoreError::Cancelled));
             }
             self.engine
@@ -179,25 +185,26 @@ impl ModelHost for TurnModels<'_> {
     fn summarize_window<'a>(
         &'a self,
         model: &'a ModelRef,
-        system: &'a str,
-        user: &'a str,
-    ) -> BoxFuture<'a, Result<Summary, ToolError>> {
+        system: String,
+        user: String,
+        reported: &'a mut Option<TokenUsage>,
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
         Box::pin(async move {
             // The provider enforces stream timeouts. Only a run deadline limits
             // the total time a live summary may take.
             let budget = crate::tool::deadline::current().map(|d| d.remaining() / 4);
             let cancel = self.cancel.cloned().unwrap_or_default();
             if cancel.is_cancelled() || budget.is_some_and(|b| b < Duration::from_secs(5)) {
-                return Ok((None, None));
+                return Ok(None);
             }
             let req = CompletionRequest {
                 model: model.clone(),
-                system: Some(system.to_string()),
+                system: Some(system),
                 messages: vec![Message::User {
                     id: MessageId::new(),
                     parts: vec![Part::Text {
                         id: PartId::new(),
-                        text: user.to_string(),
+                        text: user,
                     }],
                 }],
                 tools: Vec::new(),
@@ -208,7 +215,6 @@ impl ModelHost for TurnModels<'_> {
                 account_selector: None,
                 skip_transient_retry: false,
             };
-            let mut tokens = None;
             let run = async {
                 let _permit = self
                     .engine
@@ -247,7 +253,12 @@ impl ModelHost for TurnModels<'_> {
                             finish: r,
                             tokens: t,
                             ..
-                        } => (finish, tokens) = (Some(r), t),
+                        } => {
+                            finish = Some(r);
+                            if t.is_some() {
+                                *reported = t;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -268,7 +279,7 @@ impl ModelHost for TurnModels<'_> {
                 () = cancel.cancelled() => None,
                 text = summary => text,
             };
-            Ok((text, tokens))
+            Ok(text)
         })
     }
 }

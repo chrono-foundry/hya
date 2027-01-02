@@ -31,6 +31,7 @@ code-mode = ["hya-bus-host/code-mode"]
 native-v3 = ["hya-bus-host/native-v3", "dep:hya-native-v3-wire"]
 
 [dependencies]
+prost.workspace = true
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
@@ -73,5 +74,4 @@ axum = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-prost = { workspace = true }
 hya-model.workspace = true
