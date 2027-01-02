@@ -250,7 +250,36 @@ impl Drop for EngineCall<'_> {
     }
 }
 
+// A validated spec has at most two 64-byte names and one 32-byte digest.
+// Both protobuf and protojson fit the control frame even at the inline
+// binary limit. Larger bodies require a negotiated opaque attachment.
+const _: () = assert!(BINARY_MAX_PAYLOAD.div_ceil(3) * 4 + 4096 <= HOST_MESSAGE_BYTES);
+
 impl Endpoint for Provider {
+    fn execute_if_fits<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: &'a Spec,
+        body: bus::UnaryPayload<'a>,
+    ) -> BoxFuture<'a, Result<Option<Reply>, Error>> {
+        Box::pin(async move {
+            if body.input_bytes.max(body.reply_bytes) > BINARY_MAX_PAYLOAD
+                && !self
+                    .generation
+                    .upgrade()
+                    .ok_or(Error::Unavailable)?
+                    .loaded
+                    .description
+                    .bus_attachments
+            {
+                return Ok(None);
+            }
+            self.execute(ctx, Some(spec), (body.encode)())
+                .await
+                .map(Some)
+        })
+    }
+
     fn bind_pure(self: Arc<Self>) -> Result<Arc<dyn Endpoint>, Error> {
         Ok(self.pin()?)
     }

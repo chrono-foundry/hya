@@ -480,7 +480,49 @@ impl ProcessEndpoint {
     }
 }
 
+impl PureProcess {
+    fn reply(&self, raw: Value) -> Result<Reply, Error> {
+        if self.0.is_closed() {
+            return Err(Error::Unavailable);
+        }
+        let reply: BusInvokeReply = serde_json::from_value(raw).map_err(|_| Error::BadReply)?;
+        if reply.payload.is_some() {
+            return Err(Error::BadReply);
+        }
+        let payload =
+            decode_payload(&None, reply.payload_base64.as_deref()).map_err(|_| Error::BadReply)?;
+        Ok(Reply {
+            payload,
+            events: Vec::new(),
+        })
+    }
+}
+
 impl Endpoint for PureProcess {
+    fn execute_if_fits<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: &'a Spec,
+        body: bus::UnaryPayload<'a>,
+    ) -> BoxFuture<'a, Result<Option<Reply>, Error>> {
+        Box::pin(async move {
+            let budget = call_budget(ctx.deadline_mono_ns, INVOKE_TIMEOUT)?;
+            if self.0.is_closed() {
+                return Err(Error::Unavailable);
+            }
+            let params =
+                json!({"exact":spec_to_wire(spec.clone()),"call_chain_id":ctx.call_chain.id});
+            self.0
+                .try_bus_invoke_binary(params, budget, body.input_bytes, body.reply_bytes, || {
+                    base64::engine::general_purpose::STANDARD.encode((body.encode)())
+                })
+                .await
+                .map_err(|e| plugin_error_to_bus(e, false))?
+                .map(|raw| self.reply(raw))
+                .transpose()
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
@@ -504,19 +546,7 @@ impl Endpoint for PureProcess {
                 .bus_invoke(params, budget)
                 .await
                 .map_err(|e| plugin_error_to_bus(e, false))?;
-            if self.0.is_closed() {
-                return Err(Error::Unavailable);
-            }
-            let reply: BusInvokeReply = serde_json::from_value(raw).map_err(|_| Error::BadReply)?;
-            if reply.payload.is_some() {
-                return Err(Error::BadReply);
-            }
-            let payload = decode_payload(&None, reply.payload_base64.as_deref())
-                .map_err(|_| Error::BadReply)?;
-            Ok(Reply {
-                payload,
-                events: Vec::new(),
-            })
+            self.reply(raw)
         })
     }
 }

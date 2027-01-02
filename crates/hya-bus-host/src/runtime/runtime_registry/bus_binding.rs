@@ -201,6 +201,28 @@ impl BoundStream {
 }
 
 impl BoundOperation {
+    /// None means no call was made and the operation requires a stream.
+    pub async fn invoke_if_fits(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+        deadline_mono_ns: u64,
+        body: crate::hya_bus::UnaryPayload<'_>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if body.input_bytes.max(body.reply_bytes) > MAX_PAYLOAD {
+            return Ok(None);
+        }
+        let ctx = self.context(session, cancel.child_token(), deadline_mono_ns)?;
+        let _cancel_on_drop = ctx.cancel.clone().drop_guard();
+        let result = tokio::select! {
+            biased;
+            ()=cancel.cancelled()=>return Err(Error::Cancelled),
+            result=self.endpoint.execute_if_fits(ctx,&self.spec,body)=>result?,
+        };
+        self.check_live()?;
+        result.map(Self::pure_reply).transpose()
+    }
+
     /// The caller owns session admission, cancellation and the absolute deadline.
     pub async fn invoke(
         &self,
@@ -220,6 +242,10 @@ impl BoundOperation {
             result = self.endpoint.execute(ctx, Some(&self.spec), payload) => result?,
         };
         self.check_live()?;
+        Self::pure_reply(reply)
+    }
+
+    fn pure_reply(reply: crate::hya_bus::Reply) -> Result<Vec<u8>, Error> {
         if !reply.events.is_empty() {
             return Err(Error::PureEvents);
         }

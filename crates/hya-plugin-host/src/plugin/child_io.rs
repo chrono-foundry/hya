@@ -962,21 +962,30 @@ impl<E: RpcError> StdioTransport<E> {
         req_lim: usize,
         rep_lim: usize,
     ) -> Result<Value, E> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = self.prepare_request(method, params);
+        self.send_request(&request, req_lim, rep_lim).await
+    }
+
+    pub(crate) fn prepare_request(&self, method: &str, params: Value) -> JsonRpcRequest {
+        JsonRpcRequest::new(self.next_id.fetch_add(1, Ordering::SeqCst), method, params)
+    }
+
+    async fn send_request(
+        &self,
+        request: &JsonRpcRequest,
+        req_lim: usize,
+        rep_lim: usize,
+    ) -> Result<Value, E> {
+        let Some(id) = request.id.as_u64() else {
+            unreachable!("numeric client id")
+        };
         let (tx, rx) = oneshot::channel();
         let _p = self
             .closer
             .pending
             .register_with_limit(id, tx, rep_lim)
             .ok_or(codec::FrameError::Closed)?;
-        self.writer
-            .request(
-                &JsonRpcRequest::new(id, method, params),
-                rx,
-                req_lim,
-                Into::into,
-            )
-            .await
+        self.writer.request(request, rx, req_lim, Into::into).await
     }
 
     pub(crate) async fn call_with_limit(
@@ -1000,6 +1009,25 @@ impl<E: RpcError> StdioTransport<E> {
         rep_limit: usize,
         wait: bool,
     ) -> Result<Value, E> {
+        self.call_prepared(
+            self.prepare_request(method, params),
+            timeout,
+            req_limit,
+            rep_limit,
+            wait,
+        )
+        .await
+    }
+
+    pub(crate) async fn call_prepared(
+        &self,
+        request: JsonRpcRequest,
+        timeout: Duration,
+        req_limit: usize,
+        rep_limit: usize,
+        wait: bool,
+    ) -> Result<Value, E> {
+        let method = request.method.as_str();
         let _p = if wait {
             let tok = self.closer.token.clone();
             Some(tokio::select! {
@@ -1015,17 +1043,14 @@ impl<E: RpcError> StdioTransport<E> {
                 .try_acquire(method)
                 .map_err(|_| E::overloaded())?
         };
-        tokio::time::timeout(
-            timeout,
-            self.request_once(method, params, req_limit, rep_limit),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            if matches!(method, rpc::METHOD_INITIALIZE | rpc::METHOD_SHUTDOWN) {
-                self.closer.close(codec::FrameError::Closed.into());
-            }
-            Err(E::timeout(method))
-        })
+        tokio::time::timeout(timeout, self.send_request(&request, req_limit, rep_limit))
+            .await
+            .unwrap_or_else(|_| {
+                if matches!(method, rpc::METHOD_INITIALIZE | rpc::METHOD_SHUTDOWN) {
+                    self.closer.close(codec::FrameError::Closed.into());
+                }
+                Err(E::timeout(method))
+            })
     }
 
     pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), E> {

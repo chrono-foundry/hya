@@ -144,6 +144,14 @@ impl From<Vec<u8>> for Reply {
     }
 }
 
+/// Reserve enough wire space for the request and any legal selection
+/// before choosing unary. The payload stays borrowed until dispatch.
+pub struct UnaryPayload<'a> {
+    pub input_bytes: usize,
+    pub reply_bytes: usize,
+    pub encode: &'a (dyn Fn() -> Vec<u8> + Sync),
+}
+
 /// An adapter owns activation, the checks at the dispatch boundary and
 /// validation of the provider response. It must not rebind by logical name.
 /// A system mount is called without a contract.
@@ -152,6 +160,21 @@ pub trait Endpoint: Send + Sync {
     /// that can attest pure execution can supply a binding.
     fn bind_pure(self: Arc<Self>) -> Result<Arc<dyn Endpoint>, Error> {
         Err(Error::Incompatible)
+    }
+
+    /// Only a pre-dispatch size check may return None. In particular, never
+    /// turn a provider error into a second invocation over a stream.
+    fn execute_if_fits<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: &'a Spec,
+        body: UnaryPayload<'a>,
+    ) -> BoxFuture<'a, Result<Option<Reply>, Error>> {
+        Box::pin(async move {
+            self.execute(ctx, Some(spec), (body.encode)())
+                .await
+                .map(Some)
+        })
     }
 
     fn execute<'a>(

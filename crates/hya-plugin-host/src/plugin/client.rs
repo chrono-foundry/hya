@@ -46,6 +46,22 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+fn binary_invoke_fits(
+    request: &JsonRpcRequest,
+    input_bytes: usize,
+    reply_bytes: usize,
+) -> Result<bool, PluginError> {
+    use crate::plugin::child_io::codec::encode_frame;
+    // The encoded alphabet needs no JSON escaping. Include base64 padding
+    // and the terminating newline in both directions.
+    let fits = |header: usize, bytes: usize| {
+        header <= MAX_LINE_BYTES && bytes.div_ceil(3) <= (MAX_LINE_BYTES - header) / 4
+    };
+    let reply = JsonRpcResponse::ok(request.id.clone(), json!({"payload_base64":""}));
+    Ok(fits(encode_frame(request)?.len(), input_bytes)
+        && fits(encode_frame(&reply)?.len(), reply_bytes))
+}
+
 /// Reverse handler attached to a [`PluginClient`] for JS -> host `bus/*` requests.
 #[async_trait]
 pub trait BusReverseHandler: Send + Sync {
@@ -877,6 +893,28 @@ impl PluginClient {
         self.call(METHOD_BUS_INVOKE, params, timeout).await
     }
 
+    /// Size the two complete JSON-RPC lines under the actual reserved id.
+    /// None is only returned before dispatch, without materializing the body.
+    pub async fn try_bus_invoke_binary(
+        &self,
+        mut params: Value,
+        timeout: Duration,
+        input_bytes: usize,
+        reply_bytes: usize,
+        encode_base64: impl FnOnce() -> String,
+    ) -> Result<Option<Value>, PluginError> {
+        params["payload_base64"] = Value::String(String::new());
+        let mut request = self.io.prepare_request(METHOD_BUS_INVOKE, params);
+        if !binary_invoke_fits(&request, input_bytes, reply_bytes)? {
+            return Ok(None);
+        }
+        request.params["payload_base64"] = Value::String(encode_base64());
+        self.io
+            .call_prepared(request, timeout, MAX_LINE_BYTES, MAX_LINE_BYTES, false)
+            .await
+            .map(Some)
+    }
+
     /// Invoke a mount point on this JS `ProcessBus` v2 child with a scoped
     /// `host_capability` token bound for the duration of the call.
     pub async fn bus_invoke_scoped(
@@ -1148,6 +1186,38 @@ mod tests {
     use super::PluginClient;
 
     crate::plugin::stdio_tests::common_stdio_cases!(PluginClient, PluginError);
+
+    #[test]
+    fn binary_invoke_counts_rpc_id_padding_and_newline_in_both_directions() {
+        use super::{JsonRpcRequest, JsonRpcResponse, METHOD_BUS_INVOKE, binary_invoke_fits};
+        use crate::plugin::child_io::codec::{MAX_LINE_BYTES, encode_frame};
+        for id in [9, 10, 999, u64::MAX] {
+            let mut req = JsonRpcRequest::new(
+                id,
+                METHOD_BUS_INVOKE,
+                json!({
+                    "exact":{"namespace":"engine.tools","operation":"select","major":1,"revision":1,"schema_sha256":"ab".repeat(32)},
+                    "call_chain_id":"12345678-1234-1234-1234-123456789abc",
+                    "payload_base64":""
+                }),
+            );
+            let mut reply = JsonRpcResponse::ok(id, json!({"payload_base64":""}));
+            let capacity = |header: usize| (MAX_LINE_BYTES - header) / 4 * 3;
+            let input = capacity(encode_frame(&req).unwrap().len());
+            let output = capacity(encode_frame(&reply).unwrap().len());
+            assert!(binary_invoke_fits(&req, input, output).unwrap());
+            assert!(!binary_invoke_fits(&req, input + 1, output).unwrap());
+            assert!(!binary_invoke_fits(&req, input, output + 1).unwrap());
+            req.params["payload_base64"] = json!("AQID".repeat(input / 3));
+            reply.result.as_mut().unwrap()["payload_base64"] = json!("AQID".repeat(output / 3));
+            for len in [
+                encode_frame(&req).unwrap().len(),
+                encode_frame(&reply).unwrap().len(),
+            ] {
+                assert!((MAX_LINE_BYTES - 3..=MAX_LINE_BYTES).contains(&len));
+            }
+        }
+    }
 
     async fn oversized_tail_id_fails_only_its_pipelined_plugin_call() {
         use std::time::{Duration, Instant};
