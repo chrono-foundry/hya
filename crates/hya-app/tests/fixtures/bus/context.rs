@@ -345,3 +345,7 @@ async fn lost_context_decisions_never_reach_hooks_or_the_model() {
         );
     }
 }
+
+#[cfg(feature = "builtins")]
+#[path = "context_cost.rs"]
+mod cost;
