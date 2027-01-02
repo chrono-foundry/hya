@@ -1,7 +1,7 @@
 //! Test transcripts and rewrite plans shared by the pure kernel and the session tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
-use crate::tool::rewrite::{ModelHost, SessionLog, Summary, Transcript};
+use crate::tool::rewrite::{ModelHost, SessionLog, Transcript};
 use futures::future::BoxFuture;
 use hya_domain::domain::context::ReasoningReplayPolicy;
 use hya_domain::domain::{
@@ -107,10 +107,11 @@ impl ModelHost for FakeSummarizer {
     fn summarize_window<'a>(
         &'a self,
         _: &'a ModelRef,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<Summary, ToolError>> {
-        Box::pin(async move { Ok((self.0.clone(), None)) })
+        _: String,
+        _: String,
+        _: &'a mut Option<hya_domain::domain::TokenUsage>,
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async move { Ok(self.0.clone()) })
     }
 }
 pub(crate) fn seed_two_turns(session: SessionId, log: &MemLog) -> (MessageId, MessageId) {

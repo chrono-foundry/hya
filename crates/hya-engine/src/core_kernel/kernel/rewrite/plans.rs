@@ -3,7 +3,7 @@
 use super::{fixture::*, *};
 use crate::{
     modules::{FoldContent, FoldDecision, FoldInput, FoldSummary, ModuleError},
-    tool::rewrite::{ModelHost, Summary},
+    tool::rewrite::ModelHost,
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::{ModelRef, PartId, TokenUsage};
@@ -38,18 +38,20 @@ impl ModelHost for Summaries<'_> {
     fn summarize_window<'a>(
         &'a self,
         _: &'a ModelRef,
-        _: &'a str,
-        user: &'a str,
-    ) -> BoxFuture<'a, Result<Summary, ToolError>> {
+        _: String,
+        user: String,
+        reported: &'a mut Option<TokenUsage>,
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
         let mut seen = self.prompts.lock().unwrap();
         let text = self.replies[seen.len()].to_owned();
-        seen.push(user.to_owned());
+        seen.push(user);
         let usage = TokenUsage {
             input: 10,
             output: seen.len() as u64,
             ..Default::default()
         };
-        Box::pin(async move { Ok((Some(text), Some(usage))) })
+        *reported = Some(usage);
+        Box::pin(async move { Ok(Some(text)) })
     }
 }
 
@@ -388,4 +390,53 @@ async fn builtin_fits_a_long_prompt_to_the_physical_window() {
     let prompts = summaries.prompts.into_inner().unwrap();
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].contains("offline") && prompts[0].contains("preserve"));
+}
+
+#[tokio::test]
+async fn cancellation_after_report_before_eof_settles_once_without_a_marker() {
+    struct Draining;
+    impl ModelHost for Draining {
+        fn compact_window<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: &'a [Message],
+        ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+            unreachable!()
+        }
+        fn summarize_window<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: String,
+            _: String,
+            reported: &'a mut Option<TokenUsage>,
+        ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+            Box::pin(async move {
+                *reported = Some(TokenUsage {
+                    input: 131,
+                    output: 17,
+                    ..Default::default()
+                });
+                std::future::pending().await
+            })
+        }
+    }
+    let (s, model) = (SessionId::new(), ModelRef::new("p/m"));
+    let log = MemLog(Mutex::default());
+    let m = seed(s, &log);
+    let proj = log.snap();
+    let token = CancellationToken::new();
+    let transcript = MemTranscript(model.clone());
+    let cx = RewriteCtx {
+        models: Some(&Draining),
+        ..context(s, m, &model, &proj, &log, &transcript)
+    };
+    let mut fold = std::pin::pin!(run_rewrite(cx, &[], None, true, None, None, Some(&token)));
+    assert!(futures::poll!(&mut fold).is_pending());
+    token.cancel();
+    assert!(matches!(fold.await, Err(ToolError::Cancelled)));
+    let after = log.snap();
+    assert_eq!(after.session.messages, proj.session.messages);
+    let usage = after.session.usage.by_purpose[&UsagePurpose::Compaction];
+    assert_eq!((usage.input, usage.output), (131, 17));
+    assert_eq!(after.last_seq, proj.last_seq + 1);
 }

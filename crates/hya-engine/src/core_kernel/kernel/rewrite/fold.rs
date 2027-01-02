@@ -90,11 +90,11 @@ impl FoldHost<'_> {
         self.active()
     }
 
-    async fn summarize(&self, system: &str, user: &str) -> Result<Option<String>, ToolError> {
+    async fn summarize(&self, system: String, user: String) -> Result<Option<String>, ToolError> {
         if let Some(limit) = self.window.and_then(|w| w.physical_tokens) {
             let accounting = TokenAccounting::default();
             let t = accounting.tokenizer();
-            if t.count_text(system).saturating_add(t.count_text(user)) >= limit as usize {
+            if t.count_text(&system).saturating_add(t.count_text(&user)) >= limit as usize {
                 return Err(invalid());
             }
         }
@@ -102,7 +102,12 @@ impl FoldHost<'_> {
             return Ok(None);
         };
         let price = models.model_cost(self.model);
-        let (text, tokens) = models.summarize_window(self.model, system, user).await?;
+        let mut tokens = None;
+        let text = tokio::select! {
+            biased;
+            () = super::super::round::wait_preempt(self.cancel) => Err(ToolError::Cancelled),
+            result = models.summarize_window(self.model, system, user, &mut tokens) => result,
+        };
         if let Some(tokens) = tokens.filter(|t| !t.is_zero()) {
             // A later decision can fail, return NoChange, or never arrive.
             // Settle reported usage before waiting on it.
@@ -122,7 +127,7 @@ impl FoldHost<'_> {
                 .await?;
         }
         self.active()?;
-        Ok(text.filter(|t| !t.trim().is_empty()).map(|t| {
+        Ok(text?.filter(|t| !t.trim().is_empty()).map(|t| {
             if t.trim().len() == t.len() {
                 t
             } else {
@@ -179,7 +184,7 @@ impl FoldHost<'_> {
                         return Err(invalid());
                     }
                     self.check(snapshot.projection).await?;
-                    let text = self.summarize(&system, &user).await?;
+                    let text = self.summarize(system, user).await?;
                     attempts.push(FoldAttempt { cut_ref, text });
                 }
                 FoldDecision::Fold { cut_ref, content } => {

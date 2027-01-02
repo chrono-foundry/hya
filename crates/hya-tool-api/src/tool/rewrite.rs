@@ -66,8 +66,6 @@ pub trait SessionLog: Send + Sync {
 pub trait Transcript: Send + Sync {
     fn messages<'a>(&'a self, p: &'a Projection) -> BoxFuture<'a, Result<Vec<Message>, ToolError>>;
 }
-/// Summary text, if accepted, and the usage the summarizer call reported either way.
-pub type Summary = (Option<String>, Option<TokenUsage>);
 pub trait ModelHost: Send + Sync {
     fn compact_window<'a>(
         &'a self,
@@ -77,13 +75,16 @@ pub trait ModelHost: Send + Sync {
     fn model_cost(&self, _model: &ModelRef) -> Option<hya_model::provider::ModelCost> {
         None
     }
+    /// Transfer the prompts to the provider. Set reported usage as soon as
+    /// it arrives, even if the caller stops waiting before the stream ends.
     fn summarize_window<'a>(
         &'a self,
         _: &'a ModelRef,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<Summary, ToolError>> {
-        Box::pin(async { Ok((None, None)) })
+        _system: String,
+        _user: String,
+        _reported: &'a mut Option<TokenUsage>,
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async { Ok(None) })
     }
 }
 /// Dropped when the compaction that `CompactionHooks::before` announced ends:

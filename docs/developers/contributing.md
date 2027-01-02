@@ -77,6 +77,12 @@ billing, marker formatting and journal writes. Manual compaction skips
 `rewrite` tool bypasses the chain and can only keep its own summary in
 the retained step. Its plan must use `None` or return `NoChange`.
 
+A host implementing `hya_tool_api::tool::rewrite::ModelHost` receives owned
+system and user strings in `summarize_window`. Write usage into the supplied
+`&mut Option<TokenUsage>` as soon as the provider reports it. The engine
+settles that usage even if the operation is cancelled before stream EOF.
+Return the optional summary text separately.
+
 </div>
 
 <div id="arch-server" data-tab="Server">
