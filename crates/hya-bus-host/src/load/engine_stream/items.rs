@@ -178,6 +178,17 @@ impl<'a> Items<'a> {
         Ok(())
     }
 
+    /// During a host-only phase the peer must wait. Any new record,
+    /// disconnect or EOF invalidates the request in progress.
+    pub async fn interrupted(&mut self) -> Error {
+        self.records
+            .reader
+            .recv()
+            .await
+            .err()
+            .unwrap_or(Error::BadReply)
+    }
+
     /// The business layer has accepted one terminal item. Require EOF and
     /// reject any bytes left in this record or any subsequent record.
     pub async fn finish(mut self) -> Result<(), Error> {

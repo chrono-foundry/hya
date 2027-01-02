@@ -169,6 +169,7 @@ fn plugin_error_to_bus(error: PluginError, is_stream_open: bool) -> Error {
                 _ => Error::Refused,
             }
         }
+        PluginError::OversizedLine(_) => Error::Limit,
         PluginError::Timeout { .. } => Error::Deadline,
         PluginError::Json(_) => Error::BadReply,
         _ => Error::Unavailable,

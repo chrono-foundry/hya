@@ -345,7 +345,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         Err(e) => return Err(e.into()),
     }
     installed_refresh
-        .validate_modules(&engine.runtime_registry(), &settings.file.engine)
+        .validate_modules(&engine.runtime_registry(), &settings.file)
         .await?;
     #[cfg(all(unix, feature = "native-v3"))]
     let deferred_services_ready = {

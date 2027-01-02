@@ -1,18 +1,18 @@
 //! User-selected Engine Bus implementations. Only the host sees a session ID
 //! or an operation handle. The implementation receives its typed decision input.
+mod compaction;
 mod context;
 #[rustfmt::skip]
 pub(super) mod wire;
 
-use super::config::{
-    ContentGrants, ContentScope, EngineConfig, ModulePolicy, ModuleSlot, OnFailure,
-};
+use super::config::{ContentGrants, ContentScope, FileConfig, ModulePolicy, ModuleSlot, OnFailure};
 use crate::engine::{
     hya_bus::Error,
     runtime_registry::{BoundOperation, BoundStream, RuntimeSnapshot},
 };
 use crate::plugin::monotonic_ns;
 use futures::future::BoxFuture;
+use hya_bus_host::load::engine_stream::items::Items;
 use hya_bus_host::load::process_bus::{
     STATUS_ABORTED, STATUS_CANCELLED, STATUS_DEADLINE_EXCEEDED, STATUS_INTERNAL, STATUS_UNKNOWN,
 };
@@ -22,6 +22,7 @@ use hya_engine::modules::{
     RetryPhase, RetryPolicy,
 };
 use prost::Message;
+use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use wire::retry::{
@@ -83,15 +84,28 @@ impl Grants {
     pub(super) fn resolve(
         &mut self,
         publication: &RuntimeSnapshot,
-        config: &EngineConfig,
+        config_file: &std::path::Path,
+        user: &FileConfig,
         root: Option<SessionId>,
         defaults: &Arc<EngineModules>,
     ) -> Result<Arc<EngineModules>, String> {
+        let config = &user.engine;
         self.apply_permissions(&config.grants);
         let mut table = defaults.clone();
         for (&slot, id) in &config.modules {
             if id == "builtin" {
                 continue;
+            }
+            let injected = match slot {
+                ModuleSlot::Compaction => defaults.compaction.is_some(),
+                ModuleSlot::Context => defaults.context.is_some(),
+                ModuleSlot::Retry => defaults.retry.is_some(),
+            };
+            if injected {
+                return Err(format!(
+                    "engine.modules.{} ({id}) conflicts with a directly supplied implementation",
+                    slot.name()
+                ));
             }
             let policy = config.module_policy.get(&slot).copied().unwrap_or_default();
             let problem = |e: Error| format!("engine.modules.{} ({id}): {e}", slot.name());
@@ -101,6 +115,48 @@ impl Grants {
             }
             let official = catalog.is_official(id);
             match slot {
+                ModuleSlot::Compaction => {
+                    if !config.grants.allows(id, official, ContentScope::History) {
+                        return Err(problem(Error::Denied));
+                    }
+                    let decide = publication
+                        .bind_pure(id, &wire::compaction_decide())
+                        .map_err(|e| format!("{} (decide)", problem(e)))?;
+                    let plan = publication
+                        .bind_pure_stream(id, &wire::compaction_plan())
+                        .map_err(|e| format!("{} (plan)", problem(e)))?;
+                    if !decide.same_instance(&plan) {
+                        return Err(problem(Error::Incompatible));
+                    }
+                    let options = super::bundle_config::BundleConfigResolver::new(
+                        config_file.into(),
+                        BTreeMap::new(),
+                    )
+                    .with_inline(&user.bundles.inline)
+                    .location(id)
+                    .and_then(|loc| loc.compaction_options())
+                    .map_err(|e| format!("engine.modules.compaction ({id}): {e}"))?;
+                    if let Some(root) = root {
+                        let revoked = self
+                            .acquire(&config.grants, id, official, Some(ContentScope::History))
+                            .map_err(problem)?;
+                        let rpc = ExternalCompaction {
+                            policy: Unary {
+                                operation: decide,
+                                root,
+                                binding: policy.binding(
+                                    id,
+                                    revoked,
+                                    Duration::from_secs(120),
+                                    8 << 20,
+                                ),
+                            },
+                            plan,
+                            options,
+                        };
+                        Arc::make_mut(&mut table).compaction = Some(Arc::new(rpc));
+                    }
+                }
                 ModuleSlot::Context => {
                     if !config.grants.allows(id, official, ContentScope::Context) {
                         return Err(problem(Error::Denied));
@@ -141,6 +197,21 @@ impl Grants {
         }
         Ok(table)
     }
+}
+
+fn json(value: &Value) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(value).map_err(|_| Error::BadReply)
+}
+
+async fn send(io: &mut Items<'_>, tag: u8, message: impl Message) -> Result<(), Error> {
+    io.encode(tag, message.encoded_len(), |buf| message.encode_raw(buf))
+        .await
+}
+
+struct ExternalCompaction {
+    policy: Unary,
+    plan: BoundStream,
+    options: Vec<u8>,
 }
 
 struct Streaming {

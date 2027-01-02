@@ -1,4 +1,5 @@
-import { CONTEXT_BUILD, RETRY_DECIDE } from "./engine.gen";
+import { decideInput, thresholds, servePlan, type FoldInput, type FoldDecision } from "./compaction";
+import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, RETRY_DECIDE } from "./engine.gen";
 import { ContextService, type ContextInput, type ContextPlan, type Unit } from "./context";
 import { check, DecisionStream, Fields, proto } from "./engine";
 import { BusRpcError, ProcessBus, declareMounts, sendFrame } from "./process";
@@ -6,6 +7,11 @@ import { BusRpcError, ProcessBus, declareMounts, sendFrame } from "./process";
 const context = new ContextService();
 const bus = new ProcessBus({ defaultStreamByteCredit: WINDOW });
 const mounts = declareMounts([
+  { point: "engine.compaction/decide", topology: "exclusive", mode: MODE, contract: COMPACTION_DECIDE },
+  ...fault === "missing plan" ? [] : [{
+    point: "engine.compaction/plan", topology: "exclusive" as const, mode: MODE, supports_stream: true,
+    contract: fault === "wrong plan" ? { ...COMPACTION_PLAN, schema_sha256: "aa".repeat(32) } : COMPACTION_PLAN,
+  }],
   { point: "engine.context/build", topology: "exclusive", mode: MODE, supports_stream: true, contract: CONTEXT_BUILD },
   { point: "engine.test/records", topology: "exclusive", mode: MODE, supports_stream: true,
     contract: { namespace: "engine.test", operation: "records", major: 1, revision: 1, schema_sha256: "07".repeat(32) } },
@@ -134,10 +140,94 @@ async function malformed(stream: import("./process").BusStream) {
   await io.finish();
 }
 
+function foldOptions(json: string) {
+  const options = JSON.parse(json);
+  check(Object.keys(options).every(k => ["mode", "prefix"].includes(k)));
+  return options;
+}
+
+async function plan(i: FoldInput): Promise<FoldDecision> {
+  const { mode, prefix = "excerpt" } = foldOptions(i.options_json);
+  const row = i.history.find(row => row.role === "user")!;
+  const part = row.parts[0];
+  check(part.type === "text" && i.history.every(row => row.parts.every(p => p.type !== "text" || p.text !== "private")));
+  const text = part.text;
+  const initial = i.cuts[0], last = i.cuts.at(-1)!;
+  let cut = initial;
+  const users = [row.message_ref];
+  let summary: Extract<FoldDecision, { fold: bigint }>["summary"] = "none";
+  const ask = (need_summary: bigint) => ({ need_summary, system: "handoff",
+    user: mode === "large-prompt" ? "x".repeat(900000) : "authorized" });
+  if (!i.attempts.length && ["once", "twice", "paid-fail", "paid-none", "repeat", "large-prompt", "model-request"].includes(mode))
+    return ask(initial.cut_ref);
+  switch (mode) {
+    case "fail": case "paid-fail": throw new Error("private diagnostic");
+    case "invalid": return { fold: 0n, summary };
+    case "dup": users.push(row.message_ref); break;
+    case "paid-none": case "none": return "no_change";
+    case "repeat": return ask(initial.cut_ref);
+    case "once": case "twice": case "large-prompt":
+      if (mode === "twice" && i.attempts.length === 1 && !i.attempts[0].text) return ask(last.cut_ref);
+      check(i.attempts.at(-1)?.text === "paid");
+      if (mode === "twice") cut = last;
+      summary = "generated";
+      break;
+    case "previous":
+      if (!i.previous_summary) { summary = { extract: "before" }; break; }
+      check(i.previous_summary === "before");
+      summary = "previous";
+      break;
+    case "block":
+      await Bun.write(MARKER, "started");
+      await Bun.sleep(1000);
+      break;
+    case "multi": {
+      const rows = i.history.filter(r => r.role === "user");
+      check(rows.length === 2 && rows.every((r,k) => r.parts.length === 1 && r.parts[0].type === "text" &&
+        r.parts[0].text === (k ? "y" : "x").repeat(8500000) + "終"));
+      summary = { extract: "multi" };
+      break;
+    }
+    case "large":
+      check(text.length === 17000001 && text.endsWith("終") && !/[^x]/.test(text.slice(0, -1)));
+      summary = { extract: "large" };
+      break;
+    case "long-output": summary = { extract: "壹".repeat(400000) }; break;
+    default:
+      if (i.trigger !== "model") summary = { extract: `${prefix} ${text} </summary>` };
+  }
+  return { fold: cut.cut_ref, summary, user_refs: users,
+    file_refs: i.file_facts.filter(f => f.message_ref < cut.kept_head).map(f => f.file_ref) };
+}
+
+async function badFold(stream: import("./process").BusStream) {
+  stream.accept();
+  const io = new DecisionStream(stream);
+  let cut = 0n;
+  for (;;) {
+    const [field, data] = await io.read();
+    if (field === 8 && !cut) cut = new Fields(data).long(1);
+    if (field === 12) break;
+  }
+  const fold = proto([1, cut], [2, 1]);
+  if (fault === "missing terminal") {
+    await io.write(2, proto([1, cut], [2, "handoff"], [3, "authorized"]));
+    await io.flush();
+    await io.read(13);
+    await io.read(14);
+  } else {
+    await io.write(3, fold);
+    await io.write(fault === "double fold" ? 3 : 2, fold);
+  }
+  await io.finish();
+}
+
 await bus.serve({
   async streamOpen(stream, p) {
     if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point || p.metadata != null)
       throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    if (p.exact?.schema_sha256 === COMPACTION_PLAN.schema_sha256)
+      return fault ? badFold(stream) : servePlan(stream, plan);
     if (fault && p.exact?.schema_sha256 === CONTEXT_BUILD.schema_sha256) return malformed(stream);
     if (p.exact?.schema_sha256 === CONTEXT_BUILD.schema_sha256) return context.serve(stream, async (input) => {
       const command = first(input.units.at(-1)!);
@@ -179,8 +269,17 @@ await bus.serve({
     await stream.end();
   },
   invoke: async (p) => {
-    if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point || p.exact?.schema_sha256 !== RETRY_DECIDE.schema_sha256)
+    if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point)
       throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    if (p.exact?.schema_sha256 === COMPACTION_DECIDE.schema_sha256) {
+      const input = decideInput(Buffer.from(p.payload_base64!, "base64"));
+      check(input.model && input.used >= input.overhead_tokens);
+      const { mode } = foldOptions(input.options_json);
+      if (mode === "fail-decide") throw BusRpcError.fromBusStatus(13, "private diagnostic");
+      const limit = mode === "zero" ? 0n : BigInt(input.window.effective_tokens) * 7n / 10n;
+      return { payload_base64: mode === "bad-decide" ? "" : thresholds(limit).toString("base64") };
+    }
+    if (p.exact?.schema_sha256 !== RETRY_DECIDE.schema_sha256) throw BusRpcError.fromBusStatus(7, "wrong contract");
     const r = retryFields(Buffer.from(p.payload_base64!, "base64"));
     if (r.get(1) !== 1 || r.get(2) !== 1 || r.get(8) !== 60000 || !r.has(6)) throw BusRpcError.fromBusStatus(3, "bad input");
     const reply = (...bytes: number[]) => ({ payload_base64: Buffer.from(bytes).toString("base64") });

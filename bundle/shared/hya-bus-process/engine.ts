@@ -197,3 +197,24 @@ export class DecisionStream {
     await this.stream.end();
   }
 }
+
+export function variant<T extends string>(index: number, names: readonly T[]) {
+  const name = names[index - 1];
+  check(name);
+  return name;
+}
+
+export async function string(io: DecisionStream, tag: number) {
+  return text((await io.read(tag))[1]);
+}
+
+/** A packed repeated uint64 field. */
+export function packed(values?: readonly bigint[]) {
+  if (!values?.length) return undefined;
+  const bytes = Buffer.allocUnsafe(values.length * 10);
+  let pos = 0;
+  for (const value of values) {
+    for (const b of uint(value)) bytes[pos++] = b;
+  }
+  return bytes.subarray(0, pos);
+}

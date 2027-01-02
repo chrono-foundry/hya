@@ -65,6 +65,25 @@ async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
         publication.bind_pure_stream(id, &wrong).err(),
         Some(Error::Incompatible)
     );
+    if id == NATIVE {
+        let wrong_echo = Spec {
+            operation: "bad_echo".into(),
+            ..exact()
+        };
+        let stream = publication.bind_pure_stream(id, &wrong_echo)?;
+        assert_eq!(
+            stream
+                .open(
+                    f.root,
+                    &CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(3),
+                    64
+                )
+                .await
+                .err(),
+            Some(Error::BadReply)
+        );
+    }
     let retry = crate::app::engine_modules::wire::retry_decide();
     assert_eq!(
         publication.bind_pure_stream(id, &retry).err(),

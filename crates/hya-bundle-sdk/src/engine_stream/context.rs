@@ -4,7 +4,7 @@ mod view;
 pub use cache::Cache;
 pub use view::{Batch, Input, Item, Outcome, Part, Plan, Prompt, Unit};
 
-use super::DecisionStream;
+use super::{DecisionStream, expect, read, text};
 use crate::{
     CallError, INVALID,
     engine::context::{
@@ -14,26 +14,6 @@ use crate::{
 };
 use prost::Message;
 use std::sync::Arc;
-
-async fn expect(io: &mut DecisionStream<'_>, expected: u8) -> Result<Vec<u8>, CallError> {
-    let (tag, data) = io.read().await?;
-    if tag != expected {
-        return Err(INVALID.into());
-    }
-    Ok(data.into_owned())
-}
-
-async fn read<T: Message + Default>(io: &mut DecisionStream<'_>, tag: u8) -> Result<T, CallError> {
-    let (found, data) = io.read().await?;
-    if found != tag {
-        return Err(INVALID.into());
-    }
-    T::decode(data.as_ref()).map_err(|_| INVALID.into())
-}
-
-fn text(data: Vec<u8>) -> Result<String, CallError> {
-    String::from_utf8(data).map_err(|_| INVALID.into())
-}
 
 async fn prompt(io: &mut DecisionStream<'_>, count: u32) -> Result<Arc<Prompt>, CallError> {
     let system = text(expect(io, tag::SYSTEM).await?)?;

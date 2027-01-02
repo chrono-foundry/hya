@@ -756,7 +756,7 @@ async fn server_folds_without_a_bundle_and_only_bare_ignores_missing_modules() -
     for (flags, config, summary) in [
         (
             &["--bare"][..],
-            "[engine.modules]\nretry = 'acme/missing'",
+            "[engine.modules]\ncompaction = 'acme/missing'",
             "bare summary",
         ),
         (&["--pure"], "", "   "),
@@ -787,7 +787,7 @@ async fn server_folds_without_a_bundle_and_only_bare_ignores_missing_modules() -
             assert!(!output.status.success());
             let error = combined_text(&output);
             assert!(
-                error.contains("engine.modules.retry") && error.contains("acme/missing"),
+                error.contains("engine.modules.compaction") && error.contains("acme/missing"),
                 "{error}"
             );
             assert!(provider.take_requests().is_empty());

@@ -794,6 +794,9 @@
             },
             "context": {
               "$ref": "#/$defs/EngineModule"
+            },
+            "compaction": {
+              "$ref": "#/$defs/EngineModule"
             }
           }
         },
@@ -806,6 +809,9 @@
             },
             "context": {
               "$ref": "#/$defs/EngineCachePolicy"
+            },
+            "compaction": {
+              "$ref": "#/$defs/EnginePolicy"
             }
           }
         },

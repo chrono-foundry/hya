@@ -16,6 +16,7 @@ use hya_bus::bus::{AcceptBusStreamRequest, AcceptBusStreamResponse};
 use hya_bus::dispatch::bundle::service;
 
 mod decision_streams;
+mod fold_planner;
 use decision_streams::Decisions;
 
 impl BundleAuthor for Decisions {
@@ -26,6 +27,13 @@ impl BundleAuthor for Decisions {
     fn describe(&self) -> DescribeResponse {
         let mut desc = DescribeResponse::default();
         bus::offer(&mut desc, 1, "retry", false, [retry_decide()]);
+        bus::offer(
+            &mut desc,
+            4,
+            "compaction",
+            false,
+            [hya_bus::engine::compaction_decide()],
+        );
         decision_streams::describe(&mut desc);
         desc
     }
@@ -71,8 +79,13 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Decisions {
         _: &CallContext<'_>,
         req: Packet<AcceptBusStreamRequest, AttachmentData>,
     ) -> Result<Packet<AcceptBusStreamResponse, AttachmentData>, CallError> {
-        let exact = req.message.exact.clone();
-        self.accept(req.message)?;
+        let exact = if req.message.handle == decision_streams::BAD_ECHO {
+            Some(hya_bus::engine::compaction_plan())
+        } else {
+            let exact = req.message.exact.clone();
+            self.accept(req.message)?;
+            exact
+        };
         Ok(Packet::new(AcceptBusStreamResponse {
             accepted: true,
             exact,
@@ -90,6 +103,9 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Decisions {
         }
         let payload = match msg.handle {
             1 if msg.exact == Some(retry_decide()) => decide(&msg.payload)?,
+            4 if msg.exact == Some(hya_bus::engine::compaction_decide()) => {
+                fold_planner::decide(&msg.payload)?
+            }
             _ => return Err(STATUS_INVALID_ARGUMENT.into()),
         };
         Ok(Packet::new(ExecuteCapabilityResponse {

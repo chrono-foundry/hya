@@ -91,6 +91,7 @@ impl Default for BundlesConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ModuleSlot {
+    Compaction,
     Context,
     Retry,
 }
@@ -98,6 +99,7 @@ pub(crate) enum ModuleSlot {
 impl ModuleSlot {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Compaction => "compaction",
             Self::Context => "context",
             Self::Retry => "retry",
         }
@@ -147,7 +149,7 @@ impl ContentGrants {
     }
 }
 
-#[derive(Debug, Default, Eq, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct EngineConfig {
     pub modules: BTreeMap<ModuleSlot, String>,
@@ -155,10 +157,8 @@ pub(crate) struct EngineConfig {
     pub grants: ContentGrants,
 }
 
-pub(in crate::app) fn engine_config(cfg: &Path, profile: &str) -> anyhow::Result<EngineConfig> {
-    Ok(load_layers_for_profile(cfg, &[], Some(profile))?
-        .file
-        .engine)
+pub(in crate::app) fn user_profile_config(cfg: &Path, profile: &str) -> anyhow::Result<FileConfig> {
+    Ok(load_layers_for_profile(cfg, &[], Some(profile))?.file)
 }
 
 toml_structs! {
@@ -389,10 +389,7 @@ pub fn configured_builtin_bundles_for_profile(
     cfg: &Path,
     profile: &str,
 ) -> anyhow::Result<BuiltinBundleSelection> {
-    Ok(load_layers_for_profile(cfg, &[], Some(profile))?
-        .file
-        .bundles
-        .builtin)
+    Ok(user_profile_config(cfg, profile)?.bundles.builtin)
 }
 
 fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
@@ -883,14 +880,17 @@ retry = "builtin"
 timeout_ms = 12
 "#,
         )?;
-        let work = engine_config(&cfg, "work")?;
+        let work = user_profile_config(&cfg, "work")?.engine;
         let slot = ModuleSlot::Retry;
         assert_eq!(work.modules[&slot], "acme/two");
         let policy = work.module_policy[&slot];
         assert_eq!(policy.timeout_ms, NonZeroU32::new(11));
         assert_eq!(policy.max_output_bytes, NonZeroUsize::new(200));
         assert_eq!(policy.on_failure, OnFailure::Error);
-        assert_eq!(engine_config(&cfg, "other")?.modules[&slot], "builtin");
+        assert_eq!(
+            user_profile_config(&cfg, "other")?.engine.modules[&slot],
+            "builtin"
+        );
         let project = home.path().join("proj");
         std::fs::create_dir_all(project.join(".hya"))?;
         let shared = project.join(".hya/config.toml");

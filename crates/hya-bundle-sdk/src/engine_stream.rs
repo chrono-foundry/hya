@@ -7,7 +7,28 @@ use crate::{
 use prost::Message;
 use std::borrow::Cow;
 
+pub mod compaction;
 pub mod context;
+
+async fn expect(io: &mut DecisionStream<'_>, expected: u8) -> Result<Vec<u8>, CallError> {
+    let (tag, data) = io.read().await?;
+    if tag != expected {
+        return Err(INVALID.into());
+    }
+    Ok(data.into_owned())
+}
+
+async fn read<T: Message + Default>(io: &mut DecisionStream<'_>, tag: u8) -> Result<T, CallError> {
+    let (found, data) = io.read().await?;
+    if found != tag {
+        return Err(INVALID.into());
+    }
+    T::decode(data.as_ref()).map_err(|_| INVALID.into())
+}
+
+fn text(data: Vec<u8>) -> Result<String, CallError> {
+    String::from_utf8(data).map_err(|_| INVALID.into())
+}
 
 const BATCH: usize = 8;
 const HEADER: usize = 5;

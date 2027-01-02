@@ -1,7 +1,7 @@
 //! Stream the authorized render directly. Only an individual structured
 //! field needs a temporary encoding, never the complete model request.
 use super::{
-    Error, Streaming, failure,
+    Error, Streaming, failure, json, send,
     wire::context::{
         build_request as req, build_request_tag as tag, build_response as resp,
         build_response_tag as reply,
@@ -19,15 +19,6 @@ use serde_json::Value;
 
 fn count(n: usize) -> Result<u32, Error> {
     u32::try_from(n).map_err(|_| Error::Limit)
-}
-
-fn json(value: &Value) -> Result<Vec<u8>, Error> {
-    serde_json::to_vec(value).map_err(|_| Error::BadReply)
-}
-
-async fn send(io: &mut Items<'_>, tag: u8, message: impl Message) -> Result<(), Error> {
-    io.encode(tag, message.encoded_len(), |buf| message.encode_raw(buf))
-        .await
 }
 
 async fn prompt(io: &mut Items<'_>, input: &ContextInput<'_>) -> Result<(), Error> {

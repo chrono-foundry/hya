@@ -156,7 +156,13 @@ impl RuntimeSource {
 }
 
 impl<E: ?Sized> BoundOperation<E> {
-    pub(crate) fn check_live(&self) -> Result<(), Error> {
+    /// A compound decision must retain the same published instance for
+    /// every operation, even when its methods have different handles.
+    pub fn same_instance<T: ?Sized>(&self, other: &BoundOperation<T>) -> bool {
+        self.instance == other.instance && Arc::ptr_eq(&self.available, &other.available)
+    }
+
+    pub fn check_live(&self) -> Result<(), Error> {
         if !self.available.load(std::sync::atomic::Ordering::Acquire) || self.owner.has_stopped() {
             return Err(Error::Unavailable);
         }

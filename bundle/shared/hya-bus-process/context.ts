@@ -1,5 +1,5 @@
 import { CONTEXT_BUILD_REQUEST_TAG as request, CONTEXT_BUILD_RESPONSE_TAG as reply } from "./engine.gen";
-import { check, DecisionStream, Fields, proto, text } from "./engine";
+import { check, DecisionStream, Fields, proto, text, variant, string } from "./engine";
 import type { BusStream } from "./process";
 
 export type Part =
@@ -39,16 +39,6 @@ export type ContextItem =
   | { use: bigint; limits?: { result_ref: bigint; max_tokens: number }[] }
   | { inject: string; sources?: bigint[] };
 export type ContextPlan = "preserve" | { compose: ContextItem[] };
-
-function variant<T extends string>(index: number, names: readonly T[]) {
-  const name = names[index - 1];
-  check(name);
-  return name;
-}
-
-async function string(io: DecisionStream, tag: number) {
-  return text((await io.read(tag))[1]);
-}
 
 async function prompt(io: DecisionStream, count: number): Promise<Prompt> {
   const system = await string(io, request.system);

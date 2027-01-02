@@ -62,16 +62,35 @@ impl BundleConfigLocation {
         };
         Ok((ext, inl))
     }
-    fn effective(&self) -> anyhow::Result<(Option<toml::Table>, bool)> {
+    fn merged(&self) -> anyhow::Result<(Option<toml::Table>, bool)> {
         let (ext, inl) = self.layers()?;
         let had = inl.is_some();
-        let mut eff = match (ext, inl) {
+        let eff = match (ext, inl) {
             (None, None) => return Ok((None, false)),
             (Some(table), None) | (None, Some(table)) => table,
             (Some(mut table), Some(higher)) => {
                 merge_tables(&mut table, higher);
                 table
             }
+        };
+        Ok((Some(eff), had))
+    }
+
+    /// Only the selected algorithm's non-secret settings enter a pure call.
+    /// Keep file and environment references literal, even in sibling tables.
+    pub(crate) fn compaction_options(&self) -> anyhow::Result<Vec<u8>> {
+        let (mut table, _) = self.merged()?;
+        match table.as_mut().and_then(|t| t.remove("compaction")) {
+            None => Ok(b"{}".to_vec()),
+            Some(toml::Value::Table(options)) => Ok(serde_json::to_vec(&options)?),
+            Some(_) => anyhow::bail!("expected a compaction table"),
+        }
+    }
+
+    fn effective(&self) -> anyhow::Result<(Option<toml::Table>, bool)> {
+        let (eff, had) = self.merged()?;
+        let Some(mut eff) = eff else {
+            return Ok((None, false));
         };
         let interp = eff.iter_mut().try_fold(false, |c, (_, v)| {
             Ok::<_, anyhow::Error>(c | interpolate(v)?)

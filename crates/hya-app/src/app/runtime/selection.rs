@@ -248,7 +248,9 @@ pub async fn resolve_runtime_at(
                 let mut offline =
                     offline_runtime_at(model_override, kinds, source.clone(), config_file.clone());
                 // Provider resolution cannot discard the user's module selection.
-                offline.settings.file.engine = config::engine_config(&config_file, &profile)?;
+                let file = config::user_profile_config(&config_file, &profile)?;
+                offline.settings.file.engine = file.engine;
+                offline.settings.file.bundles.inline = file.bundles.inline;
                 offline
             }
         },

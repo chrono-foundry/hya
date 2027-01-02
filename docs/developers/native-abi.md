@@ -889,6 +889,15 @@ builder receives `&Input` and returns `Result<Plan, CallError>`. The SDK
 reassembles the stream before calling it and reports a builder error without
 forwarding the diagnostic.
 
+For [compaction](hya-bus.md#compaction), export the pure unary
+`hya_bus::engine::compaction_decide()` and the pure stream
+`hya_bus::engine::compaction_plan()` from one instance. Decode
+`compaction::DecideRequest` and return `compaction::DecideResponse`.
+A service worker calls `hya_bus::engine_stream::compaction::serve(stream, plan).await`.
+Its callback takes `&Input`, including any completed summary attempts, and
+returns `Result<Decision, CallError>`. Each stream owns one input. Workers
+can run folds concurrently without a session lookup or a shared cache.
+
 The source of these messages is `proto/hya/engine`. Run
 `cargo run -p xtask -- gen-api` to rebuild the Rust messages, offer
 constructors and TypeScript constants from a shared descriptor. With the pinned vendored

@@ -67,30 +67,12 @@ fn host(
     provider: Arc<dyn Provider>,
     observer: &Arc<Observe>,
 ) -> SessionEngine {
-    SessionEngine::new(
-        f.store.clone(),
-        Arc::new(ProviderRouter::new().with(provider)),
-        f.engine.runtime_registry(),
-        PermissionPlane::new(PermissionPolicy::default()).0,
-        EventBus::default(),
-    )
-    .with_module_source(refresh.clone())
-    .with_hook_chain(HookChain::new(vec![
-        HookEntry::new(observer.clone()).with_chat_params_hook(observer.clone()),
-    ]))
-    .with_round_retry_waits(&[Duration::ZERO])
-}
-
-async fn session(f: &Fixture, engine: &SessionEngine, parent: Option<SessionId>) -> SessionId {
-    engine
-        .create(crate::fixtures::project(
-            parent,
-            "build",
-            "fake",
-            f._dir.path().to_string_lossy(),
-        ))
-        .await
-        .unwrap()
+    test_engine(f, provider)
+        .with_module_source(refresh.clone())
+        .with_hook_chain(HookChain::new(vec![
+            HookEntry::new(observer.clone()).with_chat_params_hook(observer.clone()),
+        ]))
+        .with_round_retry_waits(&[Duration::ZERO])
 }
 
 async fn turn(
@@ -123,12 +105,12 @@ async fn turn(
 
 async fn exercise(f: &Fixture, refresh: &Arc<InstalledBundleRefresh>, id: &str) {
     configure_context(f, id, "", "official");
-    let cfg = engine_config(refresh.config_file(), "default").unwrap();
+    let cfg = user_profile_config(refresh.config_file(), "default").unwrap();
     let registry = f.engine.runtime_registry();
     assert!(refresh.validate_modules(&registry, &cfg).await.is_err());
     assert!(refresh.bind(f.root, &Arc::default()).await.is_err());
     configure_context(f, id, "", "by_id");
-    let cfg = engine_config(refresh.config_file(), "default").unwrap();
+    let cfg = user_profile_config(refresh.config_file(), "default").unwrap();
     refresh.validate_modules(&registry, &cfg).await.unwrap();
     for (a, b) in [("pear", "lime"), ("lime", "pear")] {
         let provider = Arc::new(FakeProvider::scripted_turns(vec![

@@ -92,10 +92,12 @@ The `ctx` indicator in the status bar shows how much of the model's context budg
 
 <div id="automatic-compaction-at-80" data-tab="Automatic">
 
-Hya starts compaction when usage exceeds **80% of the effective context budget**. By default, the budget is capped at 400,000 tokens. You can keep working in the same conversation.
+The built-in planner starts compaction when usage exceeds **80% of the effective context budget**. The default budget cap is 400,000 tokens. You can keep working in the same conversation.
 
 1. Enabled rewriters run in order. The official `hya/compaction` bundle can move older tool output to local storage and use native folding on supported providers.
 2. Hya checks the updated conversation after each change. If it still exceeds the threshold, the built-in planner summarizes earlier work and changed paths, keeping recent prompts and the active checklist.
+
+To change the threshold and the final fold, [select a compaction planner](../reference/configuration.md#compaction-planner) and grant it access to history. It also handles manual and model-initiated folds. Enabled rewriters still run on the automatic and manual paths.
 
 Automatic and manual summaries also work in [`--bare` and `--pure` modes](../reference/cli.md) and with `hya/compaction` disabled. Without that bundle, Hya skips its storage and native folding steps. If the model returns no summary text, Hya carries forward an existing summary when available and still records the fold and its retained context.
 

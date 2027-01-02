@@ -1480,8 +1480,8 @@ impl InstalledBundleRefresh {
 
     fn recheck_module_grants(&self, state: &mut RefreshState) {
         if state.module_grants.tracks_content() {
-            match super::config::engine_config(&self.config_file, &self.profile) {
-                Ok(cfg) => state.module_grants.apply_permissions(&cfg.grants),
+            match super::config::user_profile_config(&self.config_file, &self.profile) {
+                Ok(cfg) => state.module_grants.apply_permissions(&cfg.engine.grants),
                 Err(_) => state.module_grants.apply_permissions(&Default::default()),
             }
         }
@@ -1490,10 +1490,10 @@ impl InstalledBundleRefresh {
     pub(super) async fn validate_modules(
         &self,
         runtime: &RuntimeRegistry,
-        config: &super::config::EngineConfig,
+        config: &super::config::FileConfig,
     ) -> Result<(), CoreError> {
         if self.builtin_selection.is_bare() {
-            for (slot, id) in &config.modules {
+            for (slot, id) in &config.engine.modules {
                 if id != "builtin" {
                     eprintln!("hya: --bare skipped engine.modules.{} ({id})", slot.name());
                 }
@@ -1504,7 +1504,13 @@ impl InstalledBundleRefresh {
             .lock()
             .await
             .module_grants
-            .resolve(&runtime.active_snapshot(), config, None, &Arc::default())
+            .resolve(
+                &runtime.active_snapshot(),
+                &self.config_file,
+                config,
+                None,
+                &Arc::default(),
+            )
             .map_err(CoreError::Invalid)?;
         Ok(())
     }
@@ -1527,10 +1533,11 @@ impl hya_engine::modules::ModuleSource for InstalledBundleRefresh {
                 .map_err(|e| e.to_string())?;
             // Serialize against catalog publication, not inference or other turns.
             let mut state = self.state.lock().await;
-            let config = super::config::engine_config(&self.config_file, &self.profile)
+            let config = super::config::user_profile_config(&self.config_file, &self.profile)
                 .map_err(|e| format!("load engine modules: {e:#}"))?;
             state.module_grants.resolve(
                 &engine.runtime_registry().active_snapshot(),
+                &self.config_file,
                 &config,
                 Some(root),
                 defaults,

@@ -380,6 +380,7 @@ Hya checks every selection at startup. A missing, disabled, scoped or incompatib
 
 | Slot | Input and decision | Default timeout | Default output limit |
 | --- | --- | ---: | ---: |
+| `compaction` | Automatic pressure thresholds and a plan for folding earlier history. Requires the `history` grant. | 120000 ms | 8388608 bytes |
 | `context` | The authorized model view, including system, tool schemas, rendered history and attachments. Preserve or compose a temporary request. Requires the `context` grant. | 30000 ms | 8388608 bytes |
 | `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1500 ms | 1024 bytes |
 
@@ -403,6 +404,27 @@ The builder can read every visible message, tool argument and result, replayable
 
 If the builder fails, the default is to stop before hooks and model execution. Set `on_failure = "builtin"` in `[engine.module_policy.context]` to allow recovery from an execution failure using the untouched view. A malformed or oversized plan always stops the request.
 
+#### Compaction planner
+
+Choose a trusted provider to control automatic thresholds and how Hya folds history. For example, a local bundle might support a `keep_turns` option.
+
+```toml
+[engine.modules]
+compaction = "acme/extractive"
+
+[engine.grants.by_id]
+"acme/extractive" = ["history"]
+
+[bundles."acme/extractive".compaction]
+keep_turns = 3
+```
+
+The planner can see visible text, tool inputs and results, the previous summary, file paths and tasks. It can supply a new summary or ask Hya to generate one using the current model. These requests can incur charges. Hya records reported usage even if no fold commits. A model-initiated fold cannot request another model call.
+
+The bundle defines the options. Hya merges its user file (here `bundles/acme/extractive.toml`), inline settings and the user-selected profile when binding. Only the `compaction` table is passed to the two operations. Use non-sensitive values. File and environment placeholders in these options stay literal. Project settings have no effect. The official rewriter's `keep_recent` setting remains independent.
+
+Hya checks the threshold before running rewriters. If pressure remains high, the planner selects a prefix to fold. Manual compaction tries the rewriters first and skips the threshold. The same provider handles both decisions. The plan timeout and output limit cover the entire exchange, including up to two summary requests. With `on_failure = "builtin"`, only an execution failure before the first summary request can cause the host to run the built-in planner. See [compaction](../guide/context-and-memory.md#automatic-compaction-at-80) for the default behavior.
+
 #### Access to conversation content
 
 Selecting a module grants no access to sensitive content. Grant each bundle only the data it needs. The independent scopes are `context` for the model context, `history` for history to compact, and `answer_tail` for the end of an answer. Retry decisions need none of these.
@@ -421,7 +443,7 @@ Hya verifies the official origin and matches the full ID for `official` grants. 
 
 ### `context` & `provider_retry`
 
-Control context window occupancy accounting, automatic compaction thresholds (60% Goal checkpoint, 80% auto-compaction), and upstream provider retry budgets:
+Control context window occupancy accounting, the budget for automatic compaction (default 60% Goal checkpoint, 80% auto-compaction), and upstream provider retry budgets:
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json

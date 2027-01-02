@@ -1,5 +1,11 @@
 # 5.0.0 (major)
 
+- A Rust bundle can provide the pure `engine.compaction/decide` and
+  `engine.compaction/plan` contracts together using `compaction_decide()`
+  and `compaction_plan()` from `hya_bus::engine`. The
+  `hya_bus::engine_stream::compaction::serve` worker receives one authorized
+  history per fold and reuses it across up to two host summary requests.
+
 - Rust bundles can offer `engine.context/build` with `hya_bus::engine::context_build()`.
   The `engine_stream` module handles ordered native streams. Its `context`
   module supplies the authorized input and returns a temporary request plan.

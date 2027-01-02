@@ -194,7 +194,7 @@ Advertise the unary `engine.retry/decide` major 1, revision 1 capability with `h
 - `retries_used` starts at zero. `max_retries` counts extra attempts in the current sequence. `suggested_delay_ms` comes from the host schedule. The provider hint is advisory. `remaining_budget_ms` is absent without a deadline and excludes the final window.
 - Return `stop` or `retry_after` with an explicit `delay_ms` between zero and `max_delay_ms` inclusive. Hya rechecks that the wait fits strictly inside the remaining time. The policy never sleeps or sends requests. An accepted retry reuses the prepared model request and records a single `round_retry` event.
 
-Rust hosts can use `SessionEngine::with_retry_policy` and `with_context_builder` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
+Rust hosts can use `SessionEngine::with_retry_policy`, `with_context_builder` and `with_compaction` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
 
 ### Pure decision streams
 
@@ -205,6 +205,26 @@ Use lossless ordered DATA records with flags zero. Each direction starts at sequ
 An item starts with the nonzero field number of the operation's protobuf `oneof` (one byte), followed by the body size (four bytes, unsigned little endian). For a message field the body is that message encoded as protobuf. A bytes field carries its raw bytes. Omit the outer protobuf key and length. For example, field 3 with an empty body is `03 00 00 00 00`. The protocol permits multiple items per record and arbitrary splits inside headers and bodies. Decode text and messages only after receiving the declared number of bytes. Flush the last partial record at each phase boundary. Count headers and bodies against the output limit across all phases.
 
 Send a complete terminal decision and finish the output direction before waiting for the host to finish sending. A process calls `stream.end()` and a native worker closes its send conduit. An early end, a missing record, a transport close without EOF or extra data after a terminal decision invalidates the operation. Dropping the call closes both directions.
+
+### Compaction
+
+Select one [compaction planner](../reference/configuration.md#compaction-planner) for two pure operations from `proto/hya/engine/compaction.proto`. Both require major 1, revision 1 and the exact generated digest. The host matches both to the same running instance. The native v3 and Bun ProcessBus test providers in `crates/hya-abi-v3-conformance/tests/fixtures/bus/` and `crates/hya-app/tests/fixtures/bus/engine.ts` exercise both operations.
+
+| Operation | Native | ProcessBus |
+| --- | --- | --- |
+| `engine.compaction/decide` | Offer `engine::compaction_decide()` and implement `Execute`. | Declare `COMPACTION_DECIDE`. Decode with `decideInput(bytes)` and reply with `thresholds(compact_above, checkpoint_at?)`. |
+| `engine.compaction/plan` | Mount `engine::compaction_plan()` with streams, accept in `OpenStream` and run `engine_stream::compaction::serve(io, plan)` in the worker. | Declare `COMPACTION_PLAN` with stream support. Pass the stream and callback to `servePlan(stream, plan)` from `bundle/shared/hya-bus-process/compaction.ts`. |
+
+The automatic check sends only the model, window, usage, overhead and algorithm settings. Both operations receive the bound `options_json` object or `{}` as UTF-8 bytes. The effective window accounts for the configured cap. The physical window is optional. Usage includes overhead and any last-round usage floor. Return a required `compact_above` in tokens and optionally `checkpoint_at`, each from zero through the effective window. Usage must strictly exceed the first threshold to trigger compaction. Reaching the second permits a goal reminder. Omit it to disable the reminder.
+
+The planner runs after ordinary rewriters when a legal cut remains. A manual request stops at the first successful rewriter. A model request skips the rewriters. Neither invokes `decide`. Use [pure decision stream framing](#pure-decision-streams) even for a small input.
+
+1. Read `begin`, then one `row` per visible message in order. Each `part` gives a reference and step. Read either a UTF-8 `text` item or a `tool` header, JSON `input_json` and its visible `output`. Pending and running tools have no output. A JSON result carries JSON bytes. All other outputs are UTF-8, including eviction notices. Hidden reasoning, signatures and refused turns are excluded.
+2. Read `cut` items in order of increasing removal, optional `previous_summary`, then `todo` and `file` items through `input_end`. References belong to this snapshot. A cut keeps the row at `kept_head` and later rows, and can also remove a completed prefix through `through_part` of the current assistant row. `retained_tokens` estimates the remaining context.
+3. Optionally send `need_summary` with a cut reference and system and user prompts. Flush the request and wait. Hya checks the window, authorization and budget, then runs the current model without tools. Read one `attempt` for this cut, followed by `summary_text` only when `has_text` is true. A second request must choose a strictly larger removal. The SDK calls the planner again with the same snapshot and appended attempts.
+4. Return one `no_change`, `fold` or explicit execution failure (`failed`) and finish sending. Only `fold` can change history. Select an offered cut and unique user and file references within the removed prefix. For the summary, choose `NONE`, `PREVIOUS` when present, `GENERATED` for the last nonempty attempt at that same cut, or `EXTRACT` with new text. Model-triggered folds require `NONE` and forbid `need_summary`. The model's own tool input stays in the retained step.
+
+The host verifies EOF, live authority, references and unchanged history before recording a marker. It escapes summary tags, applies the user-message and file limits and carries the active checklist. A failed exchange cannot commit a partial marker. Reported model usage is settled independently, including when the provider subsequently fails or returns `no_change`.
 
 ## Decorator Delegation (`invoke_next`) & Effect Ceiling Guard
 

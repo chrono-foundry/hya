@@ -1,6 +1,6 @@
 //! Exercise engine decisions against real native and process providers.
 use super::*;
-use crate::app::config::engine_config;
+use crate::app::config::user_profile_config;
 use crate::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
@@ -27,44 +27,42 @@ fn process_with_window(f: &Fixture, mode: &str, window: usize) -> PreparedCatalo
 
 #[cfg(feature = "builtins")]
 fn process_variant(f: &Fixture, mode: &str, window: usize, fault: &str) -> PreparedCatalog {
-    let spec = crate::app::engine_modules::wire::retry_decide();
-    let manifest = format!(
-        r#"mounts:
-  exports:
-    - point: engine.retry/decide
+    use crate::app::engine_modules::wire;
+    use std::fmt::Write;
+    let mut manifest = String::from("mounts:\n  exports:\n");
+    let mut export = |namespace: &str, operation: &str, streams: bool, digest: String| {
+        writeln!(
+            manifest,
+            r#"    - point: {namespace}/{operation}
       topology: exclusive
       mode: {mode}
+      streams: {streams}
       contract:
-        namespace: engine.retry
-        operation: decide
+        namespace: {namespace}
+        operation: {operation}
         major: 1
         revision: 1
-        schema_sha256: "{}"
-    - point: engine.context/build
-      topology: exclusive
-      mode: {mode}
-      streams: true
-      contract:
-        namespace: engine.context
-        operation: build
-        major: 1
-        revision: 1
-        schema_sha256: "{}"
-    - point: engine.test/records
-      topology: exclusive
-      mode: {mode}
-      streams: true
-      contract:
-        namespace: engine.test
-        operation: records
-        major: 1
-        revision: 1
-        schema_sha256: "{}"
-"#,
-        hex::encode(spec.schema_sha256),
-        hex::encode(crate::app::engine_modules::wire::context_build().schema_sha256),
-        hex::encode([7; 32])
-    );
+        schema_sha256: "{digest}""#,
+        )
+        .unwrap();
+    };
+    for (spec, streams) in [
+        (wire::retry_decide(), false),
+        (wire::context_build(), true),
+        (wire::compaction_decide(), false),
+        (wire::compaction_plan(), true),
+    ] {
+        if spec.operation == "plan" && fault == "missing plan" {
+            continue;
+        }
+        let digest = if spec.operation == "plan" && fault == "wrong plan" {
+            hex::encode([0xaa; 32])
+        } else {
+            hex::encode(spec.schema_sha256)
+        };
+        export(&spec.namespace, &spec.operation, streams, digest);
+    }
+    export("engine.test", "records", true, hex::encode([7; 32]));
     let script = format!(
         "const WINDOW = {window}, MODE = {mode:?}, fault = {fault:?}, MARKER = {:?};\n{}",
         f._dir.path().join("started"),
@@ -83,6 +81,10 @@ fn process_variant(f: &Fixture, mode: &str, window: usize, fault: &str) -> Prepa
             (
                 "engine.ts",
                 include_str!("../../../../../bundle/shared/hya-bus-process/engine.ts"),
+            ),
+            (
+                "compaction.ts",
+                include_str!("../../../../../bundle/shared/hya-bus-process/compaction.ts"),
             ),
             (
                 "context.ts",
@@ -138,7 +140,7 @@ fn request(status: u16) -> RetryInput {
 
 async fn contract_cases(f: &Fixture, refresh: &InstalledBundleRefresh, id: &str) {
     configure(f, id, "");
-    let cfg = engine_config(refresh.config_file(), "default").unwrap();
+    let cfg = user_profile_config(refresh.config_file(), "default").unwrap();
     refresh
         .validate_modules(&f.engine.runtime_registry(), &cfg)
         .await
@@ -207,7 +209,7 @@ async fn contract_cases(f: &Fixture, refresh: &InstalledBundleRefresh, id: &str)
             .is_none()
     );
     configure(f, "test/missing", "on_failure = 'builtin'");
-    let cfg = engine_config(refresh.config_file(), "default").unwrap();
+    let cfg = user_profile_config(refresh.config_file(), "default").unwrap();
     let error = refresh
         .validate_modules(&f.engine.runtime_registry(), &cfg)
         .await
@@ -324,20 +326,36 @@ impl Provider for FailFirst {
     }
 }
 
+async fn session(f: &Fixture, engine: &SessionEngine, parent: Option<SessionId>) -> SessionId {
+    engine
+        .create(crate::fixtures::project(
+            parent,
+            "build",
+            "fake",
+            f._dir.path().to_string_lossy(),
+        ))
+        .await
+        .unwrap()
+}
+
+fn test_engine(f: &Fixture, provider: Arc<dyn Provider>) -> SessionEngine {
+    SessionEngine::new(
+        f.store.clone(),
+        Arc::new(ProviderRouter::new().with(provider)),
+        f.engine.runtime_registry(),
+        PermissionPlane::new(PermissionPolicy::default()).0,
+        EventBus::default(),
+    )
+}
+
 fn retry_engine(
     f: &Fixture,
     refresh: &Arc<InstalledBundleRefresh>,
     provider: &Arc<FailFirst>,
 ) -> SessionEngine {
-    SessionEngine::new(
-        f.store.clone(),
-        Arc::new(ProviderRouter::new().with(provider.clone())),
-        f.engine.runtime_registry(),
-        PermissionPlane::new(PermissionPolicy::default()).0,
-        EventBus::default(),
-    )
-    .with_module_source(refresh.clone())
-    .with_round_retry_waits(&[Duration::ZERO])
+    test_engine(f, provider.clone())
+        .with_module_source(refresh.clone())
+        .with_round_retry_waits(&[Duration::ZERO])
 }
 
 async fn exercise_retry(f: &Fixture, refresh: &Arc<InstalledBundleRefresh>, id: &str) {
@@ -535,3 +553,6 @@ mod record_streams;
 
 #[path = "context.rs"]
 mod context;
+
+#[path = "compaction.rs"]
+mod compaction;
