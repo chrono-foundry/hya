@@ -401,9 +401,26 @@ Hya checks every selection at startup. A missing, disabled, scoped or incompatib
 | `context` | The authorized model view, including system, tool schemas, rendered history and attachments. Preserve or compose a temporary request. Requires the `context` grant. | 30000 ms | 8388608 bytes |
 | `model` | Choose one of two or more eligible models in a role for this turn. | 1500 ms | 1024 bytes |
 | `fallback` | Choose an eligible untried model after an opening failure, or stop switching. | 1500 ms | 1024 bytes |
+| `reasoning` | Select an authorized default for the actual model or leave the field out. | 1500 ms | 1024 bytes |
 | `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1500 ms | 1024 bytes |
 
 Each slot accepts a positive `timeout_ms` and `max_output_bytes`. Turn time and transport limits still apply. The retry delay itself runs under the turn deadline. The default `on_failure = "error"` ends the operation on failure. A failed retry policy preserves the original model error. With `"builtin"`, Hya can recompute a failed decision once on the same input while time and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+
+#### Reasoning policy
+
+```toml
+[engine.modules]
+reasoning = "acme/reasoning"
+
+[engine.module_policy.reasoning]
+on_failure = "builtin"
+```
+
+[Reasoning providers](../developers/hya-bus.md#reasoning) receive model and agent
+identifiers, an adjustable suggestion and the available levels. No content
+grant is needed. Saved choices, explicit levels, fixed routes and
+[subagent limits](../guide/models-and-auth.md#reasoning-limits-for-subagents)
+remain under host control. Choosing a level does not update saved preferences.
 
 #### Model selection and failover
 

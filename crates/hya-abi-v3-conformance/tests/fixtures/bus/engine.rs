@@ -17,6 +17,7 @@ use hya_bus::dispatch::bundle::service;
 
 mod decision_streams;
 mod fold_planner;
+mod reasoning;
 mod routing;
 use decision_streams::Decisions;
 
@@ -48,6 +49,13 @@ impl BundleAuthor for Decisions {
             "fallback",
             false,
             [hya_bus::engine::fallback_select()],
+        );
+        bus::offer(
+            &mut desc,
+            8,
+            "reasoning",
+            false,
+            [hya_bus::engine::reasoning_resolve()],
         );
         decision_streams::describe(&mut desc);
         desc
@@ -123,6 +131,9 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Decisions {
             }
             7 if msg.exact == Some(hya_bus::engine::fallback_select()) => {
                 routing::fallback(&msg.payload)?
+            }
+            8 if msg.exact == Some(hya_bus::engine::reasoning_resolve()) => {
+                reasoning::resolve(&msg.payload)?
             }
             4 if msg.exact == Some(hya_bus::engine::compaction_decide()) => {
                 fold_planner::decide(&msg.payload)?

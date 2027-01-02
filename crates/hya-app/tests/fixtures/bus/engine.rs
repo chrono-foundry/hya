@@ -50,6 +50,7 @@ fn process_variant(f: &Fixture, mode: &str, window: usize, fault: &str) -> Prepa
         (wire::retry_decide(), false),
         (wire::model_select(), false),
         (wire::fallback_select(), false),
+        (wire::reasoning_resolve(), false),
         (wire::context_build(), true),
         (wire::compaction_decide(), false),
         (wire::compaction_plan(), true),
@@ -553,6 +554,8 @@ async fn explicit_provider_wins_even_with_competing_contracts_and_after_upgrade(
 #[path = "record_streams.rs"]
 mod record_streams;
 
+#[path = "reasoning.rs"]
+mod reasoning;
 #[path = "routing.rs"]
 mod routing;
 

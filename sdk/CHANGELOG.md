@@ -1,5 +1,11 @@
 # 5.0.0 (major)
 
+- Offer `engine.reasoning/resolve` with `hya_bus::engine::reasoning_resolve()`
+  and the `reasoning` messages to choose an allowed default. Use the
+  canonical label `none` for explicit disablement or the separate `omit` arm
+  to leave the provider default in effect. Process bundles can import
+  `REASONING_RESOLVE` from `engine.gen.ts`.
+
 - A bundle can independently offer `engine.model/select` and
   `engine.fallback/select` using `model_select()` and `fallback_select()`
   from `hya_bus::engine`. Both use `hya_bus::engine::routing` messages.

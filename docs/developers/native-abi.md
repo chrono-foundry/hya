@@ -889,6 +889,11 @@ specifications `hya_bus::engine::model_select()` and
 `hya_bus::engine::routing`. ProcessBus providers can use `MODEL_SELECT`
 and `FALLBACK_SELECT` with the same protobufs.
 
+For [reasoning](hya-bus.md#reasoning), register the pure unary
+`hya_bus::engine::reasoning_resolve()` or `REASONING_RESOLVE` in ProcessBus.
+Use `reasoning::ReasoningInput` and `reasoning::ReasoningDecision`. Select
+an allowed label, or return the separate `Omit` arm when permitted.
+
 For [context construction](hya-bus.md#context-construction), use
 `hya_bus::engine::context_build()` with a pure stream mount. In the service
 start handler, call `hya_bus::engine_stream::context::Cache::start(ctx)?` once.

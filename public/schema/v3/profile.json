@@ -781,6 +781,9 @@
             },
             "fallback": {
               "$ref": "#/$defs/EngineModule"
+            },
+            "reasoning": {
+              "$ref": "#/$defs/EngineModule"
             }
           }
         },
@@ -801,6 +804,9 @@
               "$ref": "#/$defs/EnginePolicy"
             },
             "fallback": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "reasoning": {
               "$ref": "#/$defs/EnginePolicy"
             }
           }

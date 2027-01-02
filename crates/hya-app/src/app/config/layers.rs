@@ -95,6 +95,7 @@ pub(crate) enum ModuleSlot {
     Context,
     Model,
     Fallback,
+    Reasoning,
     Retry,
 }
 
@@ -105,6 +106,7 @@ impl ModuleSlot {
             Self::Context => "context",
             Self::Model => "model",
             Self::Fallback => "fallback",
+            Self::Reasoning => "reasoning",
             Self::Retry => "retry",
         }
     }

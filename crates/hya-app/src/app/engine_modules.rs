@@ -2,6 +2,7 @@
 //! or an operation handle. The implementation receives its typed decision input.
 mod compaction;
 mod context;
+mod reasoning;
 mod routing;
 #[rustfmt::skip]
 pub(super) mod wire;
@@ -103,6 +104,7 @@ impl Grants {
                 ModuleSlot::Retry => defaults.retry.is_some(),
                 ModuleSlot::Model => defaults.model.is_some(),
                 ModuleSlot::Fallback => defaults.fallback.is_some(),
+                ModuleSlot::Reasoning => defaults.reasoning.is_some(),
             };
             if injected {
                 return Err(format!(
@@ -190,6 +192,11 @@ impl Grants {
                             binding: policy.binding(id, revoked, Duration::from_secs(30), 8 << 20),
                         };
                         Arc::make_mut(&mut table).context = Some(Arc::new(rpc));
+                    }
+                }
+                ModuleSlot::Reasoning => {
+                    if let Some(rpc) = unary(&wire::reasoning_resolve())? {
+                        Arc::make_mut(&mut table).reasoning = Some(rpc);
                     }
                 }
                 ModuleSlot::Retry => {

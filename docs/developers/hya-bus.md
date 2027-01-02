@@ -207,6 +207,15 @@ These operations receive no endpoint, account, raw error, tool arguments or conv
 
 ### Reasoning
 
+Register the pure unary `engine.reasoning/resolve` (major 1, revision 1) using
+`hya_bus::engine::reasoning_resolve()` or `REASONING_RESOLVE`. Decode
+`ReasoningInput` and return one `ReasoningDecision` from
+`proto/hya/engine/reasoning.proto`. For `use_effort`, copy a canonical label
+from `allowed` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
+`ultra`, `persistent`). For `omit`, return the empty submessage in field 2.
+A missing decision, an input alias, `default` or a value outside the allowed
+set fails validation.
+
 Use `SessionEngine::with_reasoning_policy` with an implementation of
 `hya_engine::modules::ReasoningPolicy`. The host calls `resolve` for an
 adjustable default after `chat.params` and before hashing the request. It

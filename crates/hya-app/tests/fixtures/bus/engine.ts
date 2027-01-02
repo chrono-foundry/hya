@@ -1,5 +1,5 @@
 import { decideInput, thresholds, servePlan, type FoldInput, type FoldDecision } from "./compaction";
-import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, RETRY_DECIDE, MODEL_SELECT, FALLBACK_SELECT } from "./engine.gen";
+import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, RETRY_DECIDE, MODEL_SELECT, FALLBACK_SELECT, REASONING_RESOLVE } from "./engine.gen";
 import { ContextService, type ContextInput, type ContextPlan, type Unit } from "./context";
 import { check, DecisionStream, Fields, proto } from "./engine";
 import { BusRpcError, ProcessBus, declareMounts, sendFrame } from "./process";
@@ -17,6 +17,7 @@ const mounts = declareMounts([
     contract: { namespace: "engine.test", operation: "records", major: 1, revision: 1, schema_sha256: "07".repeat(32) } },
   { point: "engine.model/select", topology: "exclusive", mode: MODE, contract: MODEL_SELECT },
   { point: "engine.fallback/select", topology: "exclusive", mode: MODE, contract: FALLBACK_SELECT },
+  { point: "engine.reasoning/resolve", topology: "exclusive", mode: MODE, contract: REASONING_RESOLVE },
   { point: "engine.retry/decide", topology: "exclusive", mode: MODE, contract: RETRY_DECIDE },
 ]);
 
@@ -278,6 +279,19 @@ await bus.serve({
   invoke: async (p) => {
     if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point)
       throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    if (p.exact?.schema_sha256 === REASONING_RESOLVE.schema_sha256) {
+      const req = new Fields(Buffer.from(p.payload_base64!, "base64")), model = req.text(2);
+      check(req.text(1) && req.text(3) && req.number(4) && req.number(5) && req.number(11) && req.list(10).length);
+      if (model === "levels") {
+        const names = (key: number) => req.list(key).map(v => Buffer.from(v).toString()).join(",");
+        check(names(7) === "none,low,medium" && names(8) === "minimal" && !names(9) && names(10) === "none,minimal,low,medium");
+        check(req.number(4) === 1 && req.number(5) === 3 && req.text(6) === "medium");
+      }
+      if (model === "fail") throw BusRpcError.fromBusStatus(13, "private diagnostic");
+      const levels = new Map([["off","none"],["alias","med"],["bad","high"],["default","default"]]);
+      const result = model === "omit" ? proto([2,Buffer.alloc(0)]) : model === "empty" ? Buffer.alloc(0) : proto([1,levels.get(model) ?? "low"]);
+      return { payload_base64: result.toString("base64") };
+    }
     if (p.exact?.schema_sha256 === MODEL_SELECT.schema_sha256) {
       const req = new Fields(Buffer.from(p.payload_base64!, "base64"));
       const role = req.text(2), [a,b] = req.list(4).map(m => new Fields(m));

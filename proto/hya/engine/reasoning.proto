@@ -1,0 +1,43 @@
+syntax = "proto3";
+package hya.engine.reasoning.v1;
+
+enum Target {
+  TARGET_UNSPECIFIED = 0;
+  PRIMARY_AGENT = 1;
+  CHILD_AGENT = 2;
+}
+
+enum Source {
+  SOURCE_UNSPECIFIED = 0;
+  NO_DEFAULT = 1;
+  GLOBAL_DEFAULT = 2;
+  MODEL_DEFAULT = 3;
+  AGENT_DEFAULT = 4;
+  INHERITED_REQUEST = 5;
+}
+
+message ReasoningInput {
+  string provider_id = 1;
+  string model_id = 2;
+  string agent_id = 3;
+  Target target = 4;
+  Source source = 5;
+  optional string suggested_effort = 6;
+  repeated string supported = 7;
+  repeated string unknown_support = 8;
+  repeated string refused = 9;
+  repeated string allowed = 10;
+  bool allow_omit = 11;
+}
+
+message ReasoningDecision {
+  message Omit {}
+  oneof decision {
+    string use_effort = 1;
+    Omit omit = 2;
+  }
+}
+
+service Reasoning {
+  rpc Resolve(ReasoningInput) returns (ReasoningDecision);
+}
