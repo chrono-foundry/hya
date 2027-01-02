@@ -348,6 +348,7 @@ await bus.serve({
         const allowed = r.longs(8).map(Number);
         check(allowed.length === 2 && allowed[1] === 1 && allowed[0] >= 2 && allowed[0] <= 4);
         action = model === "wrong-turn" ? 4 : allowed[0];
+        if (model === "tail" && r.number(2) && r.number(5)) action = 1;
       }
       if (model === "exit" || model === "private" || model === "late-turn" && round) action = 1;
       if (model === "zero-" + stage) action = 0;

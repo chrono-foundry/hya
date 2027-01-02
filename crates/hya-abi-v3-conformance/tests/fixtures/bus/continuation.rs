@@ -64,6 +64,7 @@ pub(super) fn turn(bytes: &[u8]) -> Result<Vec<u8>, CallError> {
         "zero-turn" => 0,
         "unknown-turn" => 42,
         "wrong-turn" => TurnAction::WaitForJobs as i32,
+        "tail" if t.hook_work && t.known_tool_requested => TurnAction::TurnFinish as i32,
         "private" | "exit" => TurnAction::TurnFinish as i32,
         _ => t.allowed[0],
     };

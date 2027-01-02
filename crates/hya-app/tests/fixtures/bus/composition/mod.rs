@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 mod binding;
 mod edge;
+mod recovery;
 mod route;
 
 #[derive(Clone, Copy, Debug)]
@@ -132,8 +133,8 @@ fn write(f: &Fixture, config: &str) {
 }
 
 use hya_engine::modules::{
-    ContextBuilder, ContextInput, ContextPlan, ModuleBinding, ReasoningDecision, ReasoningInput,
-    ReasoningPolicy, ToolSelection, ToolSelectionInput, ToolSelector,
+    ContextBuilder, ContextInput, ContextKind, ContextPlan, ModuleBinding, ReasoningDecision,
+    ReasoningInput, ReasoningPolicy, ToolSelection, ToolSelectionInput, ToolSelector,
 };
 use std::sync::Mutex;
 
@@ -144,12 +145,14 @@ struct Build {
     target: [u8; 16],
     keep: usize,
     replace_prompt: bool,
+    summary: bool,
 }
 #[derive(Default)]
 struct Calls {
     builds: Mutex<Vec<Build>>,
     tools: Mutex<Vec<String>>,
     effort: Mutex<Vec<String>>,
+    end: recovery::Endings,
 }
 
 struct Observe {
@@ -173,7 +176,8 @@ impl ModuleSource for Observe {
             });
             table.context = Some(observer.clone());
             table.tools = Some(observer.clone());
-            table.reasoning = Some(observer);
+            table.reasoning = Some(observer.clone());
+            table.continuation.as_mut().unwrap().policy = observer;
             Ok(Arc::new(table))
         })
     }
@@ -200,6 +204,7 @@ impl ContextBuilder for Forward {
             target: t.target,
             keep: t.keep,
             replace_prompt: t.replace_prompt,
+            summary: i.units.iter().any(|u| u.kind == ContextKind::Summary),
         });
         self.original.context.as_ref().unwrap().build(i)
     }
