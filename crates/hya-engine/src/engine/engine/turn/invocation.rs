@@ -43,6 +43,8 @@ type SpawnChild = fn(
 #[derive(Clone, Copy)]
 pub(super) struct ChildCall {
     pub(super) requested: Option<crate::provider::ReasoningEffort>,
+    /// The session's stored model, which no caller named for this turn.
+    pub(super) inherited_model: bool,
 }
 
 #[derive(Clone)]

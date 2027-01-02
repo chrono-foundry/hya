@@ -808,12 +808,12 @@ impl SessionEngine {
         }
         let child = if !matches!(activation, TurnActivation::Root) && proj.session.parent.is_some()
         {
-            // A resident member's target was fixed when it was registered.
-            if actor_claim.is_some()
+            // A resident member keeps the model it was registered with.
+            let inherited_model = actor_claim.is_some()
                 && explicit_route.is_none()
                 && proj.session.model_role.is_none()
-                && explicit_model.is_none()
-            {
+                && explicit_model.is_none();
+            if inherited_model {
                 explicit_model.clone_from(&proj.session.model);
             }
             let mut requested = child_effort;
@@ -827,7 +827,10 @@ impl SessionEngine {
                 }
                 *model = ModelRef::new(base);
             }
-            Some(ChildCall { requested })
+            Some(ChildCall {
+                requested,
+                inherited_model,
+            })
         } else {
             None
         };

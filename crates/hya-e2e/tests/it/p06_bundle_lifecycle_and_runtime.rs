@@ -813,23 +813,25 @@ for line in sys.stdin:
     );
     write_and_install(&env, tmp.path(), "fallback.hyabundle", &fallback_source);
     let before = env.fake.request_count();
-    // An explicit model is fixed, even when it matches the server default.
+    // An explicit model is fixed, even when it matches the server default. The
+    // hook's other edits still apply.
+    env.fake
+        .push_scripts([text_step("PINNED"), text_step("RECOVERED")]);
     let fixed = env.create_session_with_model("fake/model").await.unwrap();
-    let rejected = env.prompt(fixed, "keep my model").await.unwrap();
+    let pinned = env.prompt(fixed, "keep my model").await.unwrap();
+    assert!(pinned.error_message.is_empty(), "{pinned:?}");
+    assert_eq!(env.fake.request_count(), before + 1);
     assert!(
-        rejected
-            .error_message
-            .contains("chat.params changed a fixed model"),
-        "{rejected:?}"
+        env.fake.requests()[before]
+            .to_string()
+            .contains("ORIGINAL_MODEL=fake/model")
     );
-    assert_eq!(env.fake.request_count(), before);
 
-    env.fake.push_scripts([text_step("RECOVERED")]);
     let s_fb = env.create_session_with_model("").await.unwrap();
     let turn = env.prompt(s_fb, "route me").await.unwrap();
     assert!(turn.error_message.is_empty(), "{}", turn.error_message);
     assert!(
-        env.fake.requests()[before]
+        env.fake.requests()[before + 1]
             .to_string()
             .contains("ORIGINAL_MODEL=fake/model")
     );

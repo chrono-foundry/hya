@@ -456,13 +456,8 @@ async fn explicit_model_equal_to_a_role_default_cannot_be_retargeted() {
                 Some(ModelRef::new("a")),
             )
             .await;
-        if retarget {
-            assert!(answer.unwrap_err().to_string().contains("fixed model"));
-            assert!(attempts.lock().unwrap().is_empty());
-        } else {
-            assert_eq!(answer.unwrap(), FinishReason::Stop);
-            assert_eq!(*attempts.lock().unwrap(), ["a"]);
-        }
+        assert_eq!(answer.unwrap(), FinishReason::Stop);
+        assert_eq!(*attempts.lock().unwrap(), ["a"]);
         assert!(policy.selections.lock().unwrap().is_empty());
     }
 }

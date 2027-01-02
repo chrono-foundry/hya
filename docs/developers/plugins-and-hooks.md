@@ -572,8 +572,9 @@ A reply of `{"outcome":"grant","directory":"docs"}` lets Hya reuse the grant for
 A hook cannot change an explicit user model or route. When creating a session
 through `hya.v2`, leave `CreateSessionRequest.model` empty to use the server
 default and allow routing hooks. Supplying that same model by name pins it.
-If `chat.params` changes a pinned model, the turn fails before the provider
-receives the request.
+If `chat.params` changes a pinned model, Hya logs a warning, keeps the model and
+applies the other fields of the patch. A delegated agent that inherits its
+model is not pinned, so routing hooks apply to it.
 
 Hya protects declared route levels, user choices and delegated calls throughout the hook
 chain. The same restriction applies to every call with a

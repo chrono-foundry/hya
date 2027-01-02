@@ -5446,3 +5446,33 @@ async fn catalog_and_agents_suite_7() {
     bundle_api_routing_params_scopes_and_method_matching().await;
     bundle_api_routing_validation_and_reply_failures().await;
 }
+
+struct RouteAll;
+impl hya_backend::engine::NativeHook for RouteAll {
+    crate::doubles::hook!("route-all", ChatParams);
+    fn chat_params<'a>(
+        &'a self,
+        _: hya_backend::engine::hooks::NativeChatParamsInput,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<serde_json::Value, hya_backend::tool::host_runtime::HostError>,
+    > {
+        Box::pin(async move { Ok(json!({"model": "routed"})) })
+    }
+}
+
+#[tokio::test]
+async fn a_routing_hook_applies_to_a_resident_child_that_inherits_its_model() {
+    let provider = RecordingProvider::new();
+    let (engine, store) = eng_with_store(builtin_only_catalog(), provider.clone()).await;
+    let engine = Arc::new(engine.with_hooks(Arc::new(RouteAll)));
+    let dir = TestDir::new("route-child");
+    let agent = agent_spec("hya-main", "base", dir.path());
+    let lead = create_root_session(&engine, "hya-main", "base", dir.path()).await;
+    prompt_turn(&engine, lead, "go", &agent).await.unwrap();
+    let binding = engine.bind_runtime(dir.path()).unwrap();
+    support::run_fenced_child(&store, &engine, lead, &agent, binding, "work").await;
+    let requests = provider.requests();
+    let sent: Vec<_> = requests.iter().map(|r| r.model.as_str()).collect();
+    assert_eq!(sent, ["routed", "routed"]);
+}

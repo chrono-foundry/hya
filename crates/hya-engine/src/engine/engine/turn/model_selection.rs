@@ -186,6 +186,9 @@ impl TurnContext {
             &self.agent,
             requires_image,
         );
+        if route.is_none() && self.child.is_some_and(|c| c.inherited_model) {
+            selected.protected = false;
+        }
         let (Some(role), Some(selector)) = (&selected.role, &self.modules.model) else {
             return Ok(selected);
         };

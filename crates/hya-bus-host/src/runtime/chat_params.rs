@@ -28,6 +28,8 @@ pub struct ChatParamsScalarPatch {
 pub struct ChatParamsState<'a> {
     request: &'a mut CompletionRequest,
     edits: ChatParamsEdits,
+    pub(super) fixed_model: bool,
+    pub(super) ignored_model: bool,
     pub(super) protect_effort: bool,
     pub(super) ignored_effort: bool,
     pub(super) required_tools: Option<&'a [ToolName]>,
@@ -66,6 +68,8 @@ impl<'a> ChatParamsState<'a> {
         Self {
             request,
             edits: ChatParamsEdits::default(),
+            fixed_model: false,
+            ignored_model: false,
             protect_effort: false,
             ignored_effort: false,
             required_tools: None,
@@ -138,7 +142,9 @@ impl<'a> ChatParamsState<'a> {
         if let Some(v) = p.model
             && v != r.model
         {
-            if !self.protect_effort {
+            if self.fixed_model {
+                self.ignored_model = true;
+            } else if !self.protect_effort {
                 r.model = v;
             } else {
                 let split = v.as_str().split_once('#');

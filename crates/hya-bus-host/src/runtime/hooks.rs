@@ -1025,16 +1025,19 @@ impl HookChain {
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
     ) {
-        self.chat_params_with_edits(ctx, req, false, None).await;
+        self.chat_params_with_edits(ctx, req, false, false, None)
+            .await;
     }
     pub async fn chat_params_with_edits(
         &self,
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
+        fixed_model: bool,
         protect_effort: bool,
         required_tools: Option<&[hya_domain::domain::ToolName]>,
     ) -> chat_params::ChatParamsEdits {
         let mut st = ChatParamsState::new(req);
+        st.fixed_model = fixed_model;
         st.protect_effort = protect_effort;
         st.required_tools = required_tools;
         for &idx in self.subscribed(HookPoint::ChatParams) {
@@ -1070,6 +1073,13 @@ impl HookChain {
                     hook_id = e.hook.id(),
                     point = "chat.params",
                     "ignored a tool patch that changed a declaration, order or required tool"
+                );
+            }
+            if std::mem::take(&mut st.ignored_model) {
+                tracing::warn!(
+                    hook_id = e.hook.id(),
+                    point = "chat.params",
+                    "ignored a change to a fixed model"
                 );
             }
             if std::mem::take(&mut st.ignored_effort) {
@@ -1922,6 +1932,35 @@ mod tests {
         assert_eq!(state.request().temperature, Some(0.25));
         assert_eq!(state.request().system.as_deref(), Some("kept"));
         assert!(state.ignored_effort);
+    }
+
+    #[test]
+    fn a_fixed_model_survives_a_patch_that_keeps_its_other_fields() {
+        let mut req = crate::provider::CompletionRequest {
+            model: ModelRef::new("p/a"),
+            reasoning: None,
+            system: None,
+            tools: vec![],
+            messages: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let mut state = ChatParamsState::new(&mut req);
+        state.fixed_model = true;
+        for model in ["p/b", "p/a#high"] {
+            state
+                .apply_patch(
+                    ChatParamsScope::ParamsOnly,
+                    json!({"model":model,"system":"kept"}),
+                )
+                .unwrap();
+            assert!(std::mem::take(&mut state.ignored_model));
+            assert_eq!(state.request().model.as_str(), "p/a");
+            assert_eq!(state.request().system.as_deref(), Some("kept"));
+        }
     }
 
     #[test]

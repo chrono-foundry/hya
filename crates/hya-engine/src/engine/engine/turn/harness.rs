@@ -1916,6 +1916,7 @@ impl Harness for EngineHarness<'_> {
                             message: self.message,
                         },
                         &mut req,
+                        self.explicit_route.is_some() || self.selection.protected,
                         self.explicit_route.is_some()
                             || self.modules.reasoning.is_some()
                             || self.child.is_some()
@@ -1929,13 +1930,6 @@ impl Harness for EngineHarness<'_> {
                     .unchanged_messages(req.messages.len())
                     .unwrap_or(0);
                 messages::validate_hook_history(&req.messages, start)?;
-                if req.model != self.selection.model
-                    && (self.explicit_route.is_some() || self.selection.protected)
-                {
-                    return Err(CoreError::Invalid(
-                        "chat.params changed a fixed model".into(),
-                    ));
-                }
             }
             let tracked = !self.s.request_edits.untracked && self.s.request_edits.tools.is_none();
             let overhead = if let Some(view) = self.tool_view.as_deref() {
