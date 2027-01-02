@@ -1657,6 +1657,7 @@ impl Harness for EngineHarness<'_> {
                             message: self.message,
                         },
                         &mut req,
+                        self.explicit_route.is_some(),
                     )
                     .await;
                 let start = self

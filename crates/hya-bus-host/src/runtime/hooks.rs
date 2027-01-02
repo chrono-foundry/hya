@@ -1025,14 +1025,16 @@ impl HookChain {
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
     ) {
-        self.chat_params_with_edits(ctx, req).await;
+        self.chat_params_with_edits(ctx, req, false).await;
     }
     pub async fn chat_params_with_edits(
         &self,
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
+        protect_effort: bool,
     ) -> chat_params::ChatParamsEdits {
         let mut st = ChatParamsState::new(req);
+        st.protect_effort = protect_effort;
         for &idx in self.subscribed(HookPoint::ChatParams) {
             let e = &self.entries[idx];
             if let Some(h) = e
@@ -1041,25 +1043,32 @@ impl HookChain {
                 .or_else(|| e._owner.as_deref().and_then(|o| o.chat_params_hook()))
             {
                 h.patch_chat_params(&ctx, &mut st).await;
-                continue;
+            } else {
+                let (scope, scalars) = (e.chat_params_scope, st.scalar_params());
+                let mut params = scalars.clone();
+                st.add_history_if(scope, &mut params, |_| true);
+                let inp = NativeChatParamsInput {
+                    session: ctx.session,
+                    root_session: ctx.root_session,
+                    agent: ctx.agent.clone(),
+                    message: ctx.message,
+                    params: Value::Object(params),
+                };
+                if let Err(err) = e
+                    .hook
+                    .chat_params(inp)
+                    .await
+                    .and_then(|o| st.apply_native_patch(scope, &scalars, o))
+                {
+                    warn_id(e.hook.id(), "chat.params", &err);
+                }
             }
-            let (scope, scalars) = (e.chat_params_scope, st.scalar_params());
-            let mut params = scalars.clone();
-            st.add_history_if(scope, &mut params, |_| true);
-            let inp = NativeChatParamsInput {
-                session: ctx.session,
-                root_session: ctx.root_session,
-                agent: ctx.agent.clone(),
-                message: ctx.message,
-                params: Value::Object(params),
-            };
-            if let Err(err) = e
-                .hook
-                .chat_params(inp)
-                .await
-                .and_then(|o| st.apply_native_patch(scope, &scalars, o))
-            {
-                warn_id(e.hook.id(), "chat.params", &err);
+            if std::mem::take(&mut st.ignored_effort) {
+                tracing::warn!(
+                    hook_id = e.hook.id(),
+                    point = "chat.params",
+                    "ignored a change to protected reasoning effort"
+                );
             }
         }
         st.finish()
@@ -1862,6 +1871,48 @@ mod tests {
                 "{out:?}"
             );
         }
+    }
+
+    #[test]
+    fn protected_chat_effort_survives_each_scalar_and_history_patch() {
+        use crate::provider::ReasoningEffort::{High, Low};
+        let mut req = crate::provider::CompletionRequest {
+            model: ModelRef::new("p/a#high"),
+            reasoning: Some(High),
+            system: None,
+            tools: vec![],
+            messages: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let mut state = ChatParamsState::new(&mut req);
+        state.protect_effort = true;
+        state.patch_scalars(ChatParamsScalarPatch {
+            model: Some(ModelRef::new("p/a")),
+            reasoning: Some(None),
+            temperature: Some(Some(0.25)),
+            ..Default::default()
+        });
+        assert_eq!(state.request().model.as_str(), "p/a#high");
+        assert_eq!(state.request().reasoning, Some(High));
+        state
+            .apply_patch(
+                ChatParamsScope::FullHistory,
+                json!({"model":"p/b#low","reasoning_effort":"bogus","system":"kept"}),
+            )
+            .unwrap();
+        assert_eq!(state.request().model.as_str(), "p/b");
+        state.patch_scalars(ChatParamsScalarPatch {
+            reasoning: Some(Some(Low)),
+            ..Default::default()
+        });
+        assert_eq!(state.request().reasoning, Some(High));
+        assert_eq!(state.request().temperature, Some(0.25));
+        assert_eq!(state.request().system.as_deref(), Some("kept"));
+        assert!(state.ignored_effort);
     }
 
     #[test]

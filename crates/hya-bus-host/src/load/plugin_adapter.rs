@@ -456,6 +456,7 @@ impl ChatParamsHook for PluginHostAdapter {
                     continue;
                 }
                 let reasoning = match patch.reasoning_effort {
+                    Some(_) if state.ignore_effort_patch() => None,
                     Some(Some(lbl)) => match ReasoningEffort::parse(&lbl) {
                         Some(e) => Some(Some(e)),
                         None => continue,

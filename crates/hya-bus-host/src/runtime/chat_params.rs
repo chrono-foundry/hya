@@ -26,6 +26,8 @@ pub struct ChatParamsScalarPatch {
 pub struct ChatParamsState<'a> {
     request: &'a mut CompletionRequest,
     edits: ChatParamsEdits,
+    pub(super) protect_effort: bool,
+    pub(super) ignored_effort: bool,
 }
 #[derive(Default)]
 pub struct ChatParamsEdits {
@@ -60,6 +62,8 @@ impl<'a> ChatParamsState<'a> {
         Self {
             request,
             edits: ChatParamsEdits::default(),
+            protect_effort: false,
+            ignored_effort: false,
         }
     }
     pub fn request(&self) -> &CompletionRequest {
@@ -88,10 +92,37 @@ impl<'a> ChatParamsState<'a> {
             .tools
             .get_or_insert(std::mem::replace(&mut self.request.tools, repl));
     }
+    /// Filter before decoding, so an invalid protected field cannot discard
+    /// independent edits from the same hook.
+    pub(crate) fn ignore_effort_patch(&mut self) -> bool {
+        self.ignored_effort |= self.protect_effort;
+        self.protect_effort
+    }
+
     pub fn patch_scalars(&mut self, p: ChatParamsScalarPatch) {
         let r = &mut self.request;
-        if let Some(v) = p.model {
-            r.model = v;
+        if let Some(v) = p.model
+            && v != r.model
+        {
+            if !self.protect_effort {
+                r.model = v;
+            } else {
+                let split = v.as_str().split_once('#');
+                let base = split.map_or(v.as_str(), |(m, _)| m);
+                let same = r
+                    .model
+                    .as_str()
+                    .split_once('#')
+                    .map_or(r.model.as_str(), |(m, _)| m)
+                    == base;
+                self.ignored_effort |= split.is_some() || same;
+                if !same {
+                    r.model = match split {
+                        Some((m, _)) => ModelRef::new(m),
+                        None => v,
+                    };
+                }
+            }
         }
         if let Some(v) = p.system {
             r.system = v;
@@ -101,7 +132,11 @@ impl<'a> ChatParamsState<'a> {
         }
         r.temperature = p.temperature.unwrap_or(r.temperature);
         r.max_output_tokens = p.max_output_tokens.unwrap_or(r.max_output_tokens);
-        r.reasoning = p.reasoning.unwrap_or(r.reasoning);
+        if self.protect_effort {
+            self.ignored_effort |= p.reasoning.is_some_and(|next| next != r.reasoning);
+        } else {
+            r.reasoning = p.reasoning.unwrap_or(r.reasoning);
+        }
     }
     pub fn project(&self, scope: ChatParamsScope, fields: &[String]) -> Value {
         let mut m = self.scalar_params();
@@ -170,6 +205,9 @@ impl<'a> ChatParamsState<'a> {
             .is_none_or(|t| same_slice(p.get("tools"), t))
         {
             p.remove("tools");
+        }
+        if p.contains_key("reasoning_effort") && self.ignore_effort_patch() {
+            p.remove("reasoning_effort");
         }
         let reasoning = take::<Option<String>>(&mut p, "reasoning_effort")?
             .map(|o| {
