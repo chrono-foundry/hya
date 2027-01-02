@@ -251,6 +251,7 @@ function select(i: ToolInput, stream: boolean): Selection {
         (!size || v.description.endsWith("尾"))));
       return c.map(v => v.tool_ref).reverse();
     }
+    case "b": return c.filter(v => v.name === "read" || v.name === "grep").map(v => v.tool_ref);
     case "bad": return [c[0].tool_ref, c[0].tool_ref];
     case "empty": return [];
     case "zero": return [0];
@@ -393,8 +394,9 @@ await bus.serve({
     }
     if (p.exact?.schema_sha256 !== RETRY_DECIDE.schema_sha256) throw BusRpcError.fromBusStatus(7, "wrong contract");
     const r = retryFields(Buffer.from(p.payload_base64!, "base64"));
-    if (r.get(1) !== 1 || r.get(2) !== 1 || r.get(8) !== 60000 || !r.has(6)) throw BusRpcError.fromBusStatus(3, "bad input");
     const reply = (...bytes: number[]) => ({ payload_base64: Buffer.from(bytes).toString("base64") });
+    if (r.get(1) === 2 && r.get(2) === 2 && !r.has(3) && !r.has(5)) return reply(18, 2, 8, 0);
+    if (r.get(1) !== 1 || r.get(2) !== 1 || r.get(8) !== 60000 || !r.has(6)) throw BusRpcError.fromBusStatus(3, "bad input");
     switch (r.get(3)) {
       case 429: if (r.get(4) === 15000 && !r.has(9)) return reply(18, 2, 8, 0); break;
       case 500: return reply();

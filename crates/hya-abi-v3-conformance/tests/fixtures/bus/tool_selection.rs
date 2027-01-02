@@ -32,6 +32,11 @@ pub(super) fn select(i: ToolSelectionInput, stream: bool) -> Result<ToolSelectio
             }
             candidates.iter().rev().map(|c| c.tool_ref).collect()
         }
+        "b" => candidates
+            .iter()
+            .filter(|c| matches!(c.name.as_str(), "read" | "grep"))
+            .map(|c| c.tool_ref)
+            .collect(),
         "empty" => vec![],
         "bad" => vec![first, first],
         "zero" => vec![0],

@@ -93,6 +93,12 @@ fn decide(bytes: &[u8]) -> Result<Vec<u8>, CallError> {
     }
     let delay = |delay_ms| Some(Decision::RetryAfter(RetryAfter { delay_ms }));
     let decision = match req.http_status {
+        None if req.failure_class() == FailureClass::InterruptedBody
+            && req.failure_phase() == FailurePhase::InStream
+            && req.retries_used == 0 =>
+        {
+            delay(Some(0))
+        }
         Some(429) if req.retry_after_ms == Some(15_000) && req.remaining_budget_ms.is_none() => {
             delay(Some(0))
         }
