@@ -37,6 +37,30 @@ impl Compaction for Policy {
     }
 }
 
+struct Recording(MemLog, Mutex<Vec<CompactionStrategy>>);
+impl crate::tool::rewrite::SessionLog for Recording {
+    fn projection<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+        self.0.projection(session)
+    }
+    fn append<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        self.1
+            .lock()
+            .unwrap()
+            .extend(events.iter().filter_map(|e| match e {
+                Event::ContextCompacted { strategy, .. } => Some(*strategy),
+                _ => None,
+            }));
+        self.0.append(session, events)
+    }
+}
+
 #[derive(Default)]
 struct Stage {
     pressure: Mutex<Vec<Option<Pressure>>>,
@@ -334,4 +358,23 @@ async fn manual_stops_at_first_native_marker_without_dispatching_the_remaining_c
     let visible = compacted_messages(&result);
     assert_eq!(summary(&visible[0]).as_deref(), Some("native"));
     assert_eq!(visible.iter().filter(|m| m.role == Role::System).count(), 1);
+}
+
+#[tokio::test]
+async fn an_automatic_native_marker_that_is_short_enough_spares_the_host_fold() {
+    let model = ModelRef::new("p/m");
+    let transcript = MemTranscript(model.clone());
+    let s = SessionId::new();
+    let log = Recording(MemLog(Mutex::default()), Mutex::default());
+    // The marker keeps only the first part of the long user message.
+    log.0.push_user(s, "x".repeat(30_000));
+    let (_, message) = seed_two_turns(s, &log.0);
+    let proj = log.0.snap();
+    let cx = RewriteCtx {
+        window: Some(model_window(4_000, false)),
+        models: Some(&FakeSummarizer(Some("native".into()))),
+        ..context(s, message, &model, &proj, &log, &transcript)
+    };
+    assert!(before_round(cx, &[Arc::new(NativeRewriter)]).await.unwrap());
+    assert_eq!(*log.1.lock().unwrap(), [CompactionStrategy::Native]);
 }
