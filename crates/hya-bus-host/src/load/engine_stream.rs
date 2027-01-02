@@ -171,11 +171,23 @@ impl Writer<'_> {
         &mut self,
         frames: impl ExactSizeIterator<Item = Vec<u8>> + Send,
     ) -> Result<(), Error> {
+        self.send_unless(frames, std::future::pending()).await
+    }
+
+    /// Give up if `early` completes while the peer withholds credit. Once a
+    /// frame has its credit, the peer may answer before the write is confirmed,
+    /// so `early` is not polled then.
+    async fn send_unless(
+        &mut self,
+        frames: impl ExactSizeIterator<Item = Vec<u8>> + Send,
+        early: impl Future<Output = Error>,
+    ) -> Result<(), Error> {
         if frames.len() > BATCH {
             return Err(Error::Limit);
         }
         let mut seq = self.next;
         let limit = self.limit;
+        tokio::pin!(early);
         self.lifetime
             .run(async {
                 match &self.output {
@@ -184,13 +196,20 @@ impl Writer<'_> {
                             if payload.len() > limit {
                                 return Err(Error::Limit);
                             }
-                            tx.send(&BusStreamFrame {
-                                seq,
-                                flags: 0,
-                                payload,
-                            })
-                            .await
-                            .map_err(|_| Error::Unavailable)?;
+                            let permit = tokio::select! {
+                                biased;
+                                permit = tx.reserve(payload.len()) => permit,
+                                error = &mut early => return Err(error),
+                            };
+                            permit
+                                .map_err(|_| Error::Unavailable)?
+                                .send(&BusStreamFrame {
+                                    seq,
+                                    flags: 0,
+                                    payload,
+                                })
+                                .await
+                                .map_err(|_| Error::Unavailable)?;
                             seq += 1;
                         }
                     }
@@ -223,9 +242,13 @@ impl Writer<'_> {
                                 STATUS_OK => break,
                                 STATUS_TRY_AGAIN => {
                                     if let Some(next) = items.front() {
-                                        to.wait_writable(next)
-                                            .await
-                                            .map_err(|_| Error::Unavailable)?;
+                                        tokio::select! {
+                                            biased;
+                                            ready = to.wait_writable(next) => {
+                                                ready.map_err(|_| Error::Unavailable)?;
+                                            }
+                                            error = &mut early => return Err(error),
+                                        }
                                     }
                                 }
                                 _ => return Err(Error::Unavailable),

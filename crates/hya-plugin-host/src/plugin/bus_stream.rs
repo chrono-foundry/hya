@@ -661,6 +661,28 @@ impl BusStreamReceiver {
     }
 }
 
+/// Credit already taken for one frame.
+pub struct BusStreamPermit<'a> {
+    sender: &'a BusStreamSender,
+    _guard: SendDrainGuard<'a>,
+}
+
+impl BusStreamPermit<'_> {
+    /// Write the frame whose size was reserved. The child can read and answer
+    /// it before this returns.
+    pub async fn send(self, frame: &BusStreamFrame) -> Result<(), PluginError> {
+        let mut params = json!({
+            "stream_id": self.sender.stream_id,
+            "seq": frame.seq,
+            "payload_base64": encode_base64(&frame.payload),
+        });
+        if frame.flags != 0 {
+            params["flags"] = frame.flags.into();
+        }
+        self.sender.io.notify(METHOD_BUS_STREAM_FRAME, params).await
+    }
+}
+
 impl BusStreamSender {
     #[must_use]
     pub fn stream_id(&self) -> &str {
@@ -671,7 +693,12 @@ impl BusStreamSender {
     /// its window is full. A frame over the stream's record limit is refused
     /// and never written.
     pub async fn send(&self, frame: &BusStreamFrame) -> Result<(), PluginError> {
-        if frame.payload.len() > self.record_bytes {
+        self.reserve(frame.payload.len()).await?.send(frame).await
+    }
+
+    /// Await the credit for one frame with a payload of `len` bytes.
+    pub async fn reserve(&self, len: usize) -> Result<BusStreamPermit<'_>, PluginError> {
+        if len > self.record_bytes {
             return Err(PluginError::OversizedLine(frame_line_bytes(
                 self.record_bytes,
             )));
@@ -683,24 +710,16 @@ impl BusStreamSender {
             .await
             .map_err(|_| PluginError::Closed)?;
         if let Some(bc) = self.send_byte_credits.get() {
-            bc.acquire(frame.payload.len() as u64, self.record_bytes)
-                .await?;
+            bc.acquire(len as u64, self.record_bytes).await?;
         }
         if self.send_drain.is_aborted() {
             return Err(PluginError::Closed);
         }
         permit.forget();
-        let mut params = json!({
-            "stream_id": self.stream_id,
-            "seq": frame.seq,
-            "payload_base64": encode_base64(&frame.payload),
-        });
-        if frame.flags != 0 {
-            params["flags"] = frame.flags.into();
-        }
-        let res = self.io.notify(METHOD_BUS_STREAM_FRAME, params).await;
-        drop(guard);
-        res
+        Ok(BusStreamPermit {
+            sender: self,
+            _guard: guard,
+        })
     }
 
     /// Tell the JS child that no more frames follow. It may keep sending.

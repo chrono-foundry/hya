@@ -239,6 +239,7 @@ async fn process_rotation_keeps_each_connection_and_its_negotiated_byte_window()
 }
 
 async fn framed(f: &Fixture, binding: &BoundStream) -> anyhow::Result<()> {
+    use anyhow::Context as _;
     use hya_bus_host::load::engine_stream::items::Items;
 
     let token = CancellationToken::new();
@@ -295,5 +296,18 @@ async fn framed(f: &Fixture, binding: &BoundStream) -> anyhow::Result<()> {
     exchange.flush().await?;
     assert_eq!(exchange.read().await?, (1, b"one".as_slice()));
     assert_eq!(exchange.finish().await, Err(Error::BadReply));
+
+    // A reply can overtake the host's own confirmation of the last write.
+    let mut exchange = Items::new(binding.open(f.root, &token, 1 << 20).await?);
+    for turn in 0..2_000_u32 {
+        exchange.resume_upload()?;
+        exchange.bytes(1, &turn.to_le_bytes()).await?;
+        exchange
+            .flush()
+            .await
+            .with_context(|| format!("round trip {turn}"))?;
+        assert_eq!(exchange.read().await?, (1, turn.to_le_bytes().as_slice()));
+    }
+    exchange.finish().await?;
     Ok(())
 }

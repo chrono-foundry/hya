@@ -117,14 +117,11 @@ impl<'a> Items<'a> {
         &mut self,
         frames: impl ExactSizeIterator<Item = Vec<u8>> + Send,
     ) -> Result<(), Error> {
-        let records = &mut self.records;
+        let Records { writer, reader, .. } = &mut self.records;
         // A decision during an incomplete upload cannot belong to this phase.
         // Observe it while blocked on credit, even if the peer stopped reading.
-        tokio::select! {
-            biased;
-            sent = records.writer.send(frames) => sent,
-            early = records.reader.recv() => Err(early_end(early?)),
-        }
+        let early = async { reader.recv().await.map_or_else(|e| e, early_end) };
+        writer.send_unless(frames, early).await
     }
 
     pub async fn flush(&mut self) -> Result<(), Error> {
