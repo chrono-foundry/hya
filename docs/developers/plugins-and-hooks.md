@@ -569,10 +569,13 @@ A reply of `{"outcome":"grant","directory":"docs"}` lets Hya reuse the grant for
 
 ### Scoped `chat.params` Patches
 
-An explicit user model or route cannot be changed by a hook. A route's
-declared reasoning effort is protected throughout the hook chain. Hya
-ignores effort changes, including suffix edits, and applies unrelated valid
-fields from the same patch. With a
+An explicit user model or route cannot be changed by a hook. Hya protects
+declared route levels, user choices and delegated calls throughout the hook
+chain. The same restriction applies to every call with a
+[reasoning policy](hya-bus.md#reasoning), including built-in recovery.
+Hya ignores attempts to set or clear `reasoning_effort` or change it with a
+model suffix. It keeps unrelated valid fields and checks the final base model
+before sending the request. With a
 [model or fallback module](hya-bus.md#routing), a final target inside the
 original role keeps its eligible alternatives. A target outside that chain
 can still use `model.fallback`, but gets no automatic cross-model failover.

@@ -543,8 +543,19 @@ Creating or updating a session with an effort its model does not list records
 it too. `PUT /v2/model-effort-preferences/{provider_id}/{model_id}` records no
 event: its response has the level that was saved. In Rust, read the event with
 `hya_engine::core_kernel::kernel::effort_fallback::EffortFallback::parse`.
+For a bounded child, the optional `refused_levels` array lists actual refusals
+so replay can distinguish them from gaps in the model's catalog.
 
 </details>
+
+#### `effort_adjusted` event
+
+When Hya limits a [subagent request](../guide/models-and-auth.md#reasoning-limits-for-subagents),
+the child session records `hya/engine` `effort_adjusted`. The payload has the
+base `model`, `requested_effort`, a display string `limits`, `effective_effort`
+and `reason`. Here `none` means an explicit request to disable reasoning.
+Clients show the adjustment without rewriting the session's effort selector.
+The event supplies no evidence of provider rejection.
 
 ### `catalog_scopes`
 

@@ -816,7 +816,10 @@ impl TurnNestedTools {
             model: parent_proj
                 .session
                 .model
-                .clone()
+                .as_ref()
+                .map(|m| {
+                    ModelRef::new(crate::core_kernel::kernel::effort_fallback::split_effort(m).0)
+                })
                 .unwrap_or_else(|| ModelRef::new("hya/offline")),
             system_prompt: String::new(),
             workdir: workdir.clone(),
@@ -845,15 +848,24 @@ impl TurnNestedTools {
             spec.model = m;
         }
         let explicit_model = req.model.as_deref().and_then(non_empty);
-        if let Some(m) = explicit_model {
+        let (model, suffix) = explicit_model.map_or((None, None), |m| match m.rsplit_once('#') {
+            Some((base, suffix)) => (Some(base), Some(suffix)),
+            None => (Some(m), None),
+        });
+        if let Some(m) = model {
             spec.model = ModelRef::new(m);
         }
-        if let Some(e) = req.effort.as_deref().and_then(non_empty) {
-            spec.reasoning = Some(
+        let requested = req
+            .effort
+            .as_deref()
+            .and_then(non_empty)
+            .or(suffix)
+            .filter(|s| *s != "default")
+            .map(|e| {
                 ReasoningEffort::parse(e)
-                    .ok_or_else(|| ToolError::Input(format!("invalid reasoning effort `{e}`")))?,
-            );
-        }
+                    .ok_or_else(|| ToolError::Input(format!("invalid reasoning effort `{e}`")))
+            })
+            .transpose()?;
         let model_role = if explicit_model.is_none()
             && preference.is_none()
             && def.model_policy.model.is_none()
@@ -923,6 +935,7 @@ impl TurnNestedTools {
             lease,
             spec,
             explicit_model.is_some(),
+            requested,
             child_cancel.clone(),
         );
         let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(600).min(1800));

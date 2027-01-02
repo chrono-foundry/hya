@@ -3,7 +3,7 @@
 use super::super::{
     AgentSpec, SessionEngine,
     agents::{agent_roster, effective_agent_for_binding_with_sidecar_tools},
-    effort::TurnEffortFallback,
+    effort::{EffortIntent, TurnEffortFallback},
     lineage::session_workdir,
     stream_governor::{Permit, StepReservation},
     stream_round::TurnEmit,
@@ -13,6 +13,7 @@ use super::{
     invocation::TurnContext,
     messages::{self, binding_recorded},
     model_selection::{ModelSource, TurnModel},
+    reasoning::{self, Choice},
     rewrite_host,
     routes::{
         ExplicitTurnRoute, TurnRoutes, can_advance, can_failover_account, check_request,
@@ -492,6 +493,9 @@ struct HarnessState {
     active_account_attempt: Option<ActiveAccountAttempt>,
     /// The session's effort limits plus what this round's rejections have taught.
     efforts: EffortLimits,
+    intent: Option<EffortIntent>,
+    decisions: Vec<(ModelRef, Option<ReasoningEffort>, Choice)>,
+    active_choice: Option<Choice>,
     /// The attempt that opened the current stream.
     opened: Option<EffortAttempt>,
     /// The last unannounced effort rejection of this round: the model and its error.
@@ -620,7 +624,8 @@ impl EngineHarness<'_> {
         let routing = self.explicit_route.is_none()
             && (self.selection.role.is_some()
                 || self.modules.model.is_some()
-                || self.modules.fallback.is_some());
+                || self.modules.fallback.is_some()
+                || self.s.active_choice.is_some());
         if self.selection.revoked(&self.tc)
             || (self.s.used_fallback
                 && self
@@ -646,6 +651,58 @@ impl EngineHarness<'_> {
             &route,
             self.selection.requires_image,
         )?;
+        if let Some(choice) = self.s.active_choice {
+            if self.child.is_some() || choice.used_policy {
+                let current = self
+                    .tc
+                    .engine
+                    .effort_intent(
+                        route.reasoning_default(),
+                        model,
+                        Some(&self.stable_id),
+                        self.tc.agent.reasoning,
+                        Some(&self.tc.binding),
+                        Some((self.tc.session, &mut self.effort_fb)),
+                    )
+                    .await
+                    .map_err(|e| {
+                        ProviderError::Encode(format!("rechecking reasoning preferences: {e}"))
+                    })?;
+                if current.user_agent != choice.intent.user_agent
+                    || current.user_model != choice.intent.user_model
+                {
+                    return Err(ProviderError::Incompatible(
+                        "reasoning preferences changed during selection".into(),
+                    ));
+                }
+            }
+            if choice.used_policy
+                && self
+                    .tc
+                    .modules
+                    .reasoning
+                    .as_ref()
+                    .and_then(|r| r.binding())
+                    .is_some_and(|b| b.revoked.is_cancelled())
+            {
+                return Err(ProviderError::Encode("reasoning grant revoked".into()));
+            }
+            if let Some(level) = reasoning {
+                let support = route.supports_reasoning_effort(model, level);
+                if (choice.bounded && support != Some(true))
+                    || (choice.used_policy && support == Some(false))
+                    || self.s.efforts.is_refused(model, level)
+                {
+                    return Err(ProviderError::Incompatible(
+                        "reasoning effort no longer available".into(),
+                    ));
+                }
+            } else if choice.bounded {
+                return Err(ProviderError::Incompatible(
+                    "reasoning effort required".into(),
+                ));
+            }
+        }
         let mut view = CompletionRequestView::new(req, model, reasoning)
             .with_body_cache(&mut self.s.request_bodies);
         if account_selector.is_some() {
@@ -668,7 +725,7 @@ impl EngineHarness<'_> {
             ModelSource::Fixed => false,
         };
         let (base, effort) = split_effort(&self.selection.model);
-        (own && self.explicit_route.is_none()).then_some((base, effort?))
+        (own && self.child.is_none() && self.explicit_route.is_none()).then_some((base, effort?))
     }
 
     fn step_effort_down(
@@ -677,10 +734,19 @@ impl EngineHarness<'_> {
         sent: Option<ReasoningEffort>,
         err: &ProviderError,
     ) -> bool {
-        let stepped = self
-            .s
-            .efforts
-            .rejected(self.routes.router(), model, sent, err);
+        let stepped = if self.s.active_choice.is_some_and(|c| c.bounded) {
+            let Some(level) = sent.filter(|e| is_unsupported_effort_error(err, *e)) else {
+                return false;
+            };
+            self.s.efforts.refuse_level(split_effort(model).0, level);
+            self.routes.cached(model).is_some_and(|route| {
+                reasoning::within(model, route, &self.s.efforts, level).is_some()
+            })
+        } else {
+            self.s
+                .efforts
+                .rejected(self.routes.router(), model, sent, err)
+        };
         if stepped {
             self.s.effort_rejection = Some((model.clone(), err.to_string()));
         }
@@ -692,6 +758,35 @@ impl EngineHarness<'_> {
         let Some(attempt) = self.s.opened.clone() else {
             return Ok(());
         };
+        if let Some(adjustment) = self.s.active_choice.and_then(|c| c.adjusted)
+            && let Some(sent) = attempt.sent
+        {
+            let payload = adjustment.payload(&attempt.model, sent);
+            let projection = self
+                .engine
+                .store
+                .read_projection_shared(self.session)
+                .await?;
+            let seen = projection
+                .extensions
+                .get("hya/engine")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|events| {
+                    events
+                        .iter()
+                        .any(|x| x["kind"] == "effort_adjusted" && x["payload"] == payload)
+                });
+            drop(projection);
+            if !seen {
+                self.emit_batch(vec![Event::Extension {
+                    session: self.session,
+                    bundle: "hya/engine".into(),
+                    kind: "effort_adjusted".into(),
+                    payload,
+                }])
+                .await?;
+            }
+        }
         let base = split_effort(&attempt.model).0;
         let rejection = match &self.s.effort_rejection {
             Some((m, reason)) if split_effort(m).0 == base => Some(reason.clone()),
@@ -799,6 +894,117 @@ impl EngineHarness<'_> {
         self.emit_batch(vec![notice]).await
     }
 
+    fn guard_reasoning(&self) -> bool {
+        self.child.is_some()
+            || self.modules.reasoning.is_some()
+            || self.explicit_route.is_some()
+            || self.s.intent.is_some_and(|i| {
+                i.selected.effort == Some(ReasoningEffort::Off)
+                    && (self.explicit_model.is_some()
+                        || self.selection.source == ModelSource::SessionAgent
+                        || i.user_agent.is_some()
+                        || i.user_model.is_some())
+            })
+    }
+
+    async fn reasoning_for_candidate(
+        &mut self,
+        req: &CompletionRequest,
+        model: &ModelRef,
+        fixed: Option<ReasoningEffort>,
+    ) -> Result<Option<ReasoningEffort>, CoreError> {
+        self.s.active_choice = None;
+        if !self.guard_reasoning() {
+            return Ok(messages::reasoning_for_model(model, req.reasoning));
+        }
+        if let Some((_, _, choice)) = self
+            .s
+            .decisions
+            .iter()
+            .find(|(m, f, _)| m == model && *f == fixed)
+        {
+            self.s.active_choice = Some(*choice);
+            return Ok(choice.approved);
+        }
+        let Some(route) = self.routes.resolve(model) else {
+            return Ok(fixed.or(req.reasoning));
+        };
+        if check_request(
+            &mut self.s.request_tokens,
+            req,
+            model,
+            &route,
+            self.selection.requires_image,
+        )
+        .is_err()
+        {
+            // Leave ineligible candidates to the ordinary routing error path.
+            return Ok(fixed.or(req.reasoning));
+        }
+        let initial = self
+            .s
+            .intent
+            .ok_or_else(|| CoreError::Invalid("missing reasoning intent".into()))?;
+        let inherited = model != &self.selection.model;
+        let intent = if inherited {
+            self.tc
+                .engine
+                .effort_intent(
+                    route.reasoning_default(),
+                    model,
+                    Some(&self.stable_id),
+                    self.tc.agent.reasoning,
+                    Some(&self.tc.binding),
+                    Some((self.tc.session, &mut self.effort_fb)),
+                )
+                .await?
+        } else {
+            initial
+        };
+        let choice = reasoning::Candidate {
+            model,
+            route: &route,
+            agent: &self.stable_id,
+            initial,
+            intent,
+            limits: &self.s.efforts,
+            inherited,
+            fixed,
+            explicit_off: self.explicit_model.is_some()
+                || self.selection.source == ModelSource::SessionAgent,
+        }
+        .resolve(&self.tc)
+        .await?;
+        self.s.decisions.push((model.clone(), fixed, choice));
+        self.s.active_choice = Some(choice);
+        Ok(choice.approved)
+    }
+
+    fn effort_to_send(
+        &self,
+        model: &ModelRef,
+        approved: Option<ReasoningEffort>,
+    ) -> Result<Option<ReasoningEffort>, ProviderError> {
+        if let Some(level) = approved
+            && self.s.active_choice.is_some_and(|c| c.bounded)
+        {
+            let allowed = self
+                .routes
+                .cached(model)
+                .and_then(|route| reasoning::within(model, route, &self.s.efforts, level));
+            if allowed.is_none() {
+                return Err(ProviderError::Incompatible(format!(
+                    "no allowed reasoning effort for {model}"
+                )));
+            }
+            return Ok(allowed);
+        }
+        Ok(self
+            .s
+            .efforts
+            .to_send(self.routes.router(), model, approved))
+    }
+
     async fn stream_model(
         &mut self,
         req: &mut CompletionRequest,
@@ -806,10 +1012,7 @@ impl EngineHarness<'_> {
         requested: Option<ReasoningEffort>,
     ) -> Result<BatchEventStream, ProviderError> {
         loop {
-            let sent = self
-                .s
-                .efforts
-                .to_send(self.routes.router(), model, requested);
+            let sent = self.effort_to_send(model, requested)?;
             match self.stream_model_once(req, model, sent).await {
                 Ok(st) => {
                     self.s.opened = Some(EffortAttempt {
@@ -1356,10 +1559,10 @@ impl EngineHarness<'_> {
         {
             let cand = &cands[idx];
             route.begin_attempt(idx);
-            match self
-                .stream_model(req, &cand.model, Some(cand.reasoning))
-                .await
-            {
+            let approved = self
+                .reasoning_for_candidate(req, &cand.model, Some(cand.reasoning))
+                .await?;
+            match self.stream_model(req, &cand.model, approved).await {
                 Ok(st) => {
                     if self.s.route_candidate.is_none() {
                         route.set_selected(idx, pending);
@@ -1542,10 +1745,12 @@ impl Harness for EngineHarness<'_> {
             self.s.efforts = efforts;
             self.s.effort_rejection = None;
             self.s.rejected_in_stream = false;
-            let effort = self
+            self.s.decisions.clear();
+            self.s.active_choice = None;
+            let intent = self
                 .tc
                 .engine
-                .effective_effort_with(
+                .effort_intent(
                     self.routes
                         .resolve(&self.selection.model)
                         .and_then(|r| r.reasoning_default()),
@@ -1555,8 +1760,15 @@ impl Harness for EngineHarness<'_> {
                     Some(&self.tc.binding),
                     Some((self.tc.session, &mut self.effort_fb)),
                 )
-                .await?
-                .effort;
+                .await?;
+            self.s.intent = Some(intent);
+            let fixed = self
+                .explicit_route
+                .and_then(|r| r.plan().candidates.get(r.plan().selected_index))
+                .map(|c| c.reasoning);
+            let effort = fixed
+                .or_else(|| self.child.and_then(|c| c.requested))
+                .or(intent.selected.effort);
             self.prepare_prompt(view.projection).await?;
             if self.prompt.digests != self.recorded_digests {
                 let ev = binding_recorded(
@@ -1657,7 +1869,10 @@ impl Harness for EngineHarness<'_> {
                             message: self.message,
                         },
                         &mut req,
-                        self.explicit_route.is_some(),
+                        self.explicit_route.is_some()
+                            || self.modules.reasoning.is_some()
+                            || self.child.is_some()
+                            || intent.protected,
                     )
                     .await;
                 let start = self
@@ -1701,6 +1916,12 @@ impl Harness for EngineHarness<'_> {
                     });
                     sources.with_budget(remaining)
                 });
+            if self.guard_reasoning() {
+                let approved = self
+                    .reasoning_for_candidate(&req, &req.model, fixed)
+                    .await?;
+                req.reasoning = self.effort_to_send(&req.model, approved)?;
+            }
             self.s
                 .request_bodies
                 .begin_request(unchanged.unwrap_or(0), tracked.then_some(self.s.prompt_rev));

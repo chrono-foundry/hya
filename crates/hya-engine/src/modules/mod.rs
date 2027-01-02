@@ -2,6 +2,7 @@
 pub(crate) mod compaction;
 mod context;
 mod error;
+mod reasoning;
 mod retry;
 mod routing;
 
@@ -15,8 +16,11 @@ pub use context::{
     ContextOrigin, ContextPart, ContextPlan, ContextTransfer, ContextUnit, ResultLimit,
 };
 pub(crate) use error::ModuleCall;
-pub use error::{ModuleBinding, ModuleError, module_fallback_summary};
+pub use error::{ModuleBinding, ModuleError, engine_notice_summary};
 
+pub use reasoning::{
+    ReasoningDecision, ReasoningInput, ReasoningPolicy, ReasoningSource, ReasoningTarget,
+};
 pub use retry::{
     BuiltinRetry, NoRetry, RetryDecision, RetryFailure, RetryFailureClass, RetryInput, RetryPhase,
     RetryPolicy,
@@ -34,6 +38,7 @@ use std::sync::Arc;
 pub struct EngineModules {
     pub compaction: Option<Arc<dyn Compaction>>,
     pub context: Option<Arc<dyn ContextBuilder>>,
+    pub reasoning: Option<Arc<dyn ReasoningPolicy>>,
     pub retry: Option<Arc<dyn RetryPolicy>>,
     pub model: Option<Arc<dyn ModelSelector>>,
     pub fallback: Option<Arc<dyn FallbackPolicy>>,

@@ -314,6 +314,12 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     store.applyEvent(fallback)
     expect(store.state.status).toBe("⚠ test/policy failed to decide retry (module execution failed). Hya used the built-in policy.")
     expect(store.state.dividers.filter((d) => d.id === "module-fallback-15")).toHaveLength(1)
+    const adjusted = { seq: "16", session: "s1", extensionEvent: { sessionId: "s1", bundle: "hya/engine", kind: "effort_adjusted",
+      payload: { model: "openai/deepseek-reasoner", requested_effort: "high", effective_effort: "low", limits: "agent=medium", reason: "effort limit and available levels" } } }
+    store.applyEvent(adjusted)
+    store.applyEvent(adjusted)
+    expect(store.state.dividers.filter((d) => d.id === "effort-adjusted-16")).toHaveLength(1)
+    expect(store.state.status).toBe("⚠ Child reasoning on openai/deepseek-reasoner changed from high to low (agent=medium, effort limit and available levels).")
     expect(store.state.selected?.effectiveEffort).toBe("")
 
     const lines = startupLines(

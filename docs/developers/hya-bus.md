@@ -194,7 +194,7 @@ Advertise the unary `engine.retry/decide` major 1, revision 1 capability with `h
 - `retries_used` starts at zero. `max_retries` counts extra attempts in the current sequence. `suggested_delay_ms` comes from the host schedule. The provider hint is advisory. `remaining_budget_ms` is absent without a deadline and excludes the final window.
 - Return `stop` or `retry_after` with an explicit `delay_ms` between zero and `max_delay_ms` inclusive. Hya rechecks that the wait fits strictly inside the remaining time. The policy never sleeps or sends requests. An accepted retry reuses the prepared model request and records a single `round_retry` event.
 
-Rust hosts can use `SessionEngine::with_retry_policy`, `with_model_selector`, `with_fallback_policy`, `with_context_builder` and `with_compaction` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
+Rust hosts can use `SessionEngine::with_retry_policy`, `with_model_selector`, `with_fallback_policy`, `with_reasoning_policy`, `with_context_builder` and `with_compaction` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
 
 ### Routing
 
@@ -204,6 +204,26 @@ The independent pure unary operations in `proto/hya/engine/routing.proto` use ma
 - For `engine.fallback/select`, decode `FallbackInput`. The last of the ordered `tried` candidates failed before the stream opened. The request gives a failure class, optional HTTP status, remaining attempt count and eligible alternatives in configuration order. Return a `FallbackDecision` with a `candidate_id` from `available` or an explicit `stop`. The host calls this operation even for a single alternative. Authentication failures skip the ordinary chain. A missing, stale or tried ID terminates the decision.
 
 These operations receive no endpoint, account, raw error, tool arguments or conversation data. The host validates the final request and permission for each actual open. The host alone accounts for provider calls and invokes [fallback hooks](plugins-and-hooks.md#scoped-chatparams-patches).
+
+### Reasoning
+
+Use `SessionEngine::with_reasoning_policy` with an implementation of
+`hya_engine::modules::ReasoningPolicy`. The host calls `resolve` for an
+adjustable default after `chat.params` and before hashing the request. It
+passes the actual provider, base model and agent, the target kind, the
+suggestion and its source, declared support, unknown support, previous
+refusals and the permitted choices. An absent suggestion means no default.
+
+Return `ReasoningDecision::Use(level)` for an entry in `allowed`, or
+`ReasoningDecision::Omit` when `allow_omit` is true. `Use(Off)` explicitly
+disables reasoning. Omission leaves the provider default in effect.
+A user choice, a saved preference, an explicit route and a constrained
+[child request](../guide/models-and-auth.md#reasoning-limits-for-subagents)
+stay with the host. Account changes, retries and finite effort downgrades
+reuse the decision for this round. A failover candidate gets its own check
+when reached. A policy choice alone never rewrites a preference or emits a
+provider rejection. Probes, summary generation and standalone model calls
+keep their own effort handling.
 
 ### Pure decision streams
 

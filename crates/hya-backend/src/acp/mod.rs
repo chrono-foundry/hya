@@ -3590,9 +3590,10 @@ fn retry_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
 /// Represent engine policy and reasoning-effort changes as editor warnings.
 fn fallback_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
     use hya_engine::core_kernel::kernel::effort_fallback::{BUNDLE, EffortFallback, KIND};
-    if x.bundle == "hya/engine" && x.kind == "module_fallback" {
+    if x.bundle == "hya/engine" && matches!(x.kind.as_str(), "module_fallback" | "effort_adjusted")
+    {
         let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
-        let summary = hya_engine::modules::module_fallback_summary(&x.bundle, &x.kind, &payload)?;
+        let summary = hya_engine::modules::engine_notice_summary(&x.bundle, &x.kind, &payload)?;
         return Some(Notice::new(NoticeSeverity::Warning, summary));
     }
     if x.bundle != BUNDLE || x.kind != KIND {

@@ -1,9 +1,6 @@
 //! Model eligibility and ordinary failover, before model.fallback takes over.
 use super::super::model_selection::{candidate, distinct};
-use super::super::{
-    messages,
-    routes::{can_advance, check_request, sanitized_provider_error_summary},
-};
+use super::super::routes::{can_advance, check_request, sanitized_provider_error_summary};
 use super::EngineHarness;
 use crate::core_kernel::CoreError;
 use crate::engine::hooks::{ModelFailureClass, NativeModelFallbackInput};
@@ -137,11 +134,11 @@ impl EngineHarness<'_> {
         req: &mut CompletionRequest,
     ) -> Result<(BatchEventStream, ModelRef), CoreError> {
         if let Some(cm) = self.s.serving_model.clone() {
-            let r = messages::reasoning_for_model(&cm, req.reasoning);
+            let r = self.reasoning_for_candidate(req, &cm, None).await?;
             return Ok((self.stream_model(req, &cm, r).await?, cm));
         }
         let mut failed = req.model.clone();
-        let r = messages::reasoning_for_model(&failed, req.reasoning);
+        let r = self.reasoning_for_candidate(req, &failed, None).await?;
         let mut error = match self.stream_model(req, &failed, r).await {
             Ok(st) => return Ok((st, failed)),
             Err(e) => e,
@@ -157,7 +154,7 @@ impl EngineHarness<'_> {
                 };
                 tracing::warn!(from = %failed, to = %next, error = %error, "pre-stream provider failure; advancing cross-model fallback chain");
                 tried.push(next.clone());
-                let r = messages::reasoning_for_model(&next, req.reasoning);
+                let r = self.reasoning_for_candidate(req, &next, None).await?;
                 match self.stream_model(req, &next, r).await {
                     Ok(st) => return Ok((st, next)),
                     Err(e) => (failed, error) = (next, e),
@@ -188,13 +185,20 @@ impl EngineHarness<'_> {
             else {
                 break;
             };
+            let next = if self.guard_reasoning()
+                && let Some((base, _)) = next.as_str().rsplit_once('#')
+            {
+                ModelRef::new(base)
+            } else {
+                next
+            };
             if tried.contains(&next) {
                 tracing::warn!(model = %next, "model.fallback chose a model already tried this round; giving up");
                 break;
             }
             tracing::warn!(from = %failed, to = %next, %error, "pre-stream provider failure; model.fallback hook chose the next model");
             tried.push(next.clone());
-            let r = messages::reasoning_for_model(&next, req.reasoning);
+            let r = self.reasoning_for_candidate(req, &next, None).await?;
             match self.stream_model(req, &next, r).await {
                 Ok(st) => return Ok((st, next)),
                 Err(e) => (failed, error) = (next, e),

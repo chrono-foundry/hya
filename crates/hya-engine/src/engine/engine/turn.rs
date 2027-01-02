@@ -37,6 +37,7 @@ use crate::tool::{AgentDef, ResolvedTool, deadline, host_runtime::TurnRouteFailu
 mod harness;
 pub(super) mod messages;
 mod model_selection;
+mod reasoning;
 pub(super) mod rewrite_host;
 mod routes;
 use harness::RoundStart;
@@ -47,14 +48,16 @@ mod exec;
 pub(super) mod execution;
 mod invocation;
 mod nested_tools;
+use crate::provider::ReasoningEffort;
 use exec::{GateCtx, ToolState, TurnToolGate};
-use invocation::TurnContext;
+use invocation::{ChildCall, TurnContext};
 
 fn spawn_child(
     parent: &TurnContext,
     lease: TurnLease,
     spec: AgentSpec,
     explicit_model: bool,
+    child_effort: Option<ReasoningEffort>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<FinishReason, CoreError>> {
     let engine = parent.engine.clone();
@@ -63,6 +66,7 @@ fn spawn_child(
         let child = lease.session();
         let mut req = TurnRequestContext::new(cancel, &[], None, None, None).with_lease(lease);
         req.explicit_model = explicit_model.then(|| spec.model.clone());
+        req.child_effort = child_effort;
         engine
             .run_turn_with_external_dirs_and_claim(child, &spec, activation, req)
             .await
@@ -106,6 +110,7 @@ pub(crate) struct TurnRequestContext<'a> {
     guidance: Option<Arc<str>>,
     actor_claim: Option<&'a ActorClaim>,
     explicit_model: Option<ModelRef>,
+    child_effort: Option<ReasoningEffort>,
     explicit_route: Option<ExplicitTurnRoute>,
     lease: Option<TurnLease>,
     admitted_prompt: Option<MessageId>,
@@ -128,6 +133,7 @@ impl<'a> TurnRequestContext<'a> {
             actor_claim,
             explicit_route,
             explicit_model: None,
+            child_effort: None,
             ran_known_tool: None,
             lease: None,
             admitted_prompt: None,
@@ -765,7 +771,8 @@ impl SessionEngine {
             guidance,
             actor_claim,
             explicit_route,
-            explicit_model,
+            mut explicit_model,
+            child_effort,
             ran_known_tool,
             user_call,
             step,
@@ -793,6 +800,31 @@ impl SessionEngine {
                 .await?;
             proj = self.store.read_projection_core(session).await?;
         }
+        let child = if !matches!(activation, TurnActivation::Root) && proj.session.parent.is_some()
+        {
+            // A resident member's target was fixed when it was registered.
+            if actor_claim.is_some()
+                && explicit_route.is_none()
+                && proj.session.model_role.is_none()
+                && explicit_model.is_none()
+            {
+                explicit_model.clone_from(&proj.session.model);
+            }
+            let mut requested = child_effort;
+            if let Some(model) = &mut explicit_model
+                && let Some((base, suffix)) = model.as_str().rsplit_once('#')
+            {
+                if requested.is_none() && suffix != "default" {
+                    requested = Some(ReasoningEffort::parse(suffix).ok_or_else(|| {
+                        CoreError::Invalid(format!("invalid child reasoning effort `{suffix}`"))
+                    })?);
+                }
+                *model = ModelRef::new(base);
+            }
+            Some(ChildCall { requested })
+        } else {
+            None
+        };
         let (mut cat_gen, is_uc) = (self.catalog_input_generation(), user_call.is_some());
         let (binding, resolved, root_sc_tools, mut sc_handle, overlays) = match activation {
             TurnActivation::Root => {
@@ -958,6 +990,7 @@ impl SessionEngine {
                 None => 0,
             };
             let mut tc = Arc::new(TurnContext {
+                child,
                 modules,
                 engine: self.clone(),
                 steering: lease.steering(),

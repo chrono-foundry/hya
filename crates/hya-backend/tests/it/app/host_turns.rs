@@ -923,3 +923,62 @@ async fn a_steer_is_answered_by_the_host_turn_and_its_target() {
     assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
     fx.built.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn host_spawn_and_fenced_turn_keep_effort_within_the_member_limit() {
+    use crate::provider_test_support::{FakeProvider, FakeStep};
+    use hya_backend::provider::ReasoningEffort as E;
+    let provider = Arc::new(
+        FakeProvider::scripted_turns(vec![FakeStep::text_round("done"); 3])
+            .with_reasoning_default(E::High),
+    );
+    let mut fx = fixture_with(ProviderRouter::new().with(provider.clone())).await;
+    let bare = hya_backend::engine::BARE_AGENT_ID;
+    let engine = fx.built.engine();
+    engine
+        .switch_model(fx.root, ModelRef::new("fake/a#minimal"))
+        .await
+        .unwrap();
+    engine
+        .runtime_registry()
+        .publish_agent_effort_configuration(BTreeMap::from([(bare.into(), E::Medium)]));
+    for model in [None, Some("fake/a#low")] {
+        let request = TurnSpawnRequest {
+            parent: Some(fx.root),
+            agent: AgentName::new(bare),
+            model: model.map(ModelRef::new),
+            workdir: None,
+            title: None,
+            prompt: "go".into(),
+            metadata: None,
+        };
+        let outcome = fx
+            .host
+            .spawn_session_and_run(request, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        if model.is_none() {
+            let proj = engine.read_projection(outcome.session).await.unwrap();
+            assert_eq!(proj.session.model.unwrap().as_str(), "fake/a");
+        }
+    }
+    engine
+        .switch_model(fx.child, ModelRef::new("fake/a#ultra"))
+        .await
+        .unwrap();
+    let lease = fence(fx.host.as_ref(), fx.child, fx.root).await;
+    let req = prompted(fx.child, Some(as_claim(&lease)), TurnStart::Always);
+    let outcome = fx
+        .host
+        .run_turn(req, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let requests = provider.requests();
+    assert_eq!(
+        requests.iter().map(|r| r.reasoning).collect::<Vec<_>>(),
+        [Some(E::Medium), Some(E::Low), Some(E::Medium)]
+    );
+    fx.built.shutdown().await.unwrap();
+}

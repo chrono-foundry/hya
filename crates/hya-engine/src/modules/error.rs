@@ -97,13 +97,27 @@ impl ModuleBinding {
     }
 }
 
-/// Render a host fallback notification for transcript clients.
-pub fn module_fallback_summary(
+/// Render a host decision or adjustment for transcript clients.
+pub fn engine_notice_summary(
     bundle: &str,
     kind: &str,
     payload: &serde_json::Value,
 ) -> Option<String> {
-    if bundle != "hya/engine" || kind != "module_fallback" {
+    if bundle != "hya/engine" {
+        return None;
+    }
+    if kind == "effort_adjusted" {
+        let text = |key: &str| payload.get(key)?.as_str();
+        return Some(format!(
+            "Child reasoning on {} changed from {} to {} ({}, {}).",
+            text("model")?,
+            text("requested_effort")?,
+            text("effective_effort")?,
+            text("limits")?,
+            text("reason")?
+        ));
+    }
+    if kind != "module_fallback" {
         return None;
     }
     let slot = payload.get("slot")?.as_str()?;

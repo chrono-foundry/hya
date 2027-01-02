@@ -1243,6 +1243,14 @@ export function createAppStore() {
             set("status", warning)
           }
         }
+        if (x.bundle === "hya/engine" && x.kind === "effort_adjusted" && x.payload && typeof x.payload === "object") {
+          const { model, requested_effort, effective_effort, limits, reason } = x.payload as Record<string, unknown>
+          if ([model, requested_effort, effective_effort, limits, reason].every((v) => typeof v === "string")) {
+            const warning = stripTerminalControls(`⚠ Child reasoning on ${model} changed from ${requested_effort} to ${effective_effort} (${limits}, ${reason}).`)
+            addNotice(warning, `effort-adjusted-${e.seq || ++noticeIds}`)
+            set("status", warning)
+          }
+        }
         const fb = effortFallbackOf(e)
         if (fb) {
           const effectiveEffort = fb.effectiveEffort === "none" ? "" : fb.effectiveEffort

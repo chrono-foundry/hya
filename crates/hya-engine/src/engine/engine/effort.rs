@@ -5,7 +5,7 @@ use super::{
 };
 use crate::core_kernel::CoreError;
 use crate::engine::{
-    AgentEffortSource, EffectiveEffort, TurnBinding, agent_effort, resolve_effort,
+    AgentEffortSource, EffectiveEffort, EffortSource, TurnBinding, agent_effort, resolve_effort,
 };
 use crate::provider::ReasoningEffort;
 use crate::tool::AgentDef;
@@ -15,6 +15,16 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+/// Keep the effective default separate from user authority. Project and
+/// authored settings can supply defaults, but cannot authorize a child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct EffortIntent {
+    pub(super) selected: EffectiveEffort,
+    pub(super) user_agent: Option<ReasoningEffort>,
+    pub(super) user_model: Option<ReasoningEffort>,
+    pub(super) protected: bool,
+}
 
 #[derive(Default)]
 pub(super) struct TurnEffortFallback {
@@ -213,15 +223,17 @@ impl SessionEngine {
         authored: Option<ReasoningEffort>,
         b: Option<&TurnBinding>,
     ) -> Result<EffectiveEffort, CoreError> {
-        self.effective_effort_with(
-            self.provider_router().reasoning_default(model),
-            model,
-            id,
-            authored,
-            b,
-            None,
-        )
-        .await
+        Ok(self
+            .effort_intent(
+                self.provider_router().reasoning_default(model),
+                model,
+                id,
+                authored,
+                b,
+                None,
+            )
+            .await?
+            .selected)
     }
     pub fn effective_effort_with_preferences(
         &self,
@@ -257,7 +269,7 @@ impl SessionEngine {
             None,
         )
     }
-    pub(super) async fn effective_effort_with(
+    pub(super) async fn effort_intent(
         &self,
         default: Option<ReasoningEffort>,
         model: &ModelRef,
@@ -265,18 +277,29 @@ impl SessionEngine {
         authored: Option<ReasoningEffort>,
         b: Option<&TurnBinding>,
         mut turn: Option<(SessionId, &mut TurnEffortFallback)>,
-    ) -> Result<EffectiveEffort, CoreError> {
+    ) -> Result<EffortIntent, CoreError> {
         let agent = match id {
-            Some(id) => self
-                .agent_effort_with(
+            Some(id) => {
+                self.agent_effort_with(
                     id,
                     authored,
                     b,
                     turn.as_mut().map(|(s, fb)| (*s, &mut **fb)),
                 )
                 .await?
-                .map(|(e, _)| e),
-            None => authored,
+            }
+            None => authored.map(|e| (e, AgentEffortSource::Authored)),
+        };
+        let project = id.is_some_and(|id| {
+            b.and_then(|b| b.project_agent_effort(id))
+                .flatten()
+                .is_some()
+        });
+        let user_agent = match agent {
+            Some((effort, AgentEffortSource::Preference)) => Some(effort),
+            Some((effort, AgentEffortSource::Configured)) if !project => Some(effort),
+            _ if project => id.and_then(|id| self.configured_agent_effort(id, None)),
+            _ => None,
         };
         let base = model
             .as_str()
@@ -306,13 +329,27 @@ impl SessionEngine {
             }
             None => None,
         };
-        Ok(resolve_effort(
+        let selected = resolve_effort(
             model,
-            agent,
+            agent.map(|(e, _)| e),
             pref,
             default,
             global_reasoning,
             None,
-        ))
+        );
+        let protected = match selected.source {
+            EffortSource::Suffix | EffortSource::Preference => true,
+            EffortSource::Agent => {
+                matches!(agent, Some((_, AgentEffortSource::Preference)))
+                    || (!project && user_agent.is_some())
+            }
+            _ => false,
+        } || selected.effort == Some(ReasoningEffort::Off);
+        Ok(EffortIntent {
+            selected,
+            user_agent,
+            user_model: pref,
+            protected,
+        })
     }
 }

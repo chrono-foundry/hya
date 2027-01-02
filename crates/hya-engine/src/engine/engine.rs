@@ -266,6 +266,15 @@ impl SessionEngine {
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
         with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
+    /// Adjust an unprotected reasoning default for one actual candidate.
+    pub fn with_reasoning_policy(
+        mut self,
+        policy: Arc<dyn crate::modules::ReasoningPolicy>,
+    ) -> Self {
+        Arc::make_mut(&mut self.modules).reasoning = Some(policy);
+        self
+    }
+
     /// Choose the first model from a named role.
     pub fn with_model_selector(mut self, selector: Arc<dyn crate::modules::ModelSelector>) -> Self {
         Arc::make_mut(&mut self.modules).model = Some(selector);

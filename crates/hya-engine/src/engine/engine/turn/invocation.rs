@@ -35,11 +35,19 @@ type SpawnChild = fn(
     TurnLease,
     AgentSpec,
     bool,
+    Option<crate::provider::ReasoningEffort>,
     CancellationToken,
 ) -> JoinHandle<Result<FinishReason, CoreError>>;
 
+/// A delegated turn is distinct from a user opening a descendant session.
+#[derive(Clone, Copy)]
+pub(super) struct ChildCall {
+    pub(super) requested: Option<crate::provider::ReasoningEffort>,
+}
+
 #[derive(Clone)]
 pub(super) struct TurnContext {
+    pub(super) child: Option<ChildCall>,
     pub(super) engine: SessionEngine,
     pub(super) modules: Arc<crate::modules::EngineModules>,
     pub(super) spawn_child: SpawnChild,

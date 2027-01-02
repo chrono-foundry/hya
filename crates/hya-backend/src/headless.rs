@@ -666,7 +666,7 @@ fn retry_line(env: &Envelope, session: SessionId) -> Option<String> {
     }
     EffortFallback::parse(bundle, kind, payload)
         .map(|fb| fb.summary())
-        .or_else(|| hya_engine::modules::module_fallback_summary(bundle, kind, payload))
+        .or_else(|| hya_engine::modules::engine_notice_summary(bundle, kind, payload))
         .map(|summary| format!("hya: {summary}"))
 }
 
@@ -682,7 +682,7 @@ fn remote_retry_line(ev: &pb::StreamEvent) -> Option<String> {
         return EffortFallback::parse(&x.bundle, &x.kind, &payload)
             .map(|fb| format!("hya: {}", fb.summary()));
     }
-    hya_engine::modules::module_fallback_summary(&x.bundle, &x.kind, &payload)
+    hya_engine::modules::engine_notice_summary(&x.bundle, &x.kind, &payload)
         .map(|summary| format!("hya: {summary}"))
 }
 

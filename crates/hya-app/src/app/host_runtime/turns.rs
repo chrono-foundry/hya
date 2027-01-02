@@ -131,7 +131,14 @@ impl AppHostRuntime {
         } else if let Some(p) = pm
             && let Some(m) = &p.model
         {
-            (m.clone(), p.model_role.clone())
+            let base = m
+                .as_str()
+                .rsplit_once('#')
+                .map_or(m.as_str(), |(base, _)| base);
+            (
+                hya_domain::domain::ModelRef::new(base),
+                p.model_role.clone(),
+            )
         } else {
             engine.default_model_with_role(&self.default_agent.model)
         };
@@ -264,6 +271,29 @@ impl AppHostRuntime {
             .and_then(|m| m.agent.clone())
             .or(req.agent)
             .unwrap_or_else(|| self.default_agent.name.clone());
+        let route = req
+            .route
+            .as_ref()
+            .map(|r| {
+                let candidates = r
+                    .candidates
+                    .iter()
+                    .map(|c| {
+                        let reasoning = ReasoningEffort::parse(&c.reasoning).ok_or_else(|| {
+                            bad(format!("invalid route reasoning effort `{}`", c.reasoning))
+                        })?;
+                        Ok::<_, HostError>(ExplicitModelRouteCandidate {
+                            model: c.model.clone(),
+                            reasoning,
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok::<_, HostError>(ExplicitTurnRoute::new(ExplicitModelRoute {
+                    candidates,
+                    selected_index: r.selected_index,
+                }))
+            })
+            .transpose()?;
         let (fenced, has_adm) = (req.actor_claim.is_some(), admission.is_some());
         let lease = match req.start {
             TurnStart::Always => engine
@@ -424,20 +454,6 @@ impl AppHostRuntime {
                 })
             });
             cb
-        });
-        let route = req.route.as_ref().map(|r| {
-            ExplicitTurnRoute::new(ExplicitModelRoute {
-                candidates: r
-                    .candidates
-                    .iter()
-                    .map(|c| ExplicitModelRouteCandidate {
-                        model: c.model.clone(),
-                        reasoning: ReasoningEffort::parse(&c.reasoning)
-                            .unwrap_or(ReasoningEffort::Off),
-                    })
-                    .collect(),
-                selected_index: r.selected_index,
-            })
         });
         let turn = DrivenTurn {
             agent: spec,
