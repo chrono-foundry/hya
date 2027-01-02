@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use hya_domain::domain::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
+use hya_engine::modules::{Narration, classify_ending};
 use tokio_util::sync::CancellationToken;
 
 use crate::core_kernel::CoreError;
@@ -14,16 +15,6 @@ use crate::tool::host_runtime::{HeadlessRunPhase, TurnStart};
 
 const MAX_IGNORED_NOTICES: u32 = 2;
 const MAX_NOTICES_WITHOUT_BUDGET: u32 = 12;
-const MAX_ANNOUNCEMENT_CHARS: usize = 400;
-const QUOTE_CHARS: usize = 200;
-const LEADS: &str = "now let me|now i'll|now i will|now verify|now check|now run|now write|now test|\
-    next, let me|next let me|next i'll|let me |i'll now|i will now|i'll start by |i will start by |\
-    i'll begin by |i will begin by |i'll first |i will first |first, i'll |first i'll |\
-    first, i will |first i will |first, let me |first let me |next i will |next, i'll |\
-    next, i will |let's start by |let's begin by |先让我|我先来|我先看|我先查|我先检查|我先读|\
-    我先运行|现在我来|现在我|现在来|接下来我|接下来|下面我|我来|我现在|然后我";
-const NOT_LEADS: &[&str] = &["let me know", "如需", "如果需要"];
-
 /// The text that opens a run.
 pub struct LeadPrompt {
     pub text: String,
@@ -149,23 +140,26 @@ async fn run_lead(
             .await;
         work.extend(missing_deliverables(gate));
         let proj = engine.read_projection_shared(session).await?;
-        let narr = narration(&proj, finish).or_else(|| {
-            if ran_known_tool
-                || notices != 0
-                || engine.runtime_registry().switches().leaves_no_tools()
-            {
-                return None;
-            }
-            let offline = proj
-                .session
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == Role::Assistant)
-                .and_then(|m| m.served_model())
-                .is_some_and(|model| model.as_str() == "hya/offline");
-            (!offline).then_some(Narration::NoToolRan)
-        });
+        let assistant = proj
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant);
+        let narr = assistant
+            .and_then(|m| classify_ending(&m.parts[m.last_step_start.unwrap_or(0)..], finish))
+            .or_else(|| {
+                if ran_known_tool
+                    || notices != 0
+                    || engine.runtime_registry().switches().leaves_no_tools()
+                {
+                    return None;
+                }
+                let offline = assistant
+                    .and_then(|m| m.served_model())
+                    .is_some_and(|model| model.as_str() == "hya/offline");
+                (!offline).then_some(Narration::NoToolRan)
+            });
         if work.is_empty()
             && narr.is_none()
             && let Some(n) = await_root_jobs(engine.job_hub(), session, deadline, &cancel).await
@@ -281,16 +275,6 @@ fn missing_deliverables(gate: &[PathBuf]) -> Option<String> {
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Narration {
-    Truncated,
-    Announces(String),
-    MalformedToolMarkup(String),
-    SpuriousSummary,
-    Empty,
-    NoToolRan,
-}
-
 fn format_notice(time: Option<&str>, work: &[String], narr: Option<&Narration>) -> String {
     let mut out = time.map_or_else(String::new, |t| format!("{t}\n\n"));
     out.push_str("HEADLESS RUN — your turn ended, but the run is not finished:\n");
@@ -321,195 +305,6 @@ fn format_notice(time: Option<&str>, work: &[String], narr: Option<&Narration>) 
     }
     out.push_str("The process exits when a turn ends with none of the above. If the task is complete, say so in one final message and end your turn.");
     out
-}
-
-fn narration(proj: &Projection, finish: FinishReason) -> Option<Narration> {
-    if finish == FinishReason::Length {
-        return Some(Narration::Truncated);
-    }
-    let msg = proj
-        .session
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::Assistant)?;
-    let parts = &msg.parts[msg.last_step_start.unwrap_or(0)..];
-    if parts
-        .iter()
-        .any(|p| matches!(p, PartProjection::Tool { .. }))
-    {
-        return None;
-    }
-    let text = parts
-        .iter()
-        .filter_map(|p| match p {
-            PartProjection::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.trim().is_empty() {
-        return Some(Narration::Empty);
-    }
-    if let Some(m) = malformed_tool_markup(&text) {
-        return Some(Narration::MalformedToolMarkup(m));
-    }
-    if text.trim_end().ends_with("</summary>")
-        && text.contains("<analysis>")
-        && text.contains("<summary>")
-    {
-        return Some(Narration::SpuriousSummary);
-    }
-    announces_next_step(&text).then(|| {
-        let p = last_paragraph(text.trim_end());
-        let mut q: String = p.chars().take(QUOTE_CHARS).collect();
-        if p.chars().count() > QUOTE_CHARS {
-            q.push('…');
-        }
-        Narration::Announces(q)
-    })
-}
-
-fn malformed_tool_markup(text: &str) -> Option<String> {
-    let outside = outside_closed_code(text).to_lowercase();
-    if outside.contains("｜dsml｜") {
-        return Some("DSML".into());
-    }
-    let tail: String = outside
-        .trim_end()
-        .chars()
-        .rev()
-        .take(400)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if let Some(m) = ["</invoke>", "</tool_call>", "</function_calls>"]
-        .into_iter()
-        .find(|m| tail.ends_with(m))
-    {
-        return Some(m.into());
-    }
-    if let Some(pre) = tail.strip_suffix("calls>")
-        && pre
-            .strip_suffix('<')
-            .unwrap_or(pre)
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric())
-    {
-        return Some("calls>".into());
-    }
-    (outside.contains("<parameter ") && tail.ends_with("</result>"))
-        .then(|| "<parameter …></result>".into())
-}
-
-fn outside_closed_code(text: &str) -> String {
-    let (mut out, mut open, mut off) = (text.to_string(), None, 0);
-    for line in text.split_inclusive('\n') {
-        let tr = line.trim_start();
-        let d = tr.chars().next().unwrap_or(' ');
-        if matches!(d, '`' | '~') {
-            let w = tr.chars().take_while(|c| *c == d).count();
-            if w >= 3 {
-                match open {
-                    None if d != '`' || !tr[w..].contains('`') => open = Some((off, d, w)),
-                    Some((s, f, ow)) if d == f && w >= ow && tr[w..].trim().is_empty() => {
-                        let e = off + line.len();
-                        out.replace_range(s..e, &" ".repeat(e - s));
-                        open = None;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        off += line.len();
-    }
-    let run_len = |bs: &[u8], i: usize| bs[i..].iter().take_while(|c| **c == b'`').count();
-    let (limit, mut at) = (open.map_or(text.len(), |(s, _, _)| s), 0);
-    while at < limit {
-        if out.as_bytes()[at] != b'`' {
-            at += 1;
-            continue;
-        }
-        let w = run_len(&out.as_bytes()[..limit], at);
-        let (mut end, mut close) = (at + w, None);
-        while end < limit {
-            if out.as_bytes()[end] == b'`' {
-                let cw = run_len(&out.as_bytes()[..limit], end);
-                if cw == w {
-                    close = Some(end + w);
-                    break;
-                }
-                end += cw;
-            } else {
-                end += 1;
-            }
-        }
-        if let Some(e) = close {
-            out.replace_range(at..e, &" ".repeat(e - at));
-            at = e;
-        } else {
-            at += w;
-        }
-    }
-    out
-}
-
-fn announces_next_step(text: &str) -> bool {
-    let p = last_paragraph(text.trim_end());
-    if p.ends_with(':') || p.ends_with('：') {
-        return true;
-    }
-    let Some(sent) = (p.chars().count() <= MAX_ANNOUNCEMENT_CHARS)
-        .then(|| last_sentence(p))
-        .flatten()
-    else {
-        return false;
-    };
-    sent.split("**")
-        .flat_map(|part| {
-            std::iter::once(part).chain(
-                part.match_indices(['，', ',', '；', ';', '…', '—'])
-                    .map(|(i, d)| &part[i + d.len()..]),
-            )
-        })
-        .any(|c| {
-            let c = c.trim_start().to_lowercase().replace('\u{2019}', "'");
-            LEADS.split('|').any(|l| c.starts_with(l))
-                && !NOT_LEADS.iter().any(|n| c.starts_with(n))
-        })
-}
-
-fn last_paragraph(text: &str) -> &str {
-    text.rsplit("\n\n")
-        .map(str::trim)
-        .find(|p| {
-            !p.is_empty()
-                && !p
-                    .chars()
-                    .all(|c| c.is_whitespace() || matches!(c, '-' | '_' | '*' | '─' | '━'))
-        })
-        .unwrap_or("")
-}
-
-fn last_sentence(p: &str) -> Option<&str> {
-    let (mut out, mut start, mut chars) = (Vec::new(), 0, p.char_indices().peekable());
-    while let Some((i, c)) = chars.next() {
-        let is_end = matches!(c, '。' | '！' | '？')
-            || (matches!(c, '.' | '!' | '?')
-                && chars.peek().is_none_or(|(_, n)| n.is_whitespace()));
-        if is_end {
-            let next = i + c.len_utf8();
-            out.push(&p[start..next]);
-            start = next;
-        }
-    }
-    out.push(&p[start..]);
-    out.into_iter().rev().map(str::trim).find(|s| {
-        !s.trim_end_matches(['.', '!', '?', '。', '！', '？'])
-            .is_empty()
-    })
 }
 
 fn called_any_tool(proj: &Projection, since: MessageId) -> bool {
@@ -602,25 +397,6 @@ mod tests {
             [HeadlessRunPhase::TurnEnded { finish }; 2]
         );
         Ok(())
-    }
-
-    #[test]
-    fn announces_and_malformed_markup_detection() {
-        assert!(announces_next_step(
-            "All edits are in, **now let me** run the checks."
-        ));
-        assert!(announces_next_step("下一步："));
-        assert!(!announces_next_step(
-            "Done. Let me know if you need anything else."
-        ));
-        assert_eq!(
-            malformed_tool_markup("<invoke name=\"x\"></invoke>").as_deref(),
-            Some("</invoke>")
-        );
-        assert_eq!(
-            malformed_tool_markup("```xml\n</invoke>\n```\nAll good."),
-            None
-        );
     }
 
     #[test]

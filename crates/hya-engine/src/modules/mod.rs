@@ -1,6 +1,7 @@
 //! Decision interfaces of the built-in engine. The host owns all execution.
 pub(crate) mod compaction;
 mod context;
+mod ending;
 mod error;
 mod reasoning;
 mod retry;
@@ -16,6 +17,7 @@ pub use context::{
     ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,
     ContextOrigin, ContextPart, ContextPlan, ContextTransfer, ContextUnit, ResultLimit,
 };
+pub use ending::{Narration, classify_ending};
 pub(crate) use error::ModuleCall;
 pub use error::{ModuleBinding, ModuleError, engine_notice_summary};
 
