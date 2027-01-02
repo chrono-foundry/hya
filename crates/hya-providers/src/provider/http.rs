@@ -839,8 +839,12 @@ impl Provider for HttpProvider {
     }
 
     fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
-        self.route
-            .supports_reasoning_effort(m, e, || self.protocol.reasoning_variant_labels())
+        self.route.supports_reasoning_effort(
+            m,
+            e,
+            self.protocol.kind() == super::CORE_PROTOCOL,
+            || self.protocol.reasoning_variant_labels(),
+        )
     }
 
     fn catalog(&self) -> Vec<ProviderModel> {
@@ -2131,6 +2135,33 @@ mod stream_tests {
     }
 
     #[test]
+    fn chat_effort_support_accounts_for_the_codec_and_explicitly_non_reasoning_models() {
+        use ReasoningEffort::{High, Off, Ultra};
+        let route = HttpProvider::new_openai_chat(
+            "chat",
+            "https://example.test",
+            None,
+            ["plain".to_string(), "premium".into()],
+        )
+        .unwrap()
+        .with_model_reasoning_declared([("plain".into(), false)])
+        .with_model_reasoning_variants([(
+            "premium".into(),
+            vec!["high".into(), "ultra".into(), "none".into()],
+        )]);
+        let plain = ModelRef::new("chat/plain");
+        let premium = ModelRef::new("chat/premium#ultra");
+        assert_eq!(route.supports_reasoning_effort(&plain, Off), Some(true));
+        assert_eq!(route.supports_reasoning_effort(&plain, High), Some(false));
+        assert_eq!(route.supports_reasoning_effort(&premium, Off), None);
+        assert_eq!(
+            route.supports_reasoning_effort(&premium, Ultra),
+            Some(false)
+        );
+        assert_eq!(route.supports_reasoning_effort(&premium, High), Some(true));
+    }
+
+    #[test]
     fn chat_thinking_switch_requires_opt_in_and_explicit_off() {
         use serde_json::json;
 
@@ -2159,6 +2190,10 @@ mod stream_tests {
             )
             .unwrap()
             .with_model_metadata([(model, metadata)]);
+            assert_eq!(
+                route.supports_reasoning_effort(&req.model, ReasoningEffort::Off),
+                flag
+            );
             let body = route.encoded_body(req.clone()).unwrap();
             let wire = route.prepare_bytes(&mut req, None).unwrap();
             assert_eq!(wire.body.as_ref(), serde_json::to_vec(&body).unwrap());
