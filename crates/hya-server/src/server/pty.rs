@@ -83,18 +83,28 @@ struct PtySession {
 struct PtyChild(Child);
 
 impl PtyChild {
-    fn signal_group(&self, signal: libc::c_int) {
+    #[cfg(unix)]
+    fn signal_group(&mut self, graceful: bool) {
+        let signal = if graceful {
+            libc::SIGTERM
+        } else {
+            libc::SIGKILL
+        };
         // Only the wait task owns the child, and id() is None after it is reaped.
         if let Some(pgid) = self.0.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
             // SAFETY: the unreaped child leads its own process group.
             unsafe { libc::killpg(pgid, signal) };
         }
     }
+    #[cfg(not(unix))]
+    fn signal_group(&mut self, _graceful: bool) {
+        let _ = self.0.start_kill();
+    }
 }
 
 impl Drop for PtyChild {
     fn drop(&mut self) {
-        self.signal_group(libc::SIGKILL);
+        self.signal_group(false);
     }
 }
 
@@ -203,17 +213,25 @@ fn spawn_pty_reader<R: AsyncRead + Unpin + Send + 'static>(
     });
 }
 
+/// `CREATE_NEW_PROCESS_GROUP` (winbase.h), via tokio's `creation_flags`
+/// so no `windows-sys` dependency is needed.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
 pub(super) fn spawn_local(command: &str, cwd: &str) -> std::io::Result<Child> {
-    Command::new(command)
-        .current_dir(cwd)
+    let mut cmd = Command::new(command);
+    cmd.current_dir(cwd)
         .env("TERM", "xterm-256color")
         .env("HYA_TERMINAL", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    cmd.spawn()
 }
 
 impl PtyRuntime {
@@ -278,7 +296,7 @@ impl PtyState {
                     biased;
                     result = deleted => {
                         // Explicit DELETE is graceful. Dropping the runtime must stop the group.
-                        child.signal_group(if result.is_ok() && revocation.is_none() { libc::SIGTERM } else { libc::SIGKILL });
+                        child.signal_group(result.is_ok() && revocation.is_none());
                     },
                     _ = child.0.wait() => return,
                 }
@@ -287,11 +305,11 @@ impl PtyState {
             tokio::select! {
                 biased;
                 () = closed => {
-                    child.signal_group(libc::SIGKILL);
+                    child.signal_group(false);
                     let _ = child.0.wait().await;
                 }
                 () = revoked => {
-                    child.signal_group(libc::SIGKILL);
+                    child.signal_group(false);
                     let _ = child.0.wait().await;
                 }
                 () = wait => {}

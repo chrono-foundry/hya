@@ -607,7 +607,7 @@ async fn skill_listing_reports_diagnostics_and_manual_only_skills() {
     write_rel(&dir, ".hya/commands/skill:taken.md", "reserved\n");
 
     let alias = dir.join("alias");
-    std::os::unix::fs::symlink(&dir, &alias).unwrap();
+    crate::common::symlink_dir(&dir, &alias).unwrap();
     let q = enc(&alias.to_string_lossy());
     let skills = ok_get(&app, &format!("/v2/skills?directory={q}")).await;
     assert_eq!(

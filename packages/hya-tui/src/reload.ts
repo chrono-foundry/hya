@@ -9,6 +9,7 @@ export function startupMark(mark: string, detail?: string): void {
 }
 
 export const supervisedEnv = "HYA_TUI_SUPERVISED", reloadExitCode = 75, reloadFileEnv = "HYA_TUI_RELOAD_FILE", exitFileEnv = "HYA_TUI_EXIT_FILE", supervisorEnv = "HYA_TUI_SUPERVISOR", reloadStateEnv = "HYA_TUI_RELOAD"
+export const NULL_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null"
 export type ReloadReason = "reload" | "update" | "restart"
 export interface Draft { text: string; cursor: number }
 export interface ReloadRequest { argv: string[]; draft?: Draft; reason?: ReloadReason }
@@ -69,12 +70,12 @@ const listen = (h: (s: NodeJS.Signals) => void) => { for (const s of ["SIGINT", 
 const takeReq = (file: string) => { let t: string; try { t = readFileSync(file, "utf8") } catch { return undefined }; rmSync(file, { force: true }); return parseReloadRequest(t) }
 export async function supervise({ bun, entry, argv, env, file, spawn = spawnApp, onSignal = listen }: { bun: string; entry: string; argv: string[]; env: Env; file: string; spawn?: (cmd: string[], env: Env) => SupervisedChild; onSignal?: (h: (s: NodeJS.Signals) => void) => void }): Promise<number> {
   const base: Env = { ...env, [reloadFileEnv]: file, [supervisorEnv]: String(process.pid) }; delete base[reloadStateEnv]; delete base[exitFileEnv]
-  let signalled: NodeJS.Signals | undefined, current = spawn([bun, "--config=/dev/null", entry, ...argv], base)
+  let signalled: NodeJS.Signals | undefined, current = spawn([bun, `--config=${NULL_CONFIG}`, entry, ...argv], base)
   onSignal((s) => { signalled ??= s; current.kill(s) })
   for (;;) {
     const code = await current.exited, req = code === reloadExitCode ? takeReq(file) : undefined
     if (!req || signalled) { rmSync(file, { force: true }); return signalled ? sigCode(signalled) : code }
     const nextState: ReloadState = { ...(req.draft ? { draft: req.draft } : {}), ...(req.reason ? { reason: req.reason } : {}) }
-    current = spawn([bun, "--config=/dev/null", entry, ...req.argv], { ...base, [reloadStateEnv]: JSON.stringify(nextState) })
+    current = spawn([bun, `--config=${NULL_CONFIG}`, entry, ...req.argv], { ...base, [reloadStateEnv]: JSON.stringify(nextState) })
   }
 }

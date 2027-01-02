@@ -1074,6 +1074,36 @@ mod tests {
     use futures::FutureExt as _;
     use std::path::Path;
 
+    /// Creates symlink `link -> target` (target interpreted relative to `link`'s parent).
+    fn symlink(target: impl AsRef<Path>, link: &Path) -> std::io::Result<()> {
+        let target = target.as_ref();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            let probe = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                link.parent()
+                    .map_or_else(|| target.to_path_buf(), |p| p.join(target))
+            };
+            match std::fs::metadata(&probe) {
+                Ok(meta) if meta.is_dir() => std::os::windows::fs::symlink_dir(target, link),
+                _ => std::os::windows::fs::symlink_file(target, link),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "symlinks not supported on this platform",
+            ))
+        }
+    }
+
     fn edit(path: &'static str) -> ResolveEffects {
         Box::new(move || {
             ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent).with_path(
@@ -1212,7 +1242,7 @@ mod tests {
         let wd = dir.path();
         std::fs::write(wd.join("a.txt"), "").unwrap();
         std::fs::write(wd.join("b.txt"), "").unwrap();
-        std::os::unix::fs::symlink("b.txt", wd.join("alias.txt")).unwrap();
+        symlink("b.txt", &wd.join("alias.txt")).unwrap();
 
         let calls = NestedCalls::default();
         let cancel = CancellationToken::new();
@@ -1230,7 +1260,7 @@ mod tests {
             ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Concurrent)
         }));
         shell.admit(&cancel).await.unwrap();
-        std::os::unix::fs::symlink("a.txt", wd.join("new-alias")).unwrap();
+        symlink("a.txt", &wd.join("new-alias")).unwrap();
         std::fs::rename(wd.join("new-alias"), wd.join("alias.txt")).unwrap();
         drop(shell);
 

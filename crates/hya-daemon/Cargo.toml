@@ -21,6 +21,7 @@ hya-domain.workspace = true
 hya-install-layout.workspace = true
 hya-session.workspace = true
 libc.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

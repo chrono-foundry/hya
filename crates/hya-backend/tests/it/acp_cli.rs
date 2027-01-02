@@ -109,6 +109,16 @@ impl Acp {
     ) -> Result<Value, Box<dyn std::error::Error>> {
         self.call("session/new", json!({"cwd": cwd, "mcpServers": servers}))
     }
+
+    fn send(&mut self, msg: &Value) -> std::io::Result<()> {
+        let stdin = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or(std::io::ErrorKind::BrokenPipe)?;
+        writeln!(stdin, "{msg}")?;
+        stdin.flush()
+    }
 }
 
 impl Drop for Acp {
@@ -160,10 +170,12 @@ fn acp_session_new_reports_mcp_startup_failures() -> crate::common::TestResult {
         assert!(!raw.contains(secret), "{secret} leaked: {raw}");
     }
 
-    let stdio = acp.new_session(
-        cwd,
-        json!([{"name": "exits", "command": "/usr/bin/true", "args": [], "env": []}]),
-    )?;
+    // A harmless absolute command that exits during initialize.
+    #[cfg(unix)]
+    let exits = json!({"name": "exits", "command": "/usr/bin/true", "args": [], "env": []});
+    #[cfg(not(unix))]
+    let exits = json!({"name": "exits", "command": "C:\\Windows\\System32\\cmd.exe", "args": ["/C", "exit", "0"], "env": []});
+    let stdio = acp.new_session(cwd, json!([exits]))?;
     assert_eq!(stdio["error"]["code"], -32012, "{stdio}");
     assert!(
         stdio["error"]["message"]
@@ -319,16 +331,6 @@ struct Reply {
 
 #[cfg(unix)]
 impl Acp {
-    fn send(&mut self, msg: &Value) -> std::io::Result<()> {
-        let stdin = self
-            .child
-            .stdin
-            .as_mut()
-            .ok_or(std::io::ErrorKind::BrokenPipe)?;
-        writeln!(stdin, "{msg}")?;
-        stdin.flush()
-    }
-
     /// Send `session/prompt`, allow permission requests, and collect the
     /// agent's text. Once the text contains `cancel_at`, send `session/cancel`.
     fn prompt(

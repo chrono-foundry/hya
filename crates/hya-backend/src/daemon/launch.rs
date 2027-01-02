@@ -1,14 +1,21 @@
 //! Starting a detached server and reading its readiness notification.
 use std::fs::OpenOptions;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::io::{BufRead as _, BufReader, Read as _};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, bail, ensure};
+#[cfg(unix)]
+use anyhow::ensure;
+use anyhow::{Context as _, Result, bail};
 use hya_daemon::discovery::Discovery;
 
 use crate::cli_args::RelayFlags;
@@ -25,8 +32,10 @@ pub(super) const POLL: Duration = Duration::from_millis(100);
 const READY_FD_ENV: &str = "HYA_READY_FD";
 /// The readiness pipe a spawning `hya server start` passed in
 /// [`READY_FD_ENV`], taken by [`take_ready_fd`] at process start.
+#[cfg(unix)]
 static READY_FD: std::sync::Mutex<Option<OwnedFd>> = std::sync::Mutex::new(None);
 
+#[cfg(unix)]
 pub(super) fn ready_pipe() -> Option<OwnedFd> {
     crate::app::lock_unpoison(&READY_FD).take()
 }
@@ -176,6 +185,7 @@ impl UpgradeNotice {
     }
 }
 
+#[cfg(unix)]
 fn log_mode_needs_restricting(metadata: &std::fs::Metadata) -> bool {
     // SAFETY: geteuid only reads process attributes.
     metadata.is_file()
@@ -183,6 +193,7 @@ fn log_mode_needs_restricting(metadata: &std::fs::Metadata) -> bool {
         && metadata.mode() & 0o077 != 0
 }
 
+#[cfg(unix)]
 fn restrict_log_mode(file: &std::fs::File, metadata: &std::fs::Metadata) -> std::io::Result<()> {
     if log_mode_needs_restricting(metadata) {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -190,6 +201,19 @@ fn restrict_log_mode(file: &std::fs::File, metadata: &std::fs::Metadata) -> std:
     Ok(())
 }
 
+#[cfg(not(unix))]
+pub(crate) fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
+    let file = OpenOptions::new().create(true).append(true).open(log)?;
+    let metadata = file.metadata()?;
+    let mut rotated = log.as_os_str().to_owned();
+    rotated.push(".1");
+    if metadata.len() > 4 * 1024 * 1024 && std::fs::rename(log, &rotated).is_ok() {
+        return OpenOptions::new().create(true).append(true).open(log);
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
 pub(crate) fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).mode(0o600);
@@ -253,21 +277,31 @@ fn spawn(
         unix_ms(),
         spec.db
     );
-    let mut fds: [RawFd; 2] = [-1, -1];
-    ensure!(
-        unsafe { libc::pipe(fds.as_mut_ptr()) } == 0,
-        "create the daemon readiness pipe"
-    );
-    let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
+    #[cfg(unix)]
+    let (rd, wr) = {
+        let mut fds: [RawFd; 2] = [-1, -1];
         ensure!(
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != -1,
-            "cloexec"
+            unsafe { libc::pipe(fds.as_mut_ptr()) } == 0,
+            "create the daemon readiness pipe"
         );
-    }
+        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
+            ensure!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != -1,
+                "cloexec"
+            );
+        }
+        (rd, wr)
+    };
+    #[cfg(unix)]
     let dir = crate::app::files::env_path("HOME")
         .filter(|h| h.is_dir())
         .unwrap_or_else(|| PathBuf::from("/"));
+    #[cfg(not(unix))]
+    let dir = crate::app::files::env_path("HOME")
+        .or_else(|| crate::app::files::env_path("USERPROFILE"))
+        .filter(|h| h.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
     let mut cmd = Command::new(&spec.exe);
     cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
         .current_dir(dir)
@@ -320,11 +354,14 @@ fn spawn(
     if let Some(ctl) = upgrade_from {
         cmd.arg("--upgrade-from").arg(ctl);
     }
+    #[cfg(unix)]
     let wraw = wr.as_raw_fd();
-    cmd.env(READY_FD_ENV, wraw.to_string())
-        .stdin(Stdio::null())
+    #[cfg(unix)]
+    cmd.env(READY_FD_ENV, wraw.to_string());
+    cmd.stdin(Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file);
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 || libc::fcntl(wraw, libc::F_SETFD, 0) == -1 {
@@ -333,15 +370,37 @@ fn spawn(
             Ok(())
         });
     }
+    #[cfg(not(unix))]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+    }
     let ch = cmd
         .spawn()
         .with_context(|| format!("start {} serve", spec.exe.display()))?;
+    #[cfg(unix)]
     drop(wr);
+    #[cfg(unix)]
     let read = tokio::task::spawn_blocking(move || {
         let mut line = String::new();
         let _ = BufReader::new(std::fs::File::from(rd).take(65536)).read_line(&mut line);
         serde_json::from_slice::<Discovery>(line.as_bytes()).ok()
     });
+    #[cfg(not(unix))]
+    let read = {
+        // No readiness pipe on Windows: poll the discovery file and probe
+        // the recorded HTTP URL until the child answers.
+        let db = spec.db.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(d) = running(&db).await {
+                    return Some(d);
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+    };
     Ok((ch, read))
 }
 
@@ -355,6 +414,13 @@ fn spawn(
 /// process opens later (such as its database WAL).
 ///
 /// Call it before the process starts any thread.
+#[cfg(not(unix))]
+pub(crate) fn take_ready_fd() {
+    // SAFETY: called before the process starts any thread.
+    unsafe { std::env::remove_var(READY_FD_ENV) };
+}
+
+#[cfg(unix)]
 pub(crate) fn take_ready_fd() {
     let Some(v) = std::env::var_os(READY_FD_ENV) else {
         return;

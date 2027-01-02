@@ -568,7 +568,9 @@ impl Incoming {
         .await;
     }
 
+    // Only the Unix-gated handshake tests send typed frames.
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) async fn send_typed_frame<M: WireMessage>(
         &self,
         batch: FrameBatch<M, super::Attachment>,

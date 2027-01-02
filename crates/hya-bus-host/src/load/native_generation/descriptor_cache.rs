@@ -177,23 +177,26 @@ pub fn store_batch(entries: Vec<PendingDescriptor>) {
     let flush = move || {
         let _g = lock(&WRITE_LOCK);
         if WRITE_SEQ.load(Ordering::Acquire) == seq {
+            #[cfg(unix)]
             use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             if let Some(p) = path.parent() {
-                let _ = std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(p);
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                builder.mode(0o700);
+                let _ = builder.create(p);
             }
             let tmp = path.with_file_name(format!(
                 ".{CACHE_FILE}.{}.{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            let ok = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let ok = opts
                 .open(&tmp)
                 .and_then(|mut f| f.write_all(&bytes))
                 .and_then(|()| std::fs::rename(&tmp, &path));

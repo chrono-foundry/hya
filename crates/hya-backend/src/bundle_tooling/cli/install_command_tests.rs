@@ -27,7 +27,8 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
             ])
             .current_dir(temp.path())
             .env(CHILD, "1")
-            .env_remove("HYA_HOME")
+            .env("RUST_MIN_STACK", "8388608")
+            .env("HYA_HOME", temp.path().join("home"))
             .env("HYA_BUILTIN_BUNDLES", "bare")
             .env("XDG_DATA_HOME", temp.path())
             .env("HYA_SIGSTORE_TRUSTED_ROOT", temp.path().join("root.json"))
@@ -90,10 +91,18 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
     ])
     .await
     .unwrap_err();
-    assert!(format!("{error:#}").contains("verify Sigstore bundle"));
+    assert!(
+        format!("{error:#}").contains("verify Sigstore bundle"),
+        "actual: {error:#}"
+    );
     assert!(!registry_path.exists());
 
-    let other_source = source(&format!("{MANIFEST}check:\n  command: [\"true\"]\n"));
+    // Passing self-check spelled for the host shell (`true` does not exist on Windows).
+    #[cfg(unix)]
+    let passing_check = "check:\n  command: [\"true\"]\n";
+    #[cfg(not(unix))]
+    let passing_check = "check:\n  command: [\"cmd\", \"/C\", \"exit\", \"0\"]\n";
+    let other_source = source(&format!("{MANIFEST}{passing_check}"));
     let other_archive = crate::bundle_tooling::write_public_package(&other_source).unwrap();
     std::fs::write("other.hyabundle", other_archive).unwrap();
     let error = run(&[
@@ -106,7 +115,10 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
     ])
     .await
     .unwrap_err();
-    assert!(format!("{error:#}").contains("verify Sigstore bundle"));
+    assert!(
+        format!("{error:#}").contains("verify Sigstore bundle"),
+        "actual: {error:#}"
+    );
     assert!(!registry_path.exists());
 
     let error = run(&[
@@ -135,9 +147,11 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
     assert_eq!(row.archive_sha256, None);
     assert_eq!(row.sigstore_bundle_json, None);
     assert_plane(&registry, TrustTier::Local, false).await;
-    let mut sql = sqlx::SqliteConnection::connect(registry_path)
-        .await
-        .unwrap();
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(registry_path),
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE installed_bundle SET trust_tier = 'official'")
         .execute(&mut sql)
         .await

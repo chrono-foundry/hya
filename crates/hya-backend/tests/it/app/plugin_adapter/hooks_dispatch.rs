@@ -296,17 +296,10 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
 "#;
     let make = |tag: &str, delay: &str| {
-        crate::plugin::spec(
-            tag,
-            vec![
-                "python3".into(),
-                "-c".into(),
-                script.into(),
-                tag.into(),
-                delay.into(),
-            ],
-            4000,
-        )
+        let mut command = crate::common::python_command(&["-c", script]);
+        command.push(tag.into());
+        command.push(delay.into());
+        crate::plugin::spec(tag, command, 4000)
     };
     let host = Arc::new(
         PluginHost::connect_all(

@@ -10,23 +10,45 @@ pub const TARGET: &str = env!("HYA_TARGET_TRIPLE");
 pub mod handoff;
 
 pub mod paths {
-    use std::{env::var_os, ffi::OsStr, path::PathBuf};
+    use std::{
+        env::var_os,
+        ffi::OsStr,
+        path::{Path, PathBuf},
+    };
 
     type OptOs<'a> = Option<&'a OsStr>;
     type OptPath = Option<PathBuf>;
 
-    fn resolve(h: OptOs, x: OptOs, u: OptOs, bucket: &str, dot: &str) -> OptPath {
+    pub(super) fn resolve(
+        h: OptOs,
+        x: OptOs,
+        w: Option<&Path>,
+        u: OptOs,
+        bucket: &str,
+        dot: &str,
+    ) -> OptPath {
         let join = |o: OptOs, s: &str| {
             o.filter(|v| !v.is_empty())
                 .map(|r| PathBuf::from(r).join(s))
         };
         join(h, bucket)
             .or_else(|| join(x, "hya"))
+            .or_else(|| windows_join(w, bucket))
             .or_else(|| join(u, dot))
     }
 
+    #[cfg(windows)]
+    fn windows_join(w: Option<&Path>, bucket: &str) -> OptPath {
+        w.filter(|p| !p.as_os_str().is_empty())
+            .map(|r| r.join("hya").join(bucket))
+    }
+    #[cfg(not(windows))]
+    fn windows_join(_w: Option<&Path>, _bucket: &str) -> OptPath {
+        None
+    }
+
     macro_rules! dir_buckets {
-        ($($f:ident $ff:ident $arg:ident $xdg:literal $bucket:literal $dot:literal;)*) => {
+        ($($f:ident $ff:ident $arg:ident $xdg:literal $bucket:literal $dot:literal $win:literal $winsub:literal;)*) => {
             #[derive(Debug, Clone, PartialEq, Eq)]
             pub struct HyaPaths { $(pub $f: OptPath,)* }
             impl HyaPaths {
@@ -37,9 +59,23 @@ pub mod paths {
             }
             $(
                 pub fn $f() -> OptPath {
-                    resolve(var_os("HYA_HOME").as_deref(), var_os($xdg).as_deref(), var_os("HOME").as_deref(), $bucket, $dot)
+                    let h = var_os("HYA_HOME");
+                    let x = var_os($xdg);
+                    #[cfg(windows)]
+                    let w = var_os($win)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            var_os("USERPROFILE")
+                                .filter(|v| !v.is_empty())
+                                .map(|u| PathBuf::from(u).join("AppData").join($winsub))
+                        });
+                    #[cfg(not(windows))]
+                    let w: OptPath = None;
+                    let u = var_os("HOME");
+                    resolve(h.as_deref(), x.as_deref(), w.as_deref(), u.as_deref(), $bucket, $dot)
                 }
-                pub fn $ff(h: OptOs, x: OptOs, u: OptOs) -> OptPath { resolve(h, x, u, $bucket, $dot) }
+                pub fn $ff(h: OptOs, x: OptOs, u: OptOs) -> OptPath { resolve(h, x, None, u, $bucket, $dot) }
             )*
         };
     }
@@ -51,10 +87,10 @@ pub mod paths {
     }
 
     dir_buckets! {
-        config_dir config_dir_from c "XDG_CONFIG_HOME" "config" ".config/hya";
-        data_dir data_dir_from d "XDG_DATA_HOME" "data" ".local/share/hya";
-        state_dir state_dir_from s "XDG_STATE_HOME" "state" ".local/state/hya";
-        cache_dir cache_dir_from k "XDG_CACHE_HOME" "cache" ".cache/hya";
+        config_dir config_dir_from c "XDG_CONFIG_HOME" "config" ".config/hya" "APPDATA" "Roaming";
+        data_dir data_dir_from d "XDG_DATA_HOME" "data" ".local/share/hya" "LOCALAPPDATA" "Local";
+        state_dir state_dir_from s "XDG_STATE_HOME" "state" ".local/state/hya" "LOCALAPPDATA" "Local";
+        cache_dir cache_dir_from k "XDG_CACHE_HOME" "cache" ".cache/hya" "LOCALAPPDATA" "Local";
     }
 }
 
@@ -108,5 +144,35 @@ mod tests {
                 exp.map(|s| s.map(PathBuf::from))
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_comes_after_overrides_and_before_home() {
+        let e = |v: &'static str| Some(OsStr::new(v));
+        let w = std::path::Path::new(r"C:\Users\u\AppData\Roaming");
+        assert_eq!(
+            resolve(
+                e("/iso"),
+                e("/c"),
+                Some(w),
+                e("/u"),
+                "config",
+                ".config/hya"
+            ),
+            Some(PathBuf::from("/iso/config"))
+        );
+        assert_eq!(
+            resolve(None, e("/c"), Some(w), e("/u"), "config", ".config/hya"),
+            Some(PathBuf::from("/c/hya"))
+        );
+        assert_eq!(
+            resolve(None, None, Some(w), e("/u"), "config", ".config/hya"),
+            Some(w.join("hya").join("config"))
+        );
+        assert_eq!(
+            resolve(None, None, None, e("/u"), "config", ".config/hya"),
+            Some(PathBuf::from("/u/.config/hya"))
+        );
     }
 }

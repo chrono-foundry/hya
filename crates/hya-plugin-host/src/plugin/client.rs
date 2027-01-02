@@ -2382,6 +2382,8 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn plugin_stdio_shutdown_and_completion_tracker() {
+        // Uses a Unix `sh -c "exec sleep 60"` child; the helper is unix-only.
+        #[cfg(unix)]
         completion_tracker_joins_dropped_unpublished_connection().await;
         shutdown_joins_child_host_capability_requests().await;
         shutdown_joins_idle_reader_while_client_clones_survive().await;

@@ -1,15 +1,35 @@
-//! Framing, peer identity and descriptor transfer over Unix sockets.
+//! Framing, peer identity and descriptor transfer over local sockets.
+//!
+//! Unix uses a mode-`0600` control socket plus `SCM_RIGHTS` descriptor
+//! transfer. Windows has neither: the control transport is loopback TCP
+//! rendezvousing through a sidecar file (`<addr> <token>`), authenticated by a
+//! per-bind token line, and FD passing is unsupported (successors bind fresh
+//! listeners).
 use std::io::{self, ErrorKind};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(not(unix))]
+use std::os::windows::io::{OwnedSocket, RawSocket};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
+#[cfg(not(unix))]
+use rand_core::TryRngCore as _;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio::io::Interest;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+#[cfg(not(unix))]
+use tokio::net::TcpListener;
+#[cfg(not(unix))]
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
 use super::{ControlRequest, ControlResponse};
 
@@ -18,7 +38,21 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum FDs transferred in one `SCM_RIGHTS` control message.
 pub const MAX_HANDOFF_FDS: usize = 32;
 
+/// Control listener type: a Unix listener on Unix, loopback TCP on Windows.
+#[cfg(unix)]
+pub type ControlListener = UnixListener;
+/// Control listener type: a Unix listener on Unix, loopback TCP on Windows.
+#[cfg(not(unix))]
+pub type ControlListener = TcpListener;
+/// Control/drain stream type: a Unix stream on Unix, TCP on Windows.
+#[cfg(unix)]
+pub type ControlStream = UnixStream;
+/// Control/drain stream type: a Unix stream on Unix, TCP on Windows.
+#[cfg(not(unix))]
+pub type ControlStream = TcpStream;
+
 /// Verify that the connected Unix socket peer has the same effective UID as this process.
+#[cfg(unix)]
 pub fn verify_peer_uid(stream: &UnixStream) -> io::Result<()> {
     let cred = stream.peer_cred()?;
     // SAFETY: geteuid has no side effects and never fails.
@@ -36,6 +70,7 @@ pub fn verify_peer_uid(stream: &UnixStream) -> io::Result<()> {
 }
 
 /// Bind a mode-`0600` Unix control socket and publish it atomically at `path`.
+#[cfg(unix)]
 pub fn bind_control_socket(path: &Path) -> Result<UnixListener> {
     let parent = path
         .parent()
@@ -80,11 +115,128 @@ pub fn bind_control_socket(path: &Path) -> Result<UnixListener> {
         .with_context(|| format!("install control socket {}", path.display()))
 }
 
+/// Bind a loopback TCP control listener and publish `<addr> <token>` in the
+/// sidecar file at `path` (the `control_socket` path from
+/// `hya-install-layout`), creating its parent directory as needed.
+#[cfg(not(unix))]
+pub fn bind_control_socket(path: &Path) -> Result<TcpListener> {
+    let parent = path
+        .parent()
+        .context("control socket needs a parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create control sidecar dir {}", parent.display()))?;
+    let std_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").context("bind loopback control listener")?;
+    let addr = std_listener
+        .local_addr()
+        .context("control listener local addr")?;
+    std_listener
+        .set_nonblocking(true)
+        .context("set control listener nonblocking")?;
+    let token = generate_control_token()?;
+    std::fs::write(path, format!("{addr} {token}\n"))
+        .with_context(|| format!("write control sidecar {}", path.display()))?;
+    tokio::net::TcpListener::from_std(std_listener).context("adopt control listener into tokio")
+}
+
+/// Read a Windows control sidecar written by [`bind_control_socket`]:
+/// `127.0.0.1:<port> <hex-token>`.
+#[cfg(not(unix))]
+pub fn read_control_sidecar(path: &Path) -> Result<(std::net::SocketAddr, String)> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("read control sidecar {}", path.display()))?;
+    let mut parts = content.split_whitespace();
+    let addr: std::net::SocketAddr = parts
+        .next()
+        .context("control sidecar missing listen address")?
+        .parse()
+        .context("control sidecar listen address is invalid")?;
+    let token = parts
+        .next()
+        .context("control sidecar missing token")?
+        .to_owned();
+    Ok((addr, token))
+}
+
+/// Authenticate a Windows control connection: the client must send a first
+/// line `HYA-CTL <token>` before its JSON frame. The token is compared
+/// without early exit (length still leaks, but it is fixed-size hex).
+#[cfg(not(unix))]
+pub async fn verify_control_token(stream: &mut TcpStream, expected: &str) -> io::Result<()> {
+    let mut line = Vec::with_capacity(80);
+    let mut byte = [0u8; 1];
+    loop {
+        if stream.read(&mut byte).await? == 0 {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "control connection closed before token line",
+            ));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > 256 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "control token line too long",
+            ));
+        }
+    }
+    let line = std::str::from_utf8(&line)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "control token line is not UTF-8"))?;
+    let presented = line
+        .trim_end_matches('\r')
+        .strip_prefix("HYA-CTL ")
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::PermissionDenied,
+                "control connection missing HYA-CTL token line",
+            )
+        })?;
+    if !tokens_equal(presented, expected) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "control token mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tokens_equal(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(not(unix))]
+fn generate_control_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    rand_core::OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|err| anyhow!("generate control token: {err}"))?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        token.push(HEX[(byte >> 4) as usize] as char);
+        token.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(token)
+}
+
 /// Send a JSON message with zero or more file descriptors via `SCM_RIGHTS`.
 ///
 /// The 4-byte big-endian length header is sent via `sendmsg` carrying the `SCM_RIGHTS`
 /// ancillary payload (guaranteed atomic on `AF_UNIX` `SOCK_STREAM` when writable),
 /// followed by the JSON body.
+#[cfg(unix)]
 pub async fn send_json_with_fds<T: Serialize>(
     stream: &mut UnixStream,
     msg: &T,
@@ -134,7 +286,25 @@ pub async fn send_json_with_fds<T: Serialize>(
     Ok(())
 }
 
+/// Send a JSON message over loopback TCP. Windows carries no FDs: a non-empty
+/// `fds` slice is an unsupported error and the payload is sent as a plain frame.
+#[cfg(not(unix))]
+pub async fn send_json_with_fds<T: Serialize>(
+    stream: &mut TcpStream,
+    msg: &T,
+    fds: &[RawSocket],
+) -> io::Result<()> {
+    if !fds.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "SCM_RIGHTS FD transfer is not supported on Windows; the handoff payload carries no FDs",
+        ));
+    }
+    write_frame(stream, msg).await
+}
+
 /// Receive a JSON message along with any attached `SCM_RIGHTS` file descriptors.
+#[cfg(unix)]
 pub async fn recv_json_with_fds<T: for<'de> Deserialize<'de>>(
     stream: &mut UnixStream,
     max_fds: usize,
@@ -171,8 +341,19 @@ pub async fn recv_json_with_fds<T: for<'de> Deserialize<'de>>(
     Ok((val, fds))
 }
 
+/// Receive a plain JSON frame over loopback TCP. Windows transfers no FDs, so
+/// the returned descriptor list is always empty.
+#[cfg(not(unix))]
+pub async fn recv_json_with_fds<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+    _max_fds: usize,
+) -> io::Result<(T, Vec<OwnedSocket>)> {
+    let val = read_frame(stream).await?;
+    Ok((val, Vec::new()))
+}
+
 pub(super) async fn write_frame<T: Serialize>(
-    writer: &mut OwnedWriteHalf,
+    writer: &mut (impl AsyncWrite + Unpin),
     msg: &T,
 ) -> io::Result<()> {
     let body = serde_json::to_vec(msg)
@@ -192,14 +373,14 @@ pub(super) async fn write_frame<T: Serialize>(
 }
 
 pub(super) async fn read_frame<T: for<'de> Deserialize<'de>>(
-    reader: &mut OwnedReadHalf,
+    reader: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<T> {
     let first = reader.read_u8().await?;
     read_frame_tail(reader, first).await
 }
 
 pub(super) async fn read_frame_tail<T: for<'de> Deserialize<'de>>(
-    reader: &mut OwnedReadHalf,
+    reader: &mut (impl AsyncRead + Unpin),
     first: u8,
 ) -> io::Result<T> {
     let mut len_bytes = [first, 0, 0, 0];
@@ -217,6 +398,7 @@ pub(super) async fn read_frame_tail<T: for<'de> Deserialize<'de>>(
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))
 }
 
+#[cfg(unix)]
 fn sendmsg_bytes_and_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<usize> {
     let mut iov = libc::iovec {
         iov_base: data.as_ptr().cast_mut().cast(),
@@ -272,6 +454,7 @@ fn sendmsg_bytes_and_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<
     }
 }
 
+#[cfg(unix)]
 fn recvmsg_bytes_and_fds(
     sock: RawFd,
     buf: &mut [u8],
@@ -349,6 +532,7 @@ fn recvmsg_bytes_and_fds(
 }
 
 /// Convert an `OwnedFd` received via `SCM_RIGHTS` into a non-blocking Tokio `TcpListener`.
+#[cfg(unix)]
 pub fn owned_fd_to_tcp_listener(fd: OwnedFd) -> Result<tokio::net::TcpListener> {
     let std_lis: std::net::TcpListener = fd.into();
     std_lis
@@ -357,7 +541,15 @@ pub fn owned_fd_to_tcp_listener(fd: OwnedFd) -> Result<tokio::net::TcpListener> 
     tokio::net::TcpListener::from_std(std_lis).context("adopt received TCP listener into tokio")
 }
 
+/// Windows has no `SCM_RIGHTS`: a successor binds a fresh listener instead of
+/// adopting a transferred descriptor.
+#[cfg(not(unix))]
+pub fn owned_fd_to_tcp_listener(_fd: OwnedSocket) -> Result<TcpListener> {
+    bail!("SCM_RIGHTS FD transfer is not supported on Windows; bind a fresh listener instead")
+}
+
 /// Send a single request to `<db>.server.ctl.sock` and read its response (no FDs).
+#[cfg(unix)]
 pub async fn send_control_request(
     socket_path: &Path,
     req: &ControlRequest,
@@ -370,6 +562,31 @@ pub async fn send_control_request(
         verify_peer_uid(&stream).context("verify control socket peer uid")?;
         send_json_with_fds(&mut stream, req, &[]).await?;
         let (resp, _fds): (ControlResponse, _) = recv_json_with_fds(&mut stream, 0).await?;
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| anyhow!("control socket request timed out after {timeout:?}"))?
+}
+
+/// Send a single request via the Windows control sidecar at `socket_path` and
+/// read its response (no FDs): connect loopback TCP, present the sidecar
+/// token line, then exchange the usual JSON frame.
+#[cfg(not(unix))]
+pub async fn send_control_request(
+    socket_path: &Path,
+    req: &ControlRequest,
+    timeout: Duration,
+) -> Result<ControlResponse> {
+    tokio::time::timeout(timeout, async {
+        let (addr, token) = read_control_sidecar(socket_path)?;
+        let mut stream = TcpStream::connect(addr).await.with_context(|| {
+            format!("connect control sidecar {} ({addr})", socket_path.display())
+        })?;
+        stream
+            .write_all(format!("HYA-CTL {token}\n").as_bytes())
+            .await?;
+        send_json_with_fds(&mut stream, req, &[]).await?;
+        let (resp, _sockets): (ControlResponse, _) = recv_json_with_fds(&mut stream, 0).await?;
         Ok(resp)
     })
     .await

@@ -1966,7 +1966,9 @@ async fn v2_projects_and_scope_suite_3() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn v2_projects_and_scope_suite_4() {
+    #[cfg(unix)]
     slow_vcs_snapshot_does_not_block_health().await;
+    #[cfg(unix)]
     host_git_does_not_run_repo_configured_programs().await;
     #[cfg(target_os = "linux")]
     vcs_tolerates_non_utf8_files().await;

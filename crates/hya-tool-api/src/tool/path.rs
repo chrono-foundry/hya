@@ -48,6 +48,23 @@ pub fn display_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// Windows `canonicalize` yields verbatim paths (`\\?\C:\…`, `\\?\UNC\…`)
+/// that never string-equal the plain paths users and watchers report.
+/// Strip the prefix so spellings compare equal; identity on other platforms.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub fn open_regular_file(
     path: &Path,
     metadata: &Metadata,

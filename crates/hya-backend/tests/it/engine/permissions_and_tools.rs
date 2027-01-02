@@ -1849,7 +1849,9 @@ async fn after_hook_rewrites_are_stamped_as_the_tools_own_change() {
     let write_stamp = events
         .iter()
         .find_map(|e| match e {
-            Event::FilesObserved { files, .. } => files.iter().find(|f| f.path.ends_with("/a.txt")),
+            Event::FilesObserved { files, .. } => files
+                .iter()
+                .find(|f| f.path.replace('\\', "/").ends_with("/a.txt")),
             _ => None,
         })
         .unwrap();
@@ -2195,7 +2197,7 @@ async fn approval_does_not_follow_a_retargeted_directory_without_a_watch() {
     let turn = spawn_mode_turn(&engine, session, dir.path());
     let ask = next_ask(&mut asks).await;
     std::fs::remove_dir(&output).unwrap();
-    std::os::unix::fs::symlink(outside.path(), &output).unwrap();
+    crate::common::symlink_dir(outside.path(), &output).unwrap();
     ask.reply.send(Decision::AllowOnce).unwrap();
     let mut external = false;
     tokio::select! {
@@ -2352,7 +2354,7 @@ impl Tool for RetargetAlias {
     ) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async {
             let new_link = ctx.workdir.join("new-link");
-            std::os::unix::fs::symlink("first.txt", &new_link)?;
+            crate::common::symlink_file("first.txt", &new_link)?;
             std::fs::rename(new_link, ctx.workdir.join("alias.txt"))?;
             Ok(json!({"output": "retargeted"}))
         })
@@ -2425,7 +2427,7 @@ async fn queried_write_snapshots_the_link_destination_after_approval() {
         let link = dir.path().join("alias.txt");
         std::fs::write(&first, "old").unwrap();
         std::fs::write(&second, "other old").unwrap();
-        std::os::unix::fs::symlink(&first, &link).unwrap();
+        crate::common::symlink_file(&first, &link).unwrap();
         let tools = support::stand_in_registry();
         let mut tool = ResolvedTool::new(
             Arc::new(NamedTool::new("mutate", Arc::new(YieldingEdit::default()))),
@@ -2486,7 +2488,7 @@ async fn queried_write_snapshots_the_link_destination_after_approval() {
             .await
             .expect("independent edit starts during approval");
         std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&second, &link).unwrap();
+        crate::common::symlink_file(&second, &link).unwrap();
         ask.reply.send(Decision::AllowOnce).unwrap();
         assert_eq!(join_turn(turn).await, FinishReason::Stop);
         assert_eq!(
@@ -2504,7 +2506,7 @@ async fn queried_write_snapshots_the_link_destination_after_approval() {
         // A reported write can arrive at capture already resolved to second.txt.
         std::fs::rename(&second, dir.path().join("moved.txt")).unwrap();
         std::fs::write(&first, "other old").unwrap();
-        std::os::unix::fs::symlink(&first, &second).unwrap();
+        crate::common::symlink_file(&first, &second).unwrap();
         let redo = engine.unrevert_session(session).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(&first).unwrap(),
@@ -2529,7 +2531,7 @@ async fn queued_effects_refresh_after_tools_that_can_retarget_paths() {
         let dir = support::TestDir::new("retarget-queued-effects");
         std::fs::write(dir.path().join("first.txt"), "AAA BBB").unwrap();
         std::fs::write(dir.path().join("second.txt"), "AAA BBB").unwrap();
-        std::os::unix::fs::symlink("second.txt", dir.path().join("alias.txt")).unwrap();
+        crate::common::symlink_file("second.txt", dir.path().join("alias.txt")).unwrap();
 
         let tools = support::stand_in_registry();
         tools.remove("edit");

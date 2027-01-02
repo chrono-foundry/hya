@@ -1,9 +1,7 @@
 //! The result of negotiation. Retain a generation until the last user releases it.
-#[cfg(unix)]
 use super::generation::{self, ShutdownReport, V3Client};
 use hya_native_v3_wire::wire::handshake::DescribeResponse;
 use std::fmt;
-#[cfg(unix)]
 use std::sync::Arc;
 /// A successfully negotiated bundle generation.
 pub struct LoadedV3 {
@@ -15,13 +13,10 @@ pub struct LoadedV3 {
     pub registrations: Vec<(u32, u64)>,
     /// Host-to-bundle conduits granted during negotiation.
     pub conduits: Vec<hya_native_v3_wire::wire::handshake::ConduitGrant>,
-    #[cfg(unix)]
     pub(super) grants: Vec<hya_native_v3_wire::wire::handshake::InterfaceGrant>,
-    #[cfg(unix)]
     pub(super) lifecycle: Arc<generation::Lifecycle>,
 }
 
-#[cfg(unix)]
 impl LoadedV3 {
     #[doc(hidden)]
     pub fn shutdown_result(&self) -> tokio::sync::watch::Receiver<Option<ShutdownReport>> {
@@ -62,7 +57,6 @@ impl LoadedV3 {
     }
 }
 
-#[cfg(unix)]
 impl Drop for LoadedV3 {
     fn drop(&mut self) {
         self.lifecycle.start();
@@ -80,7 +74,6 @@ impl fmt::Debug for LoadedV3 {
 }
 
 /// Deferred loader used by lazy native v3 proxies to trigger `dlopen` + handshake on first use.
-#[cfg(unix)]
 pub trait LazyV3Loader: Send + Sync {
     /// Load and negotiate the bundle generation, caching the result inside the loader.
     fn load_v3(&self) -> Result<Arc<LoadedV3>, String>;

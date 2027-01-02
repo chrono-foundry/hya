@@ -29,5 +29,7 @@ serde_json = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { workspace = true }
-tracing = { workspace = true }
 zune-jpeg = "0.5"
+
+[target.'cfg(unix)'.dependencies]
+tracing = { workspace = true }

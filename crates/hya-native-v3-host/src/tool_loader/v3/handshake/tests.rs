@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
 include!(concat!(
@@ -372,6 +372,8 @@ fn host_log_emits_on_the_calling_thread_in_order() {
     assert_eq!(seen, (0..N).collect::<Vec<_>>());
 }
 
+// Process-isolation fixtures drive unix process groups (`libc::kill`).
+#[cfg(unix)]
 #[path = "tests/isolated.rs"]
 mod isolated;
 #[path = "tests/rpc.rs"]

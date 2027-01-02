@@ -2,7 +2,7 @@ import { access, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { createSignal, type Accessor, type Setter } from "solid-js"
 import { errorLine } from "../state/errors"
-import { bundledScriptPath, enabledKey, extensionCacheDir, ExtensionFiles, HostChannel, HostTimeoutError, locateSdk, materialize, parseCatalogEntry, planSandbox, sdkCompatible, writeBundledScript, type CatalogExtension, type FsEvent, type InstalledSdk, type SandboxPolicy, type Spawn } from "./support"
+import { bundledScriptPath, enabledKey, extensionCacheDir, ExtensionFiles, HostChannel, HostTimeoutError, locateSdk, materialize, NULL_CONFIG, parseCatalogEntry, planSandbox, sdkCompatible, writeBundledScript, type CatalogExtension, type FsEvent, type InstalledSdk, type SandboxPolicy, type Spawn } from "./support"
 import { checkBundleConfinement, commandPermission, defined, extensionApiVersion, extensionStoppedCode, isValidSessionId, JSONRPC_VERSION, nodeText, resolveBundleApiRequest, safeText, scopeContext, validateContributions, validateDecision, validateHostCommand, validateRenderNode, type BundleScopedCapability, type CommandResult, type Contributions, type ExtensionAction, type ExtensionContext, type ExtensionPermission, type HostCommand, type JsonValue, type NodeAction, type PaneContribution, type PaneHostCommand, type PanelContribution, type RenderNode, type RendererContribution, type ReplaceableSurface, type ResolvedBundleApiRequest, type SlashCommandContribution, type SurfaceRef, type ToolCallInput, type ToolCardPresentation, type TuiMethod, type TuiMethodMap } from "./wire"
 
 export type { ToolCallInput, ResolvedBundleApiRequest }
@@ -239,7 +239,7 @@ export class ExtensionManager {
     return (this.hostStart ??= (async () => {
       const cacheDir = extensionCacheDir(this.options.cacheRoot, this.remote)
       await mkdir(cacheDir, { recursive: true })
-      const plan = await planSandbox(defined({ argv: [this.options.bun ?? globalThis.process.execPath, "--config=/dev/null", join(sdk.dir, "src", "main.ts")], policy: this.options.sandbox ?? "best-effort", readable: [sdk.dir, cacheDir], cacheRoot: this.options.cacheRoot, confineBin: this.options.confineBin }))
+      const plan = await planSandbox(defined({ argv: [this.options.bun ?? globalThis.process.execPath, `--config=${NULL_CONFIG}`, join(sdk.dir, "src", "main.ts")], policy: this.options.sandbox ?? "best-effort", readable: [sdk.dir, cacheDir], cacheRoot: this.options.cacheRoot, confineBin: this.options.confineBin }))
       this.hostIsolated = plan.isolated; this.hostWarning = plan.warning
       const link: HostChannel = new HostChannel({ argv: plan.argv, timeoutMs: this.options.timeoutMs ?? 5_000, ...(this.options.spawn ? { spawn: this.options.spawn } : {}), serve: (m, p) => this.serveHost(m, p), log: (ext, line) => { const target = ext === undefined ? undefined : this.running.get(ext); for (const t of target ? [target] : this.running.values()) { t.log.push(line.slice(0, 1_000)); if (t.log.length > 20) t.log.splice(0, t.log.length - 20) } this.bumpList() }, onExit: (reason) => { if (this.host !== link) return; this.host = undefined; for (const e of this.running.values()) if (e.state === "running") { const log = e.log.at(-1); this.fail(e, `extension host ${reason}${log ? ` · ${log}` : ""}`); this.restartLater(e) } } })
       return (this.host = link)

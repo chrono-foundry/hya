@@ -24,6 +24,26 @@ pub const COMPLETE_MARKER: &str = ".complete";
 /// Directory name prefix used for in-progress release staging under `releases/`.
 pub const STAGING_PREFIX: &str = ".staging.";
 
+/// Filename of the `hya` binary (`hya.exe` on Windows).
+pub(crate) fn hya_bin_name() -> String {
+    format!("hya{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Whether `path`'s final component equals `name`; case-insensitive on Windows,
+/// where filesystem names are case-preserving but case-insensitive.
+fn has_file_name(path: &Path, name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    }
+    #[cfg(not(windows))]
+    {
+        path.file_name() == Some(OsStr::new(name))
+    }
+}
+
 /// Returns `<prefix>/lib/hya/releases`.
 #[must_use]
 pub fn releases_dir(prefix: &Path) -> PathBuf {
@@ -58,19 +78,15 @@ pub fn update_lock_path(prefix: &Path) -> PathBuf {
 /// `<prefix>/lib/hya/releases/<id>/bin/<name>`.
 #[must_use]
 pub fn release_root_for_exe(exe: &Path) -> Option<PathBuf> {
-    let bin_dir = exe
-        .parent()
-        .filter(|p| p.file_name() == Some(OsStr::new("bin")))?;
+    let bin_dir = exe.parent().filter(|p| has_file_name(p, "bin"))?;
     let release_dir = bin_dir.parent()?;
     let releases_parent = release_dir
         .parent()
-        .filter(|p| p.file_name() == Some(OsStr::new("releases")))?;
+        .filter(|p| has_file_name(p, "releases"))?;
     let hya_dir = releases_parent
         .parent()
-        .filter(|p| p.file_name() == Some(OsStr::new("hya")))?;
-    let lib_dir = hya_dir
-        .parent()
-        .filter(|p| p.file_name() == Some(OsStr::new("lib")))?;
+        .filter(|p| has_file_name(p, "hya"))?;
+    let lib_dir = hya_dir.parent().filter(|p| has_file_name(p, "lib"))?;
     let _prefix = lib_dir.parent()?;
     Some(release_dir.to_path_buf())
 }
@@ -84,9 +100,7 @@ pub fn release_root_for_exe(exe: &Path) -> Option<PathBuf> {
 /// and the legacy flat install layout:
 /// - `<prefix>/bin/<name>`
 pub fn resolve_install_prefix(exe: &Path) -> Result<PathBuf> {
-    let bin_dir = exe
-        .parent()
-        .filter(|d| d.file_name() == Some(OsStr::new("bin")));
+    let bin_dir = exe.parent().filter(|d| has_file_name(d, "bin"));
     let Some(bin_dir) = bin_dir else {
         bail!(
             "{} is not in an installed hya's bin directory; \
@@ -102,30 +116,18 @@ pub fn resolve_install_prefix(exe: &Path) -> Result<PathBuf> {
         );
     };
     // Case 1: `<prefix>/lib/hya/releases/<id>/bin/<name>`
-    if let Some(releases) = parent
-        .parent()
-        .filter(|p| p.file_name() == Some(OsStr::new("releases")))
-        && let Some(hya) = releases
-            .parent()
-            .filter(|p| p.file_name() == Some(OsStr::new("hya")))
-        && let Some(lib) = hya
-            .parent()
-            .filter(|p| p.file_name() == Some(OsStr::new("lib")))
+    if let Some(releases) = parent.parent().filter(|p| has_file_name(p, "releases"))
+        && let Some(hya) = releases.parent().filter(|p| has_file_name(p, "hya"))
+        && let Some(lib) = hya.parent().filter(|p| has_file_name(p, "lib"))
         && let Some(prefix) = lib.parent()
         && !prefix.as_os_str().is_empty()
     {
         return Ok(prefix.to_path_buf());
     }
     // Case 2: `<prefix>/lib/hya/{current,previous}/bin/<name>`
-    if matches!(
-        parent.file_name().and_then(OsStr::to_str),
-        Some("current" | "previous")
-    ) && let Some(hya) = parent
-        .parent()
-        .filter(|p| p.file_name() == Some(OsStr::new("hya")))
-        && let Some(lib) = hya
-            .parent()
-            .filter(|p| p.file_name() == Some(OsStr::new("lib")))
+    if (has_file_name(parent, "current") || has_file_name(parent, "previous"))
+        && let Some(hya) = parent.parent().filter(|p| has_file_name(p, "hya"))
+        && let Some(lib) = hya.parent().filter(|p| has_file_name(p, "lib"))
         && let Some(prefix) = lib.parent()
         && !prefix.as_os_str().is_empty()
     {
@@ -148,7 +150,7 @@ pub fn self_release_root() -> Option<PathBuf> {
 pub fn active_release_root_in_prefix(prefix: &Path) -> Option<PathBuf> {
     let link = current_link(prefix);
     let target = link.canonicalize().ok()?;
-    if target.is_dir() && target.join("bin/hya").is_file() {
+    if target.is_dir() && target.join("bin").join(hya_bin_name()).is_file() {
         Some(target)
     } else {
         None
@@ -179,12 +181,12 @@ pub fn active_current_link() -> Option<PathBuf> {
     active_release_for_exe(&std::env::current_exe().ok()?).map(|(link, _)| link)
 }
 
-/// Returns the active `hya` binary path: `<active_release_root>/bin/hya` when running from an
+/// Returns the active `hya` binary path: `<active_release_root>/bin/hya{EXE_SUFFIX}` when running from an
 /// immutable install layout, falling back to `std::env::current_exe()` for source checkouts and
 /// legacy flat installs.
 pub fn active_bin_hya() -> Result<PathBuf> {
     if let Some(root) = active_release_root() {
-        let bin = root.join("bin/hya");
+        let bin = root.join("bin").join(hya_bin_name());
         if bin.is_file() {
             return Ok(bin);
         }

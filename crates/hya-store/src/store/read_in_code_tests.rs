@@ -45,7 +45,8 @@ impl Db {
 }
 impl Drop for Db {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        // The store may still be closing; a leftover temp dir is harmless.
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

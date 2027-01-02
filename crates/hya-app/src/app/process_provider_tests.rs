@@ -18,176 +18,142 @@ use crate::provider::{
     ReasoningReplayPolicy, RouteCredential,
 };
 
-const MOCK_PROVIDER_PY: &str = r#"
-import json, os, sys, threading, time
-
-attempts = {}
-cancelled = set()
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    method = msg.get("method")
-    req_id = msg.get("id")
-    params = msg.get("params") or {}
-
-    if method == "initialize":
-        assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "fixture-token"
-        send({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocol_version": 1,
-                "plugin": {"id": "mock-prov", "version": "0.1.0", "kind": "bun"},
-                "hooks": [],
-                "tools": [],
-                "providers": [{
-                    "kind": "mock-proc",
-                    "aliases": ["claude-sdk"],
-                    "description": "Mock process provider",
-                    "min_output_tokens": 16,
-                    "prompt_cache": True,
-                    "tool_images": True,
-                    "reasoning_replay": "signed_current_turn",
-                    "reasoning_variant_labels": ["low", "medium", "high"],
-                    "supports_subscription_auth": True
-                }]
-            }
-        })
-    elif method == "shutdown":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        break
-    elif method == "provider/models":
-        cred = params.get("credential")
-        if cred:
-            assert params["kind"] == "claude-sdk"
-        hdrs = params.get("headers") or {}
-        if params.get("provider_id") == "relay" and cred:
-            assert params["base_url"] == "https://account.example/v1"
-            assert hdrs.get("x-account") == "active" and hdrs.get("x-provider") == "current"
-        if hdrs.get("x-test-mode") == "auth_required":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"auth": "auth_required", "models": []}})
-        elif cred is None:
-            # Subscription auth mode (no API key!)
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "auth": "credentialed",
-                    "models": [{
-                        "id": "claude-sub-1",
-                        "display_name": "Claude Sub 1",
-                        "reasoning_default": "medium",
-                        "reasoning_variants": ["low", "medium", "high"],
-                        "context_limit": 200000,
-                        "output_limit": 16384,
-                        "tools": True,
-                        "image_input": True,
-                        "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}
-                    }]
-                }
-            })
-        elif cred.get("token") == "sk-good":
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "auth": "credentialed",
-                    "models": [{
-                        "id": "claude-api-1",
-                        "display_name": "Claude API 1",
-                        "context_limit": 200000,
-                        "output_limit": 8192
-                    }]
-                }
-            })
-        else:
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"auth": "auth_rejected", "models": []}})
-    elif method == "provider/stream_cancel":
-        sid = params.get("stream_id")
-        cancelled.add(sid)
-        marker = os.environ.get("CLAUDE_CONFIG_DIR")
-        if marker:
-            with open(os.path.join(marker, "cancelled.txt"), "w") as f:
-                f.write(sid)
-    elif method == "provider/stream_start":
-        sid = params["stream_id"]
-        assert params["kind"] == "claude-sdk"
-        if params["credential"]["token"] == "sk-stale":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
-            send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {
-                "stream_id": sid,
-                "error": {"kind": "http_status", "status": 401, "message": "expired"}
-            }})
-            continue
-        assert params["credential"]["token"] == "sk-good"
-        sess = params["session"]
-        msg_id = params["message"]
-        model = params["model"]
-        hdrs = params.get("headers") or {}
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
-
-        if hdrs.get("x-test-mode") == "retry429":
-            n = attempts.get(model, 0) + 1
-            attempts[model] = n
-            if n == 1:
-                send({
-                    "jsonrpc": "2.0",
-                    "method": "provider/stream_end",
-                    "params": {
-                        "stream_id": sid,
-                        "error": {"kind": "http_status", "status": 429, "message": "rate limited", "retry_after_ms": 10}
-                    }
-                })
-                continue
-
-        if hdrs.get("x-test-mode") == "env-check":
-            # Emit observed env vars to verify curated forwarding.
-            info = json.dumps({
-                "claude_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
-                "unrelated": os.environ.get("HYA_UNRELATED_SECRET")
-            })
-            p_id = "00000000-0000-4000-8000-000000000099"
-            send({"jsonrpc": "2.0", "method": "provider/stream_event", "params": {"stream_id": sid, "events": [
-                {"type": "text_start", "session": sess, "message": msg_id, "part": p_id},
-                {"type": "text_delta", "session": sess, "message": msg_id, "part": p_id, "delta": info},
-                {"type": "text_end", "session": sess, "message": msg_id, "part": p_id},
-                {"type": "message_finished", "session": sess, "message": msg_id, "role": "assistant", "finish": "stop"}
-            ]}})
-            send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {"stream_id": sid, "error": None}})
-            continue
-
-        if hdrs.get("x-test-mode") == "hang-for-cancel":
-            p_id = "00000000-0000-4000-8000-000000000010"
-            send({"jsonrpc": "2.0", "method": "provider/stream_event", "params": {"stream_id": sid, "events": [
-                {"type": "text_start", "session": sess, "message": msg_id, "part": p_id},
-                {"type": "text_delta", "session": sess, "message": msg_id, "part": p_id, "delta": "partial"}
-            ]}})
-            continue
-
-        r_part = "00000000-0000-4000-8000-000000000001"
-        t_part = "00000000-0000-4000-8000-000000000002"
-        c_part = "00000000-0000-4000-8000-000000000003"
-        c_id = "00000000-0000-4000-8000-000000000004"
-        send({"jsonrpc": "2.0", "method": "provider/stream_event", "params": {"stream_id": sid, "events": [
-            {"type": "reasoning_start", "session": sess, "message": msg_id, "part": r_part, "reason": "thinking"},
-            {"type": "reasoning_delta", "session": sess, "message": msg_id, "part": r_part, "delta": "step 1"},
-            {"type": "reasoning_end", "session": sess, "message": msg_id, "part": r_part, "provider_data": {"signature": "sig-123"}},
-            {"type": "text_start", "session": sess, "message": msg_id, "part": t_part},
-            {"type": "text_delta", "session": sess, "message": msg_id, "part": t_part, "delta": "hello from process"},
-            {"type": "text_end", "session": sess, "message": msg_id, "part": t_part},
-            {"type": "tool_input_start", "session": sess, "message": msg_id, "part": c_part, "call": c_id, "name": "read"},
-            {"type": "tool_input_delta", "session": sess, "message": msg_id, "part": c_part, "call": c_id, "name": "read", "delta": "{\"path\":\"README.md\"}"},
-            {"type": "tool_call_requested", "session": sess, "message": msg_id, "part": c_part, "call": c_id, "name": "read", "input": {"path": "README.md"}},
-            {"type": "message_finished", "session": sess, "message": msg_id, "role": "assistant", "finish": "tool_calls", "tokens": {"input": 100, "output": 25, "cache_read": 10, "cache_write": 5, "reasoning": 7}}
-        ]}})
-        send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {"stream_id": sid, "error": None}})
+const MOCK_PROVIDER_JS: &str = r#"
+const fs = require("fs");
+const path = require("path");
+const attempts = {};
+const cancelled = new Set();
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+function reply(id, result) { send({jsonrpc: "2.0", id, result}); }
+function check(cond, what) { if (!cond) throw new Error("mock assertion failed: " + what); }
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const method = msg.method, req_id = msg.id, params = msg.params || {};
+    if (method === "initialize") {
+      check(process.env.CLAUDE_CODE_OAUTH_TOKEN === "fixture-token", "fixture token");
+      reply(req_id, {
+        protocol_version: 1,
+        plugin: {id: "mock-prov", version: "0.1.0", kind: "bun"},
+        hooks: [], tools: [],
+        providers: [{
+          kind: "mock-proc", aliases: ["claude-sdk"],
+          description: "Mock process provider",
+          min_output_tokens: 16, prompt_cache: true, tool_images: true,
+          reasoning_replay: "signed_current_turn",
+          reasoning_variant_labels: ["low", "medium", "high"],
+          supports_subscription_auth: true,
+        }],
+      });
+    } else if (method === "shutdown") {
+      reply(req_id, {});
+      process.stdout.end(() => process.exit(0));
+    } else if (method === "provider/models") {
+      const cred = params.credential;
+      if (cred) check(params.kind === "claude-sdk", "kind");
+      const hdrs = params.headers || {};
+      if (params.provider_id === "relay" && cred) {
+        check(params.base_url === "https://account.example/v1", "base_url");
+        check(hdrs["x-account"] === "active" && hdrs["x-provider"] === "current", "relay headers");
+      }
+      if (hdrs["x-test-mode"] === "auth_required") {
+        reply(req_id, {auth: "auth_required", models: []});
+      } else if (cred == null) {
+        reply(req_id, {auth: "credentialed", models: [{
+          id: "claude-sub-1", display_name: "Claude Sub 1",
+          reasoning_default: "medium", reasoning_variants: ["low", "medium", "high"],
+          context_limit: 200000, output_limit: 16384, tools: true, image_input: true,
+          cost: {input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75},
+        }]});
+      } else if (cred.token === "sk-good") {
+        reply(req_id, {auth: "credentialed", models: [{
+          id: "claude-api-1", display_name: "Claude API 1",
+          context_limit: 200000, output_limit: 8192,
+        }]});
+      } else {
+        reply(req_id, {auth: "auth_rejected", models: []});
+      }
+    } else if (method === "provider/stream_cancel") {
+      const sid = params.stream_id;
+      cancelled.add(sid);
+      const marker = process.env.CLAUDE_CONFIG_DIR;
+      if (marker) fs.writeFileSync(path.join(marker, "cancelled.txt"), String(sid));
+    } else if (method === "provider/stream_start") {
+      const sid = params.stream_id;
+      check(params.kind === "claude-sdk", "kind");
+      const token = params.credential && params.credential.token;
+      if (token === "sk-stale") {
+        reply(req_id, {ok: true});
+        send({jsonrpc: "2.0", method: "provider/stream_end", params: {
+          stream_id: sid,
+          error: {kind: "http_status", status: 401, message: "expired"},
+        }});
+        continue;
+      }
+      check(token === "sk-good", "token");
+      const sess = params.session, msg_id = params.message, model = params.model;
+      const hdrs = params.headers || {};
+      reply(req_id, {ok: true});
+      if (hdrs["x-test-mode"] === "retry429") {
+        attempts[model] = (attempts[model] || 0) + 1;
+        if (attempts[model] === 1) {
+          send({jsonrpc: "2.0", method: "provider/stream_end", params: {
+            stream_id: sid,
+            error: {kind: "http_status", status: 429, message: "rate limited", retry_after_ms: 10},
+          }});
+          continue;
+        }
+      }
+      if (hdrs["x-test-mode"] === "env-check") {
+        const info = JSON.stringify({
+          claude_dir: process.env.CLAUDE_CONFIG_DIR || null,
+          unrelated: process.env.HYA_UNRELATED_SECRET || null,
+        });
+        const p_id = "00000000-0000-4000-8000-000000000099";
+        send({jsonrpc: "2.0", method: "provider/stream_event", params: {stream_id: sid, events: [
+          {type: "text_start", session: sess, message: msg_id, part: p_id},
+          {type: "text_delta", session: sess, message: msg_id, part: p_id, delta: info},
+          {type: "text_end", session: sess, message: msg_id, part: p_id},
+          {type: "message_finished", session: sess, message: msg_id, role: "assistant", finish: "stop"},
+        ]}});
+        send({jsonrpc: "2.0", method: "provider/stream_end", params: {stream_id: sid, error: null}});
+        continue;
+      }
+      if (hdrs["x-test-mode"] === "hang-for-cancel") {
+        const p_id = "00000000-0000-4000-8000-000000000010";
+        send({jsonrpc: "2.0", method: "provider/stream_event", params: {stream_id: sid, events: [
+          {type: "text_start", session: sess, message: msg_id, part: p_id},
+          {type: "text_delta", session: sess, message: msg_id, part: p_id, delta: "partial"},
+        ]}});
+        continue;
+      }
+      const r_part = "00000000-0000-4000-8000-000000000001";
+      const t_part = "00000000-0000-4000-8000-000000000002";
+      const c_part = "00000000-0000-4000-8000-000000000003";
+      const c_id = "00000000-0000-4000-8000-000000000004";
+      send({jsonrpc: "2.0", method: "provider/stream_event", params: {stream_id: sid, events: [
+        {type: "reasoning_start", session: sess, message: msg_id, part: r_part, reason: "thinking"},
+        {type: "reasoning_delta", session: sess, message: msg_id, part: r_part, delta: "step 1"},
+        {type: "reasoning_end", session: sess, message: msg_id, part: r_part, provider_data: {signature: "sig-123"}},
+        {type: "text_start", session: sess, message: msg_id, part: t_part},
+        {type: "text_delta", session: sess, message: msg_id, part: t_part, delta: "hello from process"},
+        {type: "text_end", session: sess, message: msg_id, part: t_part},
+        {type: "tool_input_start", session: sess, message: msg_id, part: c_part, call: c_id, name: "read"},
+        {type: "tool_input_delta", session: sess, message: msg_id, part: c_part, call: c_id, name: "read", delta: "{\"path\":\"README.md\"}"},
+        {type: "tool_call_requested", session: sess, message: msg_id, part: c_part, call: c_id, name: "read", input: {path: "README.md"}},
+        {type: "message_finished", session: sess, message: msg_id, role: "assistant", finish: "tool_calls", tokens: {input: 100, output: 25, cache_read: 10, cache_write: 5, reasoning: 7}},
+      ]}});
+      send({jsonrpc: "2.0", method: "provider/stream_end", params: {stream_id: sid, error: null}});
+    }
+  }
+});
 "#;
 
 #[tokio::test]
@@ -244,15 +210,15 @@ namespace: {namespace}
 runtime:
   kind: js
   mode: process
-  command: [python3, '${{BUNDLE_ROOT}}/dist/main.py']
+  command: [bun, '${{BUNDLE_ROOT}}/dist/main.js']
   capabilities: [providers]
 assets:
-  - {{ id: main, path: dist/main.py }}
+  - {{ id: main, path: dist/main.js }}
 "#
                     )
                     .into_bytes(),
                 ),
-                SourceFile::new("dist/main.py", script.as_bytes()),
+                SourceFile::new("dist/main.js", script.as_bytes()),
             ],
         ))
         .unwrap()
@@ -261,18 +227,18 @@ assets:
         "hya/provider-anthropic",
         "hya",
         "mock-prov",
-        MOCK_PROVIDER_PY,
+        MOCK_PROVIDER_JS,
     );
     prepared.set_verified_trust(crate::bundle::TrustTier::Official);
     let other = prepare(
         "acme/other",
         "acme",
         "other",
-        &MOCK_PROVIDER_PY
+        &MOCK_PROVIDER_JS
             .replace("mock-prov", "other")
             .replace("mock-proc", "other-kind")
             .replace("claude-sdk", "other-sdk")
-            .replace("== \"fixture-token\"", "is None"),
+            .replace("=== \"fixture-token\"", "=== undefined"),
     );
     let active = ActiveBundles {
         installed: vec![prepared.clone(), other],
@@ -635,69 +601,60 @@ async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoi
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    const POOL_MOCK_PY: &str = r#"import json, sys
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    method = msg.get("method")
-    mid = msg.get("id")
-    params = msg.get("params") or {}
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {
-            "protocol_version": 1,
-            "plugin": {"id": "mock-pool-prov", "version": "0.1.0", "kind": "bun"},
-            "tools": [],
-            "hooks": [],
-            "providers": [{
-                "kind": "mock-pool-anthropic",
-                "aliases": [],
-                "description": "Mock Anthropic pool provider",
-                "prompt_cache": True,
-                "tool_images": True,
-                "min_output_tokens": 1,
-                "reasoning_replay": "signed_current_turn",
-                "reasoning_variant_labels": ["low", "high"],
-                "supports_subscription_auth": False
-            }]
-        }})
-    elif method == "shutdown":
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
-        break
-    elif method == "provider/stream_start":
-        sid = params["stream_id"]
-        sess = params["session"]
-        msg_id = params["message"]
-        token = (params.get("credential") or {}).get("token", "")
-        base_url = params.get("base_url", "")
-        hdr, = [v for k, v in params["headers"].items() if k.lower() == "x-relay-slot"]
-        send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
-        if token == "sk-acct-1":
-            send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {
-                "stream_id": sid,
-                "error": {
-                    "kind": "http_status",
-                    "status": 429,
-                    "message": "rate limited sk-acct-1-raw-secret",
-                    "retry_after_ms": 30000
-                }
-            }})
-        else:
-            t_part = "00000000-0000-4000-8000-000000000010"
-            reply = f"OK:{token}@{base_url}|{hdr}"
-            send({"jsonrpc": "2.0", "method": "provider/stream_event", "params": {"stream_id": sid, "events": [
-                {"type": "text_start", "session": sess, "message": msg_id, "part": t_part},
-                {"type": "text_delta", "session": sess, "message": msg_id, "part": t_part, "delta": reply},
-                {"type": "text_end", "session": sess, "message": msg_id, "part": t_part},
-                {"type": "message_finished", "session": sess, "message": msg_id, "role": "assistant", "finish": "stop", "tokens": {"input": 12, "output": 4}}
-            ]}})
-            send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {"stream_id": sid, "error": None}})
+    const POOL_MOCK_JS: &str = r#"
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+function reply(id, result) { send({jsonrpc: "2.0", id, result}); }
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const method = msg.method, mid = msg.id, params = msg.params || {};
+    if (method === "initialize") {
+      reply(mid, {protocol_version: 1,
+        plugin: {id: "mock-pool-prov", version: "0.1.0", kind: "bun"},
+        tools: [], hooks: [],
+        providers: [{
+          kind: "mock-pool-anthropic", aliases: [],
+          description: "Mock Anthropic pool provider",
+          prompt_cache: true, tool_images: true, min_output_tokens: 1,
+          reasoning_replay: "signed_current_turn",
+          reasoning_variant_labels: ["low", "high"],
+          supports_subscription_auth: false,
+        }]});
+    } else if (method === "shutdown") {
+      reply(mid, {});
+      process.stdout.end(() => process.exit(0));
+    } else if (method === "provider/stream_start") {
+      const sid = params.stream_id, sess = params.session, msg_id = params.message;
+      const token = (params.credential || {}).token || "";
+      const base_url = params.base_url || "";
+      const hdr = Object.entries(params.headers).find(([k]) => k.toLowerCase() === "x-relay-slot")[1];
+      reply(mid, {ok: true});
+      if (token === "sk-acct-1") {
+        send({jsonrpc: "2.0", method: "provider/stream_end", params: {stream_id: sid, error: {
+          kind: "http_status", status: 429,
+          message: "rate limited sk-acct-1-raw-secret", retry_after_ms: 30000,
+        }}});
+      } else {
+        const t_part = "00000000-0000-4000-8000-000000000010";
+        const text = "OK:" + token + "@" + base_url + "|" + hdr;
+        send({jsonrpc: "2.0", method: "provider/stream_event", params: {stream_id: sid, events: [
+          {type: "text_start", session: sess, message: msg_id, part: t_part},
+          {type: "text_delta", session: sess, message: msg_id, part: t_part, delta: text},
+          {type: "text_end", session: sess, message: msg_id, part: t_part},
+          {type: "message_finished", session: sess, message: msg_id, role: "assistant", finish: "stop", tokens: {input: 12, output: 4}},
+        ]}});
+        send({jsonrpc: "2.0", method: "provider/stream_end", params: {stream_id: sid, error: null}});
+      }
+    }
+  }
+});
 "#;
 
     let prepared = prepare_package(BundleSource::new(
@@ -715,14 +672,14 @@ namespace: mock-pool-prov
 runtime:
   kind: js
   mode: process
-  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  command: [bun, '${BUNDLE_ROOT}/dist/main.js']
   capabilities: [providers]
 assets:
-  - { id: main, path: dist/main.py }
+  - { id: main, path: dist/main.js }
 "#
                 .as_bytes(),
             ),
-            SourceFile::new("dist/main.py", POOL_MOCK_PY.as_bytes()),
+            SourceFile::new("dist/main.js", POOL_MOCK_JS.as_bytes()),
         ],
     ))
     .unwrap();
@@ -939,96 +896,53 @@ assets:
 async fn process_provider_discover_prefers_transport_error_over_auth_required() {
     use crate::provider::CatalogFailure;
 
-    const ERROR_MOCK_PY: &str = r#"import json, sys
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    method = msg.get("method")
-    mid = msg.get("id")
-    params = msg.get("params") or {}
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {
-            "protocol_version": 1,
-            "plugin": {"id": "mock-err-prov", "version": "0.1.0", "kind": "bun"},
-            "tools": [],
-            "hooks": [],
-            "providers": [{
-                "kind": "mock-err-proc",
-                "aliases": [],
-                "description": "Mock error classification provider",
-                "prompt_cache": False,
-                "tool_images": False,
-                "min_output_tokens": 1,
-                "reasoning_replay": "none",
-                "reasoning_variant_labels": [],
-                "supports_subscription_auth": True
-            }]
-        }})
-    elif method == "shutdown":
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
-        break
-    elif method == "provider/models":
-        mode = (params.get("headers") or {}).get("x-test-mode", "")
-        if mode == "auth_required_transport":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "transport", "message": "claude executable not found"}
-            }})
-        elif mode == "auth_required_timeout":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "timeout", "message": "sdk timed out"}
-            }})
-        elif mode == "auth_required_invalid_url":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "invalid_url", "message": "bad url"}
-            }})
-        elif mode == "auth_required_decode":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "decode", "message": "invalid json"}
-            }})
-        elif mode == "auth_required_schema":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "schema", "message": "unexpected schema"}
-            }})
-        elif mode == "auth_required_http_500":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "http_status", "status": 500, "message": "server error"}
-            }})
-        elif mode == "auth_required_http_401":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "http_status", "status": 401, "message": "unauthorized"}
-            }})
-        elif mode == "auth_rejected_http_403":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_rejected",
-                "models": [],
-                "error": {"kind": "http_status", "status": 403, "message": "forbidden"}
-            }})
-        else:
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": []
-            }})
+    const ERROR_MOCK_JS: &str = r#"
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+function reply(id, result) { send({jsonrpc: "2.0", id, result}); }
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const method = msg.method, mid = msg.id, params = msg.params || {};
+    if (method === "initialize") {
+      reply(mid, {protocol_version: 1,
+        plugin: {id: "mock-err-prov", version: "0.1.0", kind: "bun"},
+        tools: [], hooks: [],
+        providers: [{
+          kind: "mock-err-proc", aliases: [],
+          description: "Mock error classification provider",
+          prompt_cache: false, tool_images: false, min_output_tokens: 1,
+          reasoning_replay: "none", reasoning_variant_labels: [],
+          supports_subscription_auth: true,
+        }]});
+    } else if (method === "shutdown") {
+      reply(mid, {});
+      process.stdout.end(() => process.exit(0));
+    } else if (method === "provider/models") {
+      const mode = (params.headers || {})["x-test-mode"] || "";
+      const err = (kind, message, extra) => reply(mid, {auth: "auth_required", models: [], error: {kind, message, ...extra}});
+      if (mode === "auth_required_transport") err("transport", "claude executable not found");
+      else if (mode === "auth_required_timeout") err("timeout", "sdk timed out");
+      else if (mode === "auth_required_invalid_url") err("invalid_url", "bad url");
+      else if (mode === "auth_required_decode") err("decode", "invalid json");
+      else if (mode === "auth_required_schema") err("schema", "unexpected schema");
+      else if (mode === "auth_required_http_500") err("http_status", "server error", {status: 500});
+      else if (mode === "auth_required_http_401") err("http_status", "unauthorized", {status: 401});
+      else if (mode === "auth_rejected_http_403") {
+        reply(mid, {auth: "auth_rejected", models: [],
+          error: {kind: "http_status", status: 403, message: "forbidden"}});
+      } else {
+        reply(mid, {auth: "auth_required", models: []});
+      }
+    }
+  }
+});
 "#;
 
     let prepared = prepare_package(BundleSource::new(
@@ -1046,14 +960,14 @@ namespace: mock-err-prov
 runtime:
   kind: js
   mode: process
-  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  command: [bun, '${BUNDLE_ROOT}/dist/main.js']
   capabilities: [providers]
 assets:
-  - { id: main, path: dist/main.py }
+  - { id: main, path: dist/main.js }
 "#
                 .as_bytes(),
             ),
-            SourceFile::new("dist/main.py", ERROR_MOCK_PY.as_bytes()),
+            SourceFile::new("dist/main.js", ERROR_MOCK_JS.as_bytes()),
         ],
     ))
     .unwrap();

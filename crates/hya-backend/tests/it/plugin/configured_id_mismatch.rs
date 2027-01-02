@@ -5,9 +5,8 @@
 use hya_backend::plugin::PluginHost;
 
 fn mismatched_plugin_command() -> Vec<String> {
-    vec![
-        "python3".to_string(),
-        "-c".to_string(),
+    crate::common::python_command(&[
+        "-c",
         r#"
 import json, sys
 for line in sys.stdin:
@@ -19,9 +18,8 @@ for line in sys.stdin:
             "tools": []
         }
         print(json.dumps({"jsonrpc":"2.0", "id":req["id"], "result":result}), flush=True)
-"#
-        .to_string(),
-    ]
+"#,
+    ])
 }
 
 #[tokio::test]

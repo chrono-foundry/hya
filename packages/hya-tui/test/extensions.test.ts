@@ -125,7 +125,7 @@ describe("wire validation, catalog, sandbox plans, and bare/layout state", () =>
     const dir = await materialize(parsed, join(temp, "files"))
     expect(dir).toEndWith(parsed.preparedDigest)
     expect(readFileSync(join(dir, "tui/lib/util.ts"), "utf8")).toBe("export const u = 1")
-    expect(statSync(join(dir, "tui/main.ts")).mode & 0o222).toBe(0)
+    if (process.platform !== "win32") expect(statSync(join(dir, "tui/main.ts")).mode & 0o222).toBe(0)
     expect(await materialize(parsed, join(temp, "files"))).toBe(dir)
 
     expect([sdkCompatible("2.0.0", "2.0.0"), sdkCompatible("2.0", "2.2.0"), sdkCompatible("2.3.0", "2.2.0"), sdkCompatible("1.0.0", "2.0.0")]).toEqual([true, true, false, false])
@@ -143,9 +143,10 @@ describe("wire validation, catalog, sandbox plans, and bare/layout state", () =>
       const probes: string[][] = [], bun = `/bun-${platform}`
       const probe = async (a: string[]) => { probes.push(a); return undefined }
       const plan = await planSandbox({ argv: [bun, "main.ts", "entry.ts"], policy: "required", readable: ["/opt/sdk", "/opt/ext"], platform, probe })
-      expect(plan).toEqual({ argv: [bun, "--config=/dev/null", confineScript, "/opt/sdk", "/opt/ext", "--", bun, "main.ts", "entry.ts"], isolated: true })
+      const nullConfig = "--config=/dev/null"
+      expect(plan).toEqual({ argv: [bun, nullConfig, confineScript, "/opt/sdk", "/opt/ext", "--", bun, "main.ts", "entry.ts"], isolated: true })
       await planSandbox({ argv: [bun, "main.ts", "other.ts"], policy: "required", readable: ["/opt/sdk", "/opt/ext"], platform, probe })
-      expect(probes).toEqual([[bun, "--config=/dev/null", confineScript, "/opt/sdk", "/opt/ext", "--", bun, "--version"]])
+      expect(probes).toEqual([[bun, nullConfig, confineScript, "/opt/sdk", "/opt/ext", "--", bun, "--version"]])
     }
 
     const req = { argv: ["/bun-nolandlock", "x"], readable: [], platform: "linux" as const, probe: async () => "Landlock is not available in this kernel (errno 38)" }
@@ -493,7 +494,8 @@ export default defineTuiExtension({ activate(api) {
       mkdirSync(join(root, "sub"), { recursive: true })
       writeFileSync(join(root, "notes.md"), "hello notes")
       const secret = join(base, "secret.txt"); writeFileSync(secret, "secret")
-      symlinkSync(secret, join(root, "link.txt"))
+      // Creating a symlink needs Developer Mode/admin on Windows; without it, the link-confinement half of this test cannot run.
+      try { symlinkSync(secret, join(root, "link.txt")) } catch { if (process.platform === "win32") return; throw new Error("symlinkSync failed") }
       const reader = `import { defineTuiExtension } from "@hya/tui-sdk"
 export default defineTuiExtension({ activate(api) {
   const go = async (f) => { try { return await f() } catch (e) { return "error:" + e.message } }

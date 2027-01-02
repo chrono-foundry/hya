@@ -242,20 +242,43 @@ async fn run_lead(
 /// One-segment paths are skipped: in requests they are mostly URL routes (`/health`).
 fn absent_request_paths(request: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for (i, _) in request.match_indices('/') {
-        if request[..i]
+    for (i, sep) in request.char_indices() {
+        if sep != '/' && !(cfg!(windows) && sep == '\\') {
+            continue;
+        }
+        // On Windows a request names paths with `\` and a drive letter (`C:\…`);
+        // start the candidate at the letter so the gate records the whole path.
+        let mut start = i;
+        if cfg!(windows) {
+            let mut before = request[..i].chars();
+            if before.next_back() == Some(':')
+                && before.next_back().is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                start = i - 2;
+            }
+        }
+        if request[..start]
             .chars()
             .next_back()
             .is_some_and(|c| !c.is_whitespace() && !"`'\"(<[".contains(c))
         {
             continue;
         }
-        let rest = &request[i..];
+        let rest = &request[start..];
         let end = rest
-            .find(|c: char| !(c.is_alphanumeric() || "/._-".contains(c)))
+            .find(|c: char| {
+                !(c.is_alphanumeric()
+                    || "/._-".contains(c)
+                    || (cfg!(windows) && (c == '\\' || c == ':')))
+            })
             .unwrap_or(rest.len());
-        let path = rest[..end].trim_end_matches(['.', '/']);
-        if path.matches('/').count() > 1 && !path.contains("//") && !Path::new(path).exists() {
+        let path = rest[..end].trim_end_matches(['.', '/', '\\']);
+        let separators = path.matches('/').count() + path.matches('\\').count();
+        if separators > 1
+            && !path.contains("//")
+            && !path.contains("\\\\")
+            && !Path::new(path).exists()
+        {
             let path = PathBuf::from(path);
             if !out.contains(&path) {
                 out.push(path);

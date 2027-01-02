@@ -1,6 +1,6 @@
 # Installation
 
-Install Hya on Linux, macOS, or Windows with WSL 2. The release installer includes the runtime, so you don't need to install Rust, Node.js, or Bun.
+Install Hya on Linux, macOS, Windows, or Windows with WSL 2. The release installer includes the runtime, so you don't need to install Rust, Node.js, or Bun.
 
 <div class="agent-install">
 
@@ -38,6 +38,33 @@ If you see `x86_64`, check **About This Mac**. On Apple silicon, reopen Terminal
 
 </div>
 
+<div id="install-on-windows-native" data-tab="Windows (native)">
+
+**Install on Windows (native).** On Windows 10 or later, install Hya natively in PowerShell:
+
+```powershell
+irm https://get.hyagent.ai/install.ps1 | iex
+```
+
+`install.ps1` is served from the same place as `install.sh`; if you cannot reach `get.hyagent.ai`, use the GitHub Pages copy instead:
+
+```powershell
+irm https://chrono-foundry.github.io/hya/install.ps1 | iex
+```
+
+The installer verifies the release against its `SHA256SUMS`, installs `hya.exe` at `%USERPROFILE%\.local\bin\hya.exe`, and adds that `bin` directory to your user `PATH` if it isn't there already. Open a new PowerShell window afterwards so the updated `PATH` takes effect, then verify:
+
+```powershell
+& "$env:USERPROFILE\.local\bin\hya.exe" --version
+hya --version
+```
+
+What works on native Windows today: the CLI, the daemon, and non-native bundles. The official native provider bundles (Google, OpenAI) ship Linux/macOS libraries only, so they cannot load on Windows until a bundle release publishes Windows `.dll` artifacts. The PTY tool and the visitor sandbox are not yet supported natively — use [WSL 2](#install-on-windows-wsl-2) for those.
+
+Native Windows needs a release that carries `x86_64-pc-windows-msvc` artifacts; the first such release publishes after this support lands. Until one exists, the installer reports that no release is available for this target — use [WSL 2](#install-on-windows-wsl-2) in the meantime.
+
+</div>
+
 <div id="install-on-windows-wsl-2" data-tab="Windows (WSL 2)">
 
 On **Windows**, run Hya inside Ubuntu or Debian on WSL 2. If you already use WSL 2, open your Linux terminal. Otherwise, open **PowerShell as Administrator** and install Ubuntu.
@@ -72,7 +99,7 @@ sudo apt update && sudo apt install -y curl tar xz-utils unzip ca-certificates
 
 ## Install Hya
 
-Run this command in your Linux, macOS, or WSL 2 terminal. To install fewer bundles, [choose a different profile](#choose-a-bundle-profile) instead.
+Run this command in your Linux, macOS, or WSL 2 terminal. For a native Windows install in PowerShell, see [Install on Windows (native)](#install-on-windows-native) above. To install fewer bundles, [choose a different profile](#choose-a-bundle-profile) instead.
 
 ```sh
 curl -fsSL https://get.hyagent.ai/install.sh | sh
@@ -128,7 +155,7 @@ Check for `curl`, `tar`, `xz` and one of `unzip`, `python3` or `bsdtar`. You als
 <details>
 <summary>Unsupported platform or architecture</summary>
 
-Check `uname -s` and `uname -m` in the target shell. Prebuilt releases support Linux with glibc 2.35 or later on x86_64 or ARM64 and Apple silicon Macs. On Windows, [use WSL 2](#install-on-windows-wsl-2). For other targets, check [source build requirements](../advanced/offline-and-source.md).
+Check `uname -s` and `uname -m` in the target shell. Prebuilt releases support Linux with glibc 2.35 or later on x86_64 or ARM64, Apple silicon Macs, and Windows on x86_64. On Windows, [install natively](#install-on-windows-native) or [use WSL 2](#install-on-windows-wsl-2). For other targets, check [source build requirements](../advanced/offline-and-source.md).
 
 </details>
 

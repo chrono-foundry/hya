@@ -2055,7 +2055,8 @@ fn pack_find(
     std::fs::write(
         src.join("bundle.yaml"),
         format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: find, path: tool.json, aliases: [{aliases}] }}]\n"
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: find, path: tool.json, aliases: [{aliases}] }}]\n",
+            crate::common::python_manifest_prefix()
         ),
     )?;
     std::fs::write(src.join("tool.json"), "{}")?;

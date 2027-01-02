@@ -7,8 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -21,14 +24,17 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use sigstore_types::{Bundle, SignatureContent};
 use tempfile::NamedTempFile;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 
 use crate::app::bundle_registry::{
-    BundleInstallCandidate, BundleInstallProvenance, BundleRegistry, LoadedBundleRegistrySnapshot,
-    RollbackApplyOutcome, StagedNativeAbi, UpdateRegistryRollback,
+    BundleInstallCandidate, BundleInstallProvenance, RollbackApplyOutcome, UpdateRegistryRollback,
 };
+#[cfg(unix)]
+use crate::app::bundle_registry::{BundleRegistry, LoadedBundleRegistrySnapshot, StagedNativeAbi};
 use crate::bundle::PreparedRuntimeKind;
 use crate::bundle_tooling::admin;
 use crate::bundle_tooling::registry::{
@@ -38,9 +44,9 @@ use crate::bundle_trust::{BundleVerifier, OfficialPolicy};
 use crate::cli_args::{
     DetachedRestartArgs, ReleaseInstallArgs, UpdateBundlesMode, UpdatePreflightArgs,
 };
-use crate::install_layout::{
-    self, COMPLETE_MARKER, LEASE_FILE, RELEASE_MANIFEST_FILE, ReleaseManifest, STAGING_PREFIX,
-};
+use crate::install_layout::{self, RELEASE_MANIFEST_FILE, ReleaseManifest};
+#[cfg(not(windows))]
+use crate::install_layout::{COMPLETE_MARKER, LEASE_FILE, STAGING_PREFIX};
 use crate::release::{UpdateProgressLine, previous_release, versions_differ};
 use crate::store::{MigrationCompat, SessionStore};
 
@@ -52,13 +58,16 @@ mod plan_file;
 
 use plan_file::{PlannedBundleEntry, UpdatePreflightPlan, read_plan};
 
+#[cfg(not(windows))]
 const INSTALLER: &str = include_str!("../../../scripts/hya-install.sh");
+#[cfg(unix)]
 const PROCEED: u8 = 1;
 const STAGE_PREFIX: &str = ".hya-update-stage.";
 const SWAP_LIST: &str = "swap.list";
 const REPO: &str = "https://github.com/chrono-foundry/hya";
 const LAST_ROLLBACK_FILE: &str = "lib/hya/.last-registry-rollback.json";
 const UPDATE_FREEZE_TTL_SECS: u64 = 60;
+#[cfg(unix)]
 const CONTROL_FRAME_MAX_BYTES: usize = 4 * 1024 * 1024;
 const HYA_TOOL_OWNER_ENV: &str = "HYA_TOOL_OWNER";
 
@@ -126,7 +135,7 @@ struct CheckUpdateReport {
 // Legacy Interrupted-Swap Recovery (Pre-Immutable Installs)
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn exists_kind(p: &Path, dir: bool) -> Result<bool> {
     match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() == dir => Ok(true),
@@ -170,7 +179,7 @@ impl ReleaseSwap {
         self.clean_up = false;
         Ok(fs::remove_dir_all(&self.dir)?)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn swap_one(&mut self, rel: PathBuf, has: bool) -> Result<()> {
         let (live, inc, bak) = (
             self.prefix.join(&rel),
@@ -193,7 +202,7 @@ impl ReleaseSwap {
         self.swaps[i].2 = true;
         Ok(())
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn swap(&mut self) -> Result<()> {
         let (prefix, stage) = (self.prefix.clone(), self.dir.clone());
         if !exists_kind(&prefix.join("bin"), true)? {
@@ -236,16 +245,19 @@ impl ReleaseSwap {
                     if fs::symlink_metadata(&dst).is_ok() {
                         continue;
                     }
-                    let st = StdCommand::new("cp")
-                        .arg("-a")
-                        .arg(ent.path())
-                        .arg(&dst)
-                        .status()?;
-                    ensure!(
-                        st.success(),
-                        "copy {}: cp failed ({st})",
-                        ent.path().display()
-                    );
+                    #[cfg(unix)]
+                    {
+                        let st = StdCommand::new("cp")
+                            .arg("-a")
+                            .arg(ent.path())
+                            .arg(&dst)
+                            .status()?;
+                        ensure!(
+                            st.success(),
+                            "copy {}: cp failed ({st})",
+                            ent.path().display()
+                        );
+                    }
                 }
             }
             if tree == "lib/hya" {
@@ -255,7 +267,7 @@ impl ReleaseSwap {
         }
         let mut list = Vec::new();
         for (rel, _) in &rels {
-            list.extend_from_slice(rel.as_os_str().as_bytes());
+            list.extend_from_slice(rel.as_os_str().as_encoded_bytes());
             list.push(b'\n');
         }
         let mut f = File::create(stage.join(SWAP_LIST))?;
@@ -316,7 +328,7 @@ fn recover(prefix: &Path, dir: PathBuf, lock: &File) -> Result<()> {
     };
     let mut swaps = Vec::new();
     for rel in list.split(|&b| b == b'\n').filter(|r| !r.is_empty()) {
-        let rel = PathBuf::from(OsString::from_vec(rel.to_vec()));
+        let rel = PathBuf::from(os_string_from_bytes(rel.to_vec()));
         let act = !present(dir.join(&rel))?;
         let bak = present(dir.join("previous").join(&rel))?;
         swaps.push((rel, bak, act));
@@ -338,8 +350,55 @@ fn recover(prefix: &Path, dir: PathBuf, lock: &File) -> Result<()> {
 // Release Origin, SHA256SUMS & release-manifest.json Verification
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
+fn os_string_from_bytes(bytes: Vec<u8>) -> OsString {
+    OsString::from_vec(bytes)
+}
+
+#[cfg(not(unix))]
+fn os_string_from_bytes(bytes: Vec<u8>) -> OsString {
+    // SAFETY: the sole caller splits a buffer built from
+    // `OsStr::as_encoded_bytes` of live paths on `b'\n'`, so `bytes` is an
+    // exact encoded-bytes round-trip of a valid `OsStr` (no lossy conversion).
+    unsafe { OsString::from_encoded_bytes_unchecked(bytes) }
+}
+
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
+#[cfg(not(windows))]
+fn symlink_rel(original: &str, link: &Path, is_dir: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        // Unix symlinks do not distinguish file and directory targets.
+        let _ = is_dir;
+        std::os::unix::fs::symlink(original, link)?;
+    }
+    #[cfg(not(unix))]
+    {
+        if is_dir {
+            std::os::windows::fs::symlink_dir(original, link)?;
+        } else {
+            std::os::windows::fs::symlink_file(original, link)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn opentui_lib_rel(target: &str) -> Option<&'static str> {
     match target {
+        "x86_64-pc-windows-msvc" => {
+            Some("lib/hya/tui/node_modules/@opentui/core-win32-x64/opentui.dll")
+        }
         "x86_64-unknown-linux-gnu" => {
             Some("lib/hya/tui/node_modules/@opentui/core-linux-x64/libopentui.so")
         }
@@ -353,8 +412,10 @@ fn opentui_lib_rel(target: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(not(windows))]
 fn opentui_pkg_info(target: &str) -> Option<(&'static str, &'static str)> {
     match target {
+        "x86_64-pc-windows-msvc" => Some(("core-win32-x64", "opentui.dll")),
         "x86_64-unknown-linux-gnu" => Some(("core-linux-x64", "libopentui.so")),
         "aarch64-unknown-linux-gnu" => Some(("core-linux-arm64", "libopentui.so")),
         "aarch64-apple-darwin" => Some(("core-darwin-arm64", "libopentui.dylib")),
@@ -364,6 +425,8 @@ fn opentui_pkg_info(target: &str) -> Option<(&'static str, &'static str)> {
 
 struct VerifiedRelease {
     version: String,
+    // Read only by the non-Windows staging path (`stage_immutable_release`).
+    #[cfg_attr(windows, allow(dead_code))]
     sums: NamedTempFile,
     manifest: Option<ReleaseManifest>,
 }
@@ -645,7 +708,7 @@ fn prepare_release_prefix(prefix: Option<&Path>) -> Result<PreparedPrefix> {
         let dir = ent?.path();
         if dir
             .file_name()
-            .is_some_and(|n| n.as_bytes().starts_with(STAGE_PREFIX.as_bytes()))
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(STAGE_PREFIX.as_bytes()))
         {
             recover(&prefix, dir.clone(), &legacy_lock)
                 .with_context(|| format!("recover interrupted update in {}", dir.display()))?;
@@ -662,13 +725,27 @@ fn prepare_release_prefix(prefix: Option<&Path>) -> Result<PreparedPrefix> {
             runtime.display()
         );
         if let Ok(after) = fs::metadata(&exe)
-            && (before.dev(), before.ino()) != (after.dev(), after.ino())
+            && !same_file_identity(&before, &after)
         {
             drop(legacy_lock);
+            #[cfg(unix)]
             return Err(StdCommand::new(&exe)
                 .args(std::env::args_os().skip(1))
                 .exec())
             .with_context(|| format!("retry update with restored hya at {}", exe.display()));
+            #[cfg(not(unix))]
+            {
+                StdCommand::new(&exe)
+                    .args(std::env::args_os().skip(1))
+                    .spawn()
+                    .with_context(|| {
+                        format!("retry update with restored hya at {}", exe.display())
+                    })?;
+                bail!(
+                    "retry update with restored hya at {} (spawned replacement; restart)",
+                    exe.display()
+                );
+            }
         }
     }
 
@@ -722,11 +799,13 @@ impl Drop for StagedImmutableRelease {
     }
 }
 
+#[cfg(not(windows))]
 fn sha256_file_hex(path: &Path) -> Result<String> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
+#[cfg(not(windows))]
 fn parse_pin_version(release_dir: &Path, key: &str) -> Option<String> {
     let pins = fs::read_to_string(release_dir.join("lib/hya/runtime-pins.sh")).ok()?;
     let prefix = format!("{key}=");
@@ -736,6 +815,7 @@ fn parse_pin_version(release_dir: &Path, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(not(windows))]
 fn find_reusable_bun(prefix: &Path) -> Option<PathBuf> {
     for cand in [
         prefix.join("lib/hya/current/lib/hya/bin/bun"),
@@ -757,6 +837,7 @@ fn find_reusable_bun(prefix: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(windows))]
 fn find_reusable_opentui(prefix: &Path, target: &str) -> Option<PathBuf> {
     let rel = opentui_lib_rel(target)?;
     for cand in [prefix.join("lib/hya/current").join(rel), prefix.join(rel)] {
@@ -778,6 +859,7 @@ fn find_reusable_opentui(prefix: &Path, target: &str) -> Option<PathBuf> {
 }
 
 /// Replace damaged pool files without truncating an inode in use by a running TUI.
+#[cfg(not(windows))]
 fn pool_opentui_file(src: &Path, dir: &Path, digest: &str) -> Result<()> {
     let dst = dir.join(src.file_name().context("missing OpenTUI file name")?);
     if dst.is_file() && sha256_file_hex(&dst).is_ok_and(|actual| actual == digest) {
@@ -797,6 +879,7 @@ fn pool_opentui_file(src: &Path, dir: &Path, digest: &str) -> Result<()> {
 /// Deduplicates `lib/hya/bin/bun` and `lib/hya/tui/node_modules/@opentui/<pkg>` inside a staged
 /// release into `<prefix>/lib/hya/runtimes/{bun,opentui}/...` with `.lease` files and relative
 /// symlinks.
+#[cfg(not(windows))]
 fn deduplicate_staged_runtimes(prefix: &Path, staged_dir: &Path, target: &str) -> Result<()> {
     let rt_root = install_layout::runtimes_dir(prefix);
 
@@ -816,6 +899,7 @@ fn deduplicate_staged_runtimes(prefix: &Path, staged_dir: &Path, target: &str) -
             fs::create_dir_all(rt_dir.join("bin"))?;
             let tmp = rt_dir.join(format!("bin/.bun.tmp.{}", std::process::id()));
             fs::copy(&bun_path, &tmp)?;
+            #[cfg(unix)]
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
             fs::rename(&tmp, &rt_bin)?;
         }
@@ -825,9 +909,10 @@ fn deduplicate_staged_runtimes(prefix: &Path, staged_dir: &Path, target: &str) -
             .truncate(false)
             .open(rt_dir.join(LEASE_FILE));
         let _ = fs::remove_file(&bun_path);
-        std::os::unix::fs::symlink(
-            format!("../../../../../runtimes/bun/{rt_id}/bin/bun"),
+        symlink_rel(
+            &format!("../../../../../runtimes/bun/{rt_id}/bin/bun"),
             &bun_path,
+            false,
         )?;
     }
 
@@ -865,9 +950,10 @@ fn deduplicate_staged_runtimes(prefix: &Path, staged_dir: &Path, target: &str) -
             }
             pool_opentui_file(&ot_lib, &rt_dir, &digest)?;
             fs::remove_dir_all(&ot_dir)?;
-            std::os::unix::fs::symlink(
-                format!("../../../../../../../runtimes/opentui/{rt_id}"),
+            symlink_rel(
+                &format!("../../../../../../../runtimes/opentui/{rt_id}"),
                 &ot_dir,
+                true,
             )?;
         }
     }
@@ -892,6 +978,17 @@ fn detect_staged_version(staged_dir: &Path) -> Result<String> {
 /// Stages a verified release into `<prefix>/lib/hya/releases/<ver>-<sha>/` without touching
 /// `current`, `previous`, or `<prefix>/bin/hya`. Returns `Ok(None)` if the requested version is
 /// already installed (and `--force` was not passed).
+#[cfg(windows)]
+fn stage_immutable_release(
+    _prefix: &Path,
+    _requested: &OsStr,
+    _force: bool,
+    _verified: Option<&VerifiedRelease>,
+) -> Result<Option<StagedImmutableRelease>> {
+    bail!("self-update installer not supported on Windows; reinstall via install.ps1");
+}
+
+#[cfg(not(windows))]
 fn stage_immutable_release(
     prefix: &Path,
     requested: &OsStr,
@@ -1032,6 +1129,24 @@ fn stage_immutable_release(
 // Control Socket UpdateFreeze / UpdateThaw
 // ---------------------------------------------------------------------------
 
+#[cfg(not(unix))]
+async fn send_control_json(ctl_sock: &Path, req: &serde_json::Value) -> Result<serde_json::Value> {
+    use hya_daemon::handoff::{ControlRequest, send_control_request};
+    let request = match req.get("type").and_then(serde_json::Value::as_str) {
+        Some("update_freeze") => ControlRequest::UpdateFreeze {
+            ttl_secs: req
+                .get("ttl_secs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        },
+        Some("update_thaw") => ControlRequest::UpdateThaw,
+        _ => bail!("unsupported control request {req}"),
+    };
+    let resp = send_control_request(ctl_sock, &request, Duration::from_secs(3)).await?;
+    Ok(serde_json::to_value(resp)?)
+}
+
+#[cfg(unix)]
 async fn send_control_json(ctl_sock: &Path, req: &serde_json::Value) -> Result<serde_json::Value> {
     let mut stream = tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(ctl_sock))
         .await
@@ -1259,12 +1374,19 @@ fn spawn_detached_restart(exe: &Path, s: &Running) -> Result<()> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
     // SAFETY: `setsid()` is async-signal-safe and detaches the helper from the tool's process group.
     unsafe {
         cmd.pre_exec(|| {
             let _ = libc::setsid();
             Ok(())
         });
+    }
+    #[cfg(not(unix))]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
     }
     let _child = cmd.spawn().context("spawn detached restart helper")?;
     Ok(())
@@ -1485,6 +1607,7 @@ fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn recv_ok(sock: &mut UnixStream, phase: &str) -> Result<()> {
     let v = sock
         .read_u8()
@@ -1494,6 +1617,7 @@ async fn recv_ok(sock: &mut UnixStream, phase: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn finish_ho(
     mut sock: UnixStream,
     mut child: tokio::process::Child,
@@ -1525,13 +1649,21 @@ pub(crate) async fn preflight(args: &UpdatePreflightArgs, cli_bundles: Option<&s
     if let Some(rb_in) = &args.rollback {
         return preflight_rollback(rb_in).await;
     }
-    let socket = args.socket.as_deref().context(
-        "update-preflight requires --plan <FILE>, --commit <FILE>, --rollback <FILE>, or legacy <SOCKET>",
-    )?;
-    preflight_legacy_socket(socket, args).await
+    #[cfg(unix)]
+    {
+        let socket = args.socket.as_deref().context(
+            "update-preflight requires --plan <FILE>, --commit <FILE>, --rollback <FILE>, or legacy <SOCKET>",
+        )?;
+        preflight_legacy_socket(socket, args).await
+    }
+    #[cfg(not(unix))]
+    {
+        bail!("legacy update-preflight socket protocol is not supported on Windows")
+    }
 }
 
 /// Exact 1-byte Unix socket protocol kept backward-compatible across releases.
+#[cfg(unix)]
 async fn preflight_legacy_socket(socket: &Path, args: &UpdatePreflightArgs) -> Result<()> {
     let mut sock = UnixStream::connect(socket).await?;
     let reg = admin::existing_registry().await?;
@@ -1865,6 +1997,7 @@ async fn preflight_rollback(rb_in: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn prepare_native_legacy(
     args: &UpdatePreflightArgs,
     reg: &BundleRegistry,
@@ -3048,6 +3181,7 @@ async fn run_upgrade(
     )
     .await?;
 
+    #[cfg(unix)]
     if legacy_preflight {
         return finish_with_legacy_preflight(
             args,
@@ -3059,6 +3193,10 @@ async fn run_upgrade(
             progress,
         )
         .await;
+    }
+    #[cfg(not(unix))]
+    if legacy_preflight {
+        bail!("legacy update preflight is not supported on Windows; reinstall via install.ps1");
     }
 
     if !plan_out.status.success() {
@@ -3254,6 +3392,7 @@ async fn run_upgrade(
 
 /// Fallback orchestration when installing/downgrading to an older release whose
 /// `update-preflight` speaks only the legacy 1-byte Unix socket handshake.
+#[cfg(unix)]
 async fn finish_with_legacy_preflight(
     args: &ReleaseInstallArgs,
     prep: &PreparedPrefix,
@@ -3331,7 +3470,7 @@ async fn finish_with_legacy_preflight(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;

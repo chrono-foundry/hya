@@ -1,7 +1,6 @@
 //! `hya` commands contributed by enabled bundles (`cli:` in `bundle.yaml`).
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Arg, ArgAction, ArgMatches, Command as ClapCommand, CommandFactory, FromArgMatches};
@@ -112,13 +111,27 @@ impl FlagScan {
     }
 }
 
+fn os_str_from_bytes(bytes: &[u8]) -> &OsStr {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        OsStr::from_bytes(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: `bytes` came from `OsStr::as_encoded_bytes` of a live argv
+        // token (or a test literal), so it is a valid encoded OsStr.
+        unsafe { OsStr::from_encoded_bytes_unchecked(bytes) }
+    }
+}
+
 fn split_long_flag(token: &OsStr) -> Option<(&str, Option<&OsStr>)> {
-    let bytes = token.as_bytes();
+    let bytes = token.as_encoded_bytes();
     if bytes.starts_with(b"--")
         && let Some(eq) = bytes.iter().position(|&b| b == b'=')
     {
         let name = std::str::from_utf8(&bytes[..eq]).ok()?;
-        Some((name, Some(OsStr::from_bytes(&bytes[eq + 1..]))))
+        Some((name, Some(os_str_from_bytes(&bytes[eq + 1..]))))
     } else {
         token.to_str().map(|name| (name, None))
     }
@@ -127,7 +140,8 @@ fn split_long_flag(token: &OsStr) -> Option<(&str, Option<&OsStr>)> {
 fn takes_val(a: &Arg, next: Option<&OsString>) -> bool {
     a.get_action().takes_values()
         && a.get_num_args().is_none_or(|r| {
-            r.min_values() >= 1 || next.is_some_and(|v| !v.as_bytes().starts_with(b"-"))
+            r.min_values() >= 1
+                || next.is_some_and(|v| !v.as_os_str().as_encoded_bytes().starts_with(b"-"))
         })
 }
 
@@ -730,6 +744,8 @@ fn clap_command(bundle: &str, cmd: &CliCommand) -> ClapCommand {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt as _;
     fn contribs(bundle: &str, yaml: &str) -> Vec<CliContribution> {
         serde_norway::from_str::<Vec<CliCommand>>(yaml)
             .unwrap()
@@ -800,6 +816,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn scans_global_flag_names_before_decoding_values() {
         let root = Cli::command();

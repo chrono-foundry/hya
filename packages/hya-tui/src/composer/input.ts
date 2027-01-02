@@ -9,12 +9,12 @@ import { graphemeSteps, moveGraphemes } from "./text"
 export const maxAttachmentBytes = 10 * 1024 * 1024, maxTurnAttachmentBytes = 20 * 1024 * 1024, maxAttachmentRows = 4, quitWindowMs = 2_000
 export const pastedImageExtensions = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif"]
 const mimeByExt: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" }
-const baseName = (p: string) => p.replace(/\/+$/, "").split("/").at(-1) || p, linesOf = (t: string) => t === "" ? 0 : t.split("\n").length - (t.endsWith("\n") ? 1 : 0)
+const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || p, linesOf = (t: string) => t === "" ? 0 : t.split("\n").length - (t.endsWith("\n") ? 1 : 0)
 
 export const mimeForPath = (p: string) => { const d = p.lastIndexOf("."); return d < 0 ? undefined : mimeByExt[p.slice(d).toLowerCase()] }
 export const isImagePath = (p: string) => mimeForPath(p) !== undefined
 export const isPastedImagePath = (p: string) => { const d = p.lastIndexOf("."); return d >= 0 && pastedImageExtensions.includes(p.slice(d).toLowerCase()) }
-export const attachmentName = (p: string) => p.split("/").at(-1) || p
+export const attachmentName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || p
 export const quoteMentionPath = (p: string) => /[\s"'\\]/.test(p) ? `"${p.replace(/["\\]/g, "\\$&")}"` : p
 export const formatBytes = (b: number) => b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${Math.round(b / 1024)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`
 export const validateAttachmentBytes = (p: string, len: number) => len === 0 ? `${attachmentName(p)}: file is empty` : len > maxAttachmentBytes ? `${attachmentName(p)}: larger than 10 MiB` : undefined
@@ -35,7 +35,7 @@ export function spacedImageMentions(text: string, maxWords = 4): { mention: stri
   }
   return out
 }
-export const pastedImagePath = (text: string) => { const t = text.trim(); if (!t || /[\r\n]/.test(t)) return undefined; const p = t.length > 1 && t.startsWith("'") && t.endsWith("'") ? t.slice(1, -1).replace(/\\'/g, "'") : t.length > 1 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/\\"/g, '"') : (!/\\ /.test(t) && / /.test(t) ? undefined : t.replace(/\\(.)/g, "$1")); return p && isImagePath(p) ? p : undefined }
+export const pastedImagePath = (text: string) => { const t = text.trim(); if (!t || /[\r\n]/.test(t)) return undefined; const p = t.length > 1 && t.startsWith("'") && t.endsWith("'") ? t.slice(1, -1).replace(/\\'/g, "'") : t.length > 1 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/\\"/g, '"') : /^[A-Za-z]:[\\/]/.test(t) || t.startsWith("\\\\") ? t : (!/\\ /.test(t) && / /.test(t) ? undefined : t.replace(/\\(.)/g, "$1")); return p && isImagePath(p) ? p : undefined }
 
 export type ChipKind = "paste" | "file" | "image"
 export interface ChipImage { mime: string; data: string; size: number; width?: number; height?: number }
@@ -86,7 +86,7 @@ export const sshClipboardHint = "The clipboard here belongs to the SSH host, not
 export const noClipboardHint = "No system clipboard here (no display server) · text: use your terminal's paste key · images: paste in the WebUI"
 export const sshPathHint = (shown: string) => `${shown} is on your machine, not on the SSH host · upload it in the WebUI, or copy it over with scp`
 export const inSshSession = (env: Record<string, string | undefined>) => Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT)
-export const inside = (p: string, root: string) => { const b = root.replace(/\/+$/, ""); return p === b || p.startsWith(`${b}/`) }
+export const inside = (p: string, root: string) => { const b = root.replace(/[\\/]+$/, ""); return p === b || p.startsWith(`${b}/`) || p.startsWith(`${b}\\`) }
 
 function tokenizeShell(text: string, strictQuote: boolean): { raw: string; word: string }[] | undefined {
   const words: { raw: string; word: string }[] = []; let word = "", raw = "", started = false, quote: "'" | '"' | undefined
@@ -94,6 +94,7 @@ function tokenizeShell(text: string, strictQuote: boolean): { raw: string; word:
     const c = text[i]!
     if (quote) { raw += c; if (c === quote) quote = undefined; else if (c === "\\" && quote === '"' && i + 1 < text.length && (!strictQuote || /["\\$`]/.test(text[i + 1]!))) { word += text[++i]; raw += text[i] } else word += c }
     else if (c === "'" || c === '"') { quote = c; raw += c; started = true }
+    else if (c === "\\" && i + 1 < text.length && process.platform === "win32" && /[A-Za-z0-9]/.test(text[i + 1]!)) { word += c; raw += c; started = true }
     else if (c === "\\" && i + 1 < text.length) { raw += c + text[i + 1]; word += text[++i]; started = true }
     else if (/\s/.test(c)) { if (started) words.push({ raw, word }); word = raw = ""; started = false }
     else { word += c; raw += c; started = true }
@@ -101,8 +102,8 @@ function tokenizeShell(text: string, strictQuote: boolean): { raw: string; word:
   return strictQuote && quote ? undefined : (started && words.push({ raw, word }), words)
 }
 export const shellWords = (text: string) => tokenizeShell(text, true), splitCommand = (value: string) => (tokenizeShell(value, false) ?? []).map((w) => w.word)
-export const resolvePastedPath = (w: string, home?: string) => w.startsWith("file://") ? (() => { const r = w.slice(7).replace(/^localhost(?=\/)/, ""); try { return decodeURIComponent(r) } catch { return r } })() : home && (w === "~" || w.startsWith("~/")) ? home.replace(/\/+$/, "") + w.slice(1) : w
-export const pastedPaths = (text: string, home: string | undefined = process.env.HOME): PastedPath[] | undefined => { const t = text.trim(); if (!t) return undefined; const ws = shellWords(t); return ws?.length && ws.every((x) => /^(?:\/|~\/|~$|\.\.?\/|file:\/\/)/.test(x.word)) ? ws.map((x) => ({ raw: x.raw, path: resolvePastedPath(x.word, home) })) : !/\n/.test(t) && t.startsWith("/") && isImagePath(t) ? [{ raw: t, path: t }] : undefined }
+export const resolvePastedPath = (w: string, home?: string) => w.startsWith("file://") ? (() => { const r = w.slice(7).replace(/^localhost(?=\/)/, ""); try { return decodeURIComponent(r) } catch { return r } })() : home && (w === "~" || w.startsWith("~/") || w.startsWith("~\\")) ? home.replace(/[\\/]+$/, "") + w.slice(1) : w
+export const pastedPaths = (text: string, home: string | undefined = process.env.HOME || process.env.USERPROFILE): PastedPath[] | undefined => { const t = text.trim(); if (!t) return undefined; const ws = shellWords(t); return ws?.length && ws.every((x) => /^(?:\/|[A-Za-z]:[\\/]|\\\\|~[\\/]|~$|\.\.?\/|file:\/\/)/.test(x.word)) ? ws.map((x) => ({ raw: x.raw, path: resolvePastedPath(x.word, home) })) : !/\n/.test(t) && (t.startsWith("/") || /^[A-Za-z]:[\\/]/.test(t) || t.startsWith("\\\\")) && isImagePath(t) ? [{ raw: t, path: t }] : undefined }
 export const sniffImage = (b: Uint8Array) => { const s = (...v: number[]) => v.every((x, i) => b[i] === x); return s(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) ? "image/png" : s(0xff, 0xd8, 0xff) ? "image/jpeg" : s(0x47, 0x49, 0x46, 0x38) ? "image/gif" : s(0x52, 0x49, 0x46, 0x46) && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50 ? "image/webp" : undefined }
 export const looksLikeText = (b: Uint8Array) => { if (b.subarray(0, 8192).includes(0)) return false; try { new TextDecoder("utf-8", { fatal: true }).decode(b); return true } catch { return false } }
 
@@ -143,7 +144,7 @@ export function mentionAt(text: string, cursor: number): MentionToken | undefine
 }
 export const insertMention = (text: string, tok: MentionToken, path: string) => { const rest = text.slice(tok.end), ins = `@${quoteMentionPath(path)}${/^\s/.test(rest) ? "" : " "}`; return { text: text.slice(0, tok.start) + ins + rest, cursor: tok.start + ins.length } }
 export const findPattern = (q: string) => `**/*${q}*`
-export const rankPaths = (paths: string[], query: string, limit = 8) => { const q = query.toLowerCase(), tier = (p: string) => { const n = (p.split("/").at(-1) ?? p).toLowerCase(); return n.startsWith(q) ? 0 : n.includes(q) ? 1 : 2 }; return [...new Set(paths)].map((p) => ({ p, t: tier(p) })).sort((a, b) => a.t - b.t || a.p.length - b.p.length || (a.p < b.p ? -1 : a.p > b.p ? 1 : 0)).slice(0, limit).map((x) => x.p) }
+export const rankPaths = (paths: string[], query: string, limit = 8) => { const q = query.toLowerCase(), tier = (p: string) => { const n = (p.split(/[\\/]/).at(-1) ?? p).toLowerCase(); return n.startsWith(q) ? 0 : n.includes(q) ? 1 : 2 }; return [...new Set(paths)].map((p) => ({ p, t: tier(p) })).sort((a, b) => a.t - b.t || a.p.length - b.p.length || (a.p < b.p ? -1 : a.p > b.p ? 1 : 0)).slice(0, limit).map((x) => x.p) }
 
 interface HistoryItem { text: string; key?: string; restore?: () => string }
 export interface HistoryPersistence { load(): HistoryItem[]; save(text: string): void; key?(text: string): string }

@@ -15,9 +15,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 fn drift_fixture() -> Vec<String> {
-    vec![
-        "python3".to_string(),
-        "-c".to_string(),
+    crate::common::python_command(&[
+        "-c",
         r#"
 import json, os, sys
 count_path = os.environ["HYA_DRIFT_COUNT"]
@@ -52,9 +51,8 @@ for line in sys.stdin:
             handle.write(str(incarnation) + "\n")
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{}}), flush=True)
         sys.exit(0)
-"#
-        .to_string(),
-    ]
+"#,
+    ])
 }
 
 fn ctx() -> ToolCtx {

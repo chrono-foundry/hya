@@ -465,6 +465,13 @@ fn resolve_sibling(
     }
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+}
+
 /// The path of a literal shell word, whose home directory is written `~`.
 fn expand_home(text: &str) -> PathBuf {
     let rest = if text == "~" {
@@ -472,8 +479,8 @@ fn expand_home(text: &str) -> PathBuf {
     } else {
         text.strip_prefix("~/")
     };
-    match (rest, std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+    match (rest, home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(text),
     }
 }

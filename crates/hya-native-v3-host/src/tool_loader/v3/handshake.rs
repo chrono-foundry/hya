@@ -1,7 +1,10 @@
 use std::collections::HashSet;
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::c_void;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
 use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::mem::{offset_of, size_of};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::ptr;
@@ -81,7 +84,7 @@ pub(super) fn load_from_path(
         let (source, parent) = library::open_private_library(path).map_err(source_error)?;
         #[cfg(target_os = "macos")]
         if let Some(handle) = load_in_place(path, &source, expected_sha256) {
-            return Ok(handle);
+            return Ok((handle, None));
         }
         // Hash the bytes copied to a private snapshot before loading it.
         let stage_error =
@@ -119,7 +122,7 @@ pub(super) fn load_from_path(
                 actual: hex::encode(actual),
             });
         }
-        dlopen(&snapshot.into_temp_path())
+        dlopen(snapshot.into_temp_path())
     })?;
     load_from_handle(handle, bundle_id, version, providers, rpc, meta)
 }
@@ -168,7 +171,7 @@ fn load_in_place(path: &Path, source: &std::fs::File, expected_sha256: &str) -> 
     let unchanged = verified
         && source.metadata().is_ok_and(|m| identity(m) == before)
         && std::fs::symlink_metadata(path).is_ok_and(|m| identity(m) == before);
-    if let Some(handle) = unchanged.then(|| dlopen(path).ok()).flatten() {
+    if let Some(handle) = unchanged.then(|| dlopen_path(path).ok()).flatten() {
         return Some(handle);
     }
     // The caller reads the same descriptor again.
@@ -215,16 +218,16 @@ fn pinned_library_with_hex(
         {
             Some(snapshot) => snapshot,
             None => {
-                fallback = tempfile::Builder::new()
-                    .prefix("hya-native-v3-")
-                    .permissions(std::fs::Permissions::from_mode(0o700))
-                    .tempdir()
-                    .map_err(stage_error)?;
+                let mut builder = tempfile::Builder::new();
+                builder.prefix("hya-native-v3-");
+                #[cfg(unix)]
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+                fallback = builder.tempdir().map_err(stage_error)?;
                 library::snapshot_in(fallback.path(), hex).map_err(stage_error)?
             }
         };
         snapshot.write_all(payload).map_err(stage_error)?;
-        dlopen(&snapshot.into_temp_path())
+        dlopen(snapshot.into_temp_path())
     })
 }
 
@@ -233,14 +236,13 @@ thread_local! {
     static DLOPEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn dlopen(staged: &Path) -> Result<usize, V3Failure> {
-    let path = CString::new(staged.as_os_str().as_encoded_bytes())
+#[cfg(unix)]
+fn dlopen_path(path: &Path) -> Result<usize, V3Failure> {
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|e| V3Failure::Library(e.to_string()))?;
-    #[cfg(test)]
-    DLOPEN_CALLS.with(|n| n.set(n.get() + 1));
     let handle = unsafe {
         libc::dlopen(
-            path.as_ptr(),
+            cpath.as_ptr(),
             libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
         )
     };
@@ -255,10 +257,58 @@ fn dlopen(staged: &Path) -> Result<usize, V3Failure> {
         };
         return Err(V3Failure::Library(format!(
             "dlopen {}: {detail}",
-            staged.display()
+            path.display()
         )));
     }
     Ok(handle as usize)
+}
+
+#[cfg(unix)]
+fn dlopen(staged: tempfile::TempPath) -> Result<(usize, Option<tempfile::TempPath>), V3Failure> {
+    #[cfg(test)]
+    DLOPEN_CALLS.with(|n| n.set(n.get() + 1));
+    let handle = dlopen_path(&staged)?;
+    // RTLD_NODELETE keeps the library mapped after the staged copy is removed.
+    Ok((handle, None))
+}
+
+// The library is deliberately never unloaded (no FreeLibrary), matching the
+// RTLD_NODELETE intent on unix: a loaded DLL cannot be deleted, so the staged
+// copy is kept alive in the returned handle instead of being dropped here.
+#[cfg(windows)]
+fn dlopen(staged: tempfile::TempPath) -> Result<(usize, Option<tempfile::TempPath>), V3Failure> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    };
+
+    #[cfg(test)]
+    DLOPEN_CALLS.with(|n| n.set(n.get() + 1));
+    let mut wide: Vec<u16> = staged.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    let handle = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            ptr::null_mut(),
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
+    };
+    if handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(V3Failure::Library(format!(
+            "LoadLibraryExW {}: {err}",
+            staged.display()
+        )));
+    }
+    Ok((handle as usize, Some(staged)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn dlopen(_staged: tempfile::TempPath) -> Result<(usize, Option<tempfile::TempPath>), V3Failure> {
+    Err(V3Failure::Library(
+        "native library loading is unsupported on this platform".into(),
+    ))
 }
 
 #[allow(dead_code)]
@@ -849,7 +899,7 @@ fn exchange<Req: WireMessage + Clone, Rep: WireMessage>(
         .map_err(|e| manifest(method, e.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[test]
 fn cold_load_rejects_same_size_tampering_before_dlopen() -> std::io::Result<()> {
     use std::io::Seek as _;
@@ -894,9 +944,9 @@ fn cold_load_rejects_same_size_tampering_before_dlopen() -> std::io::Result<()> 
 #[path = "handshake/tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod snapshot_tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use std::fs::{self, DirBuilder, Permissions};

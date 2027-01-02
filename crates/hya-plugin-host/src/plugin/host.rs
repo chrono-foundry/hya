@@ -1321,7 +1321,7 @@ for line in sys.stdin:
   result={'protocol_version':1,'plugin':{'id':'peer','version':'1','kind':'rust'},'hooks':[],'tools':[{'name':'peek','description':'','inputSchema':{'type':'object'}}]}
  elif r.get('method')=='shutdown': result={}
  else:
-  open(sys.argv[1],'a').write('call\n'); sys.exit(1)
+  open(sys.argv[1],'ab').write(b'call\n'); sys.exit(1)
  if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
 "#;
         std::fs::write(&script, source).unwrap();

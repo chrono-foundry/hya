@@ -1,6 +1,37 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::engine::engine::fixture::{engine, engine_with_store};
+use std::path::Path;
+
+/// Creates symlink `link -> target` (target interpreted relative to `link`'s parent).
+fn symlink(target: impl AsRef<Path>, link: &Path) -> std::io::Result<()> {
+    let target = target.as_ref();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let probe = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            link.parent()
+                .map_or_else(|| target.to_path_buf(), |p| p.join(target))
+        };
+        match std::fs::metadata(&probe) {
+            Ok(meta) if meta.is_dir() => std::os::windows::fs::symlink_dir(target, link),
+            _ => std::os::windows::fs::symlink_file(target, link),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks not supported on this platform",
+        ))
+    }
+}
 
 #[tokio::test]
 async fn undo_preserves_editor_saves_after_preflight() {
@@ -10,7 +41,9 @@ async fn undo_preserves_editor_saves_after_preflight() {
     let engine = engine().await;
     let session = SessionId::new();
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().canonicalize().unwrap().join("file.txt");
+    let file = crate::tool::resolve_path(dir.path())
+        .unwrap()
+        .join("file.txt");
     std::fs::write(&file, "original").unwrap();
     let mut budget = BatchBlobBudget::load(engine.store(), session)
         .await
@@ -89,7 +122,9 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
     let engine = engine().await;
     let session = SessionId::new();
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().canonicalize().unwrap().join("file.txt");
+    let file = crate::tool::resolve_path(dir.path())
+        .unwrap()
+        .join("file.txt");
     let bytes = vec![b'x'; 4096];
     let hash = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes));
     engine
@@ -161,7 +196,7 @@ async fn undo_keeps_a_replacement_directory_unchanged_during_snapshot_load() {
     ));
     assert!(futures::poll!(&mut restore).is_pending());
     std::fs::rename(&a, &moved).unwrap();
-    std::os::unix::fs::symlink(&b, &a).unwrap();
+    symlink(&b, &a).unwrap();
     drop(transaction);
     let result = restore.await;
     assert_eq!(

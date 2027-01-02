@@ -3,6 +3,7 @@
 use hya_session::store::application::with_interactive_reads;
 use std::collections::BTreeSet;
 use std::hash::{Hash as _, Hasher as _};
+#[cfg(not(windows))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -651,6 +652,7 @@ async fn serve_bundle_http(
 
 // --- PTY Runtime & Routes ---
 
+#[cfg(not(windows))]
 pub(super) async fn list_shells() -> V2Res<pb::ListShellsResponse> {
     let mut cands: BTreeSet<String> = [
         "/bin/bash",
@@ -674,6 +676,45 @@ pub(super) async fn list_shells() -> V2Res<pb::ListShellsResponse> {
         .collect();
     Ok(Json(pb::ListShellsResponse { shells }))
 }
+#[cfg(windows)]
+fn windows_shell_exists(candidate: &str) -> bool {
+    fn is_executable_file(path: &Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        let Some(ext) = path.extension() else {
+            return false;
+        };
+        let ext = format!(".{}", ext.to_string_lossy());
+        pathext.split(';').any(|e| e.eq_ignore_ascii_case(&ext))
+    }
+    let path = Path::new(candidate);
+    if path.components().count() > 1 {
+        return is_executable_file(path);
+    }
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(candidate)))
+        })
+        .unwrap_or(false)
+}
+#[cfg(windows)]
+pub(super) async fn list_shells() -> V2Res<pb::ListShellsResponse> {
+    let mut cands: BTreeSet<String> = ["pwsh.exe".into(), "powershell.exe".into()]
+        .into_iter()
+        .collect();
+    if let Some(comspec) = std::env::var_os("COMSPEC").and_then(|v| v.into_string().ok())
+        && !comspec.is_empty()
+    {
+        cands.insert(comspec);
+    }
+    let shells = cands
+        .into_iter()
+        .filter(|p| windows_shell_exists(p))
+        .collect();
+    Ok(Json(pb::ListShellsResponse { shells }))
+}
 pub(super) async fn create_pty(
     State(st): State<SharedState>,
     Json(req): Json<pb::CreatePtyRequest>,
@@ -691,7 +732,14 @@ pub(super) async fn create_pty(
         )));
     };
     let command = if req.shell.is_empty() {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+        #[cfg(windows)]
+        let default_shell = std::env::var("COMSPEC")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "powershell.exe".into());
+        #[cfg(not(windows))]
+        let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        default_shell
     } else {
         req.shell
     };

@@ -36,6 +36,7 @@ const FILE_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 use super::io::run_on_detached_thread;
 
 /// SQLite gives new sidecars the database's mode, but reuses existing ones as-is.
+#[cfg(unix)]
 fn restrict_database_mode(db: &Path) -> std::io::Result<()> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -67,6 +68,13 @@ fn restrict_database_mode(db: &Path) -> std::io::Result<()> {
             sidecar.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
+    Ok(())
+}
+
+/// On non-Unix platforms there is no mode-bit permission model to narrow; the
+/// database lives under the per-user profile, whose ACLs are managed by the OS.
+#[cfg(not(unix))]
+fn restrict_database_mode(_db: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1055,10 +1063,14 @@ impl SessionStore {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(unix)]
     use super::restrict_database_mode;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
+    #[cfg(unix)]
     #[test]
     fn restrict_database_mode_narrows_existing_sidecars() {
         let dir = tempfile::tempdir().unwrap();

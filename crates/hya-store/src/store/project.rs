@@ -450,14 +450,17 @@ mod tests {
         let store = SessionStore::connect_memory().await?;
         let missing = ProjectId::new();
         assert!(store.get_project(missing).await?.is_none());
-        let p = store
-            .create_project("one", &["/z".into(), "/a".into()])
-            .await?;
+        // Roots must be absolute on the host platform (`/z` is not, on Windows).
+        #[cfg(windows)]
+        let (z, a, b) = (r"C:\z", r"C:\a", r"C:\b");
+        #[cfg(not(windows))]
+        let (z, a, b) = ("/z", "/a", "/b");
+        let p = store.create_project("one", &[z.into(), a.into()]).await?;
         assert_eq!(store.get_project(p.id).await?, Some(p.clone()));
         let next = store
-            .update_project(p.id, Some("two"), Some(&["/b".into(), "/a".into()]))
+            .update_project(p.id, Some("two"), Some(&[b.into(), a.into()]))
             .await?;
-        assert_eq!(next.roots, ["/b", "/a"]);
+        assert_eq!(next.roots, [b, a]);
         assert_eq!(store.get_project(p.id).await?, Some(next));
         sqlx::query("DELETE FROM project_root WHERE project_id = ?")
             .bind(p.id.to_string())

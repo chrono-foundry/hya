@@ -49,7 +49,7 @@ describe("Paste chips, folding, and attachments", () => {
     expect(mimeForPath("a.PNG")).toBe("image/png")
     expect(isImagePath("photo.webp")).toBe(true)
     expect(isImagePath("notes.md")).toBe(false)
-    expect(attachmentName("/a/b/c.png")).toBe("c.png")
+    expect(attachmentName(join("/a", "b", "c.png"))).toBe("c.png")
     expect(quoteMentionPath("a b.ts")).toBe('"a b.ts"')
     expect(formatBytes(1536)).toBe("2 KB")
     expect(validateAttachmentBytes("a.png", 1024)).toBeUndefined()

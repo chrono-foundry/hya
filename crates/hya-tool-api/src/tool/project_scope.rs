@@ -73,10 +73,17 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, Unresolved> {
     resolve(path, 40)
 }
 
+/// Canonical keys strip the Windows verbatim prefix (see
+/// [`super::path::strip_verbatim_prefix`]) so every comparison site
+/// agrees on one spelling.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    super::path::strip_verbatim_prefix(&path)
+}
+
 fn resolve(path: &Path, hops: usize) -> Result<PathBuf, Unresolved> {
     let missing = |k| matches!(k, ErrorKind::NotFound | ErrorKind::NotADirectory);
     match std::fs::canonicalize(path) {
-        Ok(c) => Ok(c),
+        Ok(c) => Ok(strip_verbatim(c)),
         Err(e) if missing(e.kind()) => {
             let Some(Component::Normal(name)) = path.components().next_back() else {
                 return Err(Unresolved::Other);

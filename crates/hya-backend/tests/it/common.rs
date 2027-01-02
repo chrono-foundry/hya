@@ -80,6 +80,115 @@ pub fn bypass() -> hya_backend::permission::PermissionPolicy {
 
 /// Resolve the `hya` binary path, preferring nextest's runtime-remapped
 /// `NEXTEST_BIN_EXE_hya` so archived test runs work across directories.
+/// Argv prefix that runs a Python program on this host: `python3` where it
+/// exists; on Windows fall back to `python`, the `py -3` launcher, then a
+/// per-user Python install (this repo's test fixtures are Python scripts).
+pub fn python_prefix() -> Vec<String> {
+    static PREFIX: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(resolve_python_prefix).clone()
+}
+
+/// [`python_prefix`] followed by `args`.
+pub fn python_command(args: &[&str]) -> Vec<String> {
+    let mut command = python_prefix();
+    command.extend(args.iter().map(|arg| (*arg).to_string()));
+    command
+}
+
+/// `python_prefix` joined for embedding in a shell command string, with
+/// Windows paths rewritten to forward-slash form and quoted when needed.
+pub fn python_shell_prefix() -> String {
+    python_prefix()
+        .iter()
+        .map(|part| shell_quote(part))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_quote(part: &str) -> String {
+    let slashy = if cfg!(windows) {
+        part.replace('\\', "/")
+    } else {
+        part.to_string()
+    };
+    if !slashy.is_empty()
+        && slashy
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_@%+=:,./".contains(c))
+    {
+        slashy
+    } else {
+        format!("'{}'", slashy.replace('\'', "'\\''"))
+    }
+}
+
+/// Manifest-ready `python_prefix`: every element double-quoted
+/// (TOML/JSON/YAML-compatible), comma-joined for an array literal.
+pub fn python_manifest_prefix() -> String {
+    python_prefix()
+        .iter()
+        .map(|part| format!("{part:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn resolve_python_prefix() -> Vec<String> {
+    if let Ok(program) = std::env::var("HYA_TEST_PYTHON")
+        && !program.trim().is_empty()
+    {
+        return vec![program];
+    }
+    for candidate in [&["python3"][..], &["python"][..], &["py", "-3"][..]] {
+        if python_probe(candidate) {
+            return candidate.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+    if let Some(program) = per_user_python() {
+        return vec![program.to_string_lossy().into_owned()];
+    }
+    vec!["python3".to_string()]
+}
+
+fn python_probe(candidate: &[&str]) -> bool {
+    Command::new(candidate[0])
+        .args(&candidate[1..])
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn per_user_python() -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let programs = Path::new(&local_app_data).join("Programs").join("Python");
+    let mut best: Option<(u32, PathBuf)> = None;
+    for entry in std::fs::read_dir(&programs).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(digits) = name.strip_prefix("Python") else {
+            continue;
+        };
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(version) = digits.parse::<u32>() else {
+            continue;
+        };
+        let candidate = entry.path().join("python.exe");
+        if candidate.is_file()
+            && match &best {
+                Some((best_version, _)) => version > *best_version,
+                None => true,
+            }
+        {
+            best = Some((version, candidate));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 pub fn hya_bin() -> String {
     std::env::var("NEXTEST_BIN_EXE_hya")
         .or_else(|_| std::env::var("CARGO_BIN_EXE_hya"))
@@ -130,6 +239,7 @@ impl Scratch {
             .env("NO_COLOR", "1")
             .current_dir(&self.0)
             .stdin(Stdio::null());
+        preserve_windows_env(&mut command);
         command
     }
 }
@@ -138,6 +248,142 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Create a symbolic link to a file, cfg-split so tests compile on Windows.
+pub fn symlink_file(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)
+    }
+    #[cfg(not(unix))]
+    {
+        std::os::windows::fs::symlink_file(original, link)
+    }
+}
+
+/// Create a symbolic link to a directory, cfg-split so tests compile on Windows.
+pub fn symlink_dir(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)
+    }
+    #[cfg(not(unix))]
+    {
+        std::os::windows::fs::symlink_dir(original, link)
+    }
+}
+
+/// Create a symbolic link, dispatching on whether `original` is an existing
+/// directory; dangling targets are treated as files.
+pub fn symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    if original.as_ref().is_dir() {
+        symlink_dir(original, link)
+    } else {
+        symlink_file(original, link)
+    }
+}
+
+/// Set permission bits on unix; a no-op elsewhere (Windows has no mode bits).
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Mark `path` executable on unix (0o755); a no-op elsewhere.
+pub fn make_executable(path: &Path) -> std::io::Result<()> {
+    set_mode(path, 0o755)
+}
+
+/// Force-kill a process by pid (unix SIGKILL; best-effort `taskkill /F` elsewhere).
+pub fn kill_process(pid: i32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: callers pass pids of processes they spawned or read from
+        // files those processes wrote.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Terminate a process by pid (unix SIGTERM; best-effort `taskkill` elsewhere).
+pub fn terminate_process(pid: i32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: callers pass pids of their own unreaped child processes.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Force-kill a process group by leader pid (unix `killpg`; the leader
+/// process itself elsewhere, where process groups do not exist).
+pub fn kill_process_group(pid: i32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: callers pass pgids of process groups their commands created.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    {
+        kill_process(pid);
+    }
+}
+
+/// Whether a process with `pid` currently exists.
+#[cfg(unix)]
+pub fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only probes existence.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0
+}
+
+/// Whether a process with `pid` currently exists.
+#[cfg(not(unix))]
+pub fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
+}
+
+/// Winsock cannot initialize without SystemRoot on Windows
+/// (WSAEPROVIDERFAILEDINIT, os error 10106), so env_clear()ed children
+/// that open sockets must carry the Windows system variables over.
+pub fn preserve_windows_env(command: &mut Command) {
+    #[cfg(windows)]
+    for key in ["SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 pub fn combined_text(output: &Output) -> String {
@@ -313,8 +559,7 @@ impl ForegroundServer {
 
     pub fn terminate(&mut self) -> Result<ExitStatus, Box<dyn std::error::Error>> {
         let pid = i32::try_from(self.child.id())?;
-        // SAFETY: `pid` is our unreaped child process.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        terminate_process(pid);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(status) = self.child.try_wait()? {
@@ -340,8 +585,7 @@ pub struct Daemons(pub Vec<i32>);
 impl Drop for Daemons {
     fn drop(&mut self) {
         for pid in &self.0 {
-            // SAFETY: test cleanup of daemon processes started by this test.
-            unsafe { libc::kill(*pid, libc::SIGKILL) };
+            kill_process(*pid);
         }
     }
 }

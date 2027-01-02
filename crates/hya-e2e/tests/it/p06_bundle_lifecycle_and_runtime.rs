@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::common::{
     BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, FakeExt as _, default_backend_bin,
-    fake_requests_from, materialize_public_bundle, mcp_echo_script, text_step, tool_step,
-    unique_temp_dir,
+    fake_requests_from, make_executable, materialize_public_bundle, mcp_echo_script, text_step,
+    tool_step, unique_temp_dir,
 };
 use hya_backend::bundle::{BundleSource, SourceFile};
 use hya_backend::bundle_tooling::write_public_package;
@@ -194,27 +194,33 @@ resources:
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                br#"schema_version: 2
+                format!(
+                    r#"schema_version: 2
 kind: Bundle
-identity: { id: hya/schema-demo, version: 1.0.0, publisher: hya }
-schemas: [{ scheme: db, tool: query, writable: false }]
+identity: {{ id: hya/schema-demo, version: 1.0.0, publisher: hya }}
+schemas: [{{ scheme: db, tool: query, writable: false }}]
 resources:
-  tools: [{ id: query, path: tool.json }]
-  mcp: [{ id: vecdb, path: mcp.json }]
-runtime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }
+  tools: [{{ id: query, path: tool.json }}]
+  mcp: [{{ id: vecdb, path: mcp.json }}]
+runtime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}
 assets:
-  - { id: runtime, path: runtime.py }
-  - { id: mcp-runtime, path: mcp.py }
+  - {{ id: runtime, path: runtime.py }}
+  - {{ id: mcp-runtime, path: mcp.py }}
 agents:
   - id: schema-lead
     role: main
-    resource_view: { allow: [query, 'harness:tool/read'] }
+    resource_view: {{ allow: [query, 'harness:tool/read'] }}
 "#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
             SourceFile::new("tool.json", "{}"),
             SourceFile::new(
                 "mcp.json",
-                r#"{"command":["python3","${BUNDLE_ROOT}/mcp.py"]}"#,
+                format!(
+                    r#"{{"command":[{}, "${{BUNDLE_ROOT}}/mcp.py"]}}"#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
             SourceFile::new("mcp.py", mcp_echo_script()),
             SourceFile::new(
@@ -250,11 +256,17 @@ for line in sys.stdin:
     )
     .into_owned();
     for expected in [
-        "schema=db tool=query writable=false",
-        "process=bun command=python3 ${BUNDLE_ROOT}/runtime.py",
-        "mcp=bundle:hya/schema-demo/mcp/vecdb",
+        "schema=db tool=query writable=false".to_string(),
+        format!(
+            "process=bun command={} ${{BUNDLE_ROOT}}/runtime.py",
+            crate::common::python_prefix().join(" ")
+        ),
+        "mcp=bundle:hya/schema-demo/mcp/vecdb".to_string(),
     ] {
-        assert!(info_schema.lines().any(|l| l == expected), "{info_schema}");
+        assert!(
+            info_schema.lines().any(|l| l == expected.as_str()),
+            "{info_schema}"
+        );
     }
     let before = env.fake.request_count();
     env.fake.push_scripts([
@@ -305,7 +317,7 @@ for line in sys.stdin:
             "hooks": {
                 "PreToolUse": [{
                     "matcher": "Read",
-                    "hooks": [{"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/guard.py"}]
+                    "hooks": [{"type": "command", "command": format!("{} ${{CLAUDE_PLUGIN_ROOT}}/hooks/guard.py", crate::common::python_shell_prefix())}]
                 }]
             }
         }))
@@ -361,10 +373,9 @@ for line in sys.stdin:
 
 /// A Claude plugin applies to the whole session: its guard, skills and commands reach the main
 /// agent also when it brings agents, with the names and file modes Claude Code accepts.
+#[cfg(unix)] // guard hook is a `/bin/sh` script executed directly by the backend
 #[tokio::test]
 async fn claude_plugin_with_agents_guards_the_main_agent() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let env = E2eEnvBuilder::new().build().await.expect("e2e env");
     let tmp = TempDir::new("claude-agents");
     let root = tmp.path().join("team-guard");
@@ -399,7 +410,7 @@ async fn claude_plugin_with_agents_guards_the_main_agent() {
     }
     // The hook runs the script itself, so it depends on the executable bit.
     let script = root.join("hooks/guard.sh");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(&script).unwrap();
     let install = env
         .backend
         .bundle_cli(&[
@@ -540,17 +551,20 @@ for line in sys.stdin:
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                br#"schema_version: 2
+                format!(
+                    r#"schema_version: 2
 kind: Bundle
-identity: { id: acme/process-fixture, version: 1.0.0, publisher: acme }
-runtime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }
+identity: {{ id: acme/process-fixture, version: 1.0.0, publisher: acme }}
+runtime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}
 assets:
-  - { id: runtime, path: runtime.py }
-  - { id: mcp-runtime, path: mcp.py }
+  - {{ id: runtime, path: runtime.py }}
+  - {{ id: mcp-runtime, path: mcp.py }}
 resources:
-  tools: [{ id: echo, path: tool.json }]
-  mcp: [{ id: echo, path: mcp.json }]
+  tools: [{{ id: echo, path: tool.json }}]
+  mcp: [{{ id: echo, path: mcp.json }}]
 "#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
             SourceFile::new("runtime.py", proc_script),
             SourceFile::new(
@@ -560,7 +574,10 @@ resources:
             SourceFile::new("tool.json", "{}"),
             SourceFile::new(
                 "mcp.json",
-                r#"{"command":["python3","${BUNDLE_ROOT}/mcp.py"]}"#,
+                format!(
+                    r#"{{"command":[{}, "${{BUNDLE_ROOT}}/mcp.py"]}}"#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
         ],
     );
@@ -605,26 +622,29 @@ resources:
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                br#"schema_version: 2
+                format!(
+                    r#"schema_version: 2
 kind: Bundle
-identity: { id: acme/private-process, version: 1.0.0, publisher: acme }
-runtime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }
+identity: {{ id: acme/private-process, version: 1.0.0, publisher: acme }}
+runtime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}
 assets:
-  - { id: runtime, path: runtime.py }
-  - { id: mcp-runtime, path: mcp.py }
+  - {{ id: runtime, path: runtime.py }}
+  - {{ id: mcp-runtime, path: mcp.py }}
 resources:
-  tools: [{ id: echo, path: declaration.json }]
-  hooks: [{ id: tool.execute.before, path: declaration.json }]
-  mcp: [{ id: remote, path: mcp.json }]
+  tools: [{{ id: echo, path: declaration.json }}]
+  hooks: [{{ id: tool.execute.before, path: declaration.json }}]
+  mcp: [{{ id: remote, path: mcp.json }}]
 agents:
   - id: owner-agent
     role: main
-    resource_view: { allow: [echo, remote] }
+    resource_view: {{ allow: [echo, remote] }}
     hook_refs: [tool.execute.before]
   - id: quiet-agent
     role: main
-    resource_view: { allow: [echo] }
+    resource_view: {{ allow: [echo] }}
 "#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
             SourceFile::new(
                 "runtime.py",
@@ -645,7 +665,10 @@ for line in sys.stdin:
             SourceFile::new("declaration.json", "{}"),
             SourceFile::new(
                 "mcp.json",
-                r#"{"command":["python3","${BUNDLE_ROOT}/mcp.py"]}"#,
+                format!(
+                    r#"{{"command":[{}, "${{BUNDLE_ROOT}}/mcp.py"]}}"#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
         ],
     );
@@ -712,14 +735,17 @@ runtime: { kind: js, mode: managed, entry: extensions/runtime.js }
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                br#"schema_version: 2
+                format!(
+                    r#"schema_version: 2
 kind: Bundle
-identity: { id: acme/lineage, version: 1.0.0, publisher: acme }
-runtime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }
-assets: [{ id: runtime, path: runtime.py }]
+identity: {{ id: acme/lineage, version: 1.0.0, publisher: acme }}
+runtime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}
+assets: [{{ id: runtime, path: runtime.py }}]
 resources:
-  hooks: [{ id: chat.params, path: hook.json }]
+  hooks: [{{ id: chat.params, path: hook.json }}]
 "#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
             SourceFile::new(
                 "runtime.py",
@@ -776,16 +802,19 @@ for line in sys.stdin:
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                br#"schema_version: 2
+                format!(
+                    r#"schema_version: 2
 kind: Bundle
-identity: { id: acme/fallback, version: 1.0.0, publisher: acme }
-runtime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }
-assets: [{ id: runtime, path: runtime.py }]
+identity: {{ id: acme/fallback, version: 1.0.0, publisher: acme }}
+runtime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}
+assets: [{{ id: runtime, path: runtime.py }}]
 resources:
   hooks:
-    - { id: chat.params, path: hook.json }
-    - { id: model.fallback, path: hook.json }
+    - {{ id: chat.params, path: hook.json }}
+    - {{ id: model.fallback, path: hook.json }}
 "#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
             SourceFile::new(
                 "runtime.py",
@@ -837,7 +866,8 @@ for line in sys.stdin:
         );
     std::fs::write(&plugin_path, live_script).unwrap();
     let declaration = format!(
-        "[plugins.live-config]\ncommand = [\"python3\", {}]",
+        "[plugins.live-config]\ncommand = [{}, {}]",
+        crate::common::python_manifest_prefix(),
         serde_json::to_string(&plugin_path).unwrap()
     );
     std::fs::write(
@@ -976,22 +1006,25 @@ for line in sys.stdin:
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                br#"schema_version: 2
+                format!(
+                    r#"schema_version: 2
 kind: Bundle
-identity: { id: acme/usage-apis, version: 1.0.0, publisher: acme }
-runtime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/apis.py'] }
+identity: {{ id: acme/usage-apis, version: 1.0.0, publisher: acme }}
+runtime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/apis.py'] }}
 assets:
-  - { id: runtime, path: apis.py }
-  - { id: item-schema, path: schemas/item.json }
+  - {{ id: runtime, path: apis.py }}
+  - {{ id: item-schema, path: schemas/item.json }}
 resources:
-  tools: [{ id: usage_probe, path: tool.json }]
+  tools: [{{ id: usage_probe, path: tool.json }}]
 apis:
-  - { id: usage, method: GET, scope: session, path: /usage, description: Token usage of the session tree }
-  - { id: echo, method: POST, scope: global, path: '/echo/{name}/{n}' }
-  - { id: put-item, method: PUT, scope: global, path: '/items/{key}', request_schema: schemas/item.json }
-  - { id: get-item, method: GET, scope: global, path: '/items/{key}', response_schema: schemas/item.json }
-  - { id: delete-item, method: DELETE, scope: global, path: '/items/{key}' }
+  - {{ id: usage, method: GET, scope: session, path: /usage, description: Token usage of the session tree }}
+  - {{ id: echo, method: POST, scope: global, path: '/echo/{{name}}/{{n}}' }}
+  - {{ id: put-item, method: PUT, scope: global, path: '/items/{{key}}', request_schema: schemas/item.json }}
+  - {{ id: get-item, method: GET, scope: global, path: '/items/{{key}}', response_schema: schemas/item.json }}
+  - {{ id: delete-item, method: DELETE, scope: global, path: '/items/{{key}}' }}
 "#,
+                    crate::common::python_manifest_prefix()
+                ),
             ),
             SourceFile::new("apis.py", PROCESS),
             SourceFile::new("schemas/item.json", r#"{"type":"object"}"#),
@@ -1184,19 +1217,24 @@ apis:
 #[path = "../../../../tests/fixtures/native_library.rs"]
 mod native_library;
 
-const MINI_AGENTS_LIB: &str = if cfg!(target_os = "macos") {
-    "libhya_mini_agents_example.dylib"
-} else {
-    "libhya_mini_agents_example.so"
-};
+fn mini_agents_lib() -> String {
+    if cfg!(windows) {
+        format!("hya_mini_agents_example{}", std::env::consts::DLL_SUFFIX)
+    } else if cfg!(target_os = "macos") {
+        format!("libhya_mini_agents_example{}", std::env::consts::DLL_SUFFIX)
+    } else {
+        "libhya_mini_agents_example.so".to_owned()
+    }
+}
 
 /// Find the fixture beside the host or in its dependency directory.
 fn mini_agents_library() -> PathBuf {
     let bin = default_backend_bin();
     let debug = bin.parent().expect("hya binary has a parent");
+    let lib_name = mini_agents_lib();
     [
-        debug.join("deps").join(MINI_AGENTS_LIB),
-        debug.join(MINI_AGENTS_LIB),
+        debug.join("deps").join(&lib_name),
+        debug.join(&lib_name),
     ]
     .into_iter()
     .find(|lib| lib.is_file())
@@ -1214,13 +1252,13 @@ fn pack_mini_agents(dir: &Path, library: &Path) -> PathBuf {
         .unwrap()
         .replace(
             "crate_dir: native",
-            &format!("library: native/{MINI_AGENTS_LIB}"),
+            &format!("library: native/{}", mini_agents_lib()),
         );
     std::fs::write(src.join("bundle.yaml"), manifest).unwrap();
     for file in ["tools/task.json", "tui/main.ts"] {
         std::fs::copy(example.join(file), src.join(file)).unwrap();
     }
-    let staged_lib = src.join("native").join(MINI_AGENTS_LIB);
+    let staged_lib = src.join("native").join(mini_agents_lib());
     if library.metadata().unwrap().len() <= 4 * 1024 * 1024
         || native_library::strip(library, &staged_lib).is_err()
     {

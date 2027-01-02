@@ -1,3 +1,5 @@
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch (also gated at `mod prepared`).
+#![cfg(unix)]
 use super::*;
 use abi::{BundleApiInvocation, BundleApiResult, HostError, HostRuntime as _, ports::Call};
 

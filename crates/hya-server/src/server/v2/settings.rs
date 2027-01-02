@@ -81,7 +81,7 @@ async fn state(st: &ServerState) -> Result<pb::SettingsState, V2Error> {
         overrides: overrides
             .into_iter()
             .map(|o| pb::SettingsOverride {
-                path: o.path,
+                path: o.path.iter().map(|p| p.replace('\\', "/")).collect(),
                 source: o.source,
                 value: serde_json::from_value(o.value).ok(),
             })
@@ -101,7 +101,9 @@ fn file_state(file: pb::SettingsFile, s: FileSnapshot) -> pb::SettingsFileState 
     };
     pb::SettingsFileState {
         file: file as i32,
-        path: s.path.to_string_lossy().into_owned(),
+        // The v2 contract reports paths in display form (`/` separators)
+        // on every platform; the TUI compares them as strings.
+        path: hya_tool_api::tool::path::display_path(&s.path),
         exists: s.exists,
         values: Some(values),
         error,

@@ -4,7 +4,9 @@
 //! run on `--db`, in process or through the server that owns it.
 #![allow(clippy::expect_used)]
 
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,7 +20,9 @@ use crate::common::{
 #[path = "../../../../tests/fixtures/native_library.rs"]
 mod native_library;
 
-const LIB: &str = if cfg!(target_os = "macos") {
+const LIB: &str = if cfg!(target_os = "windows") {
+    "hya_cli_driver_example.dll"
+} else if cfg!(target_os = "macos") {
     "libhya_cli_driver_example.dylib"
 } else {
     "libhya_cli_driver_example.so"
@@ -229,6 +233,7 @@ fn installed_native_bundle_commands_route_to_its_driver_and_api() -> TestResult 
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn native_cli_commands_read_the_executing_hosts_runtime_context() -> TestResult {
     let scratch = installed_example("installed-cli-context")?;
@@ -252,29 +257,32 @@ fn native_cli_commands_read_the_executing_hosts_runtime_context() -> TestResult 
     std::fs::write(scratch.0.join(alt), "schema_version = 3\n")?;
     let state_dir = scratch.0.join("state/hya");
 
-    let assert_context =
-        |command: &mut Command, profile: &str, file: &Path, process: &str| -> TestResult {
-            let out = command.arg("--runtime-context").output()?;
-            assert_success("GetRuntimeContext", &out);
-            let context: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-            let profile_state_dir = if profile == "default" {
-                state_dir.clone()
-            } else {
-                state_dir.join("profiles").join(profile)
-            };
-            assert_eq!(
-                context,
-                serde_json::json!({
-                    "profile": profile,
-                    "config_file": file.as_os_str().as_bytes(),
-                    "config_dir": file.parent().expect("config directory").as_os_str().as_bytes(),
-                    "state_dir": state_dir.as_os_str().as_bytes(),
-                    "profile_state_dir": profile_state_dir.as_os_str().as_bytes(),
-                    "process_kind": process,
-                })
-            );
-            Ok(())
+    let assert_context = |command: &mut Command,
+                          profile: &str,
+                          file: &Path,
+                          process: &str|
+     -> TestResult {
+        let out = command.arg("--runtime-context").output()?;
+        assert_success("GetRuntimeContext", &out);
+        let context: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let profile_state_dir = if profile == "default" {
+            state_dir.clone()
+        } else {
+            state_dir.join("profiles").join(profile)
         };
+        assert_eq!(
+            context,
+            serde_json::json!({
+                "profile": profile,
+                "config_file": file.as_os_str().to_string_lossy().into_owned().into_bytes(),
+                "config_dir": file.parent().expect("config directory").as_os_str().to_string_lossy().into_owned().into_bytes(),
+                "state_dir": state_dir.as_os_str().to_string_lossy().into_owned().into_bytes(),
+                "profile_state_dir": profile_state_dir.as_os_str().to_string_lossy().into_owned().into_bytes(),
+                "process_kind": process,
+            })
+        );
+        Ok(())
+    };
     let cli = "HOST_PROCESS_KIND_CLI";
     assert_context(
         with_bare(&scratch, false).args(["example-echo", "--text", "unused"]),

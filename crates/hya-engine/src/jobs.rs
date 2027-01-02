@@ -1581,6 +1581,7 @@ mod tests {
     /// Processes a job's shell leaves behind stay under job control: `job`
     /// op `stop`, `timeout`, a subagent's turn end and shutdown end them, and
     /// `notify` keeps matching their output.
+    #[cfg(unix)] // Unix-only: process groups (`killpg`), `bash`/`sleep` shell leaves.
     #[tokio::test]
     async fn processes_left_by_the_shell_stay_under_job_control() {
         use crate::permission::{PermissionPlane, PermissionPolicy};

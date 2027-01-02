@@ -14,6 +14,12 @@ pub struct ContextFileEntry {
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+}
 pub(crate) fn today() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
@@ -31,7 +37,7 @@ fn read_context_files(workdir: &Path, home: Option<&Path>) -> Vec<(String, Strin
 }
 
 pub(crate) async fn discover_context_files_async(workdir: PathBuf) -> Vec<(String, String)> {
-    let home = std::env::var_os("HOME");
+    let home = home_dir();
     tokio::task::spawn_blocking(move || {
         read_context_files(&workdir, home.as_deref().map(Path::new))
     })
@@ -40,7 +46,7 @@ pub(crate) async fn discover_context_files_async(workdir: PathBuf) -> Vec<(Strin
 }
 
 pub fn context_file_entries(workdir: &Path) -> Vec<ContextFileEntry> {
-    context_file_entries_at(workdir, std::env::var_os("HOME").as_deref().map(Path::new))
+    context_file_entries_at(workdir, home_dir().as_deref())
 }
 
 fn context_file_entries_at(workdir: &Path, raw_home: Option<&Path>) -> Vec<ContextFileEntry> {

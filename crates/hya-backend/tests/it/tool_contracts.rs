@@ -19,7 +19,10 @@ fn install(scratch: &Scratch, declared: bool) -> TestResult {
     let write = |name: &str, text: &str| std::fs::write(src.join(name), text);
     write(
         "bundle.yaml",
-        "kind: Bundle\nschema_version: 2\nidentity: { id: acme/named, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/run.py'] }\nassets: [{ id: run, path: run.py }]\nresources:\n  tools: [{ id: my_edit, path: edit.json }, { id: my_shell, path: shell.json }]\n",
+        &format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/named, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: my_edit, path: edit.json }}, {{ id: my_shell, path: shell.json }}]\n",
+            crate::common::python_manifest_prefix()
+        ),
     )?;
     let (edit, shell) = if declared {
         (EDIT_CONTRACT, r#", "permission": "command""#)

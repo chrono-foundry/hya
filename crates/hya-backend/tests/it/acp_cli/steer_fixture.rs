@@ -666,7 +666,9 @@ impl McpFixture {
     pub fn start(work: &Path) -> TestResult<Self> {
         let script =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/acp_cli/steer_mcp_fixture.py");
-        let mut child = Command::new("python3")
+        let python = crate::common::python_prefix();
+        let mut child = Command::new(&python[0])
+            .args(&python[1..])
             .arg(&script)
             .arg("0")
             .arg(work)

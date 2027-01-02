@@ -23,12 +23,14 @@ use hya_server::server::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::process::Stdio as ProcStdio;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
-    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
-    process::Stdio as ProcStdio,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -36,7 +38,11 @@ use std::{
     task::Poll,
     time::Duration,
 };
-use tokio::{net::UnixListener, process::Command, sync::Notify};
+#[cfg(unix)]
+use tokio::net::UnixListener;
+#[cfg(unix)]
+use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio_util::{
     sync::{CancellationToken, DropGuard},
     task::TaskTracker,
@@ -314,10 +320,27 @@ async fn session_defaults(
         .map_err(Error::into_internal_error)
 }
 
+/// Windows canonicalize yields verbatim paths (`\\?\C:\…`) that never equal the
+/// plain workdir stored on the session; strip the prefix like
+/// `canonical_project_path` in hya-bus-host so session/load matches.
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    let stripped = text
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| text.strip_prefix(r"\\?\").map(str::to_owned));
+    stripped.map_or(path, PathBuf::from)
+}
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
 async fn checked_cwd(cwd: &Path) -> Result<PathBuf> {
     let bad = || inv("cwd must be an existing absolute directory");
     cwd.is_absolute().then_some(()).ok_or_else(bad)?;
-    let canon = tokio::fs::canonicalize(cwd).await.map_err(|_| bad())?;
+    let canon = strip_verbatim_prefix(tokio::fs::canonicalize(cwd).await.map_err(|_| bad())?);
     tokio::fs::metadata(&canon)
         .await
         .is_ok_and(|m| m.is_dir())
@@ -553,6 +576,34 @@ impl SessionSnapshot {
     }
 }
 
+#[cfg(unix)]
+fn spawn_peer_bridge(
+    sock: &Path,
+    s: McpServerStdio,
+    cwd: PathBuf,
+    stop: CancellationToken,
+) -> anyhow::Result<()> {
+    let lis = UnixListener::bind(sock)?;
+    let name = s.name.clone();
+    tokio::spawn(async move {
+        if let Err(e) = bridge_mcp(lis, s, cwd, stop).await {
+            eprintln!("hya acp: MCP server `{name}`: {e:#}");
+        }
+    });
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn spawn_peer_bridge(
+    _sock: &Path,
+    _s: McpServerStdio,
+    _cwd: PathBuf,
+    _stop: CancellationToken,
+) -> anyhow::Result<()> {
+    anyhow::bail!("ACP stdio MCP peer sockets are not supported on Windows")
+}
+
+#[cfg(unix)]
 async fn bridge_mcp(
     lis: UnixListener,
     s: McpServerStdio,
@@ -627,23 +678,18 @@ async fn open_peers(
                     Some(d) => d,
                     None => {
                         let mut b = tempfile::Builder::new();
-                        b.prefix("hya-acp-")
-                            .permissions(std::fs::Permissions::from_mode(0o700));
-                        dir.insert(b.tempdir_in("/tmp")?)
+                        b.prefix("hya-acp-");
+                        #[cfg(unix)]
+                        b.permissions(std::fs::Permissions::from_mode(0o700));
+                        dir.insert(b.tempdir_in(std::env::temp_dir())?)
                     }
                 };
                 let sock = d
                     .path()
                     .join(format!("peer-{}", hya_domain::domain::SessionId::new()));
-                let lis = UnixListener::bind(&sock)?;
                 (p.name, p.socket) = (s.name.clone(), sock.to_string_lossy().into());
                 peers.push(p);
-                let (cwd, stop, name) = (cwd.to_path_buf(), stop.clone(), s.name.clone());
-                tokio::spawn(async move {
-                    if let Err(e) = bridge_mcp(lis, s, cwd, stop).await {
-                        eprintln!("hya acp: MCP server `{name}`: {e:#}");
-                    }
-                });
+                spawn_peer_bridge(&sock, s, cwd.to_path_buf(), stop.clone())?;
                 continue;
             }
             McpServer::Http(s) => {
@@ -1893,7 +1939,7 @@ impl Agent {
                 }
                 None => root_session(&sdk, &id).await?,
             };
-            if !created && Path::new(&info.workdir) != canon {
+            if !created && strip_verbatim_prefix(PathBuf::from(&info.workdir)).as_path() != canon {
                 return Err(inv("cwd must match the session workdir"));
             }
             validate_peers(&servers)?;
@@ -2118,7 +2164,9 @@ impl Agent {
             limit: 100,
         };
         let cwd = match req.cwd {
-            Some(c) => Some(tokio::fs::canonicalize(&c).await.unwrap_or(c)),
+            Some(c) => Some(strip_verbatim_prefix(
+                tokio::fs::canonicalize(&c).await.unwrap_or(c),
+            )),
             None => None,
         };
         let project_id = match &cwd {
@@ -4594,7 +4642,7 @@ fn ask_fields(
                 None => p,
             })
             .map(Path::new)
-            .filter(|p| p.is_absolute())
+            .filter(|p| p.is_absolute() || p.has_root())
         {
             locs.push(ToolCallLocation::new(norm_path(p, true)));
         }
@@ -4604,7 +4652,7 @@ fn ask_fields(
         let path = resource
             .filter(|r| fa.is_some() && ok_p && !r.contains("://"))
             .map(Path::new)
-            .filter(|p| p.is_absolute())
+            .filter(|p| p.is_absolute() || p.has_root())
             .map(|p| norm_path(p, true));
         let (locs, content) = file_details(name, input, path);
         let kind_name = if matches!(tool, "apply_patch" | "patch") {
@@ -4621,12 +4669,16 @@ fn ask_fields(
         .raw_input(input.cloned())
 }
 fn norm_path(path: &Path, resolve: bool) -> PathBuf {
-    let (mut base, tail) = if resolve {
+    // A rooted path without a prefix (`/w/a.rs` on Windows) must stay lexical:
+    // canonicalizing its root would re-root it at the current drive.
+    let (mut base, tail) = if resolve && path.is_absolute() {
         path.ancestors()
             .find_map(|a| {
-                std::fs::canonicalize(a)
-                    .ok()
-                    .and_then(|r| path.strip_prefix(a).ok().map(|t| (r, t)))
+                std::fs::canonicalize(a).ok().and_then(|r| {
+                    path.strip_prefix(a)
+                        .ok()
+                        .map(|t| (strip_verbatim_prefix(r), t))
+                })
             })
             .unwrap_or_else(|| (PathBuf::new(), path))
     } else {
@@ -5365,11 +5417,16 @@ mod tests {
         assert_eq!(ask.locations.unwrap(), [ToolCallLocation::new("/w/a.rs")]);
         assert_eq!(ask.raw_input, Some(input.clone()));
         let diffs = serde_json::to_value(ask.content.unwrap()).unwrap();
+        // Windows-equivalent spelling: norm_path rebuilds the rooted path with `\`.
+        #[cfg(unix)]
+        let diff_path = "/w/a.rs";
+        #[cfg(not(unix))]
+        let diff_path = r"\w\a.rs";
         assert_eq!(
             diffs,
             json!([
-                {"type":"diff", "path":"/w/a.rs", "oldText":"two", "newText":""},
-                {"type":"diff", "path":"/w/a.rs", "oldText":"one", "newText":"ONE\n1"}
+                {"type":"diff", "path":diff_path, "oldText":"two", "newText":""},
+                {"type":"diff", "path":diff_path, "oldText":"one", "newText":"ONE\n1"}
             ])
         );
         let mut updates = Updates("/w".into(), HashMap::new(), HashMap::new());

@@ -7,7 +7,7 @@ import { HyaClient } from "../src/client"
 import { completeCommand, parseUpdateCommand } from "../src/commands"
 import { GrpcHyaClient, resolveGrpcOperation, type GrpcWire } from "../src/grpc_client"
 import { useCompiledBundle } from "../src/main"
-import { parseReloadRequest, reloadArguments, requestReload, supervise, takeReloadState } from "../src/reload"
+import { NULL_CONFIG, parseReloadRequest, reloadArguments, requestReload, supervise, takeReloadState } from "../src/reload"
 import { formatUpdateProgress } from "../src/state/store"
 import { builtinTuiCatalogEntry, renderApp, type RenderedApp } from "./support/appHarness"
 import { jsonResponse, tuiCatalogEntry } from "./support/mockBackend"
@@ -74,8 +74,8 @@ describe("Hot-reload TUI & hya.v2 protocol", () => {
       },
     })
     expect(code).toBe(0)
-    expect(cmds[0]).toEqual(["bun", "--config=/dev/null", "src/main.ts", "--dir", "/w", "--web-tab"])
-    expect(cmds[1]).toEqual(["bun", "--config=/dev/null", "src/main.ts", "--dir", "/w", "--web-tab", "--session", "s2"])
+    expect(cmds[0]).toEqual(["bun", `--config=${NULL_CONFIG}`, "src/main.ts", "--dir", "/w", "--web-tab"])
+    expect(cmds[1]).toEqual(["bun", `--config=${NULL_CONFIG}`, "src/main.ts", "--dir", "/w", "--web-tab", "--session", "s2"])
 
     // useCompiledBundle detects edits in arbitrary src/ subdirectories
     const pkg = join(temp, "fake-tui")

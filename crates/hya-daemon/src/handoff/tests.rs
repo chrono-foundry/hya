@@ -1,19 +1,30 @@
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(unix)]
 use hya_domain::domain::{MessageId, OwnerRunId, Role, SessionKind};
 use hya_session::store::MigrationCompat;
+#[cfg(unix)]
 use hya_store::store::SessionStore;
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
 use super::*;
 
+#[cfg(unix)]
 struct TestHandler {
     cancelled: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 impl DrainControlHandler for TestHandler {
     fn cancel_session(&self, _session: SessionId) -> BoxFuture<'_, bool> {
         self.cancelled.fetch_add(1, Ordering::SeqCst);
@@ -35,6 +46,7 @@ impl DrainControlHandler for TestHandler {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn delegated_writes_distinguish_store_errors_from_unexpected_responses() {
     let (old, new) = UnixStream::pair().unwrap();
@@ -95,6 +107,7 @@ async fn delegated_writes_distinguish_store_errors_from_unexpected_responses() {
     .unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn control_socket_binds_at_the_unix_address_limit() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,6 +124,7 @@ async fn control_socket_binds_at_the_unix_address_limit() {
     let _client = UnixStream::connect(&path).await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn scm_rights_transfers_live_tcp_listener_fd() {
     let dir = tempfile::tempdir().unwrap();
@@ -159,6 +173,7 @@ async fn scm_rights_transfers_live_tcp_listener_fd() {
     connect_task.await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn drain_client_wakes_on_successor_eof_with_pins() {
     let (server, stream) = UnixStream::pair().unwrap();
@@ -176,6 +191,7 @@ async fn drain_client_wakes_on_successor_eof_with_pins() {
         .unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn drain_ipc_delegates_writes_routes_control_and_recovers_on_crash() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,10 +495,12 @@ fn wire_types_tolerate_legacy_and_future_fields() {
     ));
 }
 
+#[cfg(unix)]
 struct UnpinningCancelHandler {
     client: std::sync::OnceLock<Arc<DrainClient>>,
 }
 
+#[cfg(unix)]
 impl DrainControlHandler for UnpinningCancelHandler {
     fn cancel_session(&self, session: SessionId) -> BoxFuture<'_, bool> {
         Box::pin(async move {
@@ -515,6 +533,7 @@ impl DrainControlHandler for UnpinningCancelHandler {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn drain_client_flushes_in_flight_cancel_before_drain_complete_and_clean_drain_falls_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -570,4 +589,42 @@ async fn drain_client_flushes_in_flight_cancel_before_drain_complete_and_clean_d
     assert!(!late_cancel);
     let late_reload = handle.unpin_and_reload_session(sid, false).await.unwrap();
     assert!(late_reload.unpinned && !late_reload.busy);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn control_sidecar_loopback_round_trip_and_bad_token_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctl_path = dir.path().join("db.server.ctl");
+    let listener = bind_control_socket(&ctl_path).unwrap();
+    let (_addr, token) = read_control_sidecar(&ctl_path).unwrap();
+    assert_eq!(token.len(), 64);
+
+    let expected = token.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        verify_control_token(&mut stream, &expected).await.unwrap();
+        let (req, _sockets): (ControlRequest, _) =
+            recv_json_with_fds(&mut stream, 0).await.unwrap();
+        assert!(matches!(req, ControlRequest::Status));
+        send_json_with_fds(&mut stream, &ControlResponse::Committed, &[])
+            .await
+            .unwrap();
+    });
+    let resp = send_control_request(&ctl_path, &ControlRequest::Status, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(matches!(resp, ControlResponse::Committed));
+    server.await.unwrap();
+
+    // A wrong token is rejected before any JSON frame is read.
+    let listener = bind_control_socket(&ctl_path).unwrap();
+    let (addr, expected) = read_control_sidecar(&ctl_path).unwrap();
+    let rejected = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        verify_control_token(&mut stream, &expected).await.is_err()
+    });
+    let mut bad = TcpStream::connect(addr).await.unwrap();
+    bad.write_all(b"HYA-CTL deadbeef\n").await.unwrap();
+    assert!(rejected.await.unwrap());
 }

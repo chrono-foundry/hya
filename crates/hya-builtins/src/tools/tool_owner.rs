@@ -31,7 +31,17 @@
 //! owner). The kill pins the process with a pidfd (Linux) or an audit
 //! token (macOS) and rechecks its start time and marker first.
 
+#[cfg(unix)]
 pub use super::process_identity::{CAPTURE_SCOPE_ENV, ORPHANS_ARG, OWNER_ENV, WATCHDOG_ARG};
+
+#[cfg(not(unix))]
+pub const CAPTURE_SCOPE_ENV: &str = "HYA_CAPTURE_SCOPE";
+#[cfg(not(unix))]
+pub const ORPHANS_ARG: &str = "orphans";
+#[cfg(not(unix))]
+pub const OWNER_ENV: &str = "HYA_TOOL_OWNER";
+#[cfg(not(unix))]
+pub const WATCHDOG_ARG: &str = "__reap-tools";
 
 /// Let this process start a watchdog and sweep orphaned tool processes.
 /// Only the `hya` binary calls this: the watchdog re-executes the current
@@ -70,6 +80,7 @@ pub fn sweep_orphans_in_background() {
 
 /// Mark `cmd` as a tool process of this hya process and make sure the
 /// watchdog runs before it starts.
+#[cfg(unix)]
 pub(super) fn mark(
     cmd: &mut tokio::process::Command,
     scope: Option<u64>,
@@ -338,9 +349,6 @@ pub(super) mod tracked {
     /// Start `hya __reap-tools <arg>` in its own session, so terminal
     /// signals and a kill of hya's process group do not reach it.
     fn spawn_helper(arg: &str, drop_marker: bool) -> std::io::Result<std::process::Child> {
-        #[cfg(target_os = "linux")]
-        let exe = "/proc/self/exe";
-        #[cfg(target_os = "macos")]
         let exe = std::env::current_exe()?;
         let mut cmd = std::process::Command::new(exe);
         cmd.arg(WATCHDOG_ARG)

@@ -29,7 +29,7 @@ for line in sys.stdin:
         print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}), flush=True)
 "#
     );
-    vec!["python3".to_string(), "-c".to_string(), script]
+    crate::common::python_command(&["-c", &script])
 }
 
 fn spec(id: &str, version: &str) -> PluginSpec {

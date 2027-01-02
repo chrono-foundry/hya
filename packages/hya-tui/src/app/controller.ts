@@ -1,6 +1,6 @@
 import { stat } from "node:fs/promises"
 import { homedir } from "node:os"
-import { basename, resolve } from "node:path"
+import { basename, isAbsolute, resolve } from "node:path"
 import { batch, createRoot } from "solid-js"
 import { containsRelayLink, parseConnectRemote, redactRelayLinks, type Bridge, type BridgeFlags, probeHealth } from "../cli"
 import { HttpError, type CommandSummary, type HealthInfo, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type MessageInfo, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type SteerTurnResponse, type StreamEvent, type StreamFrame } from "../client"
@@ -1074,7 +1074,7 @@ export function createProjectTrust({ client, openPicker, status, quit, refresh, 
 }
 
 export const statuslineDefaultNotice = "statusline-default", statuslineDefaultText = `[Layout] The default layout is now ${defaultPreset}. For the sidebars, write preset = "workspace" in tui.toml (/config init writes a template), or run /set preset workspace for this session.`
-const shortHomePath = (p: string) => { const h = homedir(); return h && p.startsWith(`${h}/`) ? `~${p.slice(h.length)}` : p }
+const shortHomePath = (p: string) => { const h = homedir()?.replace(/[\\/]+$/, ""); return h && (p.startsWith(`${h}/`) || p.startsWith(`${h}\\`)) ? `~${p.slice(h.length)}` : p }
 const tomlVal = (v: unknown) => Array.isArray(v) ? `[${v.map((i) => JSON.stringify(i)).join(", ")}]` : typeof v === "string" ? JSON.stringify(v) : String(v)
 export function createStructureController({ store, path, preferencesPath, onPermissionMode, editFile }: { store: AppStore; path: string; preferencesPath?: string; onPermissionMode?(m: string | undefined): void; editFile?(p: string): Promise<{ ok: true } | { ok: false; error: string }> }): StructureControl {
   const session: SessionOverrides = {}; let loaded: LoadedTuiConfig = { path, exists: false, warnings: [] }, current = resolveTuiConfig(undefined), layoutActive: boolean | undefined, upgradeNotice = false, prefWarnings: string[] = [], permissionMode: string | undefined
@@ -1104,13 +1104,13 @@ export function createStructureController({ store, path, preferencesPath, onPerm
 }
 
 export const fileChipMaxBytes = 256 * 1024
-const cleanShortPath = (p: string) => { const h = homedir(), s = (h && (p === h || p.startsWith(`${h}/`)) ? `~${p.slice(h.length)}` : p).replace(/[\x00-\x1f\x7f]/g, "?"); return s.length > 60 ? `…${s.slice(-59)}` : s }
+const cleanShortPath = (p: string) => { const h = homedir()?.replace(/[\\/]+$/, ""), s = (h && (p === h || p.startsWith(`${h}/`) || p.startsWith(`${h}\\`)) ? `~${p.slice(h.length)}` : p).replace(/[\x00-\x1f\x7f]/g, "?"); return s.length > 60 ? `…${s.slice(-59)}` : s }
 export async function resolvePastedPaths(paths: readonly PastedPath[], ctx: { chips: ChipTable; remote: boolean; workdir: string; roots: readonly string[]; existsOnBackend(p: string): Promise<boolean>; resizeImages?: boolean; ssh?: boolean }): Promise<{ insert: string; notices: string[] }> {
-  const pieces: string[] = [], notices: string[] = [], wd = ctx.workdir.replace(/\/+$/, ""), readable = (p: string) => !ctx.remote && p.startsWith("/") && (inside(p, wd) || ctx.roots.some((r) => inside(p, r))), mention = (p: string) => `@${quoteMentionPath(!ctx.remote && wd && p.startsWith(`${wd}/`) ? p.slice(wd.length + 1) : p)}`, baseName = (p: string) => p.replace(/\/+$/, "").split("/").at(-1) || p
+  const pieces: string[] = [], notices: string[] = [], wd = ctx.workdir.replace(/[\\/]+$/, "") || ctx.workdir, readable = (p: string) => !ctx.remote && isAbsolute(p) && (inside(p, wd) || ctx.roots.some((r) => inside(p, r))), mention = (p: string) => `@${quoteMentionPath(!ctx.remote && wd && inside(p, wd) && p !== wd ? p.slice(wd.length + 1) : p)}`, baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || p
   for (const pasted of paths) {
-    const raw = pasted.raw, p = pasted.path.startsWith("/") || !wd ? pasted.path : resolve(wd, pasted.path)
+    const raw = pasted.raw, p = isAbsolute(pasted.path) || !wd ? pasted.path : resolve(wd, pasted.path)
     try {
-      const info = p.startsWith("/") ? await stat(p).catch(() => undefined) : undefined
+      const info = isAbsolute(p) ? await stat(p).catch(() => undefined) : undefined
       if (info?.isFile() && isPastedImagePath(p)) pieces.push((info.size > 64 * 1024 * 1024 ? ctx.chips.addImage(p, undefined, "larger than 64 MiB") : await prepareImage(new Uint8Array(await Bun.file(p).arrayBuffer()), { resize: ctx.resizeImages ?? true }).then((r) => ctx.chips.addImage(p, r.image, r.error))).token)
       else if (info && readable(p)) pieces.push(mention(p))
       else if (info?.isFile()) { if (info.size > fileChipMaxBytes) { notices.push(`${baseName(p)}: larger than ${fileChipMaxBytes / 1024} KiB; pasted its path`); pieces.push(raw); continue }; const bytes = new Uint8Array(await Bun.file(p).arrayBuffer()); if (!looksLikeText(bytes)) { notices.push(`${baseName(p)}: not a text file; pasted its path`); pieces.push(raw); continue }; pieces.push(ctx.chips.addFile(p, new TextDecoder().decode(bytes)).token) }
@@ -1434,9 +1434,9 @@ export function createController({ client, store, directory, remote: startedRemo
     paneBounds: () => new Map([...(ui.paneBounds ?? [])].map(([id, read]) => [id, read()])), loadPaneLayout: () => { if (!preferencesPath) throw new Error("No TUI preferences path configured"); return { layout: loadPaneLayout(preferencesPath), path: preferencesPath } },
   }
 
-  const backendScope = (p: string) => (p.startsWith("/") ? activeProject(store.state)?.roots.find((r) => { const b = r.replace(/\/+$/, ""); return p === b || p.startsWith(`${b}/`) }) : undefined) || store.state.selected?.workdir || client.directory || undefined
+  const backendScope = (p: string) => (isAbsolute(p) ? activeProject(store.state)?.roots.find((r) => inside(p, r)) : undefined) || store.state.selected?.workdir || client.directory || undefined
   async function readBackendFile(p: string): Promise<FileRead | undefined> { const dir = backendScope(p); if (!dir) return { error: "choose a project first (in remote mode @path names a file on the backend)" }; try { const r = await client.readFile(p, { directory: dir, maxBytes: maxAttachmentBytes + 1 }); return !r ? undefined : r.size > maxAttachmentBytes ? { size: r.size } : { size: r.size, data: r.data } } catch (e) { const t = String(e); return { error: t.includes("path not found") ? "file not found" : t.includes("escapes the directory scope") ? "outside the project on the backend" : t } } }
-  async function fileExists(p: string): Promise<boolean> { if (backend.remote) { if (p.startsWith("/") && await Bun.file(p).exists().catch(() => false)) { localPastes.add(p); return true }; const sc = backendScope(p); return sc ? client.readFile(p, { directory: sc, maxBytes: 1 }).then(Boolean, () => false) : false }; const wd = (store.state.selected?.workdir || directory).replace(/\/+$/, ""); return Bun.file(p.startsWith("/") ? p : `${wd}/${p}`).exists().catch(() => false) }
+  async function fileExists(p: string): Promise<boolean> { if (backend.remote) { if (isAbsolute(p) && await Bun.file(p).exists().catch(() => false)) { localPastes.add(p); return true }; const sc = backendScope(p); return sc ? client.readFile(p, { directory: sc, maxBytes: 1 }).then(Boolean, () => false) : false }; const wd = (store.state.selected?.workdir || directory).replace(/\/+$/, ""); return Bun.file(isAbsolute(p) ? p : `${wd}/${p}`).exists().catch(() => false) }
   async function loadAttachments(text: string, preview = false): Promise<AttachmentPreview[]> {
     const paths = imageMentionPaths(text), spaced = spacedImageMentions(text).filter((i) => !paths.includes(i.path)); if (!paths.length && !spaced.length) return []
     const wd = (store.state.selected?.workdir || directory).replace(/\/+$/, ""), sizes: number[] = [], out: AttachmentPreview[] = []
@@ -1445,7 +1445,7 @@ export function createController({ client, store, directory, remote: startedRemo
       try {
         let read: FileRead | undefined
         if (backend.remote && !localPastes.has(p)) { if (preview) { const k = `${client.baseUrl}\n${backendScope(p) ?? ""}\n${p}`; read = await (remotePreviews.get(k) ?? (() => { if (remotePreviews.size >= 16) remotePreviews.clear(); const pr = readBackendFile(p); remotePreviews.set(k, pr); return pr })()) } else read = await readBackendFile(p) }
-        else { const f = Bun.file(p.startsWith("/") ? p : `${wd}/${p}`); read = !(await f.exists()) ? { error: "file not found" } : f.size > maxAttachmentBytes ? { size: f.size } : { size: f.size, data: Buffer.from(new Uint8Array(await f.arrayBuffer())).toString("base64") } }
+        else { const f = Bun.file(isAbsolute(p) ? p : `${wd}/${p}`); read = !(await f.exists()) ? { error: "file not found" } : f.size > maxAttachmentBytes ? { size: f.size } : { size: f.size, data: Buffer.from(new Uint8Array(await f.arrayBuffer())).toString("base64") } }
         if (!read) continue
         if ("error" in read) { out.push({ path: p, name, error: read.error }); continue }
         const szErr = validateAttachmentBytes(p, read.size)

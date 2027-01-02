@@ -109,6 +109,9 @@ async fn transient_discovery_probe_allows_starter_while_live_owner_blocks_spelli
         .await
         .unwrap();
     first.claim_runtime_owner(OwnerRunId::new()).unwrap();
+    #[cfg(not(unix))]
+    let spellings = vec![rel_scratch.db(), relative.to_str().unwrap().to_owned()];
+    #[cfg(unix)]
     let mut spellings = vec![rel_scratch.db(), relative.to_str().unwrap().to_owned()];
     #[cfg(unix)]
     {
@@ -124,6 +127,15 @@ async fn transient_discovery_probe_allows_starter_while_live_owner_blocks_spelli
             ),
             "{spelling}"
         );
+    }
+    // Release the owner before cleanup: Windows cannot remove a directory
+    // whose SQLite files are still open, and Scratch's Drop ignores errors.
+    drop(first);
+    for _ in 0..50 {
+        if std::fs::remove_dir_all(&relative_dir).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

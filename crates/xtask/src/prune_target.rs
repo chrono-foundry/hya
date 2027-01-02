@@ -558,6 +558,8 @@ fn normalize_crate(name: &str) -> String {
 
 #[derive(Default)]
 struct InodeTracker {
+    // Inode dedup is Unix-only; other platforms just sum file lengths.
+    #[cfg(unix)]
     seen: HashSet<(u64, u64)>,
 }
 

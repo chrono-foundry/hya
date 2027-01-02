@@ -44,7 +44,7 @@ pub(super) fn cached_handle(digest: [u8; 32]) -> Option<Arc<NativeLibraryHandle>
 
 pub(super) fn get_or_load_library(
     digest: [u8; 32],
-    cold_load: impl FnOnce() -> Result<usize, V3Failure>,
+    cold_load: impl FnOnce() -> Result<(usize, Option<tempfile::TempPath>), V3Failure>,
 ) -> Result<Arc<NativeLibraryHandle>, V3Failure> {
     if let Some(handle) = cached_handle(digest) {
         return Ok(handle);
@@ -55,11 +55,11 @@ pub(super) fn get_or_load_library(
         let _guard = lock(&init);
         match cached_handle(digest) {
             Some(handle) => Ok(handle),
-            None => cold_load().map(|raw| {
+            None => cold_load().map(|(raw, staged)| {
                 let handle = Arc::new(NativeLibraryHandle {
                     handle: raw,
                     _digest: digest,
-                    _staged: None,
+                    _staged: staged,
                 });
                 lock(LIBRARIES_V3.get_or_init(Mutex::default)).insert(digest, Arc::clone(&handle));
                 handle

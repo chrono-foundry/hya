@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    os::unix::ffi::OsStrExt,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -121,7 +120,7 @@ impl NativeRewriter {
             overhead_tokens: cx.overhead_tokens as u64,
             pressure_used: cx.pressure.map(|p| p.used),
             pressure_threshold: cx.pressure.map(|p| p.threshold),
-            workdir: cx.workdir.as_os_str().as_bytes().to_vec(),
+            workdir: cx.workdir.as_os_str().as_encoded_bytes().to_vec(),
             token_accounting: match cx.token_accounting {
                 TokenAccountingMode::Auto => b::TokenAccounting::Auto,
                 TokenAccountingMode::Provider => b::TokenAccounting::Provider,
@@ -425,7 +424,7 @@ impl PostWriteNormalizer for Normalizer {
             let timeout = crate::tool::deadline::current().map_or(Duration::from_secs(30), |r| r.remaining().min(Duration::from_secs(30)));
             let req = Packet::new(b::NormalizeRequest {
                 handle: self.handle, reservation_token: scope_token(),
-                workdir: workdir.as_os_str().as_bytes().to_vec(), path: path.as_os_str().as_bytes().to_vec(),
+                workdir: workdir.as_os_str().as_encoded_bytes().to_vec(), path: path.as_os_str().as_encoded_bytes().to_vec(),
             });
             let peer = self.peer.clone();
             let guard = crate::tool::tool_host::CONTEXT.try_with(|m| (m.tasks.clone(), (m.reserve)(path))).ok();

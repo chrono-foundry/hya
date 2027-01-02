@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve, sep } from "node:path"
 import { notificationBody, notificationSequence, sanitizeNotificationText, shouldNotify, terminalTitle, titleActivity, titleFromState, titleSequence, TitleWriter } from "../src/app/controller"
 import { parseArguments, usage } from "../src/cli"
 import { builtinPreset, builtinPresetNames, initTuiConfig, loadPaneLayout, loadPreferences, loadTuiConfig, parseTuiConfig, preferencesPath, presetNames, resolveTuiConfig, savePreferences, structureEntries, tuiConfigPath, tuiConfigTemplate } from "../src/config/tuiConfig"
@@ -25,9 +25,9 @@ describe("CLI argument parsing", () => {
     expect(parseArguments(["-h"])).toBeNull()
     expect(usage).toContain("--server")
     expect(usage).toContain("--grpc")
-    expect(parseArguments([], "/repo")).toEqual({ directory: "/repo", continue: false })
+    expect(parseArguments([], "/repo")).toEqual({ directory: resolve("/repo"), continue: false })
     expect(parseArguments(["--dir", "sub", "-c", "--remote", "--web-tab", "--server-label", " lab ", "--web-url", "http://127.0.0.1:7680"], "/repo")).toEqual({
-      directory: "/repo/sub",
+      directory: resolve("/repo", "sub"),
       continue: true,
       remote: true,
       webTab: true,
@@ -64,31 +64,44 @@ describe("CLI argument parsing", () => {
 
 describe("XDG paths and persisted preferences", () => {
   test("hya*Dir resolves HYA_HOME, XDG_*_HOME, and HOME fallbacks", () => {
-    expect(hyaConfigDir({ HYA_HOME: "/custom" })).toBe("/custom/config")
-    expect(hyaStateDir({ HYA_HOME: "/custom" })).toBe("/custom/state")
-    expect(hyaDataDir({ HYA_HOME: "/custom" })).toBe("/custom/data")
-    expect(hyaCacheDir({ HYA_HOME: "/custom" })).toBe("/custom/cache")
-    expect(hyaConfigDir({ XDG_CONFIG_HOME: "/xc" })).toBe("/xc/hya")
-    expect(hyaStateDir({ HOME: "/u" })).toBe("/u/.local/state/hya")
+    const j = (...p: string[]) => p.join(sep)
+    expect(hyaConfigDir({ HYA_HOME: "/custom" })).toBe(j("/custom", "config"))
+    expect(hyaStateDir({ HYA_HOME: "/custom" })).toBe(j("/custom", "state"))
+    expect(hyaDataDir({ HYA_HOME: "/custom" })).toBe(j("/custom", "data"))
+    expect(hyaCacheDir({ HYA_HOME: "/custom" })).toBe(j("/custom", "cache"))
+    expect(hyaConfigDir({ XDG_CONFIG_HOME: "/xc" })).toBe(j("/xc", "hya"))
+    expect(hyaStateDir({ HOME: "/u" })).toBe(j("/u", ".local", "state", "hya"))
+    // Windows roots (APPDATA/LOCALAPPDATA, else USERPROFILE\AppData\...) sit after HYA_HOME/XDG and before HOME, mirroring crates/hya-version.
+    if (process.platform === "win32") {
+      expect(hyaConfigDir({ APPDATA: "C:\\Roaming", HOME: "/u" })).toBe(j("C:\\Roaming", "hya", "config"))
+      expect(hyaConfigDir({ XDG_CONFIG_HOME: "/xc", APPDATA: "C:\\Roaming" })).toBe(j("/xc", "hya"))
+      expect(hyaConfigDir({ HYA_HOME: "/custom", APPDATA: "C:\\Roaming" })).toBe(j("/custom", "config"))
+      expect(hyaStateDir({ USERPROFILE: "C:\\Users\\u" })).toBe(j("C:\\Users\\u", "AppData", "Local", "hya", "state"))
+      expect(hyaCacheDir({ LOCALAPPDATA: "C:\\Local", USERPROFILE: "C:\\Users\\u" })).toBe(j("C:\\Local", "hya", "cache"))
+      expect(hyaConfigDir({ USERPROFILE: "C:\\Users\\u" })).toBe(j("C:\\Users\\u", "AppData", "Roaming", "hya", "config"))
+    }
     expect(preferencesPath({ HYA_TUI_STATE: "/tmp/custom.json" })).toBe("/tmp/custom.json")
     expect(tuiConfigPath({ HYA_TUI_TOML: "/tmp/custom.toml" })).toBe("/tmp/custom.toml")
   })
 
   test("a non-default HYA_PROFILE moves the default database and TUI state under profiles/<name>", () => {
-    expect(hyaProfileStateDir({ HOME: "/u", HYA_PROFILE: "default" })).toBe("/u/.local/state/hya")
-    expect(defaultDatabase({ HOME: "/u" })).toBe("/u/.local/state/hya/sessions.db")
-    expect(defaultDatabase({ HYA_HOME: "/h", HYA_PROFILE: "auto" })).toBe("/h/state/profiles/auto/sessions.db")
-    expect(preferencesPath({ XDG_STATE_HOME: "/xs", HYA_PROFILE: "auto" })).toBe("/xs/hya/profiles/auto/tui-state.json")
+    // Mock roots are unix-spelled; compare separator-insensitively.
+    const eq = (actual: string, expected: string) =>
+      expect(actual.replaceAll("\\", "/").replace(/^\//, "")).toBe(expected.replace(/^\//, ""))
+    eq(hyaProfileStateDir({ HOME: "/u", HYA_PROFILE: "default" }), "/u/.local/state/hya")
+    eq(defaultDatabase({ HOME: "/u" }), "/u/.local/state/hya/sessions.db")
+    eq(defaultDatabase({ HYA_HOME: "/h", HYA_PROFILE: "auto" }), "/h/state/profiles/auto/sessions.db")
+    eq(preferencesPath({ XDG_STATE_HOME: "/xs", HYA_PROFILE: "auto" }), "/xs/hya/profiles/auto/tui-state.json")
     expect(preferencesPath({ XDG_STATE_HOME: "/xs", HYA_PROFILE: "auto", HYA_TUI_STATE: "/t.json" })).toBe("/t.json")
     // The launcher hands over the state profile separately from HYA_PROFILE.
-    expect(defaultDatabase({ HYA_HOME: "/h", HYA_STATE_PROFILE: "auto" })).toBe("/h/state/profiles/auto/sessions.db")
-    expect(defaultDatabase({ HYA_HOME: "/h", HYA_STATE_PROFILE: "default", HYA_PROFILE: "auto" })).toBe("/h/state/sessions.db")
+    eq(defaultDatabase({ HYA_HOME: "/h", HYA_STATE_PROFILE: "auto" }), "/h/state/profiles/auto/sessions.db")
+    eq(defaultDatabase({ HYA_HOME: "/h", HYA_STATE_PROFILE: "default", HYA_PROFILE: "auto" }), "/h/state/sessions.db")
   })
 
   test("validateProfileName mirrors Rust profile_path rules and rejects traversal before read/write", () => {
     for (const valid of ["default", "auto", "work.v1", "team_a-2.0", "A9.b_c-1", "a."]) {
       expect(validateProfileName(valid)).toBe(valid)
-      expect(hyaProfileStateDir({ HYA_HOME: "/h", HYA_PROFILE: valid })).toBe(valid === "default" ? "/h/state" : `/h/state/profiles/${valid}`)
+      expect(hyaProfileStateDir({ HYA_HOME: "/h", HYA_PROFILE: valid })).toBe(valid === "default" ? ["/h", "state"].join(sep) : ["/h", "state", "profiles", valid].join(sep))
     }
     const invalid = ["", " ", "\t", " auto", "auto ", ".", "..", ".hidden", "a..b", "../other", "../../other", "a/b", "/abs", "a\\b", "..\\other", "auto:1", "café", "auto\0x"]
     for (const bad of invalid) {

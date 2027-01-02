@@ -148,7 +148,6 @@ fn origin(identity: &str) -> &'static str {
 }
 
 /// What the descriptor of an official tool cannot say about its calls.
-#[cfg(unix)]
 enum Undeclared {
     Patch,
     Wait,
@@ -156,7 +155,6 @@ enum Undeclared {
 }
 
 /// Keyed by bundle too: a tool of another one gets nothing from its bare name.
-#[cfg(unix)]
 const UNDECLARED: [(&str, &str, Undeclared); 4] = [
     ("hya/coding-extras", "apply_patch", Undeclared::Patch),
     ("hya/multi-agent", "wait", Undeclared::Wait),
@@ -164,7 +162,6 @@ const UNDECLARED: [(&str, &str, Undeclared); 4] = [
     ("hya/hashline", "grep", Undeclared::Reader(grep_effects)),
 ];
 
-#[cfg(unix)]
 fn read_effects(input: &Value, workdir: &Path) -> ToolCallEffects {
     let given = |k| input.get(k).and_then(Value::as_str);
     let path = given("path")
@@ -173,7 +170,6 @@ fn read_effects(input: &Value, workdir: &Path) -> ToolCallEffects {
     ToolCallEffects::read_only().with_path(workdir, path, true, false)
 }
 
-#[cfg(unix)]
 pub(crate) fn register_native_tools(
     registry: &ToolRegistry,
     identity: &str,

@@ -391,13 +391,16 @@ describe("Backend launch, discovery, and reload supervision", () => {
       `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argsFile)}\nprintf '{"url":"http://127.0.0.1:43123","pid":4321,"version":"0.60.0","startedAt":123,"db":%s,"started":true}\\n' ${JSON.stringify(JSON.stringify(autoDb))}\n`,
     )
     chmodSync(fakeHya, 0o755)
-    const started = await connectOrStart({ bin: fakeHya, directory: work, db: target.db!, explicitDb: target.explicitDb, env })
-    expect(started.db).toBe(autoDb)
-    expect(started.started).toBe(true)
-    const spawnedArgs = readFileSync(argsFile, "utf8").trim().split("\n")
-    expect(spawnedArgs).toEqual(["server", "start", "--json"])
-    expect(spawnedArgs).not.toContain("--db")
-    expect(spawnedArgs).not.toContain(join(home, "state", "sessions.db"))
+    // The fake daemon is a POSIX shell script, so the spawn half is unix-only; the discovery reuse below needs no spawn.
+    if (process.platform !== "win32") {
+      const started = await connectOrStart({ bin: fakeHya, directory: work, db: target.db!, explicitDb: target.explicitDb, env })
+      expect(started.db).toBe(autoDb)
+      expect(started.started).toBe(true)
+      const spawnedArgs = readFileSync(argsFile, "utf8").trim().split("\n")
+      expect(spawnedArgs).toEqual(["server", "start", "--json"])
+      expect(spawnedArgs).not.toContain("--db")
+      expect(spawnedArgs).not.toContain(join(home, "state", "sessions.db"))
+    }
 
     // When auto's daemon is already running, connectOrStart discovers and reuses it from auto's state dir.
     mkdirSync(autoState, { recursive: true })
@@ -629,7 +632,8 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     const d = tempDir()
     const freshPath = join(d, "fresh-exit.json")
     writeExitMetadata(freshPath, { session_id: "hysec_ok", resumable: true, exit_mode: "archive" })
-    expect(statSync(freshPath).mode & 0o777).toBe(0o600)
+    // Windows has no 0600 mode-bit semantics (and no O_NOFOLLOW); the exclusive-create checks below still apply.
+    if (process.platform !== "win32") expect(statSync(freshPath).mode & 0o777).toBe(0o600)
 
     // Pre-existing regular file must never be truncated or overwritten.
     const existing = join(d, "existing.txt")
@@ -638,18 +642,21 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     expect(readFileSync(existing, "utf8")).toBe("precious-content")
 
     // Symlink destination (both pointing to existing target and dangling) must fail safely.
-    const target = join(d, "victim.txt")
-    writeFileSync(target, "untouched")
-    const link = join(d, "exit-link.json")
-    symlinkSync(target, link)
-    expect(() => writeExitMetadata(link, { session_id: "hysec_bad", resumable: true, exit_mode: "archive" })).toThrow()
-    expect(readFileSync(target, "utf8")).toBe("untouched")
+    // O_NOFOLLOW is unix-only, and creating symlinks on Windows needs a privilege this suite does not assume.
+    if (process.platform !== "win32") {
+      const target = join(d, "victim.txt")
+      writeFileSync(target, "untouched")
+      const link = join(d, "exit-link.json")
+      symlinkSync(target, link)
+      expect(() => writeExitMetadata(link, { session_id: "hysec_bad", resumable: true, exit_mode: "archive" })).toThrow()
+      expect(readFileSync(target, "utf8")).toBe("untouched")
 
-    const danglingTarget = join(d, "dangling-target.txt")
-    const danglingLink = join(d, "dangling-exit.json")
-    symlinkSync(danglingTarget, danglingLink)
-    expect(() => writeExitMetadata(danglingLink, { session_id: "hysec_bad", resumable: true, exit_mode: "archive" })).toThrow()
-    expect(existsSync(danglingTarget)).toBe(false)
+      const danglingTarget = join(d, "dangling-target.txt")
+      const danglingLink = join(d, "dangling-exit.json")
+      symlinkSync(danglingTarget, danglingLink)
+      expect(() => writeExitMetadata(danglingLink, { session_id: "hysec_bad", resumable: true, exit_mode: "archive" })).toThrow()
+      expect(existsSync(danglingTarget)).toBe(false)
+    }
 
     // Standalone supervise() must clear inherited HYA_TUI_EXIT_FILE before spawning child.
     const seenEnvs: Record<string, string | undefined>[] = []
@@ -885,7 +892,7 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     const legacy = "/tmp/e2e/config/hya/tui.json"
     expect(preferencesPath({ HYA_TUI_CONFIG: legacy })).toBe(legacy)
     expect(preferencesPath({ HYA_TUI_STATE: "/tmp/state.json", HYA_TUI_CONFIG: legacy })).toBe("/tmp/state.json")
-    expect(tuiConfigPath({ HYA_TUI_CONFIG: legacy })).toBe("/tmp/e2e/config/hya/tui.toml")
+    expect(tuiConfigPath({ HYA_TUI_CONFIG: legacy })).toBe(join("/tmp/e2e/config/hya", "tui.toml"))
     expect(tuiConfigPath({ HYA_TUI_TOML: "/tmp/custom.toml", HYA_TUI_CONFIG: legacy })).toBe("/tmp/custom.toml")
 
     const trace = join(tempDir(), "trace.jsonl")

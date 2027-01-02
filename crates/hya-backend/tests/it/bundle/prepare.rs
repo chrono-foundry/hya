@@ -534,9 +534,10 @@ fn manifest_extensions_process_prepare_round_trip_and_reject_invalid() {
         assert_invalid_manifest!(prepare_package(process_bundle(Some(&block))), "command");
     }
     assert!(matches!(
-        prepare_package(process_bundle(Some(
-            "  kind: python\n  command: [python3, server.py]\n"
-        ))),
+        prepare_package(process_bundle(Some(&format!(
+            "  kind: python\n  command: [{}, server.py]\n",
+            crate::common::python_manifest_prefix()
+        )))),
         Err(BundleError::InvalidManifest { .. })
     ));
 }
@@ -545,7 +546,7 @@ fn manifest_mcp_resources_prepare_round_trip_and_validate_shape() {
     let prepared = prepare_package(mcp_bundle(
         "    - id: vecdb\n      path: mcp/vecdb.json\n    - id: remote\n      path: mcp/remote.json\n",
         &[
-            ("mcp/vecdb.json", r#"{"command": ["python3", "vecdb.py"]}"#),
+            ("mcp/vecdb.json", &format!(r#"{{"command": [{}, "vecdb.py"]}}"#, crate::common::python_manifest_prefix())),
             ("mcp/remote.json", r#"{"url": "https://mcp.example/sse", "timeout_ms": 250}"#),
         ],
     ))
@@ -575,7 +576,10 @@ fn manifest_mcp_resources_prepare_round_trip_and_validate_shape() {
     );
     assert_eq!(
         bundle.mcp()[1].content,
-        r#"{"command": ["python3", "vecdb.py"]}"#
+        format!(
+            r#"{{"command": [{}, "vecdb.py"]}}"#,
+            crate::common::python_manifest_prefix()
+        )
     );
     assert_eq!(
         PreparedCatalog::decode(prepared.bytes(), prepared.digest())
@@ -597,17 +601,21 @@ fn manifest_mcp_resources_prepare_round_trip_and_validate_shape() {
         })
     );
     for content in [
-        "command: python3",
+        "command: __PYTHON__",
         r#"{"env": {}}"#,
         r#"{"command": []}"#,
-        r#"{"command": ["python3", ""]}"#,
+        r#"{"command": ["__PYTHON__", ""]}"#,
         r#"{"command": ["x"], "args": [1]}"#,
-        r#"{"command": "python3"}"#,
+        r#"{"command": "__PYTHON__"}"#,
     ] {
+        let content = content.replace(
+            "__PYTHON__",
+            &crate::common::python_prefix()[0].replace('\\', "\\\\"),
+        );
         assert_invalid_manifest!(
             prepare_package(mcp_bundle(
                 "    - id: vecdb\n      path: mcp/vecdb.json\n",
-                &[("mcp/vecdb.json", content)],
+                &[("mcp/vecdb.json", content.as_str())],
             )),
             "mcp/vecdb.json"
         );
@@ -872,7 +880,7 @@ fn manifest_fields_advertise_timeout_handoff_and_legacy_bytes_parity() {
 fn process_resources_executables_libraries_and_support_files_round_trip() {
     // 1. Process hooks + declared support assets.
     let proc_src = bundle_source!("process",
-        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: declarations.json }]\n  hooks:\n    - { id: 'hya/goal:evaluate', path: declarations.json }\n    - { id: message.user.before, path: declarations.json }\n",
+        "bundle.yaml" => format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/process, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  tools: [{{ id: echo, path: declarations.json }}]\n  hooks:\n    - {{ id: 'hya/goal:evaluate', path: declarations.json }}\n    - {{ id: message.user.before, path: declarations.json }}\n", crate::common::python_manifest_prefix()).as_bytes(),
         "runtime.py" => "print('fixture')\n",
         "declarations.json" => "{}",
     );
@@ -906,7 +914,8 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
         ),
     ] {
         let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/process, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, runtime.py] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  {hooks}\n"
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/process, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, runtime.py] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  {hooks}\n",
+            crate::common::python_manifest_prefix()
         );
         let prepared = prepare_package(bundle_source!("legacy-hook",
             "bundle.yaml" => manifest,

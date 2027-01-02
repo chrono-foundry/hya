@@ -22,10 +22,14 @@ pub fn discover_skills_from_dirs_with_diagnostics(dirs: &[PathBuf]) -> SkillDisc
 pub fn parse_skill(content: &str) -> Option<ParsedSkill> {
     parse_skill_checked(content).ok()
 }
-pub fn skill_dirs(pdirs: &[&Path]) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+}
+pub fn skill_dirs(pdirs: &[&Path]) -> Vec<PathBuf> {
+    let home = home_dir();
     let mut dirs: Vec<_> = pdirs
         .iter()
         .map(|d| d.join(".hya/skills"))

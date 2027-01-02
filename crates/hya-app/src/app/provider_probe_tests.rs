@@ -15,72 +15,55 @@ async fn probe_account_process_provider_transport_error_with_auth_required_is_no
     use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
     use std::collections::BTreeMap;
 
-    const PROBE_MOCK_PY: &str = r#"import json, sys
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    method = msg.get("method")
-    mid = msg.get("id")
-    params = msg.get("params") or {}
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {
-            "protocol_version": 1,
-            "plugin": {"id": "mock-probe-prov", "version": "0.1.0", "kind": "bun"},
-            "tools": [],
-            "hooks": [],
-            "providers": [{
-                "kind": "mock-probe-proc",
-                "endpoint": "none",
-                "aliases": [],
-                "description": "Mock probe error provider",
-                "prompt_cache": False,
-                "tool_images": False,
-                "min_output_tokens": 1,
-                "reasoning_replay": "none",
-                "reasoning_variant_labels": [],
-                "supports_subscription_auth": True
-            }]
-        }})
-    elif method == "shutdown":
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
-        break
-    elif method == "provider/models":
-        mode = (params.get("headers") or {}).get("x-test-mode", "")
-        if mode == "transport":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "transport", "message": "claude executable not found"}
-            }})
-        elif mode == "timeout":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": [],
-                "error": {"kind": "timeout", "message": "probe timed out"}
-            }})
-        elif mode == "http_403":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_rejected",
-                "models": [],
-                "error": {"kind": "http_status", "status": 403, "message": "forbidden"}
-            }})
-        elif mode == "auth_required_only":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "auth_required",
-                "models": []
-            }})
-        else:
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "auth": "credentialed",
-                "models": [{"id": "claude-ok"}]
-            }})
+    const PROBE_MOCK_JS: &str = r#"
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+function reply(id, result) { send({jsonrpc: "2.0", id, result}); }
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const method = msg.method, mid = msg.id, params = msg.params || {};
+    if (method === "initialize") {
+      reply(mid, {
+        protocol_version: 1,
+        plugin: {id: "mock-probe-prov", version: "0.1.0", kind: "bun"},
+        tools: [], hooks: [],
+        providers: [{
+          kind: "mock-probe-proc", endpoint: "none", aliases: [],
+          description: "Mock probe error provider",
+          prompt_cache: false, tool_images: false, min_output_tokens: 1,
+          reasoning_replay: "none", reasoning_variant_labels: [],
+          supports_subscription_auth: true,
+        }],
+      });
+    } else if (method === "shutdown") {
+      reply(mid, {});
+      process.stdout.end(() => process.exit(0));
+    } else if (method === "provider/models") {
+      const mode = (params.headers || {})["x-test-mode"] || "";
+      if (mode === "transport") {
+        reply(mid, {auth: "auth_required", models: [],
+          error: {kind: "transport", message: "claude executable not found"}});
+      } else if (mode === "timeout") {
+        reply(mid, {auth: "auth_required", models: [],
+          error: {kind: "timeout", message: "probe timed out"}});
+      } else if (mode === "http_403") {
+        reply(mid, {auth: "auth_rejected", models: [],
+          error: {kind: "http_status", status: 403, message: "forbidden"}});
+      } else if (mode === "auth_required_only") {
+        reply(mid, {auth: "auth_required", models: []});
+      } else {
+        reply(mid, {auth: "credentialed", models: [{id: "claude-ok"}]});
+      }
+    }
+  }
+});
 "#;
 
     let prepared = prepare_package(BundleSource::new(
@@ -98,14 +81,14 @@ namespace: mock-probe-prov
 runtime:
   kind: js
   mode: process
-  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  command: [bun, '${BUNDLE_ROOT}/dist/main.js']
   capabilities: [providers]
 assets:
-  - { id: main, path: dist/main.py }
+  - { id: main, path: dist/main.js }
 "#
                 .as_bytes(),
             ),
-            SourceFile::new("dist/main.py", PROBE_MOCK_PY.as_bytes()),
+            SourceFile::new("dist/main.js", PROBE_MOCK_JS.as_bytes()),
         ],
     ))
     .unwrap();

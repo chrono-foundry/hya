@@ -17,25 +17,37 @@ use std::{path::Path, sync::Arc, time::Duration};
 /// Loads two mock process providers: `cli-proc` declares
 /// `endpoint: none`, `http-proc` declares nothing.
 async fn endpoint_kinds() -> Arc<ProviderKinds> {
-    const MOCK_PY: &str = r#"import json, sys
-for line in sys.stdin:
-    msg = json.loads(line)
-    if msg.get("method") == "initialize":
-        base = {"aliases": [], "description": "mock", "min_output_tokens": 1}
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
-            "protocol_version": 1,
-            "plugin": {"id": "mock-endpoint", "version": "0.1.0", "kind": "bun"},
-            "tools": [], "hooks": [],
-            "providers": [
-                dict(base, kind="cli-proc", endpoint="none", supports_subscription_auth=True),
-                dict(base, kind="http-proc"),
-            ],
-        }}) + "\n")
-        sys.stdout.flush()
-    elif msg.get("method") == "shutdown":
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}) + "\n")
-        sys.stdout.flush()
-        break
+    const MOCK_JS: &str = r#"
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({jsonrpc: "2.0", id, result}) + "\n");
+}
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      const base = {aliases: [], description: "mock", min_output_tokens: 1};
+      reply(msg.id, {
+        protocol_version: 1,
+        plugin: {id: "mock-endpoint", version: "0.1.0", kind: "bun"},
+        tools: [], hooks: [],
+        providers: [
+          {...base, kind: "cli-proc", endpoint: "none", supports_subscription_auth: true},
+          {...base, kind: "http-proc"},
+        ],
+      });
+    } else if (msg.method === "shutdown") {
+      reply(msg.id, {});
+      process.stdout.end(() => process.exit(0));
+    }
+  }
+});
 "#;
     let prepared = prepare_package(BundleSource::new(
         "mock-endpoint",
@@ -52,14 +64,14 @@ namespace: mock-endpoint
 runtime:
   kind: js
   mode: process
-  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  command: [bun, '${BUNDLE_ROOT}/dist/main.js']
   capabilities: [providers]
 assets:
-  - { id: main, path: dist/main.py }
+  - { id: main, path: dist/main.js }
 "#
                 .as_bytes(),
             ),
-            SourceFile::new("dist/main.py", MOCK_PY.as_bytes()),
+            SourceFile::new("dist/main.js", MOCK_JS.as_bytes()),
         ],
     ))
     .unwrap();
@@ -115,143 +127,126 @@ async fn removing_the_endpoint_preserves_models_that_override_the_protocol() -> 
 }
 
 async fn mock_oauth_kinds(redirect_file: &Path) -> Arc<ProviderKinds> {
-    let server_py = format!(
-        r#"import json, sys
-REDIRECT_FILE = {redirect_file:?}
-
-def reply(rid, result=None, error=None):
-    frame = {{"jsonrpc": "2.0", "id": rid}}
-    if error is not None:
-        frame["error"] = error
-    else:
-        frame["result"] = result
-    sys.stdout.write(json.dumps(frame) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    rid = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {{}}
-    if method == "initialize":
-        reply(rid, {{
-            "protocol_version": 1,
-            "plugin": {{"id": "mock-oauth-prov", "version": "0.1.0", "kind": "bun"}},
-            "hooks": [],
-            "tools": [],
-            "providers": [{{
-                "kind": "mock-oauth-anthropic",
-                "aliases": [],
-                "description": "Mock OAuth process provider",
-                "min_output_tokens": 1,
-                "prompt_cache": True,
-                "tool_images": True,
-                "reasoning_replay": "none",
-                "reasoning_variant_labels": [],
-                "supports_subscription_auth": True,
-                "oauth": {{
-                    "oauth_type": "mock-claude-plan",
-                    "default_base_url": "https://api.anthropic.com/v1",
-                    "default_model": "claude-sonnet-4-6",
-                    "supports_loopback": True,
-                    "supports_manual_code": True,
-                    "supports_revoke": False,
-                    "loopback_path": "/callback",
-                    "authorize_origins": ["https://claude.ai"]
-                }}
-            }}, {{
-                "kind": "mock-revocable",
-                "description": "Mock revocable OAuth process provider",
-                "oauth": {{
-                    "oauth_type": "mock-revocable",
-                    "default_base_url": "https://api.anthropic.com/v1",
-                    "default_model": "claude-sonnet-4-6",
-                    "supports_manual_code": True,
-                    "supports_revoke": True,
-                    "authorize_origins": ["https://claude.ai"]
-                }}
-            }}]
-        }})
-    elif method == "provider/oauth_start":
-        assert params["oauth_type"] == "mock-claude-plan"
-        if params["loopback"]:
-            with open(REDIRECT_FILE, "w") as f:
-                f.write(params["redirect_uri"] + "\nstate-xyz\n")
-        else:
-            assert "redirect_uri" not in params
-        reply(rid, {{
-            "flow_id": "flow-1",
-            "authorize_url": "https://claude.ai/oauth/authorize?state=state-xyz",
-            "state": "state-xyz",
-            "loopback": params["loopback"]
-        }})
-    elif method == "provider/oauth_exchange":
-        assert params["flow_id"] == "flow-1"
-        assert params["code"] == "cb-code-99"
-        assert params["state"] == "state-xyz"
-        reply(rid, {{
-            "credential": {{
-                "oauth_type": "mock-claude-plan",
-                "client_id": "cid-1",
-                "access_token": "sk-ant-oat01-initial",
-                "refresh_token": "sk-ant-ort01-initial",
-                "expires_at": "2000-01-01T00:00:00Z",
-                "account_id": "acct-42"
-            }}
-        }})
-    elif method == "provider/oauth_refresh":
-        if params["refresh_token"] == "sk-ant-ort01-revoked":
-            reply(rid, {{
-                "error": {{"kind": "needs_login", "message": "invalid_grant"}}
-            }})
-        elif params["refresh_token"] == "temporary-outage":
-            reply(rid, {{
-                "error": {{"kind": "network", "message": "token endpoint unavailable"}}
-            }})
-        else:
-            assert params["refresh_token"] in ("sk-ant-ort01-initial", "malformed-expiry")
-            reply(rid, {{
-                "credential": {{
-                    "oauth_type": "mock-claude-plan",
-                    "client_id": "cid-1",
-                    "access_token": "sk-ant-oat01-refreshed",
-                    "refresh_token": "sk-ant-ort01-rotated",
-                    "expires_at": "tomorrow" if params["refresh_token"] == "malformed-expiry" else "2099-01-02T00:00:00Z"
-                }}
-            }})
-    elif method == "provider/oauth_revoke":
-        assert params["oauth_type"] == "mock-revocable"
-        if params["refresh_token"] == "fail":
-            reply(rid, {{"ok": False, "error": {{"kind": "network"}}}})
-        else:
-            assert params["refresh_token"] == "success"
-            reply(rid, {{"ok": True}})
-    elif method == "provider/models":
-        cred = params.get("credential") or {{}}
-        assert cred.get("token") == "sk-ant-oat01-refreshed"
-        assert cred.get("oauth_type") == "mock-claude-plan"
-        assert cred.get("account_id") == "acct-42"
-        if params["provider_id"] == "catalog-relay":
-            assert params["base_url"] == "https://relay.invalid/v1"
-            headers = params["headers"]
-            assert len(headers) == 2
-            assert {{name.lower(): value for name, value in headers.items()}} == {{
-                "x-tenant": "account",
-                "x-provider": "keep"
-            }}
-        reply(rid, {{
-            "auth": "credentialed",
-            "models": [{{"id": "claude-sonnet-4-6"}}],
-            "error": None
-        }})
-    elif method == "shutdown":
-        reply(rid, {{}})
-        break
-"#,
-        redirect_file = redirect_file.display().to_string(),
+    let server_js = r#"
+const fs = require("fs");
+const REDIRECT_FILE = __REDIRECT_FILE__;
+function reply(id, result = null, error = null) {
+  const frame = {jsonrpc: "2.0", id};
+  if (error !== null) frame.error = error; else frame.result = result;
+  process.stdout.write(JSON.stringify(frame) + "\n");
+}
+function check(cond, what) { if (!cond) throw new Error("mock assertion failed: " + what); }
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const rid = msg.id, method = msg.method, params = msg.params || {};
+    if (method === "initialize") {
+      reply(rid, {
+        protocol_version: 1,
+        plugin: {id: "mock-oauth-prov", version: "0.1.0", kind: "bun"},
+        hooks: [], tools: [],
+        providers: [{
+          kind: "mock-oauth-anthropic", aliases: [],
+          description: "Mock OAuth process provider",
+          min_output_tokens: 1, prompt_cache: true, tool_images: true,
+          reasoning_replay: "none", reasoning_variant_labels: [],
+          supports_subscription_auth: true,
+          oauth: {
+            oauth_type: "mock-claude-plan",
+            default_base_url: "https://api.anthropic.com/v1",
+            default_model: "claude-sonnet-4-6",
+            supports_loopback: true, supports_manual_code: true,
+            supports_revoke: false, loopback_path: "/callback",
+            authorize_origins: ["https://claude.ai"],
+          },
+        }, {
+          kind: "mock-revocable",
+          description: "Mock revocable OAuth process provider",
+          oauth: {
+            oauth_type: "mock-revocable",
+            default_base_url: "https://api.anthropic.com/v1",
+            default_model: "claude-sonnet-4-6",
+            supports_manual_code: true, supports_revoke: true,
+            authorize_origins: ["https://claude.ai"],
+          },
+        }],
+      });
+    } else if (method === "provider/oauth_start") {
+      check(params.oauth_type === "mock-claude-plan", "oauth_type");
+      if (params.loopback) {
+        fs.writeFileSync(REDIRECT_FILE, params.redirect_uri + "\nstate-xyz\n");
+      } else {
+        check(!("redirect_uri" in params), "redirect_uri absent");
+      }
+      reply(rid, {
+        flow_id: "flow-1",
+        authorize_url: "https://claude.ai/oauth/authorize?state=state-xyz",
+        state: "state-xyz",
+        loopback: params.loopback,
+      });
+    } else if (method === "provider/oauth_exchange") {
+      check(params.flow_id === "flow-1", "flow_id");
+      check(params.code === "cb-code-99", "code");
+      check(params.state === "state-xyz", "state");
+      reply(rid, {credential: {
+        oauth_type: "mock-claude-plan", client_id: "cid-1",
+        access_token: "sk-ant-oat01-initial",
+        refresh_token: "sk-ant-ort01-initial",
+        expires_at: "2000-01-01T00:00:00Z", account_id: "acct-42",
+      }});
+    } else if (method === "provider/oauth_refresh") {
+      if (params.refresh_token === "sk-ant-ort01-revoked") {
+        reply(rid, {error: {kind: "needs_login", message: "invalid_grant"}});
+      } else if (params.refresh_token === "temporary-outage") {
+        reply(rid, {error: {kind: "network", message: "token endpoint unavailable"}});
+      } else {
+        check(params.refresh_token === "sk-ant-ort01-initial" || params.refresh_token === "malformed-expiry", "refresh_token");
+        reply(rid, {credential: {
+          oauth_type: "mock-claude-plan", client_id: "cid-1",
+          access_token: "sk-ant-oat01-refreshed",
+          refresh_token: "sk-ant-ort01-rotated",
+          expires_at: params.refresh_token === "malformed-expiry" ? "tomorrow" : "2099-01-02T00:00:00Z",
+        }});
+      }
+    } else if (method === "provider/oauth_revoke") {
+      check(params.oauth_type === "mock-revocable", "oauth_type");
+      if (params.refresh_token === "fail") {
+        reply(rid, {ok: false, error: {kind: "network"}});
+      } else {
+        check(params.refresh_token === "success", "refresh_token");
+        reply(rid, {ok: true});
+      }
+    } else if (method === "provider/models") {
+      const cred = params.credential || {};
+      check(cred.token === "sk-ant-oat01-refreshed", "cred token");
+      check(cred.oauth_type === "mock-claude-plan", "cred oauth_type");
+      check(cred.account_id === "acct-42", "cred account_id");
+      if (params.provider_id === "catalog-relay") {
+        check(params.base_url === "https://relay.invalid/v1", "base_url");
+        const headers = params.headers;
+        check(Object.keys(headers).length === 2, "headers len");
+        const lowered = {};
+        for (const [name, value] of Object.entries(headers)) lowered[name.toLowerCase()] = value;
+        check(lowered["x-tenant"] === "account" && lowered["x-provider"] === "keep", "headers");
+      }
+      reply(rid, {auth: "credentialed", models: [{id: "claude-sonnet-4-6"}], error: null});
+    } else if (method === "shutdown") {
+      reply(rid, {});
+      process.stdout.end(() => process.exit(0));
+    }
+  }
+});
+"#
+    .replace(
+        "__REDIRECT_FILE__",
+        &format!("{:?}", redirect_file.display().to_string()),
     );
 
     let prepared = prepare_package(BundleSource::new(
@@ -269,14 +264,14 @@ namespace: mock-oauth-prov
 runtime:
   kind: js
   mode: process
-  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  command: [bun, '${BUNDLE_ROOT}/dist/main.js']
   capabilities: [providers]
 assets:
-  - { id: main, path: dist/main.py }
+  - { id: main, path: dist/main.js }
 "#
                 .as_bytes(),
             ),
-            SourceFile::new("dist/main.py", server_py.as_bytes()),
+            SourceFile::new("dist/main.js", server_js.as_bytes()),
         ],
     ))
     .unwrap();

@@ -98,7 +98,7 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
     );
     assert_eq!(store.list_descendant_sessions(root).await?, tree);
     drop(store);
-    std::fs::remove_dir_all(dir)?;
+    crate::store::remove_test_dir(&dir);
     Ok(())
 }
 
@@ -364,7 +364,7 @@ async fn warm_appends_checkpoint_without_sql_on_cache_hits() {
     store.writer_pool.close().await;
     store.read_pool.close().await;
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    crate::store::remove_test_dir(&dir);
 }
 
 #[tokio::test]

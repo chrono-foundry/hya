@@ -228,7 +228,7 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
     let input_path = if existing {
         std::fs::create_dir(dir.path().join("out")).unwrap();
         std::fs::write(&file, "before").unwrap();
-        std::os::unix::fs::symlink("local.txt", dir.path().join("out/link.txt")).unwrap();
+        crate::common::symlink_file("local.txt", dir.path().join("out/link.txt")).unwrap();
         "out/link.txt"
     } else {
         "out/local.txt"
@@ -306,7 +306,8 @@ async fn undo_mixed_write(directory: bool, existing: bool) {
             assert!(
                 !files
                     .iter()
-                    .any(|f| f.path.ends_with("/out/local.txt") && f.size == Some(5)),
+                    .any(|f| f.path.replace('\\', "/").ends_with("/out/local.txt")
+                        && f.size == Some(5)),
                 "own write reported as external: {files:?}"
             );
         }
@@ -321,7 +322,7 @@ async fn undo_does_not_follow_a_replaced_destination() {
         let (link, a, b) = (root.join("link"), root.join("a"), root.join("b"));
         std::fs::write(&a, "original").unwrap();
         std::fs::write(&b, "unrelated").unwrap();
-        std::os::unix::fs::symlink("a", &link).unwrap();
+        crate::common::symlink_file("a", &link).unwrap();
         let fx = revert_fixture(
             &root,
             tool_turn("write", json!({"path":"link","content":"tool"})),
@@ -340,8 +341,8 @@ async fn undo_does_not_follow_a_replaced_destination() {
         }
         std::fs::rename(&a, root.join("c")).unwrap();
         std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink("c", &link).unwrap();
-        std::os::unix::fs::symlink("b", &a).unwrap();
+        crate::common::symlink_file("c", &link).unwrap();
+        crate::common::symlink_file("b", &a).unwrap();
         let files = if redo {
             fx.unrevert().await
         } else {
@@ -415,7 +416,7 @@ async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
     let other = root.join("other");
     std::fs::write(&target, "before").unwrap();
     std::fs::write(&other, "other").unwrap();
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    crate::common::symlink_file(&target, &link).unwrap();
     let script = [
         text_turn("moved"),
         tool_turn("write", json!({"path":"link","content":"edited"})),
@@ -453,7 +454,7 @@ async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
     fx.prompt("stable write").await;
     assert_eq!(read_opt(&target).as_deref(), Some("edited"));
     std::fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink(&other, &link).unwrap();
+    crate::common::symlink_file(&other, &link).unwrap();
     fx.revert(RevertTarget::LastUserMessage).await;
     assert_eq!(read_opt(&other).as_deref(), Some("other"));
     assert_eq!(read_opt(&target).as_deref(), Some("before"));
@@ -466,7 +467,7 @@ async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
     let (link, a, b) = (root.join("link"), root.join("a"), root.join("b"));
     std::fs::write(&a, "x").unwrap();
     std::fs::write(&b, "y").unwrap();
-    std::os::unix::fs::symlink("a", &link).unwrap();
+    crate::common::symlink_file("a", &link).unwrap();
     let script = [
         tool_turn("write", json!({"path":"link","content":"new"})),
         tool_turn("write", json!({"path":"b","content":"x"})),
@@ -478,7 +479,7 @@ async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
     assert_eq!(read_opt(&a).as_deref(), Some("new"));
     assert_eq!(read_opt(&b).as_deref(), Some("x"));
     std::fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink("b", &link).unwrap();
+    crate::common::symlink_file("b", &link).unwrap();
     let undo = fx.revert(RevertTarget::Message(first)).await;
     assert_eq!(read_opt(&b).as_deref(), Some("y"), "{:?}", undo.files);
     assert_eq!(read_opt(&a).as_deref(), Some("x"));
@@ -506,7 +507,7 @@ async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
         let fx = revert_fixture(&root, script).await;
         fx.prompt("ordinary file").await;
         std::fs::remove_file(root.join("link")).unwrap();
-        std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
+        crate::common::symlink_file(&file, root.join("link")).unwrap();
         fx.prompt("write").await;
         assert_eq!(read_opt(&file).as_deref(), Some("y"));
         let undo = fx.revert(RevertTarget::LastUserMessage).await;
@@ -531,7 +532,7 @@ async fn redo_keeps_the_pinned_destination_when_an_earlier_undo_followed_a_link(
     let file = root.join(std::ffi::OsStr::from_bytes(b"file-\xff"));
     let link = root.join("link");
     std::fs::write(&file, "base").unwrap();
-    std::os::unix::fs::symlink(&file, &link).unwrap();
+    crate::common::symlink_file(&file, &link).unwrap();
     let script = ["x", "y"]
         .map(|value| tool_turn("write", json!({"path":"link","content":value})))
         .concat();
@@ -547,7 +548,7 @@ async fn redo_keeps_the_pinned_destination_when_an_earlier_undo_followed_a_link(
     undo().await.unwrap();
     assert_eq!(read_opt(&link).as_deref(), Some("x"));
     std::fs::rename(&link, root.join("moved")).unwrap();
-    std::os::unix::fs::symlink(&file, &link).unwrap();
+    crate::common::symlink_file(&file, &link).unwrap();
     undo().await.unwrap();
     assert_eq!(read_opt(&file).as_deref(), Some("base"));
     let redo = fx.unrevert().await;
@@ -596,7 +597,7 @@ async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
         let first = legacy_write("b").await;
         let make_link = || {
             std::fs::rename(&link, root.join("target")).unwrap();
-            std::os::unix::fs::symlink("target", &link).unwrap();
+            crate::common::symlink_file("target", &link).unwrap();
         };
         if upgrade_before_write {
             make_link();
@@ -876,7 +877,7 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     let oversized = undo
         .files
         .iter()
-        .find(|f| f.path.ends_with("/large.txt"))
+        .find(|f| f.path.replace('\\', "/").ends_with("/large.txt"))
         .unwrap();
     assert!(!oversized.saved.restorable());
     assert!(oversized.error.is_none(), "{oversized:?}");
@@ -899,11 +900,11 @@ async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
     let moved = dir.path().join("moved.txt");
     std::fs::rename(&redirected, &moved).unwrap();
     std::fs::write(dir.path().join("other.txt"), "edited").unwrap();
-    std::os::unix::fs::symlink("other.txt", &redirected).unwrap();
+    crate::common::symlink_file("other.txt", &redirected).unwrap();
     let redo = engine.unrevert_session(session).await.unwrap();
     assert!(
         redo.iter()
-            .any(|f| f.path.ends_with("/redirected.txt") && f.error.is_some()),
+            .any(|f| f.path.replace('\\', "/").ends_with("/redirected.txt") && f.error.is_some()),
         "{redo:?}"
     );
     assert_eq!(std::fs::metadata(&large).unwrap().len(), LARGE as u64);

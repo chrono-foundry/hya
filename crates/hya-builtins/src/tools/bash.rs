@@ -1,25 +1,44 @@
 //! Standard `bash` tool for `hya-core`.
 
 use super::arguments::{args, cap, check_cancel, ensure, resolve, workdir_normalized};
+#[cfg(unix)]
 use super::process_group::{BudgetGroup, CaptureSummary, GroupOutcome};
+#[cfg(not(unix))]
+mod fallback {
+    pub enum GroupOutcome {
+        Finished(std::process::ExitStatus),
+        CaptureLimit,
+        Stopped,
+    }
+    pub struct CaptureSummary {
+        pub len: u64,
+        pub capped: bool,
+        pub leftover: bool,
+    }
+}
 use super::pty::Pty;
 use crate::tool::jobs;
 use crate::tool::output_cap::{BASH_PREVIEW, head_tail_preview};
 use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
+#[cfg(not(unix))]
+use fallback::{CaptureSummary, GroupOutcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
+#[cfg(unix)]
 use std::os::unix::{fs::OpenOptionsExt as _, process::ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{
-    Arc, LazyLock,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
@@ -31,6 +50,7 @@ const TAIL_OUT: u64 = MAX_OUT - HEAD_OUT;
 const MAX_CAPTURE: u64 = 64 << 20;
 /// Spill files older than this are removed when a new one is written.
 const SPILL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+#[cfg(unix)]
 static SHELL: LazyLock<PathBuf> = LazyLock::new(|| {
     std::env::var_os("PATH")
         .and_then(|p| {
@@ -40,6 +60,73 @@ static SHELL: LazyLock<PathBuf> = LazyLock::new(|| {
         })
         .unwrap_or_else(|| PathBuf::from("sh"))
 });
+
+/// `CREATE_NEW_PROCESS_GROUP` (winbase.h), via tokio's `creation_flags`
+/// so no `windows-sys` dependency is needed.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// The shell program and its arguments for running `command`: Unix keeps
+/// `bash -c` (falling back to `sh`); Windows resolves `HYA_SHELL`, then
+/// `bash.exe` on `PATH` (Git Bash), then `pwsh.exe` / `powershell.exe`
+/// (`-NoProfile -Command`), then `%COMSPEC%` (`/C`).
+fn shell_argv(command: &str) -> (PathBuf, Vec<std::ffi::OsString>) {
+    #[cfg(unix)]
+    {
+        (SHELL.clone(), vec!["-c".into(), command.into()])
+    }
+    #[cfg(windows)]
+    {
+        windows_shell_argv(command)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        (PathBuf::from("sh"), vec!["-c".into(), command.into()])
+    }
+}
+
+#[cfg(windows)]
+fn windows_shell_argv(command: &str) -> (PathBuf, Vec<std::ffi::OsString>) {
+    use std::ffi::OsString;
+    fn on_path(name: &str) -> Option<PathBuf> {
+        std::env::var_os("PATH").and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join(name))
+                .find(|b| b.is_file())
+        })
+    }
+    fn flags_for(prog: &Path, command: &str) -> Vec<OsString> {
+        let file = prog
+            .file_name()
+            .map_or(std::ffi::OsStr::new(""), |f| f)
+            .to_string_lossy()
+            .to_lowercase();
+        if file.contains("pwsh") || file.contains("powershell") {
+            vec!["-NoProfile".into(), "-Command".into(), command.into()]
+        } else if file.starts_with("cmd") {
+            vec!["/C".into(), command.into()]
+        } else {
+            vec!["-c".into(), command.into()]
+        }
+    }
+    if let Some(shell) = std::env::var_os("HYA_SHELL").filter(|s| !s.is_empty()) {
+        let prog = PathBuf::from(shell);
+        let args = flags_for(&prog, command);
+        return (prog, args);
+    }
+    if let Some(bash) = on_path("bash.exe") {
+        return (bash, vec!["-c".into(), command.into()]);
+    }
+    if let Some(pwsh) = on_path("pwsh.exe").or_else(|| on_path("powershell.exe")) {
+        let args = flags_for(&pwsh, command);
+        return (pwsh, args);
+    }
+    let comspec = std::env::var_os("COMSPEC")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("cmd.exe"), PathBuf::from);
+    let args = flags_for(&comspec, command);
+    (comspec, args)
+}
 static NEXT_SPILL: AtomicU64 = AtomicU64::new(0);
 tokio::task_local! { static TEST_MAX_CAPTURE: u64; }
 
@@ -143,15 +230,16 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         };
         return start_background(ctx, command, &cwd, &wd, opts, dl).await;
     }
-    let mut proc = Command::new(SHELL.as_path());
-    proc.arg("-c")
-        .arg(&command)
+    let (shell, shell_args) = shell_argv(&command);
+    let mut proc = Command::new(shell);
+    proc.args(&shell_args)
         .current_dir(&cwd)
         .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null());
     let cancel = ctx.cancel.child_token();
     let guard = cancel.clone().drop_guard();
     let max_capture = TEST_MAX_CAPTURE.try_with(|&v| v).unwrap_or(MAX_CAPTURE);
+    #[cfg(unix)]
     let (
         outcome,
         CaptureSummary {
@@ -168,6 +256,16 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         (Output::Inline(Vec::new()), max_capture),
     )
     .await?;
+    #[cfg(not(unix))]
+    let (
+        outcome,
+        CaptureSummary {
+            len,
+            capped,
+            leftover,
+        },
+        output,
+    ) = run_foreground_windows(proc, &cancel, limit, max_capture).await?;
     let preview = BASH_PREVIEW
         .try_with(Clone::clone)
         .ok()
@@ -247,7 +345,10 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     });
     let mut result = match outcome {
         GroupOutcome::Finished(st) => {
+            #[cfg(unix)]
             let code = json!(st.code().or_else(|| st.signal().map(|s| 128 + s)));
+            #[cfg(not(unix))]
+            let code = json!(st.code());
             meta["exit"] = code.clone();
             let mut output = fmt_out(output, &format!("exit code: {code}"));
             if leftover {
@@ -281,6 +382,189 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     cap(result)
 }
 
+#[cfg(not(unix))]
+async fn drain_pipe<R>(mut pipe: R, tx: tokio::sync::mpsc::Sender<Vec<u8>>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt as _;
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Windows foreground run without Unix process-group supervision: the child
+/// starts in a new process group, `start_kill` stops it on cancel, timeout,
+/// or when the capture limit is exceeded, and output is capped the same way
+/// the Unix capture path caps it.
+#[cfg(not(unix))]
+async fn run_foreground_windows(
+    mut cmd: Command,
+    cancel: &tokio_util::sync::CancellationToken,
+    limit: Duration,
+    max_capture: u64,
+) -> Result<(GroupOutcome, CaptureSummary, Output), ToolError> {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    if let Some(pipe) = child.stdout.take() {
+        tokio::spawn(drain_pipe(pipe, tx.clone()));
+    }
+    if let Some(pipe) = child.stderr.take() {
+        tokio::spawn(drain_pipe(pipe, tx.clone()));
+    }
+    drop(tx);
+    let mut output = Output::Inline(Vec::new());
+    let mut total: u64 = 0;
+    let mut capped = false;
+    let mut readers_done = false;
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut outcome: Option<GroupOutcome> = None;
+    let mut timed_out = false;
+    let mut timeout = std::pin::pin!(tokio::time::sleep(limit));
+    let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    loop {
+        if readers_done && status.is_some() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled(), if outcome.is_none() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(ToolError::Cancelled);
+            }
+            _ = &mut timeout, if !timed_out && status.is_none() => {
+                timed_out = true;
+                if outcome.is_none() {
+                    outcome = Some(GroupOutcome::Stopped);
+                }
+                let _ = child.start_kill();
+            }
+            msg = rx.recv(), if !readers_done => {
+                match msg {
+                    Some(bytes) => {
+                        let keep = max_capture
+                            .saturating_sub(total)
+                            .min(bytes.len() as u64) as usize;
+                        output.record(&bytes[..keep])?;
+                        total += bytes.len() as u64;
+                        if total > max_capture {
+                            capped = true;
+                            if outcome.is_none() && status.is_none() {
+                                outcome = Some(GroupOutcome::CaptureLimit);
+                                let _ = child.start_kill();
+                            }
+                        }
+                    }
+                    None => readers_done = true,
+                }
+            }
+            s = child.wait(), if status.is_none() => {
+                let st = s?;
+                status = Some(st);
+                if outcome.is_none() {
+                    outcome = Some(GroupOutcome::Finished(st));
+                }
+                grace = Some(Box::pin(tokio::time::sleep(Duration::from_millis(250))));
+            }
+            _ = async {
+                if let Some(g) = grace.as_mut() {
+                    g.await
+                } else {
+                    std::future::pending().await
+                }
+            }, if status.is_some() && !readers_done => break,
+        }
+    }
+    let leftover = !readers_done;
+    let summary = CaptureSummary {
+        len: total.min(max_capture),
+        capped,
+        leftover,
+    };
+    let outcome = outcome.unwrap_or(GroupOutcome::Stopped);
+    Ok((outcome, summary, output))
+}
+
+/// (pid, job-end receiver, released-processes receiver) of a spawned job.
+#[cfg(not(unix))]
+type SpawnedBackground = (
+    u32,
+    tokio::sync::oneshot::Receiver<crate::tool::jobs::JobEnd>,
+    tokio::sync::oneshot::Receiver<Vec<hya_domain::domain::ResidualProcess>>,
+);
+
+/// Windows background spawn: supervision is a plain wait on the child (no
+/// process-group kill), stopped by `stop` or `lifetime` via `start_kill`.
+#[cfg(not(unix))]
+fn spawn_background_windows(
+    mut cmd: Command,
+    stop: tokio_util::sync::CancellationToken,
+    lifetime: Option<Duration>,
+) -> Result<SpawnedBackground, ToolError> {
+    use hya_domain::domain::JobEndReason;
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.env_remove(super::tool_owner::OWNER_ENV)
+        .env_remove(super::tool_owner::CAPTURE_SCOPE_ENV);
+    let mut child = cmd.spawn()?;
+    let pgid = child.id().unwrap_or(0);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (released_tx, released) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let life = async move {
+            if let Some(l) = lifetime {
+                tokio::time::sleep(l).await
+            } else {
+                std::future::pending().await
+            }
+        };
+        let end = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                let _ = child.start_kill();
+                let st = child.wait().await.ok();
+                crate::tool::jobs::JobEnd::simple(
+                    st.and_then(|s| s.code()),
+                    JobEndReason::Stopped,
+                )
+            }
+            _ = life => {
+                let _ = child.start_kill();
+                let st = child.wait().await.ok();
+                crate::tool::jobs::JobEnd::simple(
+                    st.and_then(|s| s.code()),
+                    JobEndReason::TimedOut,
+                )
+            }
+            s = child.wait() => match s {
+                Ok(st) => crate::tool::jobs::JobEnd::simple(st.code(), JobEndReason::Exited),
+                Err(_) => crate::tool::jobs::JobEnd::simple(None, JobEndReason::Lost),
+            },
+        };
+        let _ = tx.send(end);
+        let _ = released_tx.send(Vec::new());
+    });
+    Ok((pgid, rx, released))
+}
+
 struct Background {
     service: bool,
     timeout: Option<u64>,
@@ -312,9 +596,9 @@ async fn start_background(
             .await
             .map_err(io::Error::other)??
     };
-    let mut proc = Command::new(SHELL.as_path());
-    proc.arg("-c")
-        .arg(&command)
+    let (shell, shell_args) = shell_argv(&command);
+    let mut proc = Command::new(shell);
+    proc.args(&shell_args)
         .current_dir(cwd)
         .env("PYTHONUNBUFFERED", "1")
         .env("HYA_JOB_ID", &id);
@@ -322,6 +606,7 @@ async fn start_background(
         drop(file);
         Some(Pty::attach(&mut proc)?)
     } else {
+        #[cfg(unix)]
         if service {
             // SAFETY: setsid is async-signal-safe between fork and exec.
             unsafe {
@@ -338,10 +623,15 @@ async fn start_background(
             .stderr(file);
         None
     };
+    #[cfg(not(unix))]
+    let _ = dl;
     let stop = tokio_util::sync::CancellationToken::new();
     let lifetime = timeout.map(Duration::from_secs);
+    #[cfg(unix)]
     let (pgid, done, released) =
         BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime, service)?;
+    #[cfg(not(unix))]
+    let (pgid, done, released) = spawn_background_windows(proc, stop.clone(), lifetime)?;
     let input = pty.map(|p| p.pump(&log)).transpose()?;
     let pattern = notify.as_ref().map(|r| r.as_str().to_owned());
     let cwd_s = display_path(cwd);
@@ -400,9 +690,39 @@ async fn start_background(
     }))
 }
 
+/// Windows fallback: create `.hya/jobs` plainly, log to a kept temporary
+/// directory when that fails.
+#[cfg(not(unix))]
+fn open_background_log(wd: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    let dir = wd.join(".hya").join("jobs");
+    let create = |dir: &Path| -> io::Result<(PathBuf, File)> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(name);
+        let file = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok((path, file))
+    };
+    match create(&dir) {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            let tmp = private_tempdir("hya-bash-job-")?;
+            let path = tmp.path().join(name);
+            let file = OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(&path)?;
+            let _ = tmp.keep();
+            Ok((path, file))
+        }
+    }
+}
+
 /// Creates `.hya/jobs/<name>` without following a symlink at any level. When
 /// `.hya` or `.hya/jobs` cannot be opened that way, the log goes to a kept
 /// owner-only temporary directory instead.
+#[cfg(unix)]
 fn open_background_log(wd: &Path, name: &str) -> io::Result<(PathBuf, File)> {
     let jobs = File::open(wd).and_then(|wd| open_dir_at(&open_dir_at(&wd, c".hya")?, c"jobs"));
     let Ok(dir) = jobs else {
@@ -458,6 +778,51 @@ fn read_output(path: &Path, len: u64, capped: bool) -> io::Result<String> {
     ))
 }
 
+/// Windows fallback: write through a temporary name in `.hya/tool-output`
+/// and rename into place, pruning by the timestamp in the file name.
+#[cfg(not(unix))]
+fn spill_output(src: impl io::Read, wd: &Path, len: u64) -> io::Result<PathBuf> {
+    let dir = wd.join(".hya").join("tool-output");
+    std::fs::create_dir_all(&dir)?;
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let name = format!(
+        "tool_{ms}_{}_{}.txt",
+        std::process::id(),
+        NEXT_SPILL.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let published = dir.join(&name);
+    {
+        let mut dst = File::create(&tmp)?;
+        io::copy(&mut src.take(len), &mut dst)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &published) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let cutoff = ms.saturating_sub(SPILL_RETENTION.as_millis());
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let old = name
+                .strip_prefix("tool_")
+                .and_then(|n| n.strip_suffix(".txt"))
+                .and_then(|n| n.split('_').next())
+                .and_then(|n| n.parse::<u128>().ok())
+                .is_some_and(|t| t < cutoff);
+            if old {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(published)
+}
+
+#[cfg(unix)]
 fn spill_output(src: impl io::Read, wd: &Path, len: u64) -> io::Result<PathBuf> {
     // Step through `.hya/tool-output` by descriptor so a symlink at either level
     // cannot redirect the write or the pruning.
@@ -510,6 +875,7 @@ fn spill_output(src: impl io::Read, wd: &Path, len: u64) -> io::Result<PathBuf> 
 }
 
 /// Opens directory `name` in `parent`, creating it if missing. Refuses a symlink.
+#[cfg(unix)]
 fn open_dir_at(parent: &File, name: &CStr) -> io::Result<File> {
     let open = || {
         cvt(unsafe {
@@ -535,6 +901,7 @@ fn open_dir_at(parent: &File, name: &CStr) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
 fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 {
         Err(io::Error::last_os_error())
@@ -544,6 +911,7 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 /// Removes `tool_<ms>_*.txt` spill files in `dir` older than `SPILL_RETENTION`.
+#[cfg(unix)]
 fn prune_spills(dir: &File, now_ms: u128) -> io::Result<()> {
     let cutoff = now_ms.saturating_sub(SPILL_RETENTION.as_millis());
     let fd = cvt(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;

@@ -3,7 +3,7 @@ use sevenz_rust2::{
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::Cursor,
 };
 
@@ -222,7 +222,7 @@ pub(super) fn preflight_archive(a: &sevenz_rust2::Archive) -> Res<PreflightArchi
     }
     let (mut names, mut lower, mut used, mut out, mut exp) = (
         BTreeSet::new(),
-        BTreeSet::new(),
+        HashSet::new(),
         vec![false; a.blocks.len()],
         Vec::with_capacity(a.files.len()),
         0usize,
@@ -231,7 +231,7 @@ pub(super) fn preflight_archive(a: &sevenz_rust2::Archive) -> Res<PreflightArchi
         if !is_safe_rel_path(&e.name, 1024, 32) || !names.insert(e.name.clone()) {
             return Err(BundleError::InvalidPackageFormat);
         }
-        if !lower.insert(e.name.to_ascii_lowercase()) {
+        if !lower.insert(e.name.to_lowercase()) {
             return Err(BundleError::UnsafePackage);
         }
         let bad_attr = e.has_windows_attributes && {

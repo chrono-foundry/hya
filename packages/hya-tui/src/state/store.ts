@@ -82,8 +82,8 @@ export const modeNotice = (mode: string, l: readonly PermissionModeInfo[]) => { 
 export const modeRows = (l: readonly PermissionModeInfo[], cur: string): PickerRow[] => { const eff = canonicalMode(cur); return listedModes(l).map((m) => ({ id: m.id, label: m.id === autoMode ? modeName(m.id) : m.title || m.id, tag: m.id === autoMode ? "bundle" : m.source || "", detail: m.description ?? "", current: canonicalMode(m.id) === eff })) }
 
 export const noProjectStatus = "No project is open · choose a project or start a temporary session"
-const trimSlashes = (p: string) => p.length > 1 ? p.replace(/\/+$/, "") || "/" : p
-export const pathInside = (p: string, root: string) => { const b = trimSlashes(root), t = trimSlashes(p); return b === "/" ? t.startsWith("/") : t === b || t.startsWith(`${b}/`) }
+const trimSlashes = (p: string) => p.length > 1 ? p.replace(/[\\/]+$/, "") || "/" : p
+export const pathInside = (p: string, root: string) => { const b = trimSlashes(root), t = trimSlashes(p); return b === "/" || b === "\\" ? t.startsWith("/") || t.startsWith("\\") : t === b || t.startsWith(`${b}/`) || t.startsWith(`${b}\\`) }
 export const projectContains = (project: ProjectInfo, p: string) => project.roots.some((r) => pathInside(p, r))
 export const activeProject = (s: { projects: readonly ProjectInfo[]; activeProjectId: string | undefined }) => s.activeProjectId ? s.projects.find((p) => p.id === s.activeProjectId) : undefined
 export const projectScope = (project: ProjectInfo, dir: string, remote: boolean) => !remote && projectContains(project, dir) ? dir : project.roots[0] ?? (remote ? "" : dir)
@@ -372,7 +372,7 @@ export const resumeRows = (sessions: readonly SessionInfo[], pid: string | undef
 export type SegmentTone = "muted" | "fg" | "accent" | "warning" | "error"
 export interface StatusPart { id: StatusSegment; text: string; tone: SegmentTone }
 export const contextWarnPercent = 80, contextAlarmPercent = 95, contextBarCells = 5, separator = " · ", elisionOrder: readonly StatusSegment[] = ["session", "tokens", "git", "cwd", "agent", "jobs"]
-const tildeHome = (p: string, env: Record<string, string | undefined>) => { const d = env.HOME?.replace(/\/+$/, ""); return d && (p === d || p.startsWith(`${d}/`)) ? `~${p.slice(d.length)}` : p }
+const tildeHome = (p: string, env: Record<string, string | undefined>) => { const d = (env.HOME || env.USERPROFILE)?.replace(/[\\/]+$/, ""); return d && (p === d || p.startsWith(`${d}/`) || p.startsWith(`${d}\\`)) ? `~${p.slice(d.length)}` : p }
 export const contextBar = (pct: number, cells = contextBarCells) => { const c = Math.max(0, Math.min(100, pct)), f = c === 0 ? 0 : Math.max(1, Math.round((c / 100) * cells)); return "━".repeat(Math.min(cells, f)) + "─".repeat(Math.max(0, cells - f)) }
 export function statusPart(s: AppState, id: StatusSegment, env: Record<string, string | undefined> = process.env): StatusPart | undefined {
   const ses = s.selected
@@ -442,8 +442,8 @@ export const dockRowCount = (s: AppState, cols: number) => todoDockRows(s, cols)
 export type StartupSectionId = "context" | "skills" | "commands" | "mcp" | "bundles" | "extensions"
 export interface StartupInput { notices: readonly string[]; contextFiles?: readonly { path: string; scope?: string; bytes?: string | number }[]; skills?: readonly SkillSummary[]; skillDiagnostics?: readonly CatalogDiagnostic[]; commands?: readonly CommandSummary[]; commandDiagnostics?: readonly CatalogDiagnostic[]; shadowedCommands?: readonly CommandSummary[]; mcp?: readonly McpServerStatus[]; bundles?: readonly BundleSummary[]; extensions?: readonly ExtensionInfo[]; extensionsError?: string }
 export type LineTone = "heading" | "muted" | "warning"
-const dirOf = (p: string) => p.replace(/\/[^/]*$/, "") || "/"
-export const skillGroup = (sk: SkillSummary, env: Record<string, string | undefined> = process.env) => sk.bundleId ? `bundle ${sk.bundleId}` : !sk.location || sk.location.startsWith("<") ? sk.source || "builtin" : `${sk.source && sk.source !== "builtin" ? sk.source : env.HOME && sk.location.startsWith(`${env.HOME}/`) ? "user" : "project"} ${tildeHome(dirOf(dirOf(sk.location)), env)}`
+const dirOf = (p: string) => p.replace(/[\\/][^\\/]*$/, "") || "/"
+export const skillGroup = (sk: SkillSummary, env: Record<string, string | undefined> = process.env) => { const home = (env.HOME || env.USERPROFILE)?.replace(/[\\/]+$/, ""); return sk.bundleId ? `bundle ${sk.bundleId}` : !sk.location || sk.location.startsWith("<") ? sk.source || "builtin" : `${sk.source && sk.source !== "builtin" ? sk.source : home && (sk.location === home || sk.location.startsWith(`${home}/`) || sk.location.startsWith(`${home}\\`)) ? "user" : "project"} ${tildeHome(dirOf(dirOf(sk.location)), env)}` }
 export function compactLine(title: string, names: readonly string[], width: number): string {
   if (!names.length) return `${title} none`; let line = title
   for (const [i, name] of names.entries()) { const rest = names.length - i - 1, piece = `${i ? "," : ""} ${name}`; if (Bun.stringWidth(line + piece + (rest ? `, +${rest}` : "")) > width) return i > 0 ? `${line}, +${names.length - i}` : `${title} +${names.length}`; line += piece }

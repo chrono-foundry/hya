@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::common::{
     BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, FakeExt as _, fake_requests_from,
-    text_step, tool_step, unique_temp_dir,
+    make_executable, text_step, tool_step, unique_temp_dir,
 };
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -116,13 +116,7 @@ for line in sys.stdin:
     std::fs::create_dir_all(&bin_dir).unwrap();
     let zg = bin_dir.join("zg");
     std::fs::write(&zg, FAKE_ZG).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut p = std::fs::metadata(&zg).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&zg, p).unwrap();
-    }
+    make_executable(&zg).unwrap();
     let path = format!(
         "{}:{}",
         bin_dir.display(),

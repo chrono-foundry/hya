@@ -33,7 +33,8 @@ pub struct DatabasePaths {
     pub stop: PathBuf,
     /// Persistent relay identity.
     pub relay_identity: PathBuf,
-    /// Private Unix control socket for live Tier 2 upgrade handoff.
+    /// Private control endpoint (Unix socket; Windows sidecar file) for live
+    /// Tier 2 upgrade handoff.
     pub control_socket: PathBuf,
 }
 
@@ -53,13 +54,17 @@ pub fn database_paths(db: &str) -> std::io::Result<Option<DatabasePaths>> {
         path.push(suffix);
         PathBuf::from(path)
     };
+    #[cfg(unix)]
+    let control_suffix = ".server.ctl.sock";
+    #[cfg(not(unix))]
+    let control_suffix = ".server.ctl";
     Ok(Some(DatabasePaths {
         lock: with(".runtime-owner.lock"),
         discovery: with(".server.json"),
         log: with(".server.log"),
         stop: with(".server.stop"),
         relay_identity: with(".relay-identity.json"),
-        control_socket: control_socket_path(&database, with(".server.ctl.sock")),
+        control_socket: control_socket_path(&database, with(control_suffix)),
         database,
     }))
 }
@@ -69,7 +74,12 @@ pub fn database_paths(db: &str) -> std::io::Result<Option<DatabasePaths>> {
 fn control_socket_path(database: &Path, beside_db: PathBuf) -> PathBuf {
     use sha2::{Digest as _, Sha256};
 
+    // Unix socket addresses are length-limited; the Windows sidecar is a
+    // regular file, bounded only by the MSVC MAX_PATH budget.
+    #[cfg(unix)]
     const MAX_BASE_BYTES: usize = 84;
+    #[cfg(not(unix))]
+    const MAX_BASE_BYTES: usize = 240;
     if beside_db.as_os_str().len() <= MAX_BASE_BYTES {
         return beside_db;
     }
@@ -81,10 +91,13 @@ fn control_socket_path(database: &Path, beside_db: PathBuf) -> PathBuf {
     #[cfg(not(unix))]
     let uid = 0u32;
 
+    #[cfg(unix)]
     let runtime_root = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.as_os_str().len() <= 40)
         .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(unix))]
+    let runtime_root = std::env::temp_dir();
     let mut hasher = Sha256::new();
     #[cfg(unix)]
     {

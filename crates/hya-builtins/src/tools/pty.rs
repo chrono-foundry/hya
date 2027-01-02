@@ -1,22 +1,36 @@
 //! Pseudo-terminals for background `bash` jobs started with `tty: true`.
 
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Stdio;
 use tokio::process::Command;
 
+#[cfg(unix)]
 const ROWS: u16 = 40;
+#[cfg(unix)]
 const COLS: u16 = 160;
 
 /// The parent side of a pseudo-terminal whose terminal side is the job's
 /// stdin, stdout, stderr, and controlling terminal.
+#[cfg(unix)]
 pub(super) struct Pty {
     master: OwnedFd,
 }
 
+/// On Windows there is no PTY yet (real ConPTY support is follow-up scope);
+/// the tool stays registered and `attach` fails with a clear error instead.
+#[cfg(not(unix))]
+pub(super) struct Pty;
+
+#[cfg(unix)]
 fn cloexec(fd: &OwnedFd) -> io::Result<()> {
     // SAFETY: `fd` is an open descriptor owned by the caller.
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
@@ -25,6 +39,7 @@ fn cloexec(fd: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 impl Pty {
     /// Open a pseudo-terminal and attach `cmd` to it. The command starts a
     /// new session (so its process group id is its pid) with the terminal
@@ -97,5 +112,22 @@ impl Pty {
                 }
             })?;
         Ok(File::from(self.master))
+    }
+}
+
+#[cfg(not(unix))]
+impl Pty {
+    pub(super) fn attach(_cmd: &mut Command) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY not supported on Windows yet",
+        ))
+    }
+
+    pub(super) fn pump(self, _log: &Path) -> io::Result<File> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY not supported on Windows yet",
+        ))
     }
 }

@@ -691,9 +691,14 @@ mod tests {
     fn trust_and_effective_policy_rules() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let canon = dir.path().canonicalize()?;
+        // A basic-string TOML key must escape backslashes (Windows paths, `\\?\` included).
+        let key = canon
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         let f = parse(&format!(
-            "schema_version = 1\ndeny = ['Bash(git push *)']\nallow = ['Bash(git status *)']\n[presets.review]\ndefault_mode = 'dont_ask'\n[projects.\"{}\"]\ntrust = 'all'\n",
-            canon.display()
+            "schema_version = 1\ndeny = ['Bash(git push *)']\nallow = ['Bash(git status *)']\n[presets.review]\ndefault_mode = 'dont_ask'\n[projects.\"{key}\"]\ntrust = 'all'\n"
         ))?;
         let spec = effective_permission_spec(&f, Some("review"), &[canon], None)?;
         assert_eq!(spec.default_mode, PM::DontAsk);

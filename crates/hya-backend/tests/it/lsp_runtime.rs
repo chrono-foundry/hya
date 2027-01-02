@@ -32,7 +32,8 @@ async fn symbols_response(
     std::fs::write(
         coding_extras_dir.join("coding-extras.toml"),
         format!(
-            "[lsp.typescript]\ndisabled = true\n[lsp.fixture]\ncommand = [\"python3\", {}]\nextensions = [\".ts\"]\n",
+            "[lsp.typescript]\ndisabled = true\n[lsp.fixture]\ncommand = [{}, {}]\nextensions = [\".ts\"]\n",
+            crate::common::python_manifest_prefix(),
             serde_json::to_string(&fixture)?
         ),
     )?;

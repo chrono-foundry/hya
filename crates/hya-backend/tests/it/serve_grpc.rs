@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use hya_api::v2 as pb;
 
-use crate::common::{Scratch, create_db};
+use crate::common::{Scratch, create_db, terminate_process};
 
 struct Foreground {
     child: Child,
@@ -122,8 +122,7 @@ async fn the_readiness_url_answers_http_and_grpc_and_the_extra_listener_shares_t
         .unwrap()
         .into_inner();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // SAFETY: `kill` targets our unreaped child process.
-    unsafe { libc::kill(i32::try_from(server.child.id()).unwrap(), libc::SIGTERM) };
+    terminate_process(i32::try_from(server.child.id()).unwrap());
     let mut last = None;
     tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(frame) = stream.next().await {

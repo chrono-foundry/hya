@@ -43,14 +43,22 @@ ep!(health(st) -> pb::GetHealthResponse {
     }
 });
 pub(super) fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::LocationInfo {
-    let mut buf = [0u8; 256];
-    // SAFETY: gethostname writes at most buf.len() bytes into buf.
-    let hostname = if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
-        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..end]).into_owned()
-    } else {
-        "unknown".into()
+    #[cfg(not(windows))]
+    let hostname = {
+        let mut buf = [0u8; 256];
+        // SAFETY: gethostname writes at most buf.len() bytes into buf.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        } else {
+            "unknown".into()
+        }
     };
+    #[cfg(windows)]
+    let hostname = std::env::var_os("COMPUTERNAME")
+        .map(|v| v.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into());
     pb::LocationInfo {
         directory: scope
             .map(|p| p.to_string_lossy().into_owned())

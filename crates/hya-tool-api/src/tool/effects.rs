@@ -1,10 +1,29 @@
 use std::{
     collections::BTreeSet,
     io::ErrorKind,
-    os::unix::fs::MetadataExt as _,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+
+/// A stable file-identity pair for overlap checks: `(dev, ino)` on Unix.
+/// Windows stable Rust exposes no by-handle identity from metadata
+/// (`windows_by_handle` is unstable), so alias detection there falls back
+/// to canonical-path matching in `overlaps` — conservative, never unsound.
+#[cfg(unix)]
+fn file_identity(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    Some((m.dev(), m.ino()))
+}
+#[cfg(windows)]
+fn file_identity(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
 
 use futures::future::BoxFuture;
 pub use hya_domain::domain::effects::{EffectClass, EffectSelector, Exclusivity};
@@ -30,6 +49,7 @@ pub struct PathResource {
     path: PathBuf,
     inode: Option<(u64, u64)>,
     subtree: bool,
+    exists: bool,
 }
 
 impl PathResource {
@@ -39,7 +59,7 @@ impl PathResource {
     }
     #[must_use]
     pub fn exists(&self) -> bool {
-        self.inode.is_some()
+        self.exists
     }
 }
 /// What a recorded file open tells the scheduler and the undo capture.
@@ -93,15 +113,16 @@ impl ResourceKey {
             return None;
         }
         let path = resolve_path(&resolve_file(&absolutize(wd), path)).ok()?;
-        let (inode, subtree) = match path.metadata() {
-            Ok(m) => (Some((m.dev(), m.ino())), m.is_dir()),
-            Err(e) if e.kind() == ErrorKind::NotFound => (None, false),
+        let (inode, subtree, exists) = match path.metadata() {
+            Ok(m) => (file_identity(&m), m.is_dir(), true),
+            Err(e) if e.kind() == ErrorKind::NotFound => (None, false, false),
             Err(_) => return None,
         };
         Some(Self::Path(PathResource {
             path,
             inode,
             subtree,
+            exists,
         }))
     }
     pub fn for_target(wd: &Path, t: &str) -> Option<Self> {

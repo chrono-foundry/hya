@@ -1,6 +1,8 @@
 //! Guided setup for `hya auth login` without a provider argument.
 
-use std::io::{self, IsTerminal as _, Write as _};
+#[cfg(unix)]
+use std::io::Write as _;
+use std::io::{self, IsTerminal as _};
 
 use anyhow::{Context as _, Result, bail};
 

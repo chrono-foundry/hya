@@ -181,13 +181,25 @@ impl SdkLayout {
 
     // A matching first line cannot rule out a second copy from another source.
     pub(super) fn check_tree(self, root: &Path, tree: &str) -> Result<()> {
+        // Cargo prints OS separators and the SDK root may be a verbatim
+        // (`\\?\C:\…`) canonical path on Windows; compare normalized spellings.
+        fn normalized(text: &str) -> String {
+            let flat = text.replace('\\', "/");
+            flat.strip_prefix("//?/UNC/")
+                .map(|rest| format!("//{rest}"))
+                .or_else(|| flat.strip_prefix("//?/").map(str::to_owned))
+                .unwrap_or(flat)
+        }
         for &name in CURRENT {
             let prefix = format!("{name} v");
-            let path = format!(" ({})|", root.join("crates").join(name).display());
+            let path = format!(
+                " ({})|",
+                normalized(&root.join("crates").join(name).display().to_string())
+            );
             let mut found = false;
             for line in tree.lines().filter(|line| line.starts_with(&prefix)) {
                 ensure!(
-                    self.crates().contains(&name) && line.contains(&path),
+                    self.crates().contains(&name) && normalized(line).contains(&path),
                     "unexpected source for SDK crate {name}"
                 );
                 found = true;

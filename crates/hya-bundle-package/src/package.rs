@@ -1,6 +1,9 @@
 //! Stage, inspect and produce portable bundle archives for a particular target.
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -162,8 +165,13 @@ pub fn stage_package(src_p: &Path, root: &Path) -> Result<StagedPackage, BundleE
             Err(e) => return Err(io_err(&fd, e)),
         }
         let bd = root.join(format!("{BUILD_PFX}{pid}-{seq}"));
-        match DirBuilder::new().mode(0o700).create(&bd) {
+        #[cfg(unix)]
+        let created = DirBuilder::new().mode(0o700).create(&bd);
+        #[cfg(not(unix))]
+        let created = DirBuilder::new().create(&bd);
+        match created {
             Ok(()) => {
+                #[cfg(unix)]
                 if let Err(e) = fs::set_permissions(&bd, Permissions::from_mode(0o700)) {
                     let _ = fs::remove_dir(&bd);
                     return Err(io_err(&bd, e));
@@ -174,38 +182,59 @@ pub fn stage_package(src_p: &Path, root: &Path) -> Result<StagedPackage, BundleE
             Err(e) => return Err(io_err(&bd, e)),
         }
     };
-    let fp = bdir.join(STAGED_FILE);
-    let file = match OpenOptions::new()
+    if fs::symlink_metadata(&fdir).is_ok() {
+        return Err(io_err(&fdir, "staged directory already exists"));
+    }
+    // Windows cannot rename a directory that contains an open/locked file,
+    // so there the publish rename happens before the staged file is opened;
+    // Unix keeps the open-then-rename order (rename is atomic there either way).
+    #[cfg(windows)]
+    io_at(&fdir, fs::rename(&bdir, &fdir))?;
+    let sdir = if cfg!(windows) {
+        fdir.clone()
+    } else {
+        bdir.clone()
+    };
+    let fp = sdir.join(STAGED_FILE);
+    #[cfg(unix)]
+    let opened = OpenOptions::new()
         .create_new(true)
         .read(true)
         .write(true)
         .mode(0o600)
-        .open(&fp)
-    {
+        .open(&fp);
+    #[cfg(not(unix))]
+    let opened = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&fp);
+    let file = match opened {
         Ok(f) => f,
         Err(e) => {
-            let _ = fs::remove_dir(&bdir);
+            let _ = fs::remove_dir(&sdir);
             return Err(io_err(&fp, e));
         }
     };
     let mut st = StagedPackage {
-        dir: bdir,
+        dir: sdir,
         file_path: fp.clone(),
         file: Some(file),
     };
     let f = st.file_mut()?;
+    #[cfg(unix)]
     io_at(&fp, f.set_permissions(Permissions::from_mode(0o600)))?;
     match f.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Err(io_err(&fp, "staged file locked")),
         Err(TryLockError::Error(e)) => return Err(io_err(&fp, e)),
     }
-    if fs::symlink_metadata(&fdir).is_ok() {
-        return Err(io_err(&fdir, "staged directory already exists"));
+    #[cfg(not(windows))]
+    {
+        io_at(&fdir, fs::rename(&st.dir, &fdir))?;
+        st.dir = fdir;
+        st.file_path = st.dir.join(STAGED_FILE);
     }
-    io_at(&fdir, fs::rename(&st.dir, &fdir))?;
-    st.dir = fdir;
-    st.file_path = st.dir.join(STAGED_FILE);
     let (mut src, lim, sp) = (
         io_at(src_p, File::open(src_p))?,
         PUBLIC_PACKAGE_MAX_BYTES as u64,
@@ -310,6 +339,11 @@ pub fn validate_native_library_bytes(bytes: &[u8], target: &str) -> io::Result<(
         }
         Some(("x86_64", "apple-darwin")) => mach_dylib(bytes, 0x0100_0007),
         Some(("aarch64", "apple-darwin")) => mach_dylib(bytes, 0x0100_000c),
+        Some((arch, os)) if os.contains("windows") => match arch {
+            "x86_64" => pe_dylib(bytes, 0x8664),
+            "aarch64" => pe_dylib(bytes, 0xaa64),
+            _ => false,
+        },
         _ => false,
     };
     if ok {
@@ -320,6 +354,26 @@ pub fn validate_native_library_bytes(bytes: &[u8], target: &str) -> io::Result<(
             format!("expected native library for {target}"),
         ))
     }
+}
+fn pe_dylib(bytes: &[u8], machine: u16) -> bool {
+    if bytes.len() < 64 || !bytes.starts_with(b"MZ") {
+        return false;
+    }
+    let Some(pe) = bytes
+        .get(0x3c..0x40)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+        .and_then(|o| usize::try_from(o).ok())
+    else {
+        return false;
+    };
+    let Some(end) = pe.checked_add(6) else {
+        return false;
+    };
+    let Some(hdr) = bytes.get(pe..end) else {
+        return false;
+    };
+    hdr[..4] == *b"PE\0\0" && u16::from_le_bytes([hdr[4], hdr[5]]) == machine
 }
 fn mach_dylib(bytes: &[u8], cpu: u32) -> bool {
     let (thin, rd): (bool, fn([u8; 4]) -> u32) = match bytes.get(..4) {
@@ -379,8 +433,12 @@ pub fn encode_public_package(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::package_fixture::native_library_fixture;
 
+    // The native fixture synthesizes an ELF/Mach-O library; PE validation is
+    // covered by validate_native_library_bytes unit tests.
+    #[cfg(unix)]
     #[test]
     fn inspect_public_package_bytes_matches_staged_and_validates_native_and_limits() {
         // 1. Static bundle round-trip
@@ -476,6 +534,20 @@ mod tests {
                 limit: "archive bytes"
             })
         ));
+    }
+
+    #[test]
+    fn windows_pe_library_is_accepted_and_wrong_machine_rejected() {
+        // Minimal PE: MZ header, e_lfanew=0x80, PE\0\0 sig, machine field.
+        let mut pe = vec![0u8; 0x88];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert!(validate_native_library_bytes(&pe, "x86_64-pc-windows-msvc").is_ok());
+        assert!(validate_native_library_bytes(&pe, "aarch64-pc-windows-msvc").is_err());
+        assert!(validate_native_library_bytes(b"MZ", "x86_64-pc-windows-msvc").is_err());
+        assert!(validate_native_library_bytes(&pe, "x86_64-unknown-linux-gnu").is_err());
     }
 
     #[test]

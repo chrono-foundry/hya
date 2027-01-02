@@ -272,9 +272,14 @@ fn materialize(bundle: &Bundle) -> Result<DirGuard, CoreError> {
         hya_domain::domain::SessionId::new()
     );
     let root = std::env::temp_dir().join(name);
-    let mut b = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    let b = {
+        // `mode()` below needs `&mut` on Unix only.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
     b.create(&root)
         .map_err(|e| invalid("create private bundle directory", e))?;
     let guard = DirGuard(Some(root.clone()));
@@ -315,29 +320,7 @@ fn materialize(bundle: &Bundle) -> Result<DirGuard, CoreError> {
 }
 
 fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("tee")
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .map_err(|e| invalid("start bundle executable writer", e))?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(|| CoreError::Invalid("writer has no stdin".into()))
-        .and_then(|mut s| {
-            s.write_all(bytes)
-                .map_err(|e| invalid("write bundle executable", e))
-        });
-    let status = child
-        .wait()
-        .map_err(|e| invalid("wait for bundle executable writer", e))?;
-    written?;
-    if !status.success() {
-        return Err(invalid("bundle executable writer failed", status));
-    }
+    std::fs::write(path, bytes).map_err(|e| invalid("write bundle executable", e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

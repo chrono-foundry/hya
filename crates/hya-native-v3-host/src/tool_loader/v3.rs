@@ -4,73 +4,50 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::bundle::{Bundle, PreparedRuntimeKind};
-#[cfg(unix)]
 use crate::bundle::{PreparedNativeCapability, PreparedResource};
 use hya_native_v3_wire::ffi;
 mod failure;
-#[cfg(unix)]
 mod library_cache;
 mod loaded;
 pub(crate) use failure::V3Failure;
 pub use failure::V3LoadError;
-#[cfg(unix)]
 pub use loaded::LazyV3Loader;
 pub use loaded::LoadedV3;
 
-#[cfg(unix)]
 mod bus;
-#[cfg(unix)]
 mod completions;
-#[cfg(unix)]
 mod control;
-#[cfg(unix)]
 mod exports;
-#[cfg(unix)]
 mod generation;
-#[cfg(unix)]
 mod host_services;
-#[cfg(unix)]
 #[path = "v3/handshake.rs"]
 mod platform;
-#[cfg(unix)]
 mod rpc;
-#[cfg(unix)]
 mod scope;
 
-#[cfg(unix)]
 pub use scope::BusLayer;
 
-#[cfg(unix)]
 use hya_native_v3_transport::conduit;
 use hya_native_v3_transport::payload;
 
-#[cfg(unix)]
 pub use bus::{BUS_INTERFACE, BusCallPort, BusContext, BusFrame, BusHost};
-#[cfg(unix)]
 pub use completions::ToolBatchMetrics;
-#[cfg(unix)]
 pub use conduit::{Conduit, ConduitEnd, ConduitItem, Conduits, raw as conduit_raw};
-#[cfg(unix)]
 pub use exports::{NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducers_lazy};
-#[cfg(unix)]
 pub use generation::TEARDOWN_DEADLINE;
-#[cfg(unix)]
 pub use generation::{ShutdownReport, V3Client};
 pub use host_services::{
     PACKET_INLINE_TEXT_BUDGET, PreparedApi, PreparedApiReply, RUNTIME_HOST_INTERFACES,
-    decode_v3_event, encode_v3_message, encode_v3_message_with_budget, runtime_host_rpc,
-    runtime_host_rpc_with_events, runtime_host_rpc_with_ports, wire_model_ref,
+    decode_v3_event, encode_v3_message, encode_v3_message_with_budget, wire_model_ref,
 };
-#[cfg(unix)]
-pub use host_services::{decode_v3_message, wire_actor_claim};
-#[cfg(unix)]
+pub use host_services::{
+    decode_v3_message, runtime_host_rpc, runtime_host_rpc_with_events, runtime_host_rpc_with_ports,
+    wire_actor_claim,
+};
 pub use host_services::{event_kind as v3_event_kind, wire_finish_cause};
 pub use payload::Payload;
-#[cfg(unix)]
 pub use payload::{Attachment, Slab, Slabs};
-#[cfg(unix)]
 pub use rpc::directory::with_bus;
-#[cfg(unix)]
 pub use rpc::{
     Call, CallOptions, EventStager, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply,
     reserve_v3_scope_token,
@@ -130,7 +107,6 @@ pub fn is_v3_bundle(bundle: &Bundle) -> bool {
     })
 }
 
-#[cfg(unix)]
 fn v3_library_resource(bundle: &Bundle) -> Result<(&PreparedResource, &str, bool), V3Failure> {
     let rt = bundle.runtime().filter(|_| is_v3_bundle(bundle));
     let lib = rt
@@ -154,7 +130,6 @@ fn v3_library_resource(bundle: &Bundle) -> Result<(&PreparedResource, &str, bool
 /// Whether a v3 bundle's native library is available inline, mapped, or in cache.
 /// `cache_dir` is the extraction directory of the registry that owns the bundle.
 /// Without one, the caches of standalone packages are searched.
-#[cfg(unix)]
 #[must_use]
 pub fn has_v3_library_available(bundle: &Bundle, cache_dir: Option<&std::path::Path>) -> bool {
     let Ok((res, sha, _)) = v3_library_resource(bundle) else {
@@ -170,26 +145,17 @@ pub fn has_v3_library_available(bundle: &Bundle, cache_dir: Option<&std::path::P
 
 /// Stage and negotiate a v3 bundle's embedded library with a minimal host.
 pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
-    #[cfg(unix)]
-    {
-        let mut rpc = runtime_host_rpc(
-            &bundle.identity().id,
-            Arc::new(crate::tool::host_runtime::NoHost),
-            None,
-        );
-        rpc.interfaces.push(BUS_INTERFACE);
-        load_bundle_v3_with_host(bundle, None, rpc)
-    }
-    #[cfg(not(unix))]
-    Err(V3LoadError {
-        bundle: bundle.identity().id.clone(),
-        failure: V3Failure::Library("ABI v3 dynamic loading requires Unix".into()),
-    })
+    let mut rpc = runtime_host_rpc(
+        &bundle.identity().id,
+        Arc::new(crate::tool::host_runtime::NoHost),
+        None,
+    );
+    rpc.interfaces.push(BUS_INTERFACE);
+    load_bundle_v3_with_host(bundle, None, rpc)
 }
 
 /// Stage and negotiate a bundle with application-supplied reverse RPCs.
 /// `cache_dir` is the extraction directory of the registry that owns the bundle.
-#[cfg(unix)]
 pub fn load_bundle_v3_with_host(
     bundle: &Bundle,
     cache_dir: Option<&std::path::Path>,

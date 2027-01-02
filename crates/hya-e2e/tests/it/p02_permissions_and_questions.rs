@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::common::{
-    BackendExt as _, E2eEnv, E2eEnvBuilder, E2eError, EnvExt as _, FakeExt as _, text_step,
-    tool_step, unique_temp_dir,
+    BackendExt as _, E2eEnv, E2eEnvBuilder, E2eError, EnvExt as _, FakeExt as _, make_executable,
+    text_step, tool_step, unique_temp_dir,
 };
 use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::SessionId;
@@ -376,10 +376,10 @@ async fn create_session_at(env: &E2eEnv, workdir: &Path, agent: &str) -> Session
         .unwrap()
 }
 
+#[cfg(unix)] // fake-git fixture is a `/bin/sh` script put first on `PATH`
 #[tokio::test]
 async fn batch_scheduling_leaves_other_sessions_free_during_shell() {
     use hya_native_v3_wire::domain::Event;
-    use std::os::unix::fs::PermissionsExt as _;
 
     let fixture = TempDir::new("batch-shell");
     let git_log = fixture.path().join("git-status");
@@ -393,7 +393,7 @@ export PATH="$HYA_TEST_ORIGINAL_PATH"
 exec git "$@"
 "#,
     );
-    std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(&git).unwrap();
     let path = std::env::var("PATH").unwrap();
     let env = E2eEnvBuilder::new()
         .bare(true)

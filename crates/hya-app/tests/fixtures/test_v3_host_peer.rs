@@ -1,4 +1,6 @@
 //! The test client and endpoint use the published v3 bundle runtime and C ABI.
+// Unix-only native peer fixture (the v3 bundle runtime entry is unix-gated); empty crate elsewhere.
+#![cfg(unix)]
 #![allow(missing_docs, clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};

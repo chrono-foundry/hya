@@ -28,11 +28,7 @@ pub(super) fn host_info() -> HostInfo {
 }
 
 pub(super) fn py_spec(id: &str, script: &str) -> PluginSpec {
-    crate::plugin::spec(
-        id,
-        vec!["python3".to_string(), "-c".to_string(), script.to_string()],
-        4000,
-    )
+    crate::plugin::spec(id, crate::common::python_command(&["-c", script]), 4000)
 }
 
 pub(super) fn ctx_with(session: SessionId, workdir: &str) -> ToolCtx {

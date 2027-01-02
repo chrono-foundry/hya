@@ -1314,7 +1314,7 @@ fn migrate_preflight_path_traversal_symlink_and_encoding_safety() -> Result<()> 
         let cycle_cmds = fx.home.join(".claude/commands");
         fs::create_dir_all(cycle_cmds.join("sub"))?;
         fs::write(cycle_cmds.join("sub/good.md"), "hello\n")?;
-        std::os::unix::fs::symlink(&cycle_cmds, cycle_cmds.join("sub/loop"))?;
+        crate::common::symlink_dir(&cycle_cmds, cycle_cmds.join("sub/loop"))?;
         assert!(
             hya_backend::migrate::first_run_migration_hint(Some(&fx.home), Some(&fx.project))
                 .as_deref()
@@ -1345,7 +1345,7 @@ fn migrate_preflight_path_traversal_symlink_and_encoding_safety() -> Result<()> 
         fs::write(src_cmds.join("deploy.md"), "deploy\n")?;
         let dst_cfg = fx_sym.hya_home.join("config");
         fs::create_dir_all(&dst_cfg)?;
-        std::os::unix::fs::symlink(
+        crate::common::symlink_dir(
             fx_sym.home.join(".claude/commands"),
             dst_cfg.join("commands"),
         )?;
@@ -1358,7 +1358,7 @@ fn migrate_preflight_path_traversal_symlink_and_encoding_safety() -> Result<()> 
         );
         fs::remove_file(dst_cfg.join("commands"))?;
         fs::create_dir_all(dst_cfg.join("commands"))?;
-        std::os::unix::fs::symlink(&src_cmds, dst_cfg.join("commands/ops"))?;
+        crate::common::symlink_dir(&src_cmds, dst_cfg.join("commands/ops"))?;
         assert!(
             !fx_sym
                 .run(&["migrate", "--from", "claude"])?
@@ -1370,7 +1370,7 @@ fn migrate_preflight_path_traversal_symlink_and_encoding_safety() -> Result<()> 
         let src_skills = fx_sym.home.join(".pi/agent/skills");
         fs::create_dir_all(src_skills.join("s1"))?;
         fs::write(src_skills.join("s1/SKILL.md"), "skill body\n")?;
-        std::os::unix::fs::symlink(&src_skills, dst_cfg.join("skills"))?;
+        crate::common::symlink_dir(&src_skills, dst_cfg.join("skills"))?;
         let before_pi = snapshot_tree(&fx_sym.home.join(".pi"))?;
         assert!(!fx_sym.run(&["migrate", "--from", "pi"])?.status.success());
         assert_eq!(before_pi, snapshot_tree(&fx_sym.home.join(".pi"))?);

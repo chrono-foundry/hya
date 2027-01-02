@@ -302,8 +302,22 @@ pub(crate) fn remove_provider(provider_id: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Remote catalogs are off when the offline-catalogs initializer ran, and in
+/// every test binary: that initializer is registered only for Linux/macOS
+/// (`.init_array` / `__mod_init_func`), so on Windows it never sets the env
+/// var. `cfg!(test)` names exactly the test binaries; the private-home
+/// opt-in (`isolated_home_with_catalogs`) keeps cached catalogs in its child.
+fn catalogs_disabled() -> bool {
+    if std::env::var_os("HYA_DISABLE_MODELS_FETCH").is_some_and(|v| v == "1") {
+        return true;
+    }
+    cfg!(test)
+        && !(std::env::var_os("HYA_TEST_PRIVATE_HOME_CASE").is_some()
+            && std::env::var_os("HYA_TEST_CACHED_CATALOGS").is_some_and(|v| v == "1"))
+}
+
 fn catalog_path(file: &str, enabled: bool, ttl_hours: u64) -> Option<(PathBuf, Duration)> {
-    if !enabled || std::env::var_os("HYA_DISABLE_MODELS_FETCH").is_some_and(|v| v == "1") {
+    if !enabled || catalogs_disabled() {
         return None;
     }
     Some((

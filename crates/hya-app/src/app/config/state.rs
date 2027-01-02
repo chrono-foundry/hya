@@ -11,15 +11,22 @@ pub fn state_dir_path() -> PathBuf {
 /// Creates `dir` owner-only and narrows existing directories owned by this user.
 /// State directories hold session databases, logs and unauthenticated server URLs.
 fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let metadata = std::fs::metadata(dir)?;
-    // SAFETY: geteuid only reads process attributes.
-    if metadata.mode() & 0o077 != 0 && metadata.uid() == unsafe { libc::geteuid() } {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    // Non-Unix (e.g. Windows): rely on the per-user profile ACL instead of
+    // Unix modes/ownership; a plain recursive create is the fallback.
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let metadata = std::fs::metadata(dir)?;
+        // SAFETY: geteuid only reads process attributes.
+        if metadata.mode() & 0o077 != 0 && metadata.uid() == unsafe { libc::geteuid() } {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }

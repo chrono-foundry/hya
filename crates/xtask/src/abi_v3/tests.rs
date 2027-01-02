@@ -186,8 +186,17 @@ fn rejects_breaking_proto_and_c_edits() {
 
 #[test]
 fn compatible_additions_and_ledger_validation() {
+    // Stock Windows has no `cc` driver; the C layout gate still runs
+    // wherever a compiler exists (and via the xtask abi command).
+    let run_c = !(cfg!(windows)
+        && std::process::Command::new("cc")
+            .arg("--version")
+            .output()
+            .is_err());
     let f = Fixture::new();
-    let (interfaces, methods) = check(f.0.path(), BASELINE).unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let bytes = crate::gen_native::compile_descriptor(f.0.path(), staging.path()).unwrap();
+    let (interfaces, methods) = check_with_descriptor(f.0.path(), BASELINE, &bytes, run_c).unwrap();
     f.replace(
         HOST,
         "  optional uint64 next_after = 2;",
@@ -209,7 +218,7 @@ fn compatible_additions_and_ledger_validation() {
         ifaces.push(json!({"name": "hya.native.v3.provider.AddedInterface", "id": 204, "revision": 1, "introduced_in": "0.55.0", "methods": [{"name": "AddedRpc", "id": 1, "revision": 1, "introduced_in": "0.55.0"}]}));
     });
     assert_eq!(
-        check_with_descriptor(f.0.path(), BASELINE, &added_desc, true).unwrap(),
+        check_with_descriptor(f.0.path(), BASELINE, &added_desc, run_c).unwrap(),
         (interfaces + 1, methods + 2)
     );
 

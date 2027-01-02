@@ -152,7 +152,10 @@ async fn direct_shell_runs_command_records_artifact_and_binding() {
         &engine,
         session,
         &agent,
-        "python3 -c 'import sys; sys.stdout.write(\"direct-shell-ok\" + \"A\" * 51201)'".into(),
+        format!(
+            "{} -c 'import sys; sys.stdout.write(\"direct-shell-ok\" + \"A\" * 51201)'",
+            crate::common::python_shell_prefix()
+        ),
         CancellationToken::new(),
     )
     .await
@@ -455,7 +458,10 @@ async fn direct_shell_caps_oversized_post_hook_coding_envelope() {
             &engine,
             session,
             &agent,
-            "python3 -c 'import sys; sys.stdout.write(\"A\" * 51201)'".into(),
+            format!(
+                "{} -c 'import sys; sys.stdout.write(\"A\" * 51201)'",
+                crate::common::python_shell_prefix()
+            ),
             CancellationToken::new(),
         ),
     )

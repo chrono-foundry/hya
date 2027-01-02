@@ -2,7 +2,10 @@
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering, mpsc};
@@ -130,6 +133,17 @@ impl BackendProcess {
     /// Stop the backend gracefully and return its exit status.
     pub fn shutdown(&mut self) -> Option<ExitStatus> {
         let (mut proc, readers) = self.child.take()?;
+        // Windows has no SIGTERM: ask the daemon itself to stop (control
+        // socket), which exits 0; Ctrl-Break would kill it by default
+        // disposition (0xC000013A) since the graceful handler is the CLI's.
+        #[cfg(windows)]
+        {
+            let mut stop = self.std_command();
+            stop.args(["--db"])
+                .arg(self.root.join("sessions.db"))
+                .args(["server", "stop"]);
+            let _ = stop.output();
+        }
         let status = terminate_group(&mut proc, Duration::from_secs(1));
         for r in readers {
             let _ = r.join();
@@ -176,12 +190,21 @@ fn redact_stderr(line: &str) -> &str {
     }
 }
 
+/// Put the child in its own process group (unix) / process group (windows)
+/// so [`terminate_group`] can tear down the whole tree.
+fn set_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    {
+        // CREATE_NEW_PROCESS_GROUP = 0x0000_0200
+        cmd.creation_flags(0x0000_0200);
+    }
+}
+
 fn spawn_child(cmd: &mut Command, timeout: Duration) -> Result<Spawned, E2eError> {
-    let mut proc = cmd
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    set_process_group(cmd);
+    let mut proc = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (Some(stdout), Some(stderr)) = (proc.stdout.take(), proc.stderr.take()) else {
         terminate_group(&mut proc, Duration::ZERO);
         return Err(E2eError::Msg("missing piped output".into()));
@@ -224,6 +247,7 @@ fn spawn_child(cmd: &mut Command, timeout: Duration) -> Result<Spawned, E2eError
     Err(E2eError::Msg(format!("{err}; stderr={log}")))
 }
 
+#[cfg(unix)]
 fn terminate_group(child: &mut Child, grace: Duration) -> Option<ExitStatus> {
     let pid = child.id() as libc::pid_t;
     unsafe {
@@ -240,6 +264,25 @@ fn terminate_group(child: &mut Child, grace: Duration) -> Option<ExitStatus> {
     }
     unsafe {
         libc::kill(-pid, libc::SIGKILL);
+    }
+    status.or_else(|| child.wait().ok())
+}
+
+#[cfg(windows)]
+fn terminate_group(child: &mut Child, grace: Duration) -> Option<ExitStatus> {
+    // Fallback only (graceful stop goes through `hya server stop` in
+    // `shutdown`): give the child the grace period, then kill it.
+    let deadline = Instant::now() + grace;
+    let mut status = None;
+    while status.is_none() {
+        match child.try_wait() {
+            Ok(Some(e)) => status = Some(e),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => break,
+        }
+    }
+    if status.is_none() {
+        let _ = child.kill();
     }
     status.or_else(|| child.wait().ok())
 }
@@ -299,28 +342,37 @@ fn resolve_bin(
             return canon(PathBuf::from(raw));
         }
     }
+    let bin = format!("hya{}", std::env::consts::EXE_SUFFIX);
     if let Some(d) = target.filter(|d| !d.is_empty()) {
-        let p = PathBuf::from(d).join("debug/hya");
+        let p = PathBuf::from(d).join("debug").join(&bin);
         if p.is_file() {
             return canon(p);
         }
     }
-    canon(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hya"))
+    canon(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(bin),
+    )
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
+    #[cfg(unix)]
     struct FixtureDir(PathBuf);
+    #[cfg(unix)]
     impl Drop for FixtureDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(unix)]
     fn wait_line(
         lines: &Arc<Mutex<Vec<String>>>,
         prefix: &str,
@@ -366,68 +418,75 @@ mod tests {
             mpsc::TryRecvError::Disconnected
         );
 
-        let fixture = FixtureDir(unique_temp_dir("hya-e2e-unit").unwrap());
-        let pid_file = fixture.0.join("pid");
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "echo $$ > \"$1\"; exec sleep 10", "fixture"])
-            .arg(&pid_file);
-        let started = Instant::now();
-        let Err(E2eError::Msg(error)) = spawn_child(&mut cmd, Duration::from_millis(500)) else {
-            panic!("silent child must fail readiness");
-        };
-        assert!(
-            error.contains("timeout waiting for listen line")
-                && started.elapsed() < Duration::from_secs(2)
-        );
-        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
+        // The /bin/sh sleeper and fake-binary script fixtures below are
+        // unix-only; the portable resolve/readiness asserts above (and the
+        // real-binary check below) still run on windows.
+        #[cfg(unix)]
+        {
+            let fixture = FixtureDir(unique_temp_dir("hya-e2e-unit").unwrap());
+            let pid_file = fixture.0.join("pid");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "echo $$ > \"$1\"; exec sleep 10", "fixture"])
+                .arg(&pid_file);
+            let started = Instant::now();
+            let Err(E2eError::Msg(error)) = spawn_child(&mut cmd, Duration::from_millis(500))
+            else {
+                panic!("silent child must fail readiness");
+            };
+            assert!(
+                error.contains("timeout waiting for listen line")
+                    && started.elapsed() < Duration::from_secs(2)
+            );
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
 
-        let binary = fixture.0.join("hya-fixture");
-        std::fs::write(&binary, "#!/bin/sh\nset -eu\nif [ -f \"$HOME/started\" ]; then p=reopen; port=12346; else : > \"$HOME/started\"; p=start; port=12345; fi\nprintf 'hya server listening on http://127.0.0.1:%s\\n' \"$port\"\nwhile [ ! -f \"$HOME/go-$p\" ]; do sleep 0.01; done\nprintf 'stderr after %s\\n' \"$p\" >&2\nexec sleep 10\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut fake_be = BackendProcess::headless(&BackendSpec {
-            binary: binary.clone(),
-            fake_base_url: "http://127.0.0.1:1".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        fake_be.reopen().unwrap();
-        assert_eq!(fake_be.url, "http://127.0.0.1:12345");
-        let home = fake_be.root.join("home");
-        std::fs::write(home.join("go-start"), "").unwrap();
-        assert!(
-            wait_line(
-                &fake_be.stderr,
-                "stderr after start",
-                Duration::from_secs(5)
-            )
-            .is_some()
-        );
-        let old_pid = fake_be.pid();
-        fake_be.reopen().unwrap();
-        assert_ne!(fake_be.pid(), old_pid);
-        assert_eq!(fake_be.url, "http://127.0.0.1:12346");
-        std::fs::write(home.join("go-reopen"), "").unwrap();
-        assert!(
-            wait_line(
-                &fake_be.stderr,
-                "stderr after reopen",
-                Duration::from_secs(5)
-            )
-            .is_some()
-        );
-        assert!(wait_line(&fake_be.stderr, "stderr after start", Duration::ZERO).is_none());
+            let binary = fixture.0.join("hya-fixture");
+            std::fs::write(&binary, "#!/bin/sh\nset -eu\nif [ -f \"$HOME/started\" ]; then p=reopen; port=12346; else : > \"$HOME/started\"; p=start; port=12345; fi\nprintf 'hya server listening on http://127.0.0.1:%s\\n' \"$port\"\nwhile [ ! -f \"$HOME/go-$p\" ]; do sleep 0.01; done\nprintf 'stderr after %s\\n' \"$p\" >&2\nexec sleep 10\n").unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut fake_be = BackendProcess::headless(&BackendSpec {
+                binary: binary.clone(),
+                fake_base_url: "http://127.0.0.1:1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            fake_be.reopen().unwrap();
+            assert_eq!(fake_be.url, "http://127.0.0.1:12345");
+            let home = fake_be.root.join("home");
+            std::fs::write(home.join("go-start"), "").unwrap();
+            assert!(
+                wait_line(
+                    &fake_be.stderr,
+                    "stderr after start",
+                    Duration::from_secs(5)
+                )
+                .is_some()
+            );
+            let old_pid = fake_be.pid();
+            fake_be.reopen().unwrap();
+            assert_ne!(fake_be.pid(), old_pid);
+            assert_eq!(fake_be.url, "http://127.0.0.1:12346");
+            std::fs::write(home.join("go-reopen"), "").unwrap();
+            assert!(
+                wait_line(
+                    &fake_be.stderr,
+                    "stderr after reopen",
+                    Duration::from_secs(5)
+                )
+                .is_some()
+            );
+            assert!(wait_line(&fake_be.stderr, "stderr after start", Duration::ZERO).is_none());
+        }
 
         let real = default_backend_bin();
         if real.is_file() {
@@ -442,14 +501,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn spawn_child_redacts_relay_link_in_readiness_error() {
+    #[cfg(unix)]
+    fn relay_fixture_command() -> Command {
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
             "printf 'hya relay link: hya://relay.example.invalid/room1#secret-token-xyz\\nother diag\\n' >&2; exit 1",
         ]);
-        let err = match spawn_child(&mut cmd, Duration::from_secs(2)) {
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn relay_fixture_command() -> Command {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Error.WriteLine('hya relay link: hya://relay.example.invalid/room1#secret-token-xyz'); [Console]::Error.WriteLine('other diag'); exit 1",
+        ]);
+        cmd
+    }
+
+    #[test]
+    fn spawn_child_redacts_relay_link_in_readiness_error() {
+        let mut cmd = relay_fixture_command();
+        #[cfg(unix)]
+        let timeout = Duration::from_secs(2);
+        #[cfg(windows)]
+        let timeout = Duration::from_secs(10);
+        let err = match spawn_child(&mut cmd, timeout) {
             Ok(_) => panic!("expected readiness failure"),
             Err(e) => e.to_string(),
         };

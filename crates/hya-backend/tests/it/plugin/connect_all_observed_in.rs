@@ -75,7 +75,7 @@ async fn connect_fixture(mode: &str) -> (PathBuf, PathBuf, PluginHost) {
     let spec = crate::plugin::spec(
         "cwd-fixture",
         // The relative command only resolves when the child's cwd is `script_dir`.
-        vec!["python3".to_string(), "script.py".to_string()],
+        crate::common::python_command(&["script.py"]),
         3000,
     );
 

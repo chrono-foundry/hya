@@ -1987,11 +1987,10 @@ struct PidFile(PathBuf);
 impl Drop for PidFile {
     fn drop(&mut self) {
         if let Ok(pid) = std::fs::read_to_string(&self.0)
-            && let Ok(pid) = pid.trim().parse::<libc::pid_t>()
+            && let Ok(pid) = pid.trim().parse::<i32>()
             && pid > 0
         {
-            // SAFETY: positive PID belongs to the test's command.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            crate::common::kill_process(pid);
         }
     }
 }
@@ -2001,11 +2000,10 @@ struct BashGroupFile(PathBuf);
 impl Drop for BashGroupFile {
     fn drop(&mut self) {
         if let Ok(pid) = std::fs::read_to_string(&self.0)
-            && let Ok(pid) = pid.trim().parse::<libc::pid_t>()
+            && let Ok(pid) = pid.trim().parse::<i32>()
             && pid > 0
         {
-            // SAFETY: positive group ID belongs to the test's command.
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
+            crate::common::kill_process_group(pid);
         }
     }
 }
@@ -2036,8 +2034,8 @@ async fn bash_stops_capture_writers_after_the_shell_exits() {
         Duration::from_secs(5),
         bash.execute(
             &ctx,
-            json!({"command": r#"
-python3 -c '
+            json!({"command": format!(r#"
+{} -c '
 import os, time
 while not os.path.exists("write"):
     time.sleep(0.01)
@@ -2047,7 +2045,7 @@ for _ in range(64):
 time.sleep(30)
 ' & echo $! > writer.pid
 echo started
-"#}),
+"#, crate::common::python_shell_prefix())}),
         ),
     )
     .await
@@ -2070,7 +2068,8 @@ async fn bash_stops_separate_group_writer(background: bool) {
     let pid_file = PidFile(dir.path().join("writer.pid"));
     let bash = builtin_tool("bash");
     let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-    let writer = r#"python3 -c '
+    let writer = format!(
+        r#"{} -c '
 import os, time
 os.setsid()
 with open("writer.tmp", "w") as f:
@@ -2082,7 +2081,9 @@ chunk = b"x" * 16384
 for _ in range(64):
     os.write(1, chunk)
 time.sleep(30)
-'"#;
+'"#,
+        crate::common::python_shell_prefix()
+    );
     let command = if background {
         format!("{writer} & while [ ! -f writer.pid ]; do sleep 0.01; done; echo started")
     } else {
@@ -2113,7 +2114,9 @@ time.sleep(30)
 async fn bash_closes_pipes_passed_to_a_preexisting_daemon() {
     for stop in ["cap", "timeout"] {
         let dir = super::support::TestDir::new("kernel-tool");
-        let mut daemon = tokio::process::Command::new("python3")
+        let python = crate::common::python_prefix();
+        let mut daemon = tokio::process::Command::new(&python[0])
+            .args(&python[1..])
             .kill_on_drop(true)
             .current_dir(dir.path())
             .args([
@@ -2150,15 +2153,15 @@ with socket.socket(socket.AF_UNIX) as s:
         let result = tool_ok!(
             builtin_tool("bash"),
             &ctx,
-            json!({"timeout": if stop == "cap" { 8 } else { 1 }, "command": r#"
-python3 -c '
+            json!({"timeout": if stop == "cap" { 8 } else { 1 }, "command": format!(r#"
+{} -c '
 import array, socket
 with socket.socket(socket.AF_UNIX) as s:
     s.connect("sock")
     s.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [1]))])
 '
 sleep 30
-"#})
+"#, crate::common::python_shell_prefix())})
         );
         if stop == "cap" {
             assert!(result["status"].is_string(), "{result}");
@@ -2188,13 +2191,14 @@ async fn bash_stops_detached_writers_on_timeout_and_cancellation() {
         let ctx = tool_ctx(dir.path(), &cancel);
         let bash = builtin_tool("bash");
         let command = format!(
-            r#"{launcher} python3 -c '
+            r#"{launcher} {} -c '
 import os, time
 {setup}
 open("writer.tmp", "w").write(str(os.getpid()))
 os.rename("writer.tmp", "writer.pid")
 time.sleep(30)
-'; echo finished"#
+'; echo finished"#,
+            crate::common::python_shell_prefix()
         );
         let call = bash.execute(
             &ctx,
@@ -2222,7 +2226,8 @@ async fn bash_closes_pipes_to_nondumpable_writers(cap_bytes: u64) {
     for background in [false, true] {
         let dir = super::support::TestDir::new("kernel-tool");
         let pid_file = PidFile(dir.path().join("writer.pid"));
-        let writer = r#"setsid python3 -c '
+        let writer = format!(
+            r#"setsid {} -c '
 import ctypes, os, time
 assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
 open("writer.tmp", "w").write(str(os.getpid()))
@@ -2238,7 +2243,9 @@ except BrokenPipeError:
     open("pipe.closed", "w").close()
 else:
     time.sleep(30)
-'"#;
+'"#,
+            crate::common::python_shell_prefix()
+        );
         let command = if background {
             format!("{writer} & while [ ! -f writer.pid ]; do sleep 0.01; done; echo started")
         } else {
@@ -2377,6 +2384,7 @@ async fn bash_timeout_and_cancellation_ignore_files_on_stalled_fuse() {
 }
 
 /// `path` and its parent directory grant no group or other access.
+#[cfg(unix)]
 fn assert_owner_only(path: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     for p in [path, path.parent().unwrap()] {
@@ -2385,6 +2393,8 @@ fn assert_owner_only(path: &Path) {
     }
 }
 
+// Unix-only: asserts owner-only mode bits on spilled output.
+#[cfg(unix)]
 #[tokio::test]
 async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
     for link in [".hya", ".hya/tool-output"] {
@@ -2398,7 +2408,7 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
         };
         std::fs::create_dir_all(&redirected).unwrap();
         std::fs::write(redirected.join("tool_1_1_0.txt"), "old").unwrap();
-        std::os::unix::fs::symlink(target.path(), dir.path().join(link)).unwrap();
+        crate::common::symlink_dir(target.path(), dir.path().join(link)).unwrap();
 
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
         let result = tool_ok!(
@@ -2431,10 +2441,10 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
         let dir = super::support::TestDir::new("kernel-tool");
         let target = super::support::TestDir::new("kernel-tool-target");
         match link {
-            Some(".hya") => std::os::unix::fs::symlink(target.path(), dir.path().join(".hya")),
+            Some(".hya") => crate::common::symlink_dir(target.path(), dir.path().join(".hya")),
             Some(l) => {
                 std::fs::create_dir(dir.path().join(".hya")).unwrap();
-                std::os::unix::fs::symlink(target.path(), dir.path().join(l))
+                crate::common::symlink_dir(target.path(), dir.path().join(l))
             }
             None => Ok(()),
         }
@@ -2576,6 +2586,8 @@ fn assert_bash_timeout(result: &Value, waited: &str, budget_capped: bool) {
     );
 }
 
+// Unix-only: probes the background shell pid with kill(pid, 0).
+#[cfg(unix)]
 async fn a3_cancel_is_an_observation() {
     let mut round = call("bash", json!({"command": "sleep 30 & echo $! > pid; wait"}));
     round.extend(FakeStep::tool_round(
@@ -2645,6 +2657,8 @@ async fn a3_cancel_is_an_observation() {
     .expect("child process terminated");
 }
 
+// Unix-only: expects the signal exit code (143) from `kill -TERM $$`.
+#[cfg(unix)]
 async fn bash_syntax_exit_codes_and_pythonunbuffered() {
     let bash = builtin_tool("bash");
     let ctx = tool_ctx(Path::new("."), &CancellationToken::new());
@@ -2681,6 +2695,8 @@ async fn bash_syntax_exit_codes_and_pythonunbuffered() {
     }
 }
 
+// Unix-only: probes the background job pid with kill(pid, 0).
+#[cfg(unix)]
 async fn bash_background_and_timeout_validation() {
     // A plain `&` job outlives its shell, and timeout=0 is rejected as an input error.
     let fx = scripted(
@@ -2752,6 +2768,8 @@ async fn bash_background_and_timeout_validation() {
     assert_eq!(tool_errors(&log).len(), 1);
 }
 
+// Unix-only: process-group kill semantics (killpg, ESRCH probe).
+#[cfg(unix)]
 async fn bash_timeout_kills_group_and_returns_partial_output() {
     let schema = builtin_tool("bash").schema();
     assert!(
@@ -2954,6 +2972,8 @@ async fn bash_background_job_list_wait_and_notice() {
     );
 }
 
+// Unix-only: process-group kill semantics (killpg probe).
+#[cfg(unix)]
 async fn bash_background_job_stop_wake_and_subagent_turn_end() {
     let dir = super::support::TestDir::new("bash-bg-stop");
     let store = SessionStore::connect_memory().await.unwrap();
@@ -3296,6 +3316,8 @@ async fn bash_background_job_wait_returns_on_match() {
     tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
 }
 
+// Unix-only: probes the residual pid with kill(pid, 0).
+#[cfg(unix)]
 async fn bash_background_job_finishes_on_shell_exit_lists_residual_and_avoids_false_oom() {
     let dir = super::support::TestDir::new("bash-bg-residual-exit");
     let store = SessionStore::connect_memory().await.unwrap();
@@ -3385,7 +3407,7 @@ async fn bash_background_job_finishes_on_shell_exit_lists_residual_and_avoids_fa
             bash,
             &ctx,
             json!({
-                "command": "python3 -c 'import os, time; os.setsid(); open(\"setsid.pid\", \"w\").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 & while [ ! -s setsid.pid ]; do sleep 0.02; done; echo setsid-main; exit 3",
+                "command": format!("{} -c 'import os, time; os.setsid(); open(\"setsid.pid\", \"w\").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 & while [ ! -s setsid.pid ]; do sleep 0.02; done; echo setsid-main; exit 3", crate::common::python_shell_prefix()),
                 "background": true
             })
         );
@@ -3553,6 +3575,8 @@ async fn bash_wait_cap_respects_run_budget() {
     }
 }
 
+// Unix-only: probes the capped command's pid with kill(pid, 0).
+#[cfg(unix)]
 async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
     let fx = scripted(
         "bash-budget-cap",
@@ -3642,6 +3666,8 @@ async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
     }
 }
 
+// Unix-only: checks session leadership with getsid.
+#[cfg(unix)]
 async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
     // 1. Detached setsid writer does not delay budgeted Bash completion.
     {
@@ -3655,7 +3681,7 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
             bash.execute(
                 &ctx,
                 json!({
-                    "command": "python3 -c 'import os,time; os.setsid(); time.sleep(30)' & echo $! > daemon.pid",
+                    "command": format!("{} -c 'import os,time; os.setsid(); time.sleep(30)' & echo $! > daemon.pid", crate::common::python_shell_prefix()),
                     "timeout": 10
                 }),
             ),
@@ -3764,6 +3790,8 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
     }
 }
 
+// Unix-only: probes background daemon pids with kill(pid, 0).
+#[cfg(unix)]
 async fn budgeted_bash_releases_redirected_background_jobs() {
     for command in [
         "nohup sleep 30 >/dev/null 2>&1 & echo $! > daemon.pid",
@@ -3815,6 +3843,7 @@ async fn budgeted_bash_releases_redirected_background_jobs() {
     }
 }
 
+#[cfg(unix)]
 async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
     use hya_builtins::tools::process_group::BudgetGroup;
     use tokio::{process::Command, time::sleep};
@@ -3867,6 +3896,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn bash_unbudgeted_shutdown_child() {
     use hya_builtins::tools::process_group::BudgetGroup;
@@ -4820,7 +4850,6 @@ async fn file_stamps_survive_reopening_the_database() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart() {
     use std::fs::{self, FileTimes};
-    use std::os::unix::fs::symlink;
 
     // Both sessions use the same engine and scripted provider.
     let queries = (0..7)
@@ -4837,7 +4866,7 @@ async fn independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart
     b.engine = Arc::clone(&a.engine);
     let outside = super::support::TestDir::new("kernel-tool");
     fs::write(outside.path().join("private"), "outside").unwrap();
-    symlink(outside.path(), a.dir.join("link")).unwrap();
+    crate::common::symlink_dir(outside.path(), a.dir.join("link")).unwrap();
     let (old, new) = (a.dir.join("before/f"), a.dir.join("after/f"));
     fs::create_dir(old.parent().unwrap()).unwrap();
     fs::write(&old, "one").unwrap();
@@ -4896,7 +4925,7 @@ async fn independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart
     assert!(
         recovered[3]
             .iter()
-            .any(|s| s.path.ends_with("/offline") && s.size == Some(3))
+            .any(|s| s.path.replace('\\', "/").ends_with("/offline") && s.size == Some(3))
     );
 }
 
@@ -5966,28 +5995,38 @@ async fn kernel_suite_3() {
 async fn kernel_suite_4() {
     read_image_reaches_model_once_live_and_replayed_and_handles_oversized().await;
     large_image_result_stays_below_rewrite_pressure().await;
+    #[cfg(unix)]
     a3_cancel_is_an_observation().await;
 }
 
 #[tokio::test]
 async fn bash_tool_and_background_job_suite() {
+    #[cfg(unix)]
     bash_syntax_exit_codes_and_pythonunbuffered().await;
+    #[cfg(unix)]
     bash_background_and_timeout_validation().await;
+    #[cfg(unix)]
     bash_timeout_kills_group_and_returns_partial_output().await;
     bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown().await;
     bash_background_job_list_wait_and_notice().await;
+    #[cfg(unix)]
     bash_background_job_stop_wake_and_subagent_turn_end().await;
     bash_background_job_tty_input_and_notify().await;
     bash_background_job_wait_returns_on_match().await;
+    #[cfg(unix)]
     bash_background_job_finishes_on_shell_exit_lists_residual_and_avoids_false_oom().await;
 }
 
 #[tokio::test]
 async fn kernel_suite_5() {
     bash_wait_cap_respects_run_budget().await;
+    #[cfg(unix)]
     bash_budget_cap_kills_group_and_refuses_zero_remaining().await;
+    #[cfg(unix)]
     budgeted_bash_detached_writer_and_worker_thread_lifetime().await;
+    #[cfg(unix)]
     budgeted_bash_releases_redirected_background_jobs().await;
+    #[cfg(unix)]
     bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns().await;
 }
 
