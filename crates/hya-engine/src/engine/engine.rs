@@ -98,7 +98,7 @@ pub use {
     crate::engine::catalog_scope::RuntimeCatalogRefresh,
     admission::AdmittedTurn,
     host_runtime::{BACKGROUND_WORK_KEY, StoreHostAdapter},
-    lead::HeadlessLead,
+    lead::{HeadlessLead, HeadlessStatus},
     permission_state::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig},
     scope_work::SessionScopeWorkLease,

@@ -74,7 +74,7 @@ pub(super) struct RoundStart<'a> {
     pub(super) rebind: Option<RebindState<'a>>,
     pub(super) explicit_model: Option<&'a ModelRef>,
     pub(super) explicit_route: Option<&'a ExplicitTurnRoute>,
-    pub(super) ran_known_tool: Option<&'a mut bool>,
+    pub(super) lead: Option<&'a mut super::super::lead::LeadState>,
     pub(super) reserved_step: Option<StepReservation>,
     pub(super) effort_fb: TurnEffortFallback,
     pub(super) turn_gen: &'a RuntimeGeneration,
@@ -93,7 +93,7 @@ impl SessionEngine {
             rebind,
             explicit_model,
             explicit_route,
-            ran_known_tool,
+            lead,
             reserved_step,
             effort_fb,
             turn_gen,
@@ -195,7 +195,7 @@ impl SessionEngine {
             rebind,
             explicit_model,
             explicit_route,
-            ran_known_tool,
+            lead,
             recorded_digests,
             tool_view,
             prompt,
@@ -353,6 +353,24 @@ impl SessionEngine {
             h.s.tool_state.shell_jobs.wait().await;
         }
         let finish = out?;
+        if h.lead.is_some()
+            && matches!(finish, FinishReason::Stop | FinishReason::Length)
+            && let Some(selection) = h.tc.modules.continuation.as_ref()
+            && h.s.opened.is_some()
+        {
+            let (provider, model) = h.served_ids()?;
+            let served = super::super::lead::Served {
+                selection: selection.clone(),
+                message: scope.message,
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                agent: h.stable_id.clone(),
+                depth: h.depth,
+            };
+            if let Some(lead) = h.lead.as_deref_mut() {
+                lead.last = Some(served);
+            }
+        }
         if finish != FinishReason::Cancelled {
             return self
                 .end_turn_message(
@@ -537,7 +555,7 @@ struct EngineHarness<'a> {
     rebind: Option<RebindState<'a>>,
     explicit_model: Option<&'a ModelRef>,
     explicit_route: Option<&'a ExplicitTurnRoute>,
-    ran_known_tool: Option<&'a mut bool>,
+    lead: Option<&'a mut super::super::lead::LeadState>,
     recorded_digests: (String, String),
     prompt: RoundPrompt,
     tool_view: Option<Box<SelectedTools>>,
@@ -2179,15 +2197,14 @@ impl Harness for EngineHarness<'_> {
                 )
                 .await;
             }
-            if self.ran_known_tool.as_deref() == Some(&false) {
-                let known = round.tool_calls.iter().any(|c| {
+            if let Some(lead) = self.lead.as_deref_mut()
+                && !lead.known_tool
+            {
+                lead.known_tool = round.tool_calls.iter().any(|c| {
                     kernel::tools::is_offered(offered, &c.name)
                         || (self.tool_view.is_none()
                             && self.tc.resources.resolve_tool(&c.name).is_some())
                 });
-                if let Some(ran) = self.ran_known_tool.as_deref_mut() {
-                    *ran = known;
-                }
             }
             if let Some(route) = self.explicit_route {
                 route.finalize(None)?;

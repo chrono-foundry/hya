@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use hya_domain::domain::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
-use hya_engine::modules::{Narration, classify_ending};
+use hya_engine::modules::{EndSignal, Narration, TurnDecision, classify_ending};
 use tokio_util::sync::CancellationToken;
 
 use crate::core_kernel::CoreError;
-use crate::engine::{AdmittedTurn, AgentSpec, SessionEngine};
+use crate::engine::{AdmittedTurn, AgentSpec, HeadlessLead, HeadlessStatus, SessionEngine};
 use crate::tool::deadline::{RunDeadline, Stage};
 use crate::tool::host_runtime::{HeadlessRunPhase, TurnStart};
 
@@ -77,32 +77,32 @@ pub async fn run_headless_lead(
         .context("run turn")
 }
 
-/// Deliver pending notices and wait for the lead's finite jobs until they
+/// Check for pending notices and wait for the lead's finite jobs until they
 /// finish, the run is cancelled, or the budget's final window begins.
 async fn await_root_jobs(
     hub: &crate::jobs::JobHub,
     session: SessionId,
     deadline: Option<&RunDeadline>,
     cancel: &CancellationToken,
-) -> Option<String> {
+) -> bool {
     loop {
-        // Check before taking notices so an exit between the two cannot
+        // Read running state before readiness so an exit between the two cannot
         // leave a finite job's completion notice behind.
         let running = hub.has_running_finite(session);
-        if let Some(n) = hub.take_notices(session).await {
-            return Some(n);
+        if hub.has_pending(session) {
+            return true;
         }
         if !running || cancel.is_cancelled() {
-            return None;
+            return false;
         }
         let left = deadline.map_or(Duration::from_secs(1), |d| {
             d.remaining().saturating_sub(d.final_window())
         });
         if left.is_zero() {
-            return None;
+            return false;
         }
         tokio::select! {
-            () = cancel.cancelled() => return None,
+            () = cancel.cancelled() => return false,
             () = hub.changed(left.min(Duration::from_secs(1))) => {}
         }
     }
@@ -135,7 +135,7 @@ async fn run_lead(
         if cancel.is_cancelled() {
             return Ok(finish);
         }
-        work.extend(missing_deliverables(gate));
+        let missing = missing_deliverables(gate);
         let proj = engine.read_projection_shared(session).await?;
         let assistant = proj
             .session
@@ -157,71 +157,224 @@ async fn run_lead(
                     .is_some_and(|model| model.as_str() == "hya/offline");
                 (!offline).then_some(Narration::NoToolRan)
             });
-        if work.is_empty()
-            && narr.is_none()
-            && let Some(n) = await_root_jobs(engine.job_hub(), session, deadline, &cancel).await
-        {
-            lead.follow_up(n).await?;
-            ignored = 0;
-            last_notice = None;
-            continue;
-        }
-        if work.is_empty() && narr.is_none() {
-            let has_check = proj.session.messages.iter().any(|m| {
-                m.role == Role::System
-                    && m.parts.iter().any(|p| {
-                        matches!(
-                            p,
-                            PartProjection::Text { text, .. }
-                                if crate::core_kernel::kernel::is_completion_check(text)
-                        )
-                    })
-            });
-            if !completion_checked
-                && deadline.is_some_and(|d| d.remaining() > 2 * d.final_window())
-                && ran_known_tool
-                && !has_check
-                && !cancel.is_cancelled()
-            {
-                completion_checked = true;
-                lead.follow_up(crate::core_kernel::kernel::COMPLETION_CHECK.into())
-                    .await?;
-                ignored = 0;
-                last_notice = None;
-                continue;
-            }
-            return Ok(finish);
-        }
-        let mut notices_exhausted = deadline.is_none() && notices >= MAX_NOTICES_WITHOUT_BUDGET;
-        if let Some(since) = last_notice {
+        let unfinished = !work.is_empty() || missing.is_some() || narr.is_some();
+        if unfinished && let Some(since) = last_notice {
             ignored = if called_any_tool(&proj, since) {
                 0
             } else {
                 ignored + 1
             };
-            let limit = if stage == Stage::Final {
-                1
-            } else {
-                MAX_IGNORED_NOTICES
-            };
-            notices_exhausted |= ignored >= limit;
         }
-        if notices_exhausted {
-            let Some(n) = await_root_jobs(engine.job_hub(), session, deadline, &cancel).await
-            else {
+        let end = TurnEnd {
+            session,
+            hub: engine.job_hub(),
+            lead: &lead,
+            deadline,
+            gate,
+            status: HeadlessStatus {
+                assistant,
+                finish,
+                signal: narr.as_ref().map_or(EndSignal::None, Narration::signal),
+                hook_work: !work.is_empty(),
+                missing_deliverables: missing.is_some(),
+                reminders_sent: notices,
+                ignored,
+            },
+        };
+        let action = match end.next(&proj, completion_checked, unfinished).await {
+            Err(CoreError::Cancelled)
+                if cancel.is_cancelled() || deadline.is_some_and(|d| d.stage() == Stage::Over) =>
+            {
                 return Ok(finish);
-            };
-            lead.follow_up(n).await?;
+            }
+            result => result?,
+        };
+        let (prompt, reminder) = match action {
+            Next::End => return Ok(finish),
+            Next::Deliver => {
+                drop(proj);
+                if !lead.deliver_jobs().await? {
+                    return Ok(finish);
+                }
+                ignored = 0;
+                last_notice = None;
+                continue;
+            }
+            Next::Check => {
+                completion_checked = true;
+                (crate::core_kernel::kernel::COMPLETION_CHECK.into(), false)
+            }
+            Next::Remind => {
+                work.extend(missing);
+                let time = deadline.and_then(|d| d.take_notice(session).map(|s| d.notice(s, None)));
+                (format_notice(time.as_deref(), &work, narr.as_ref()), true)
+            }
+        };
+        drop(proj);
+        let sent = lead.follow_up(prompt).await?;
+        if reminder {
+            notices += 1;
+            last_notice = Some(sent);
+        } else {
             ignored = 0;
             last_notice = None;
-            continue;
         }
-        notices += 1;
-        let time = deadline.and_then(|d| d.take_notice(session).map(|s| d.notice(s, None)));
-        let msg = format_notice(time.as_deref(), &work, narr.as_ref());
-        drop(proj);
-        last_notice = Some(lead.follow_up(msg).await?);
     }
+}
+
+enum Next {
+    End,
+    Remind,
+    Deliver,
+    Check,
+}
+
+struct TurnEnd<'a> {
+    session: SessionId,
+    hub: &'a crate::jobs::JobHub,
+    lead: &'a HeadlessLead<'a>,
+    deadline: Option<&'a RunDeadline>,
+    gate: &'a [PathBuf],
+    status: HeadlessStatus<'a>,
+}
+
+impl TurnEnd<'_> {
+    fn can_remind(&self) -> bool {
+        let limit = if self.deadline.is_some_and(|d| d.stage() >= Stage::Final) {
+            1
+        } else {
+            MAX_IGNORED_NOTICES
+        };
+        self.status.ignored < limit
+            && (self.deadline.is_some() || self.status.reminders_sent < MAX_NOTICES_WITHOUT_BUDGET)
+    }
+
+    fn has_check_budget(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| d.remaining() > 2 * d.final_window())
+    }
+
+    async fn next(
+        &self,
+        proj: &Projection,
+        checked: bool,
+        unfinished: bool,
+    ) -> Result<Next, CoreError> {
+        use TurnDecision::{CheckCompletion, Finish, Remind, WaitForJobs};
+        self.lead.check()?;
+        if unfinished && self.can_remind() {
+            let running = self.hub.has_running_finite(self.session);
+            if self.lead.after_turn(&self.status, running, Remind).await? == Finish {
+                return self.finish_early().await;
+            }
+            if self.can_remind() {
+                return Ok(Next::Remind);
+            }
+        }
+
+        // Check running jobs before delivery. An exit between the two must
+        // not strand a ready notice. A ready notice calls for no decision.
+        let running = self.hub.has_running_finite(self.session);
+        if self.hub.has_pending(self.session) {
+            return Ok(Next::Deliver);
+        }
+        if running && self.deadline.is_none_or(|d| d.stage() < Stage::Final) {
+            if self
+                .lead
+                .after_turn(&self.status, true, WaitForJobs)
+                .await?
+                == Finish
+            {
+                return self.finish_early().await;
+            }
+            let ready = tokio::select! {
+                biased;
+                () = self.lead.revoked() => return Err(CoreError::Invalid("continuation grant revoked".into())),
+                ready = await_root_jobs(self.hub, self.session, self.deadline, self.lead.cancellation()) => ready,
+            };
+            self.lead.check()?;
+            if ready {
+                return Ok(Next::Deliver);
+            }
+        }
+        if unfinished
+            || checked
+            || !self.has_check_budget()
+            || !self.lead.known_tool_requested()
+            || proj.session.messages.iter().any(|m| {
+                m.role == Role::System
+                    && m.parts.iter().any(|p| {
+                        matches!(p, PartProjection::Text { text, .. }
+                        if crate::core_kernel::kernel::is_completion_check(text))
+                    })
+            })
+        {
+            return Ok(Next::End);
+        }
+        let running = self.hub.has_running_finite(self.session);
+        if self
+            .lead
+            .after_turn(&self.status, running, CheckCompletion)
+            .await?
+            == Finish
+        {
+            return self.finish_early().await;
+        }
+        if self.hub.has_pending(self.session) {
+            return Ok(Next::Deliver);
+        }
+        Ok(if self.has_check_budget() {
+            Next::Check
+        } else {
+            Next::End
+        })
+    }
+
+    async fn finish_early(&self) -> Result<Next, CoreError> {
+        self.lead.check()?;
+        let running = self.hub.has_running_finite(self.session);
+        if self.hub.has_pending(self.session) {
+            return Ok(Next::Deliver);
+        }
+        self.lead.check()?;
+        if let Some(report) = early_exit_report(
+            self.status.hook_work,
+            self.gate.iter().any(|p| !p.exists()),
+            running,
+            self.status.signal,
+        ) {
+            eprintln!("hya: {report}");
+        }
+        Ok(Next::End)
+    }
+}
+
+// Keep a driver's early exit out of the assistant answer and JSON output.
+fn early_exit_report(
+    hook_work: bool,
+    missing: bool,
+    running: bool,
+    signal: EndSignal,
+) -> Option<String> {
+    let mut reasons = Vec::new();
+    if hook_work {
+        reasons.push("a bundle reported unfinished work");
+    }
+    if missing {
+        reasons.push("requested deliverables are missing");
+    }
+    if running {
+        reasons.push("finite jobs were still running and the driver did not wait");
+    }
+    if signal != EndSignal::None {
+        reasons.push("the last step may be incomplete");
+    }
+    (!reasons.is_empty()).then(|| {
+        format!(
+            "The continuation policy ended the headless run while {}.",
+            reasons.join(", ")
+        )
+    })
 }
 
 /// Deliverable gate (on with `--time-budget`): absolute paths the request names that
@@ -310,6 +463,47 @@ fn called_any_tool(proj: &Projection, since: MessageId) -> bool {
         })
     })
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+async fn start_job(
+    hub: &std::sync::Arc<crate::jobs::JobHub>,
+    session: SessionId,
+    dir: &Path,
+    service: bool,
+) -> (
+    String,
+    tokio::sync::oneshot::Sender<crate::tool::jobs::JobEnd>,
+) {
+    use crate::tool::jobs::NewJob;
+    let id = hub.reserve_id(session).unwrap();
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let output_path = dir.join("job.log");
+    std::fs::write(&output_path, "done\n").unwrap();
+    hub.clone()
+        .register(NewJob {
+            session,
+            root: true,
+            service,
+            id: id.clone(),
+            call: None,
+            command: "build".into(),
+            cwd: dir.display().to_string(),
+            pgid: 0,
+            output_path,
+            stop: CancellationToken::new(),
+            done,
+            released: tokio::sync::oneshot::channel().1,
+            sink: None,
+            input: None,
+            notify: None,
+        })
+        .await;
+    (id, finish)
+}
+
+#[cfg(test)]
+mod continuation;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -472,42 +666,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn finite_job_wait_uses_final_window_or_waits_for_completion() {
         use crate::jobs::JobHub;
-        use crate::tool::jobs::{JobEnd, NewJob};
+        use crate::tool::jobs::JobEnd;
         use hya_domain::domain::JobEndReason;
 
         let session = SessionId::new();
         let hub = std::sync::Arc::new(JobHub::default());
-        let id = hub.reserve_id(session).unwrap();
-        let (finish, done) = tokio::sync::oneshot::channel();
         let dir = tempfile::tempdir().unwrap();
-        let output_path = dir.path().join("job.log");
-        std::fs::write(&output_path, "done\n").unwrap();
-        hub.clone()
-            .register(NewJob {
-                session,
-                root: true,
-                service: false,
-                id: id.clone(),
-                call: None,
-                command: "build".into(),
-                cwd: dir.path().display().to_string(),
-                pgid: 0,
-                output_path,
-                stop: CancellationToken::new(),
-                done,
-                released: tokio::sync::oneshot::channel().1,
-                sink: None,
-                input: None,
-                notify: None,
-            })
-            .await;
+        let (id, finish) = start_job(&hub, session, dir.path(), false).await;
 
         let cancel = CancellationToken::new();
         let budget = RunDeadline::new(tokio::time::Instant::now(), Duration::from_secs(93));
-        assert_eq!(
-            await_root_jobs(&hub, session, Some(&budget), &cancel).await,
-            None
-        );
+        assert!(!await_root_jobs(&hub, session, Some(&budget), &cancel).await);
         assert_eq!(budget.remaining(), budget.final_window());
         assert!(hub.has_running_finite(session));
 
@@ -520,7 +689,8 @@ mod tests {
         finish
             .send(JobEnd::simple(Some(0), JobEndReason::Exited))
             .unwrap();
-        let notice = waiting.await.unwrap();
+        assert!(waiting.await);
+        let notice = hub.take_notices(session).await.unwrap();
         assert!(notice.contains(&format!("[BACKGROUND JOB {id} FINISHED · exited 0")));
     }
 }

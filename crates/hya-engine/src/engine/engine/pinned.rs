@@ -5,8 +5,10 @@ use crate::core_kernel::{CoreError, kernel::effort_fallback::split_effort};
 use crate::engine::generation::{
     GenerationId, RuntimeGeneration, SessionGenerationInfo, publish_generation,
 };
-use hya_domain::domain::{AgentName, ModelRef, Projection, SessionId};
+use crate::modules::{ModuleBinding, ModuleCall, ModuleError};
+use hya_domain::domain::{ActorClaim, AgentName, ModelRef, Projection, SessionId};
 use std::{sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 use super::bundle_sessions::BundleSessions;
 use crate::provider::ModelRouting;
@@ -35,6 +37,57 @@ impl SessionEngine {
             .await
             .cloned()
             .map_err(CoreError::Invalid)
+    }
+
+    /// Run a pure decision with one deadline. Only execution failures may
+    /// use a local decision computed from the same input.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn decide_module<T>(
+        &self,
+        session: SessionId,
+        claim: Option<&ActorClaim>,
+        cancel: &CancellationToken,
+        slot: &str,
+        binding: Option<&ModuleBinding>,
+        select: impl Future<Output = Result<T, ModuleError>>,
+        builtin: impl FnOnce() -> T,
+    ) -> Result<T, CoreError> {
+        let call = binding.map(ModuleBinding::start);
+        let invalid = |error| CoreError::Invalid(format!("{slot} policy: {error}"));
+        if let Some(call) = call {
+            call.check().map_err(invalid)?;
+        }
+        let decision = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
+            error = ModuleCall::interrupted(call) => return Err(invalid(error)),
+            result = select => result,
+        };
+        let result = match decision {
+            Ok(selected) => selected,
+            Err(error)
+                if let Some(call) = call
+                    && call.binding.may_fallback(error, call.deadline) =>
+            {
+                let decision = builtin();
+                call.check().map_err(invalid)?;
+                self.emit_batch_for_actor(
+                    claim,
+                    session,
+                    vec![call.binding.notice(session, slot, error, true)],
+                )
+                .await?;
+                decision
+            }
+            Err(error) => return Err(invalid(error)),
+        };
+        if let Some(call) = call {
+            call.check().map_err(invalid)?;
+        }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(result)
     }
 
     /// Wait-free lookup of the [`ModelRouting`] belonging to `session`'s

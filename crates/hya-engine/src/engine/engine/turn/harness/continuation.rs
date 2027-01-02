@@ -9,6 +9,21 @@ use crate::modules::{
 };
 
 impl EngineHarness<'_> {
+    pub(super) fn served_ids(&self) -> Result<(&str, &str), CoreError> {
+        let opened = self
+            .s
+            .opened
+            .as_ref()
+            .ok_or_else(|| CoreError::Invalid("missing served model".into()))?;
+        let route = self
+            .routes
+            .cached(&opened.model)
+            .ok_or_else(|| CoreError::Invalid("missing served route".into()))?;
+        let base = split_effort(&opened.model).0;
+        let (provider, model) = base.split_once('/').unwrap_or((route.provider_id(), base));
+        Ok((provider, model))
+    }
+
     pub(super) fn continuation_revoked(&self) -> bool {
         self.modules
             .continuation
@@ -67,17 +82,7 @@ impl EngineHarness<'_> {
             if self.continuation_revoked() {
                 return Err(CoreError::Invalid("continuation grant revoked".into()));
             }
-            let opened = self
-                .s
-                .opened
-                .as_ref()
-                .ok_or_else(|| CoreError::Invalid("missing served model".into()))?;
-            let route = self
-                .routes
-                .cached(&opened.model)
-                .ok_or_else(|| CoreError::Invalid("missing served route".into()))?;
-            let base = split_effort(&opened.model).0;
-            let (provider, model) = base.split_once('/').unwrap_or((route.provider_id(), base));
+            let (provider, model) = self.served_ids()?;
             let input = RoundEndInput {
                 context: EndContext {
                     finish,

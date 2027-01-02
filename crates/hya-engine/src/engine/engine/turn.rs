@@ -105,7 +105,7 @@ pub(in crate::engine::engine) struct UserCall {
 }
 
 pub(crate) struct TurnRequestContext<'a> {
-    ran_known_tool: Option<&'a mut bool>,
+    lead: Option<&'a mut super::lead::LeadState>,
     cancel: CancellationToken,
     external_dirs: &'a [PathBuf],
     guidance: Option<Arc<str>>,
@@ -135,7 +135,7 @@ impl<'a> TurnRequestContext<'a> {
             explicit_route,
             explicit_model: None,
             child_effort: None,
-            ran_known_tool: None,
+            lead: None,
             lease: None,
             admitted_prompt: None,
             user_call: None,
@@ -174,9 +174,13 @@ impl super::lead::HeadlessLead<'_> {
             .take()
             .ok_or_else(|| CoreError::Invalid("headless turn needs a prompt".into()))?;
         request.lease = Some(lease);
+        if self.prompt.is_none() {
+            self.check()?;
+        }
         request.admitted_prompt = self.prompt.take();
         request.step = self.step.take();
-        request.ran_known_tool = Some(&mut self.known_tool);
+        self.state.last = None;
+        request.lead = Some(&mut self.state);
         self.engine
             .run_turn_with_external_dirs_and_claim(
                 self.session,
@@ -775,7 +779,7 @@ impl SessionEngine {
             explicit_route,
             mut explicit_model,
             child_effort,
-            ran_known_tool,
+            lead,
             user_call,
             step,
             ..
@@ -1134,7 +1138,7 @@ impl SessionEngine {
                     rebind: overlays.then_some((cat_gen, agent, root_sc_tools, sc_hooks)),
                     explicit_model: explicit_model.as_ref(),
                     explicit_route: explicit_route.as_ref(),
-                    ran_known_tool,
+                    lead,
                     reserved_step: step,
                     effort_fb,
                     turn_gen: &turn_gen,
