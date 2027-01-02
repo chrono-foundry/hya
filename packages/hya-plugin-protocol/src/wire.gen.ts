@@ -175,6 +175,9 @@ export type Event = ({ readonly type: "session_created" } & SessionFields & {
   readonly project?: ProjectId | null
   readonly kind?: SessionKind
 }) |
+({ readonly type: "session_model_role_recorded" } & SessionFields & {
+  readonly role: string
+}) |
 ({ readonly type: "initial_context_recorded" } & SessionFields & {
   readonly text: string
 }) |
@@ -1129,6 +1132,7 @@ export function isEnvelope(value: unknown): value is Envelope {
 
 export function isEvent(value: unknown): value is Event {
   return (isRecord(value) && value["type"] === "session_created" && hasSessionFields(value) && ("parent" in value && (value["parent"] === null || isSessionId(value["parent"]))) && ("agent" in value && isAgentName(value["agent"])) && ("model" in value && isModelRef(value["model"])) && ("workdir" in value && typeof value["workdir"] === "string") && (value["project"] === undefined || (value["project"] === null || isProjectId(value["project"]))) && (value["kind"] === undefined || isSessionKind(value["kind"]))) ||
+    (isRecord(value) && value["type"] === "session_model_role_recorded" && hasSessionFields(value) && ("role" in value && typeof value["role"] === "string")) ||
     (isRecord(value) && value["type"] === "initial_context_recorded" && hasSessionFields(value) && ("text" in value && typeof value["text"] === "string")) ||
     (isRecord(value) && value["type"] === "initial_context_invalidated" && hasSessionFields(value)) ||
     (isRecord(value) && value["type"] === "session_agent_model_override_set" && hasSessionFields(value) && ("agent" in value && isAgentName(value["agent"])) && ("model" in value && (value["model"] === null || isModelRef(value["model"])))) ||
