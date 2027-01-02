@@ -574,7 +574,8 @@ through `hya.v2`, leave `CreateSessionRequest.model` empty to use the server
 default and allow routing hooks. Supplying that same model by name pins it.
 If `chat.params` changes a pinned model, Hya logs a warning, keeps the model and
 applies the other fields of the patch. A delegated agent that inherits its
-model is not pinned, so routing hooks apply to it.
+model is not pinned, so routing hooks apply to it. They also apply to every
+turn of a resident agent, even if the spawn call named a model.
 
 Hya protects declared route levels, user choices and delegated calls throughout the hook
 chain. The same restriction applies to every call with a
