@@ -1,4 +1,6 @@
-use super::turn::rewrite_host::{HostErrors, TurnLog, TurnModels, WindowTranscript, model_window};
+use super::turn::rewrite_host::{
+    HostErrors, TurnLog, TurnModels, WindowTranscript, resolved_window,
+};
 use super::{SessionEngine, projection_workdir};
 use crate::core_kernel::CoreError;
 use crate::tool::rewrite::RewriteCtx;
@@ -27,6 +29,7 @@ impl SessionEngine {
         self.rebind_for_session_model(session, &proj).await?;
         let binding = self.bind_session_runtime(session, &workdir).await?;
         let generation = self.generation_for_session(Some(session));
+        let modules = self.modules_for(session).await?;
         let model = proj
             .session
             .model
@@ -37,6 +40,7 @@ impl SessionEngine {
             self.session_lineage(session).await?,
             generation.provider_router(),
         );
+        let route = router.route(&model);
         let (log, models) = (
             TurnLog {
                 engine: self,
@@ -48,7 +52,7 @@ impl SessionEngine {
                 engine: self,
                 depth,
                 router: router.as_ref(),
-                resolved: None,
+                resolved: Some((&model, route.as_deref())),
                 cancel: None,
                 errors: &errors,
             },
@@ -66,7 +70,9 @@ impl SessionEngine {
             message,
             model: &model,
             projection: &proj,
-            window: model_window(router.as_ref(), &model, generation.compact_max_context()),
+            window: route
+                .as_deref()
+                .map(|r| resolved_window(r, generation.compact_max_context())),
             overhead_tokens: 0,
             pressure: None,
             workdir: &workdir,
@@ -92,7 +98,15 @@ impl SessionEngine {
         let changed = crate::engine::hooks::scope_activation_hooks(
             session,
             hooks,
-            crate::core_kernel::kernel::rewrite_now(cx, binding.rewriters()),
+            crate::core_kernel::kernel::rewrite::run_rewrite(
+                cx,
+                binding.rewriters(),
+                None,
+                true,
+                modules.compaction.as_deref(),
+                route.as_deref().map(|r| r.capabilities().max_context),
+                None,
+            ),
         )
         .await;
         if !changed.map_err(|e| errors.into_error(e))? {

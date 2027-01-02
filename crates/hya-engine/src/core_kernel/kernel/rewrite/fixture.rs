@@ -187,22 +187,13 @@ impl Rewriter for NativeRewriter {
                 .unwrap()
                 .compact_window(cx.model, &messages)
                 .await?;
-            let plan = plan_rewrite(
+            let (mut events, _) = staged(
                 cx.projection,
-                cx.message,
-                Initiator::Harness,
-                true,
-                cx.todo_offered,
-            )
-            .unwrap()
-            .unwrap();
-            let (mut events, _, _) = build_events(
                 cx.session,
-                Initiator::Harness,
+                cx.message,
+                FoldTrigger::Manual,
                 cx.pressure,
-                &plan,
-                summary.as_deref().map(|text| (false, text)),
-                None,
+                summary,
             );
             for event in &mut events {
                 if let Event::ContextCompacted { strategy, .. } = event {
@@ -221,7 +212,7 @@ pub(crate) fn summary(marker: &MessageProjection) -> Option<String> {
 pub(crate) async fn pressure(ctx: &RewriteCtx<'_>) -> Pressure {
     let w = ctx.window.unwrap();
     Pressure {
-        used: measure(ctx, ctx.projection, w, false, None).await.unwrap(),
+        used: measure(ctx, ctx.projection, w, false).await.unwrap(),
         threshold: BuiltinCompaction::thresholds(w.max_context).compact_above,
     }
 }
@@ -233,8 +224,82 @@ pub(crate) fn compact_events(
     session: SessionId,
     message: MessageId,
 ) -> Vec<Event> {
-    rewrite_events(projection, session, message, Initiator::Model, None, true)
-        .unwrap()
-        .unwrap()
-        .0
+    staged(projection, session, message, FoldTrigger::Model, None, None).0
+}
+
+pub(super) async fn measure(
+    ctx: &RewriteCtx<'_>,
+    p: &Projection,
+    w: ModelWindow,
+    stale: bool,
+) -> Result<u64, ToolError> {
+    Ok(usage(ctx, p, w, stale, &ctx.transcript.messages(p).await?))
+}
+
+pub(super) fn preview(
+    proj: &Projection,
+    session: SessionId,
+    message: MessageId,
+) -> (String, String) {
+    let (prompt, body, _) = planned(proj, session, message, FoldTrigger::Manual, None, None);
+    (prompt.unwrap(), body)
+}
+
+pub(super) fn staged(
+    proj: &Projection,
+    session: SessionId,
+    message: MessageId,
+    trigger: FoldTrigger,
+    pressure: Option<Pressure>,
+    summary: Option<String>,
+) -> (Vec<Event>, u32) {
+    let (_, body, removal) = planned(proj, session, message, trigger, pressure, summary);
+    let count = removal.count;
+    (fold::events(session, pressure, removal, body), count)
+}
+
+fn planned(
+    proj: &Projection,
+    session: SessionId,
+    message: MessageId,
+    trigger: FoldTrigger,
+    pressure: Option<Pressure>,
+    summary: Option<String>,
+) -> (Option<String>, String, snapshot::Removal) {
+    let snapshot = Snapshot::new(
+        proj,
+        message,
+        trigger,
+        &hya_bus_host::builtin_contracts::contract,
+    )
+    .unwrap()
+    .unwrap();
+    let model = ModelRef::new("p/m");
+    let log = MemLog(Mutex::default());
+    let host = FoldHost {
+        session,
+        model: &model,
+        pressure,
+        trigger,
+        window: None,
+        overhead_tokens: 0,
+        todo_offered: true,
+        module: None,
+        models: None,
+        log: &log,
+        cancel: None,
+    };
+    let input = host.input(&snapshot, &[]);
+    let (cut_ref, prompt) = match BuiltinCompaction::fold(&input).unwrap() {
+        crate::modules::FoldDecision::NeedSummary { cut_ref, user, .. } => (cut_ref, Some(user)),
+        crate::modules::FoldDecision::Fold { cut_ref, .. } => (cut_ref, None),
+        crate::modules::FoldDecision::NoChange => panic!("expected a cut"),
+    };
+    let cut = *input.cuts.iter().find(|c| c.cut_ref == cut_ref).unwrap();
+    let mut content = BuiltinCompaction::content(&input, cut);
+    if let Some(text) = summary {
+        content.summary = crate::modules::FoldSummary::Extract(text);
+    }
+    let body = input.marker(cut, &content).unwrap();
+    (prompt, body, snapshot.removal(cut))
 }

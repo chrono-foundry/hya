@@ -54,6 +54,29 @@ The host checks the plan, applies tool feedback and then runs the existing
 starts from the session projection, without temporary references or patches.
 The default engine sends the original view through the same hook chain.
 
+Use `engine.with_compaction(Arc::new(planner))` to replace
+`hya_engine::modules::BuiltinCompaction` without installing a bundle. Implement
+either or both methods of `Compaction`. The default methods retain the built-in
+behavior. `decide(&CompactionInput)` receives counts and route capabilities
+once per automatic check. Return `CompactionDecision { compact_above,
+checkpoint_at }` in tokens. The engine runs the configured rewriters in
+order, remeasures any changed messages, and calls the planner only if usage
+still exceeds the threshold. The default threshold is 80% rounded down.
+An optional goal checkpoint starts at 60% rounded up.
+
+`plan(&FoldInput)` sees the trigger, visible history, legal prefix cuts,
+prior summary, todos, file facts and earlier attempts. Read visible text and
+tool results with `FoldMessage::parts()`. References expire at the end of
+this fold. Return `FoldDecision::NoChange`, `NeedSummary { cut_ref, system,
+user }` or `Fold { cut_ref, content }`. A second summary must cover more
+history. `FoldContent` selects folded user and file references and one
+`FoldSummary` of `None`, `Previous`, `Generated` (the last nonempty result
+at the selected cut), or `Extract(String)`. The host owns model calls,
+billing, marker formatting and journal writes. Manual compaction skips
+`decide` and stops at the first rewriter that makes a change. The model's
+`rewrite` tool bypasses the chain and can only keep its own summary in
+the retained step. Its plan must use `None` or return `NoChange`.
+
 </div>
 
 <div id="arch-server" data-tab="Server">

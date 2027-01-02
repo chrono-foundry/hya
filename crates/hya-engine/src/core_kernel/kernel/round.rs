@@ -481,7 +481,7 @@ fn incomplete_inputs(calls: &[ToolCall], batch: &[E]) -> Vec<PartId> {
 fn preempted(preempt: Option<&CancellationToken>) -> bool {
     preempt.is_some_and(CancellationToken::is_cancelled)
 }
-async fn wait_preempt(preempt: Option<&CancellationToken>) {
+pub(crate) async fn wait_preempt(preempt: Option<&CancellationToken>) {
     match preempt {
         Some(token) => token.cancelled().await,
         None => std::future::pending().await,

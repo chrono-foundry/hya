@@ -666,3 +666,5 @@ async fn assert_fork_usage_after_harness_compaction(
         assert_eq!(accounting.tokens_in_use(&fork_messages, true), source_use);
     }
 }
+
+mod injected;

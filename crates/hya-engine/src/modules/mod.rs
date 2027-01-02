@@ -1,11 +1,13 @@
 //! Decision interfaces of the built-in engine. The host owns all execution.
-mod compaction;
+pub(crate) mod compaction;
 mod context;
 mod error;
 mod retry;
 
 pub use compaction::{
     BuiltinCompaction, Compaction, CompactionDecision, CompactionInput, CompactionWindow,
+    FoldAccess, FoldAttempt, FoldContent, FoldCut, FoldDecision, FoldFile, FoldInput, FoldMessage,
+    FoldPart, FoldPartKind, FoldResult, FoldSummary, FoldTrigger,
 };
 pub use context::{
     ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,

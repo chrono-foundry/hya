@@ -12,6 +12,7 @@ pub mod permission;
 pub(crate) use hya_bus_host::bundle;
 pub(crate) use hya_model::provider;
 pub mod storage;
+mod text;
 #[cfg(not(test))]
 pub(crate) use hya_session::store;
 #[cfg(test)]

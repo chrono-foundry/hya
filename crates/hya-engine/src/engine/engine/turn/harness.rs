@@ -1538,6 +1538,7 @@ impl Harness for EngineHarness<'_> {
                 false,
                 self.tc.modules.compaction.as_deref(),
                 route.as_ref().map(|r| r.capabilities().max_context),
+                Some(&self.cancel),
             )
             .await
             .map_err(|e| errors.into_error(e))
@@ -2007,6 +2008,23 @@ impl Harness for EngineHarness<'_> {
     }
     fn compact_max_context(&self) -> u32 {
         self.compact_max_context
+    }
+    fn compaction(&self) -> Option<&dyn crate::modules::Compaction> {
+        self.tc.modules.compaction.as_deref()
+    }
+    fn compaction_prompt(
+        &self,
+    ) -> (
+        usize,
+        hya_domain::domain::context_tokens::TokenAccountingMode,
+    ) {
+        (
+            self.prompt.overhead_tokens,
+            self.engine.token_accounting.mode(),
+        )
+    }
+    fn tool_contract(&self, name: &str) -> Option<Arc<crate::tool::ToolContract>> {
+        Some(self.binding.resolve_tool(name)?.contract)
     }
     fn served_price(&mut self, model: &ModelRef) -> Option<crate::provider::ModelCost> {
         self.routes.resolve(model)?.capabilities().cost

@@ -35,20 +35,8 @@ pub(crate) fn empty_turn_notice(tokens: Option<u64>, todo_offered: bool) -> Stri
         notice.replace(" or the todo list", "")
     }
 }
-pub(crate) fn trunc_window(s: &str, head: usize, tail: usize) -> String {
-    let (max, n) = (head + tail, s.chars().count());
-    if n <= max {
-        return s.to_owned();
-    }
-    format!(
-        "{}\n… [{} chars omitted] …\n{}",
-        s.chars().take(head).collect::<String>(),
-        n - max,
-        s.chars().skip(n - tail).collect::<String>()
-    )
-}
 pub(crate) fn format_reasoning_excerpt(s: &str) -> String {
-    trunc_window(s, 2_400, 4_000)
+    crate::text::trunc_window(s, 2_400, 4_000)
 }
 pub(super) fn sent_parts(m: &MessageProjection) -> &[PP] {
     &m.parts[m.folded_parts..]

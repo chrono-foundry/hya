@@ -31,8 +31,8 @@ use hya_domain::domain::{
     },
     event::ViewRef,
 };
-use rewrite::Initiator;
 use round::step_finished;
+pub(crate) use round::wait_preempt;
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -166,6 +166,20 @@ pub trait Harness: ToolGate {
     fn served_route(&self, model: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)>;
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError>;
     fn compact_max_context(&self) -> u32;
+    fn compaction(&self) -> Option<&dyn crate::modules::Compaction> {
+        None
+    }
+    fn compaction_prompt(
+        &self,
+    ) -> (
+        usize,
+        hya_domain::domain::context_tokens::TokenAccountingMode,
+    ) {
+        (0, Default::default())
+    }
+    fn tool_contract(&self, _name: &str) -> Option<Arc<crate::tool::ToolContract>> {
+        None
+    }
     /// Token cancelled when a new user input arrives while this segment is
     /// still sampling. Distinct from the turn cancel token.
     fn sampling_preempt(&self) -> Option<CancellationToken> {
@@ -218,12 +232,6 @@ fn interrupt(cancel: &CancellationToken, pre: Option<&CancellationToken>) -> Opt
         Some(FR::Stop)
     } else {
         None
-    }
-}
-pub(crate) async fn wait_preempt(pre: Option<&CancellationToken>) {
-    match pre {
-        Some(token) => token.cancelled().await,
-        None => std::future::pending().await,
     }
 }
 async fn seal_preempt(
@@ -279,7 +287,7 @@ async fn execute_calls(
     preempt: Option<&CancellationToken>,
     finish: E,
 ) -> Result<(), CoreError> {
-    let (emit, session, compact_max) = (scope.emit, scope.session, gate.compact_max_context());
+    let (emit, session) = (scope.emit, scope.session);
     let mut before = vec![finish];
     // A kernel tool that this round did not offer goes to the harness, which
     // knows no tool of that name.
@@ -341,7 +349,8 @@ async fn execute_calls(
             model_rewrite(
                 scope,
                 model,
-                compact_max,
+                gate,
+                cancel,
                 &call,
                 kernel.contains(&tools::TODO),
             )
@@ -761,31 +770,82 @@ pub async fn drive(
         step += 1;
     }
 }
+async fn model_fold(
+    scope: &Scope<'_>,
+    model: &ModelRef,
+    gate: &mut dyn Harness,
+    cancel: &CancellationToken,
+    todo_offered: bool,
+) -> Result<Option<u32>, CoreError> {
+    use crate::modules::{CompactionWindow, FoldTrigger};
+    use rewrite::{fold::FoldHost, snapshot::Snapshot};
+    let proj = scope.store.read_projection_shared(scope.session).await?;
+    let trigger = FoldTrigger::Model;
+    let Some(mut snapshot) =
+        Snapshot::new(&proj, scope.message, trigger, &|n| gate.tool_contract(n))?
+    else {
+        return Ok(None);
+    };
+    let (overhead_tokens, accounting) = gate.compaction_prompt();
+    let (reasoning_replay, sends_tool_images) = gate.served_route(model).unwrap_or((
+        hya_domain::domain::context::ReasoningReplayPolicy::None,
+        false,
+    ));
+    let window = scope.provider.capabilities(model).and_then(|caps| {
+        let effective_tokens = crate::tool::rewrite::effective_compact_window(
+            caps.max_context,
+            gate.compact_max_context(),
+        );
+        (effective_tokens > 0).then_some(CompactionWindow {
+            effective_tokens,
+            physical_tokens: (caps.max_context > 0).then_some(caps.max_context),
+            accounting,
+            usage_reporting: caps.usage_reporting,
+            reasoning_replay,
+            sends_tool_images,
+        })
+    });
+    if gate.compaction().is_some() {
+        let messages = request::projection_to_transcript(
+            &hya_domain::domain::AgentName::new(AGENT),
+            &proj,
+            model,
+            &Default::default(),
+        );
+        snapshot.estimate(&messages, model, window);
+    }
+    let host = FoldHost {
+        session: scope.session,
+        model,
+        trigger,
+        window,
+        cancel: Some(cancel),
+        pressure: rewrite::recorded_pressure(&proj, window.map(|w| w.effective_tokens)),
+        overhead_tokens,
+        todo_offered,
+        module: gate.compaction(),
+        models: None,
+        log: scope,
+    };
+    match host.execute(&snapshot).await {
+        Ok(folded) => Ok(folded.map(|(n, _)| n)),
+        Err(ToolError::Cancelled) => Err(CoreError::Cancelled),
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn model_rewrite(
     scope: &Scope<'_>,
     model: &ModelRef,
-    compact_max: u32,
+    gate: &mut dyn Harness,
+    cancel: &CancellationToken,
     call: &ToolCall,
     todo_offered: bool,
 ) -> Result<Result<Value, ToolFailure>, CoreError> {
     if let Err(e) = tools::check_rewrite_input(&call.input) {
         return Ok(Err(e.failure()));
     }
-    let proj = scope.store.read_projection_shared(scope.session).await?;
-    let cap = scope
-        .provider
-        .capabilities(model)
-        .map(|c| crate::tool::rewrite::effective_compact_window(c.max_context, compact_max));
-    let (pressure, s) = (rewrite::recorded_pressure(&proj, cap), scope.session);
-    let evs = rewrite::rewrite_events(
-        &proj,
-        s,
-        scope.message,
-        Initiator::Model,
-        pressure,
-        todo_offered,
-    )?;
-    let Some((events, removed)) = evs else {
+    let Some(removed) = model_fold(scope, model, gate, cancel, todo_offered).await? else {
         return Ok(Err(ToolFailure::new(
             FailureKind::Conflict,
             "NOTHING_TO_REMOVE",
@@ -793,7 +853,6 @@ async fn model_rewrite(
         )
         .retryable(false)));
     };
-    scope.emit.emit(s, events).await?;
     let note = "The summary in this call is your own text, not an observation.";
     Ok(Ok(json!({ "removed_messages": removed, "note": note })))
 }

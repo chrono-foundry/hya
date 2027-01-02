@@ -443,10 +443,14 @@ pub fn map_parts(parts: &[PP]) -> Vec<P> {
                 eviction_notice,
                 provider_data,
             } => {
-                let mut state = state.clone();
-                if let (TS::Completed { output, .. }, Some(n)) = (&mut state, eviction_notice) {
-                    *output = Value::String(n.clone());
-                }
+                let state = match (state, eviction_notice) {
+                    (TS::Completed { input, time_ms, .. }, Some(notice)) => TS::Completed {
+                        input: input.clone(),
+                        output: Value::String(notice.clone()),
+                        time_ms: *time_ms,
+                    },
+                    _ => state.clone(),
+                };
                 P::Tool {
                     id: *id,
                     call_id: *call,
@@ -1499,7 +1503,7 @@ fn score_prefixes<'a>(
 
 /// Give the domain estimator one batch with the same replay context it
 /// would have in the full request. Normal transcript batches are borrowed.
-fn score_alone(
+pub(super) fn score_alone(
     a: &TokenAccounting,
     policy: ReasoningReplayPolicy,
     msg: &Message,

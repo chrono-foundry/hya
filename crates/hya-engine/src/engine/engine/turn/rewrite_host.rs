@@ -25,15 +25,7 @@ use crate::tool::rewrite::{
     Transcript, effective_compact_window,
 };
 
-pub(in crate::engine::engine) fn model_window(
-    r: &dyn ModelRouting,
-    m: &ModelRef,
-    cap: u32,
-) -> Option<ModelWindow> {
-    r.route(m).as_deref().map(|r| resolved_window(r, cap))
-}
-
-pub(super) fn resolved_window(route: &ResolvedRoute, cap: u32) -> ModelWindow {
+pub(in crate::engine::engine) fn resolved_window(route: &ResolvedRoute, cap: u32) -> ModelWindow {
     let c = route.capabilities();
     ModelWindow {
         max_context: effective_compact_window(c.max_context, cap),
@@ -55,7 +47,10 @@ impl HostErrors {
         self.0
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
-            .unwrap_or_else(|| e.into())
+            .unwrap_or_else(|| match e {
+                ToolError::Cancelled => CoreError::Cancelled,
+                other => other.into(),
+            })
     }
 }
 
@@ -79,7 +74,18 @@ impl SessionLog for TurnLog<'_> {
         Box::pin(async move {
             // A cancelled summarizer can return no summary; do not persist the
             // fallback compaction (or a bundle's staged rewrite) for that turn.
-            if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+            if self.cancel.is_some_and(CancellationToken::is_cancelled)
+                && !evs.iter().all(|e| {
+                    matches!(
+                        e,
+                        Event::UsageRecorded {
+                            purpose: hya_domain::domain::UsagePurpose::Compaction,
+                            message: None,
+                            ..
+                        }
+                    )
+                })
+            {
                 return Err(self.errors.record(CoreError::Cancelled));
             }
             self.engine

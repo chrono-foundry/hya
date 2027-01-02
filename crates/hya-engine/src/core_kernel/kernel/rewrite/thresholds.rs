@@ -136,13 +136,13 @@ async fn later_rewriters_remeasure_usage_without_reselecting_thresholds() {
         log.push(edit("x".repeat(30_000)));
         let proj = log.snap();
         let cx = context(s, a2, &model, &proj, &log, &transcript);
-        let overhead = after - measure(&cx, &small, w, true, None).await.unwrap();
+        let overhead = after - measure(&cx, &small, w, true).await.unwrap();
         let cx = RewriteCtx {
             window: Some(w),
             overhead_tokens: overhead as usize,
             ..cx
         };
-        let initial = measure(&cx, &proj, w, false, None).await.unwrap();
+        let initial = measure(&cx, &proj, w, false).await.unwrap();
         assert!(initial > 70_000);
         let policy = Policy::new(70_000, None);
         let first = Arc::new(Stage::default());
@@ -153,7 +153,7 @@ async fn later_rewriters_remeasure_usage_without_reselecting_thresholds() {
         let last = Arc::new(Stage::default());
         let chain: [Arc<dyn Rewriter>; 3] = [first.clone(), reduce.clone(), last.clone()];
         assert!(
-            run_rewrite(cx, &chain, None, false, Some(&policy), Some(128_000))
+            run_rewrite(cx, &chain, None, false, Some(&policy), Some(128_000), None)
                 .await
                 .unwrap()
         );
@@ -203,6 +203,7 @@ async fn no_window_and_manual_skip_decide_and_reject_invalid_thresholds_before_r
                 None,
                 false,
                 Some(&policy),
+                None,
                 None
             )
             .await
@@ -215,13 +216,13 @@ async fn no_window_and_manual_skip_decide_and_reject_invalid_thresholds_before_r
     };
     for invalid in [Policy::new(101, None), Policy::new(80, Some(101))] {
         assert!(
-            run_rewrite(cx, &chain, None, false, Some(&invalid), None)
+            run_rewrite(cx, &chain, None, false, Some(&invalid), None, None)
                 .await
                 .is_err()
         );
     }
     assert!(
-        run_rewrite(cx, &chain, None, true, Some(&policy), None)
+        run_rewrite(cx, &chain, None, true, Some(&policy), None, None)
             .await
             .unwrap()
     );
@@ -250,7 +251,7 @@ async fn zero_is_a_real_threshold_and_an_absent_checkpoint_disables_reminders() 
             ..context(s, message, &model, &proj, &log, &transcript)
         };
         assert!(
-            !run_rewrite(cx, &chain, None, false, Some(&policy), Some(0))
+            !run_rewrite(cx, &chain, None, false, Some(&policy), Some(0), None)
                 .await
                 .unwrap()
         );
