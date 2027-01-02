@@ -11,6 +11,20 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::Mutex;
 
+pub(crate) async fn before_round(
+    cx: RewriteCtx<'_>,
+    exts: &[Arc<dyn Rewriter>],
+) -> Result<bool, ToolError> {
+    run_rewrite(cx, exts, None, false, None, None, None).await
+}
+
+pub(crate) async fn rewrite_now(
+    cx: RewriteCtx<'_>,
+    exts: &[Arc<dyn Rewriter>],
+) -> Result<bool, ToolError> {
+    run_rewrite(cx, exts, None, true, None, None, None).await
+}
+
 pub(crate) fn model_window(max_context: u32, usage_reporting: bool) -> ModelWindow {
     ModelWindow {
         max_context,

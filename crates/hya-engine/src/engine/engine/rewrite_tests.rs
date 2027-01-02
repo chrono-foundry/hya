@@ -2,8 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::{fixture::engine, handle::SessionEngine};
 use crate::core_kernel::kernel::{
-    before_round, request::compacted_messages, rewrite_fixture::*, rewrite_now,
-    round::system_message_events,
+    request::compacted_messages, rewrite_fixture::*, round::system_message_events,
 };
 use crate::engine::bus::BusFrame;
 use crate::tool::rewrite::{ModelHost, RewriteCtx, Rewriter, SessionLog, ToolError, Transcript};

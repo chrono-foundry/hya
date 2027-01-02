@@ -53,25 +53,6 @@ fn window(
     }
 }
 
-pub async fn before_round(
-    cx: RewriteCtx<'_>,
-    exts: &[Arc<dyn Rewriter>],
-) -> Result<bool, ToolError> {
-    run_rewrite(cx, exts, None, false, None, None, None).await
-}
-pub async fn before_round_cached(
-    cx: RewriteCtx<'_>,
-    exts: &[Arc<dyn Rewriter>],
-    transcript: &RenderedTranscriptCache,
-) -> Result<bool, ToolError> {
-    run_rewrite(cx, exts, Some(transcript), false, None, None, None).await
-}
-pub async fn rewrite_now(
-    cx: RewriteCtx<'_>,
-    exts: &[Arc<dyn Rewriter>],
-) -> Result<bool, ToolError> {
-    run_rewrite(cx, exts, None, true, None, None, None).await
-}
 pub(crate) async fn run_rewrite(
     cx: RewriteCtx<'_>,
     exts: &[Arc<dyn Rewriter>],
@@ -872,7 +853,11 @@ mod tests {
             ..context(session, a2, &model, &proj, &log, &transcript)
         };
         let exts: [Arc<dyn Rewriter>; 1] = [Arc::new(StatusRewriter)];
-        assert!(before_round_cached(cx, &exts, &cache).await.unwrap());
+        assert!(
+            run_rewrite(cx, &exts, Some(&cache), false, None, None, None)
+                .await
+                .unwrap()
+        );
         assert_eq!(transcript.1.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

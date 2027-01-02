@@ -44,7 +44,6 @@ pub use transcript::{
 };
 pub(crate) use transcript::{empty_turn_notice, format_reasoning_excerpt};
 pub use {
-    rewrite::{before_round, before_round_cached, rewrite_now},
     round::{CompleteText, DeadlineCut, Failure, Round, ToolCall},
     workspace::{ToolFileCheckpoint, WorkspaceWatches},
 };

@@ -25,9 +25,6 @@ use hya_backend::provider::{
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::deadline::{self, Stage};
-use hya_backend::tool::rewrite::{
-    ModelWindow, Pressure, RewriteCtx, Rewriter, SessionLog, Transcript,
-};
 use hya_backend::tool::{Tool, ToolCtx, ToolError};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_native_v3_wire::domain::{
@@ -120,25 +117,6 @@ impl Fixture {
         cancel: &CancellationToken,
     ) -> Result<FinishReason, CoreError> {
         self.turn_with_publish(prompt, cancel, &|_| {}).await
-    }
-
-    async fn begin(&self, prompt: &str) -> MessageId {
-        let session = self.session;
-        let (user, part, message) = (MessageId::new(), PartId::new(), MessageId::new());
-        self.store
-            .append_batch_ok(
-                session,
-                vec![
-                    crate::events::started(session, user, Role::User),
-                    crate::events::text_start(session, user, part),
-                    crate::events::text_delta(session, user, part, prompt.to_string()),
-                    crate::events::text_end(session, user, part),
-                    crate::events::finished(session, user, Role::User, FinishReason::Stop),
-                    crate::events::started(session, message, Role::Assistant),
-                ],
-            )
-            .await;
-        message
     }
 
     async fn turn_with_publish(
@@ -4377,166 +4355,6 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
     assert_eq!(zero_compacted, vec![(CompactionStrategy::Rewrite, 320_000)]);
 }
 
-struct Probe {
-    fold: bool,
-    seen: Mutex<Vec<Option<Pressure>>>,
-}
-
-impl Rewriter for Probe {
-    fn before_round<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
-        Box::pin(async move {
-            self.seen.lock().unwrap().push(cx.pressure);
-            if !cx.pressure.is_some_and(Pressure::over) {
-                return Ok(false);
-            }
-            let session = cx.session;
-            let messages = &cx.projection.session.messages;
-            let head = messages.iter().rposition(|m| m.role == Role::User).unwrap();
-            let (marker, part) = (MessageId::new(), PartId::new());
-            let mut events = vec![
-                crate::events::started(session, marker, Role::System),
-                crate::events::text_start(session, marker, part),
-                crate::events::text_delta(
-                    session,
-                    marker,
-                    part,
-                    if self.fold {
-                        format!("{COMPACT_CONTEXT_MARKER}\nfolded by the probe")
-                    } else {
-                        "a note from the probe".to_string()
-                    },
-                ),
-                crate::events::text_end(session, marker, part),
-                crate::events::finished(session, marker, Role::System, FinishReason::Stop),
-            ];
-            if self.fold {
-                events.push(Event::ContextCompacted {
-                    session,
-                    message: marker,
-                    strategy: CompactionStrategy::Native,
-                    from_message: messages[0].id,
-                    to_message: messages[head - 1].id,
-                    folded_count: u32::try_from(head).unwrap(),
-                    input_tokens_est: 0,
-                    threshold: 0,
-                    step_cut: None,
-                });
-            }
-            cx.log.append(session, events).await?;
-            Ok(true)
-        })
-    }
-
-    fn rewrite_now<'a>(&'a self, _cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
-        Box::pin(async move { Ok(false) })
-    }
-}
-
-struct StoreLog<'a>(&'a SessionStore);
-
-impl SessionLog for StoreLog<'_> {
-    fn projection<'a>(
-        &'a self,
-        session: SessionId,
-    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
-        Box::pin(async move { Ok(self.0.read_projection_shared(session).await.unwrap()) })
-    }
-
-    fn append<'a>(
-        &'a self,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> BoxFuture<'a, Result<(), ToolError>> {
-        Box::pin(async move {
-            self.0.append_events(session, events).await.unwrap();
-            Ok(())
-        })
-    }
-}
-
-struct KernelTranscript(ModelRef);
-
-impl Transcript for KernelTranscript {
-    fn messages<'a>(
-        &'a self,
-        projection: &'a Projection,
-    ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
-        Box::pin(async move {
-            Ok(kernel::request::projection_to_messages(
-                &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
-                projection,
-                &self.0,
-                &AttachmentData::new(),
-            ))
-        })
-    }
-}
-
-async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrite() {
-    for (name, fold) in [("extension-enough", true), ("extension-short", false)] {
-        let fx = scripted(name, vec![text(&"earlier detail ".repeat(5_000))]).await;
-        fx.finish("first").await;
-        let message = fx.begin("second").await;
-        let projection = fx.store.read_projection_shared(fx.session).await.unwrap();
-        let log = StoreLog(&fx.store);
-        let transcript = KernelTranscript(fx.model.clone());
-        let probe = Arc::new(Probe {
-            fold,
-            seen: Default::default(),
-        });
-        let rewriter: Arc<dyn hya_backend::tool::rewrite::Rewriter> = probe.clone();
-        let changed = kernel::before_round(
-            RewriteCtx {
-                session: fx.session,
-                message,
-                model: &fx.model,
-                projection: &projection,
-                window: Some(ModelWindow {
-                    max_context: 10_000,
-                    usage_reporting: false,
-                    reasoning_replay:
-                        hya_native_v3_wire::domain::context::ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                overhead_tokens: 0,
-                pressure: None,
-                workdir: &fx.dir,
-                token_accounting:
-                    hya_native_v3_wire::domain::context_tokens::TokenAccountingMode::Auto,
-                log: &log,
-                transcript: &transcript,
-                models: None,
-                hooks: None,
-                todo_offered: true,
-                contracts: &|_| None,
-            },
-            std::slice::from_ref(&rewriter),
-        )
-        .await
-        .unwrap();
-        assert!(changed, "{name}");
-        let seen = probe.seen.lock().unwrap().clone();
-        let pressure = seen[0].expect("pressure");
-        assert_eq!(pressure.threshold, 8_000);
-        assert!(pressure.over());
-        let events = fx.log().await;
-        if fold {
-            assert_eq!(compactions(&events), [CompactionStrategy::Native]);
-        } else {
-            assert_eq!(compactions(&events), [CompactionStrategy::Rewrite]);
-            let probe_pos = events
-                .iter()
-                .position(|e| matches!(e, Event::TextDelta { delta, .. } if delta == "a note from the probe"))
-                .unwrap();
-            let rewrite_pos = events
-                .iter()
-                .position(|e| matches!(e, Event::ContextCompacted { .. }))
-                .unwrap();
-            assert!(probe_pos < rewrite_pos);
-        }
-    }
-}
-
 async fn a6_harness_rewrite_and_restart() {
     let dir = super::support::TestDir::new("a6");
     let db = dir.path().join("session.db");
@@ -6180,7 +5998,6 @@ async fn kernel_suite_6() {
     a4_a5_model_rewrite_and_nothing_to_remove().await;
     goal_checkpoint_asked_once_and_stays_out_after_rewrite().await;
     auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context().await;
-    before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrite().await;
     a6_harness_rewrite_and_restart().await;
 }
 
