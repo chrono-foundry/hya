@@ -169,7 +169,7 @@ pub trait Harness: ToolGate {
     fn served_route(&self, model: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)>;
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError>;
     fn compact_max_context(&self) -> u32;
-    fn compaction(&self) -> Option<&dyn crate::modules::Compaction> {
+    fn compaction(&self) -> Option<&crate::modules::CompactionModule> {
         None
     }
     fn compaction_prompt(

@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashSet},
     fmt::Write as _,
+    sync::Arc,
 };
 
 /// State for one externally planned fold. Send the snapshot once, then
@@ -26,20 +27,56 @@ pub trait FoldExchange: Send {
     ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>>;
 }
 
+/// A planner supplied by another component. The host holds its grant and keeps
+/// one live exchange per fold.
+pub trait ExternalCompaction: Send + Sync {
+    fn binding(&self) -> &ModuleBinding;
+
+    /// Fails once the pinned instance is gone.
+    fn check_live(&self) -> Result<(), ModuleError>;
+
+    fn decide<'a>(
+        &'a self,
+        input: &'a CompactionInput<'_>,
+    ) -> BoxFuture<'a, Result<CompactionDecision, ModuleError>>;
+
+    fn open_plan(&self) -> Box<dyn FoldExchange + '_>;
+}
+
+#[derive(Clone)]
+pub enum CompactionModule {
+    Direct(Arc<dyn Compaction>),
+    External(Arc<dyn ExternalCompaction>),
+}
+
+impl CompactionModule {
+    pub fn binding(&self) -> Option<&ModuleBinding> {
+        match self {
+            Self::Direct(_) => None,
+            Self::External(m) => Some(m.binding()),
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ModuleError> {
+        match self {
+            Self::Direct(_) => Ok(()),
+            Self::External(m) => m.binding().check().and_then(|()| m.check_live()),
+        }
+    }
+
+    pub fn decide<'a>(
+        &'a self,
+        input: &'a CompactionInput<'_>,
+    ) -> BoxFuture<'a, Result<CompactionDecision, ModuleError>> {
+        match self {
+            Self::Direct(m) => m.decide(input),
+            Self::External(m) => m.decide(input),
+        }
+    }
+}
+
+/// A planner linked into the host. Each default method is the built-in policy.
 pub trait Compaction: Send + Sync {
-    /// Only host adapters supply a binding and keep a live exchange per fold.
-    fn binding(&self) -> Option<&ModuleBinding> {
-        None
-    }
-
-    fn check_live(&self) -> Result<(), ModuleError> {
-        Ok(())
-    }
-
-    fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
-        Err(ModuleError::Incompatible)
-    }
-
     fn decide<'a>(
         &'a self,
         input: &'a CompactionInput<'_>,

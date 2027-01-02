@@ -2,7 +2,10 @@
 #![allow(clippy::unwrap_used)]
 use super::{fixture::*, *};
 use crate::{
-    modules::{FoldContent, FoldDecision, FoldInput, FoldSummary, ModuleError},
+    modules::{
+        Compaction, CompactionDecision, ExternalCompaction, FoldContent, FoldDecision, FoldInput,
+        FoldSummary, ModuleError,
+    },
     tool::rewrite::ModelHost,
 };
 use futures::future::BoxFuture;
@@ -20,6 +23,10 @@ where
     ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>> {
         Box::pin(async move { (self.0)(input) })
     }
+}
+
+fn direct(planner: impl Compaction + 'static) -> CompactionModule {
+    CompactionModule::Direct(Arc::new(planner))
 }
 
 #[derive(Default)]
@@ -85,14 +92,16 @@ async fn two_attempts_share_a_snapshot_and_charge_empty_text_once() {
         replies: vec!["   ", " paid </summary> "],
         ..Default::default()
     };
-    let seen = Mutex::new(Vec::new());
-    let planner = Planner(|input: &FoldInput<'_>| {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    let planner = Planner(move |input: &FoldInput<'_>| {
         assert_eq!(input.trigger, FoldTrigger::Manual);
         let [first, last] = input.cuts else {
             panic!("one step and full")
         };
         assert!(last.retained_tokens < first.retained_tokens);
-        seen.lock()
+        calls
+            .lock()
             .unwrap()
             .push((input.history.as_ptr() as usize, first.cut_ref, last.cut_ref));
         Ok(match input.attempts {
@@ -125,12 +134,20 @@ async fn two_attempts_share_a_snapshot_and_charge_empty_text_once() {
         ..context(s, m, &model, &proj, &log, &transcript)
     };
     assert!(
-        run_rewrite(cx, &[], None, true, Some(&planner), Some(8_000), None)
-            .await
-            .unwrap()
+        run_rewrite(
+            cx,
+            &[],
+            None,
+            true,
+            Some(&direct(planner)),
+            Some(8_000),
+            None
+        )
+        .await
+        .unwrap()
     );
-    let calls = seen.into_inner().unwrap();
-    assert_eq!(calls, [calls[0]; 3]);
+    let calls = seen.lock().unwrap();
+    assert_eq!(*calls, [calls[0]; 3]);
     assert_eq!(
         summaries.prompts.into_inner().unwrap(),
         ["history", "history"]
@@ -162,7 +179,7 @@ async fn paid_attempts_survive_no_change_invalid_followups_and_cancellation() {
         "none", "error", "late", "same", "third", "wrong", "cancel", "stale",
     ] {
         let (s, model) = (SessionId::new(), ModelRef::new("p/m"));
-        let log = MemLog(Mutex::default());
+        let log = Arc::new(MemLog(Mutex::default()));
         let m = seed(s, &log);
         let proj = log.snap();
         let token = CancellationToken::new();
@@ -171,7 +188,8 @@ async fn paid_attempts_survive_no_change_invalid_followups_and_cancellation() {
             replies: vec!["reply", "second"],
             ..Default::default()
         };
-        let planner = Planner(|input: &FoldInput<'_>| {
+        let (cancel, journal) = (token.clone(), log.clone());
+        let planner = Planner(move |input: &FoldInput<'_>| {
             let first = input.cuts[0].cut_ref;
             let last = input.cuts[1].cut_ref;
             if input.attempts.is_empty() {
@@ -185,10 +203,10 @@ async fn paid_attempts_survive_no_change_invalid_followups_and_cancellation() {
                 "late" if input.attempts.len() == 1 => request(last),
                 _ => {
                     if mode == "cancel" {
-                        token.cancel();
+                        cancel.cancel();
                     }
                     if mode == "stale" {
-                        log.push_user(s, "new input".into());
+                        journal.push_user(s, "new input".into());
                     }
                     FoldDecision::Fold {
                         cut_ref: if mode == "wrong" { last } else { first },
@@ -202,9 +220,18 @@ async fn paid_attempts_survive_no_change_invalid_followups_and_cancellation() {
         });
         let cx = RewriteCtx {
             models: Some(&summaries),
-            ..context(s, m, &model, &proj, &log, &transcript)
+            ..context(s, m, &model, &proj, log.as_ref(), &transcript)
         };
-        let result = run_rewrite(cx, &[], None, true, Some(&planner), None, Some(&token)).await;
+        let result = run_rewrite(
+            cx,
+            &[],
+            None,
+            true,
+            Some(&direct(planner)),
+            None,
+            Some(&token),
+        )
+        .await;
         if mode == "none" {
             assert!(!result.unwrap());
         } else {
@@ -264,7 +291,7 @@ async fn reject_invalid_cuts_references_and_model_summary_authority() {
             FoldTrigger::Manual
         };
         let snap = make(trigger);
-        let planner = Planner(|i: &FoldInput<'_>| {
+        let planner = Planner(move |i: &FoldInput<'_>| {
             let mut cut_ref = i.cuts[0].cut_ref;
             let mut content = FoldContent::default();
             let user = i.history[0].message_ref;
@@ -299,7 +326,7 @@ async fn reject_invalid_cuts_references_and_model_summary_authority() {
             overhead_tokens: 0,
             todo_offered: false,
             models: Some(&summaries),
-            module: Some(&planner),
+            module: Some(&direct(planner)),
             log: &log,
             cancel: None,
         };
@@ -446,12 +473,21 @@ async fn a_bound_fold_has_no_time_limit_and_can_recover_only_before_the_first_su
     use crate::modules::FoldExchange;
     use std::time::Duration;
     struct External(ModuleBinding, &'static str);
-    impl Compaction for External {
-        fn binding(&self) -> Option<&ModuleBinding> {
-            Some(&self.0)
+    impl ExternalCompaction for External {
+        fn binding(&self) -> &ModuleBinding {
+            &self.0
         }
-        fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
-            Ok(Box::new(Exchange(self.1)))
+        fn check_live(&self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+        fn decide<'a>(
+            &'a self,
+            _: &'a CompactionInput<'_>,
+        ) -> BoxFuture<'a, Result<CompactionDecision, ModuleError>> {
+            unreachable!()
+        }
+        fn open_plan(&self) -> Box<dyn FoldExchange + '_> {
+            Box::new(Exchange(self.1))
         }
     }
     struct Exchange(&'static str);
@@ -494,7 +530,16 @@ async fn a_bound_fold_has_no_time_limit_and_can_recover_only_before_the_first_su
             models: Some(&summaries),
             ..context(s, m, &model, &proj, &log, &transcript)
         };
-        let result = run_rewrite(cx, &[], None, true, Some(&policy), None, None).await;
+        let result = run_rewrite(
+            cx,
+            &[],
+            None,
+            true,
+            Some(&CompactionModule::External(Arc::new(policy))),
+            None,
+            None,
+        )
+        .await;
         let after = log.snap();
         assert_eq!(
             summaries.prompts.into_inner().unwrap().len() as u64,
@@ -526,12 +571,21 @@ async fn a_bound_fold_has_no_time_limit_and_can_recover_only_before_the_first_su
 async fn losing_the_planner_during_a_host_summary_keeps_the_paid_usage() {
     use crate::modules::FoldExchange;
     struct External(ModuleBinding);
-    impl Compaction for External {
-        fn binding(&self) -> Option<&ModuleBinding> {
-            Some(&self.0)
+    impl ExternalCompaction for External {
+        fn binding(&self) -> &ModuleBinding {
+            &self.0
         }
-        fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
-            Ok(Box::new(Ask))
+        fn check_live(&self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+        fn decide<'a>(
+            &'a self,
+            _: &'a CompactionInput<'_>,
+        ) -> BoxFuture<'a, Result<CompactionDecision, ModuleError>> {
+            unreachable!()
+        }
+        fn open_plan(&self) -> Box<dyn FoldExchange + '_> {
+            Box::new(Ask)
         }
     }
     struct Ask;
@@ -589,7 +643,16 @@ async fn losing_the_planner_during_a_host_summary_keeps_the_paid_usage() {
         models: Some(&host),
         ..context(s, m, &model, &proj, &log, &transcript)
     };
-    let result = run_rewrite(cx, &[], None, true, Some(&policy), None, None).await;
+    let result = run_rewrite(
+        cx,
+        &[],
+        None,
+        true,
+        Some(&CompactionModule::External(Arc::new(policy))),
+        None,
+        None,
+    )
+    .await;
     assert!(result.is_err());
     let after = log.snap();
     assert_eq!(after.session.messages, proj.session.messages);

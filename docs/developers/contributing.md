@@ -113,11 +113,12 @@ system and user strings in `summarize_window`. Write usage into the supplied
 settles that usage even if the operation is cancelled before stream EOF.
 Return the optional summary text separately.
 
-An external host adapter supplies a `ModuleBinding`, checks the pinned
-instance in `check_live`, and opens a fresh `FoldExchange` in `open_plan`.
+A planner that runs outside the host implements `ExternalCompaction`
+instead. A `ModuleSource` binds it as `CompactionModule::External`. It supplies
+a `ModuleBinding`, checks the pinned instance in `check_live`, and opens a
+fresh `FoldExchange` in `open_plan`.
 The exchange lives on the stack of one fold. Its `plan` calls share the same
-snapshot. The host sets no time limit for them. Direct Rust planners need
-only the decision methods described above.
+snapshot. The host sets no time limit for them.
 
 </div>
 

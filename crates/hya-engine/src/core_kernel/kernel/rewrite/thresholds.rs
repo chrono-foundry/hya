@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 use super::fixture::*;
 use super::*;
-use crate::modules::{CompactionDecision, ModuleError};
+use crate::modules::{Compaction, CompactionDecision, ModuleError};
 use futures::future::BoxFuture;
 use hya_domain::domain::ModelRef;
 use std::sync::Mutex;
@@ -144,7 +144,7 @@ async fn later_rewriters_remeasure_usage_without_reselecting_thresholds() {
         };
         let initial = measure(&cx, &proj, w, false).await.unwrap();
         assert!(initial > 70_000);
-        let policy = Policy::new(70_000, None);
+        let policy = Arc::new(Policy::new(70_000, None));
         let first = Arc::new(Stage::default());
         let reduce = Arc::new(Stage {
             edit: Some(edit(short)),
@@ -153,9 +153,17 @@ async fn later_rewriters_remeasure_usage_without_reselecting_thresholds() {
         let last = Arc::new(Stage::default());
         let chain: [Arc<dyn Rewriter>; 3] = [first.clone(), reduce.clone(), last.clone()];
         assert!(
-            run_rewrite(cx, &chain, None, false, Some(&policy), Some(128_000), None)
-                .await
-                .unwrap()
+            run_rewrite(
+                cx,
+                &chain,
+                None,
+                false,
+                Some(&CompactionModule::Direct(policy.clone())),
+                Some(128_000),
+                None
+            )
+            .await
+            .unwrap()
         );
         let calls = policy.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -193,7 +201,7 @@ async fn no_window_and_manual_skip_decide_and_reject_invalid_thresholds_before_r
     let transcript = MemTranscript(model.clone());
     let stage = Arc::new(Stage::default());
     let chain: [Arc<dyn Rewriter>; 1] = [stage.clone()];
-    let policy = Policy::new(0, None);
+    let policy = Arc::new(Policy::new(0, None));
     let cx = context(s, message, &model, &proj, &log, &transcript);
     for window in [None, Some(model_window(0, true))] {
         assert!(
@@ -202,7 +210,7 @@ async fn no_window_and_manual_skip_decide_and_reject_invalid_thresholds_before_r
                 &chain,
                 None,
                 false,
-                Some(&policy),
+                Some(&CompactionModule::Direct(policy.clone())),
                 None,
                 None
             )
@@ -216,15 +224,31 @@ async fn no_window_and_manual_skip_decide_and_reject_invalid_thresholds_before_r
     };
     for invalid in [Policy::new(101, None), Policy::new(80, Some(101))] {
         assert!(
-            run_rewrite(cx, &chain, None, false, Some(&invalid), None, None)
-                .await
-                .is_err()
+            run_rewrite(
+                cx,
+                &chain,
+                None,
+                false,
+                Some(&CompactionModule::Direct(Arc::new(invalid))),
+                None,
+                None
+            )
+            .await
+            .is_err()
         );
     }
     assert!(
-        run_rewrite(cx, &chain, None, true, Some(&policy), None, None)
-            .await
-            .unwrap()
+        run_rewrite(
+            cx,
+            &chain,
+            None,
+            true,
+            Some(&CompactionModule::Direct(policy.clone())),
+            None,
+            None
+        )
+        .await
+        .unwrap()
     );
     let calls = stage.pressure.lock().unwrap();
     assert_eq!(calls.len(), 3);
@@ -240,7 +264,7 @@ async fn zero_is_a_real_threshold_and_an_absent_checkpoint_disables_reminders() 
     log.push(crate::events::started(s, message, Role::Assistant));
     let proj = log.snap();
     let transcript = MemTranscript(model.clone());
-    let policy = Policy::new(0, None);
+    let policy = Arc::new(Policy::new(0, None));
     let stage = Arc::new(Stage::default());
     let chain: [Arc<dyn Rewriter>; 1] = [stage.clone()];
     for overhead_tokens in [0, 90] {
@@ -251,9 +275,17 @@ async fn zero_is_a_real_threshold_and_an_absent_checkpoint_disables_reminders() 
             ..context(s, message, &model, &proj, &log, &transcript)
         };
         assert!(
-            !run_rewrite(cx, &chain, None, false, Some(&policy), Some(0), None)
-                .await
-                .unwrap()
+            !run_rewrite(
+                cx,
+                &chain,
+                None,
+                false,
+                Some(&CompactionModule::Direct(policy.clone())),
+                Some(0),
+                None
+            )
+            .await
+            .unwrap()
         );
     }
     let readings = stage.pressure.lock().unwrap();

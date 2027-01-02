@@ -11,7 +11,7 @@ use crate::modules::FoldTrigger;
 use crate::modules::compaction::MARKER_USER_CHARS;
 use crate::{
     modules::{
-        BuiltinCompaction, Compaction, CompactionInput, CompactionWindow, ModuleBinding,
+        BuiltinCompaction, CompactionInput, CompactionModule, CompactionWindow, ModuleBinding,
         ModuleError,
     },
     tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
@@ -58,7 +58,7 @@ pub(crate) async fn run_rewrite(
     exts: &[Arc<dyn Rewriter>],
     transcript: Option<&RenderedTranscriptCache>,
     force: bool,
-    module: Option<&dyn Compaction>,
+    module: Option<&CompactionModule>,
     physical_tokens: Option<u32>,
     cancel: Option<&CancellationToken>,
 ) -> Result<bool, ToolError> {
@@ -92,14 +92,7 @@ pub(crate) async fn run_rewrite(
                     other => ToolError::Other(format!("compaction decide: {other}")),
                 };
                 let call = module.binding();
-                let live = || {
-                    if let Some(c) = call {
-                        c.check()
-                            .and_then(|()| module.check_live())
-                            .map_err(problem)?;
-                    }
-                    Ok::<_, ToolError>(())
-                };
+                let live = || module.check().map_err(problem);
                 live()?;
                 let result = tokio::select! {
                     biased;

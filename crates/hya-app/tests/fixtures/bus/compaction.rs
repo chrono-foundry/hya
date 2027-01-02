@@ -454,7 +454,7 @@ async fn process_large_plans() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_instance_and_user_options_are_pinned_across_reload() {
     use crate::app::engine_modules::wire;
-    use hya_engine::modules::EngineModules;
+    use hya_engine::modules::{CompactionModule, EngineModules};
 
     let f = Fixture::build_without_direct_load().await;
     let (refresh, registry) = install(&f, &prepare("engine", "apis, services")).await;
@@ -467,7 +467,7 @@ async fn same_instance_and_user_options_are_pinned_across_reload() {
     assert!(refresh.bind(f.root, &Arc::default()).await.is_err());
     std::fs::write(refresh.config_file(), &cfg).unwrap();
     let direct = Arc::new(EngineModules {
-        compaction: Some(Arc::new(Extract)),
+        compaction: Some(CompactionModule::Direct(Arc::new(Extract))),
         ..Default::default()
     });
     let error = refresh.bind(f.root, &direct).await.err().unwrap();

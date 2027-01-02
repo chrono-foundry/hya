@@ -1774,7 +1774,7 @@ impl Harness for EngineHarness<'_> {
                 self.binding.rewriters(),
                 Some(&self.s.transcript),
                 false,
-                self.tc.modules.compaction.as_deref(),
+                self.tc.modules.compaction.as_ref(),
                 route.as_ref().map(|r| r.capabilities().max_context),
                 Some(&self.cancel),
             )
@@ -2254,8 +2254,8 @@ impl Harness for EngineHarness<'_> {
     fn compact_max_context(&self) -> u32 {
         self.compact_max_context
     }
-    fn compaction(&self) -> Option<&dyn crate::modules::Compaction> {
-        self.tc.modules.compaction.as_deref()
+    fn compaction(&self) -> Option<&crate::modules::CompactionModule> {
+        self.tc.modules.compaction.as_ref()
     }
     fn compaction_prompt(
         &self,

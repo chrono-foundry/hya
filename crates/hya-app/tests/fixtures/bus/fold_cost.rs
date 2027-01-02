@@ -2,8 +2,11 @@
 //! The long second turn travels in the snapshot but stays in the request.
 use super::*;
 use crate::provider::{BatchEventStream, CompletionRequestView};
+use hya_domain::domain::SessionId;
 use hya_domain::domain::{Message, Part};
-use hya_engine::modules::{FoldExchange, ModuleBinding};
+use hya_engine::modules::{
+    CompactionModule, EngineModules, ExternalCompaction, FoldExchange, ModuleBinding, ModuleSource,
+};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -14,22 +17,22 @@ struct Timings {
 }
 
 struct Timed {
-    inner: Arc<dyn Compaction>,
+    inner: Arc<dyn ExternalCompaction>,
     times: Mutex<Timings>,
 }
 
-impl Compaction for Timed {
-    fn binding(&self) -> Option<&ModuleBinding> {
+impl ExternalCompaction for Timed {
+    fn binding(&self) -> &ModuleBinding {
         self.inner.binding()
     }
     fn check_live(&self) -> Result<(), ModuleError> {
         self.inner.check_live()
     }
-    fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
-        Ok(Box::new(Exchange {
-            inner: self.inner.open_plan()?,
+    fn open_plan(&self) -> Box<dyn FoldExchange + '_> {
+        Box::new(Exchange {
+            inner: self.inner.open_plan(),
             times: &self.times,
-        }))
+        })
     }
     fn decide<'a>(
         &'a self,
@@ -45,6 +48,18 @@ impl Compaction for Timed {
                 .push(start.elapsed().as_nanos());
             Ok(d)
         })
+    }
+}
+
+struct Bound(Arc<EngineModules>);
+
+impl ModuleSource for Bound {
+    fn bind<'a>(
+        &'a self,
+        _: SessionId,
+        _: &'a Arc<EngineModules>,
+    ) -> BoxFuture<'a, Result<Arc<EngineModules>, String>> {
+        Box::pin(async { Ok(self.0.clone()) })
     }
 }
 
@@ -251,7 +266,10 @@ async fn fold_profile() {
         let mut engine = test_engine(&f, script.clone()).with_compact_max_context(100_000_000);
         let s = session(&f, &engine, None).await;
         let table = refresh.bind(s, &Arc::default()).await.unwrap();
-        let timed = table.compaction.as_ref().map(|inner| {
+        let timed = table.compaction.as_ref().map(|module| {
+            let CompactionModule::External(inner) = module else {
+                panic!("expected a bound planner")
+            };
             Arc::new(Timed {
                 inner: inner.clone(),
                 times: Mutex::default(),
@@ -259,7 +277,10 @@ async fn fold_profile() {
         });
         assert_eq!(timed.is_none(), mode == "builtin");
         if let Some(t) = &timed {
-            engine = engine.with_compaction(t.clone());
+            engine = engine.with_module_source(Arc::new(Bound(Arc::new(EngineModules {
+                compaction: Some(CompactionModule::External(t.clone())),
+                ..Default::default()
+            }))));
         }
         engine.admit_user_prompt(s, "first".into()).await.unwrap();
         assert_eq!(

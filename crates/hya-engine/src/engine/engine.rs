@@ -315,7 +315,8 @@ impl SessionEngine {
 
     /// Replace automatic thresholds and the final fold independently of rewriters.
     pub fn with_compaction(mut self, module: Arc<dyn crate::modules::Compaction>) -> Self {
-        Arc::make_mut(&mut self.modules).compaction = Some(module);
+        Arc::make_mut(&mut self.modules).compaction =
+            Some(crate::modules::CompactionModule::Direct(module));
         self
     }
 

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     modules::{
-        BuiltinCompaction, Compaction, CompactionWindow, FoldAttempt, FoldCut, FoldDecision,
+        BuiltinCompaction, CompactionModule, CompactionWindow, FoldAttempt, FoldCut, FoldDecision,
         FoldInput, FoldTrigger, ModuleBinding, ModuleError,
     },
     tool::rewrite::{ModelHost, Pressure, SessionLog, ToolError},
@@ -25,7 +25,7 @@ pub(in crate::core_kernel::kernel) struct FoldHost<'a> {
     pub overhead_tokens: usize,
     pub todo_offered: bool,
     pub trigger: FoldTrigger,
-    pub module: Option<&'a dyn Compaction>,
+    pub module: Option<&'a CompactionModule>,
     pub models: Option<&'a dyn ModelHost>,
     pub log: &'a dyn SessionLog,
     pub cancel: Option<&'a CancellationToken>,
@@ -72,24 +72,17 @@ impl FoldHost<'_> {
         }
     }
 
-    fn active(&self, call: Option<&ModuleBinding>) -> Result<(), ToolError> {
+    fn active(&self) -> Result<(), ToolError> {
         if self.cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(ToolError::Cancelled);
         }
-        if let (Some(module), Some(call)) = (self.module, call) {
-            call.check()
-                .and_then(|()| module.check_live())
-                .map_err(problem)?;
-        }
-        Ok(())
+        self.module
+            .map_or(Ok(()), CompactionModule::check)
+            .map_err(problem)
     }
 
-    async fn check(
-        &self,
-        original: &Projection,
-        call: Option<&ModuleBinding>,
-    ) -> Result<(), ToolError> {
-        self.active(call)?;
+    async fn check(&self, original: &Projection) -> Result<(), ToolError> {
+        self.active()?;
         let live = self.log.projection(self.session).await?;
         // Usage recorded for this fold has no message. It advances last_seq
         // without changing the cut table, transcript, or selected route.
@@ -103,15 +96,10 @@ impl FoldHost<'_> {
         {
             return Err(ToolError::Other("compaction plan: history changed".into()));
         }
-        self.active(call)
+        self.active()
     }
 
-    async fn summarize(
-        &self,
-        system: String,
-        user: String,
-        call: Option<&ModuleBinding>,
-    ) -> Result<Option<String>, ToolError> {
+    async fn summarize(&self, system: String, user: String) -> Result<Option<String>, ToolError> {
         if let Some(limit) = self.window.and_then(|w| w.physical_tokens) {
             let accounting = TokenAccounting::default();
             let t = accounting.tokenizer();
@@ -124,7 +112,7 @@ impl FoldHost<'_> {
         };
         let price = models.model_cost(self.model);
         let mut tokens = None;
-        self.active(call)?;
+        self.active()?;
         // The host bills this request. Losing the planner or its grant must not
         // discard a paid summary, so check them once its usage is recorded.
         let text = tokio::select! {
@@ -151,7 +139,7 @@ impl FoldHost<'_> {
                 )
                 .await?;
         }
-        self.active(call)?;
+        self.active()?;
         Ok(text?.filter(|t| !t.trim().is_empty()).map(|t| {
             if t.trim().len() == t.len() {
                 t
@@ -165,8 +153,8 @@ impl FoldHost<'_> {
         &self,
         snapshot: &Snapshot<'_>,
     ) -> Result<Option<(u32, usize)>, ToolError> {
-        let call = self.module.and_then(Compaction::binding);
-        self.active(call)?;
+        let call = self.module.and_then(CompactionModule::binding);
+        self.active()?;
         let mut recovered = None;
         let result = self.apply(snapshot, call, &mut recovered).await;
         if let (Some(error), Some(call)) = (recovered, call) {
@@ -183,41 +171,41 @@ impl FoldHost<'_> {
         recovered: &mut Option<ModuleError>,
     ) -> Result<Option<(u32, usize)>, ToolError> {
         let mut attempts = Vec::new();
-        let mut stream = self
-            .module
-            .filter(|_| call.is_some())
-            .map(Compaction::open_plan)
-            .transpose()
-            .map_err(problem)?;
+        let mut exchange = match self.module {
+            Some(CompactionModule::External(m)) => Some(m.open_plan()),
+            _ => None,
+        };
         loop {
-            self.active(call)?;
+            self.active()?;
             let input = self.input(snapshot, &attempts);
-            let decision = if let Some(module) = self.module
-                && recovered.is_none()
-            {
-                let plan = match &mut stream {
-                    Some(io) => io.plan(&input),
-                    None => module.plan(&input),
+            let planned = {
+                let plan = match (&mut exchange, self.module) {
+                    (Some(io), _) => Some(io.plan(&input)),
+                    (None, Some(CompactionModule::Direct(m))) => Some(m.plan(&input)),
+                    // No module, or an external planner that already failed.
+                    (None, _) => None,
                 };
-                let result = tokio::select! {
-                    biased;
-                    () = super::super::round::wait_preempt(self.cancel) => return Err(ToolError::Cancelled),
-                    err = ModuleBinding::interrupted(call) => return Err(problem(err)),
-                    result = plan => result,
-                };
-                self.active(call)?;
-                match result {
-                    Ok(d) => d,
-                    Err(e) if attempts.is_empty() && call.is_some_and(|c| c.may_fallback(e)) => {
-                        stream = None;
-                        self.check(snapshot.projection, call).await?;
-                        *recovered = Some(e);
-                        continue;
-                    }
-                    Err(e) => return Err(problem(e)),
+                match plan {
+                    None => None,
+                    Some(plan) => Some(tokio::select! {
+                        biased;
+                        () = super::super::round::wait_preempt(self.cancel) => return Err(ToolError::Cancelled),
+                        err = ModuleBinding::interrupted(call) => return Err(problem(err)),
+                        result = plan => result,
+                    }),
                 }
-            } else {
-                BuiltinCompaction::fold(&input).map_err(|_| invalid())?
+            };
+            self.active()?;
+            let decision = match planned {
+                None => BuiltinCompaction::fold(&input).map_err(|_| invalid())?,
+                Some(Ok(decision)) => decision,
+                Some(Err(e)) if attempts.is_empty() && call.is_some_and(|c| c.may_fallback(e)) => {
+                    exchange = None;
+                    self.check(snapshot.projection).await?;
+                    *recovered = Some(e);
+                    continue;
+                }
+                Some(Err(e)) => return Err(problem(e)),
             };
             let cut = |r: u64| -> Result<FoldCut, ToolError> {
                 input
@@ -229,7 +217,7 @@ impl FoldHost<'_> {
             };
             match decision {
                 FoldDecision::NoChange => {
-                    self.check(snapshot.projection, call).await?;
+                    self.check(snapshot.projection).await?;
                     return Ok(None);
                 }
                 FoldDecision::NeedSummary {
@@ -245,8 +233,8 @@ impl FoldHost<'_> {
                     {
                         return Err(invalid());
                     }
-                    self.check(snapshot.projection, call).await?;
-                    let text = self.summarize(system, user, call).await?;
+                    self.check(snapshot.projection).await?;
+                    let text = self.summarize(system, user).await?;
                     attempts.push(FoldAttempt { cut_ref, text });
                 }
                 FoldDecision::Fold { cut_ref, content } => {
@@ -255,7 +243,7 @@ impl FoldHost<'_> {
                     let removal = snapshot.removal(cut);
                     let count = removal.count;
                     let tokens = body.len() / 4;
-                    self.check(snapshot.projection, call).await?;
+                    self.check(snapshot.projection).await?;
                     self.log
                         .append(
                             self.session,

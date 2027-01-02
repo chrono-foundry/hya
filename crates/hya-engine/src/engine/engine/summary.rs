@@ -103,7 +103,7 @@ impl SessionEngine {
                 binding.rewriters(),
                 None,
                 true,
-                modules.compaction.as_deref(),
+                modules.compaction.as_ref(),
                 route.as_deref().map(|r| r.capabilities().max_context),
                 None,
             ),

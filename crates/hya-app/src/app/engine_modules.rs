@@ -21,8 +21,8 @@ use hya_bus_host::load::process_bus::{
 };
 use hya_domain::domain::SessionId;
 use hya_engine::modules::{
-    Continuation, EngineModules, ModuleBinding, ModuleError, RetryDecision, RetryFailureClass,
-    RetryInput, RetryPhase, RetryPolicy,
+    CompactionModule, Continuation, EngineModules, ModuleBinding, ModuleError, RetryDecision,
+    RetryFailureClass, RetryInput, RetryPhase, RetryPolicy,
 };
 use prost::Message;
 use serde_json::Value;
@@ -160,7 +160,7 @@ impl Grants {
                         let revoked = self
                             .acquire(&config.grants, id, official, Some(ContentScope::History))
                             .map_err(problem)?;
-                        let rpc = ExternalCompaction {
+                        let rpc = BusCompaction {
                             policy: Unary {
                                 operation: decide,
                                 root,
@@ -169,7 +169,8 @@ impl Grants {
                             plan,
                             options,
                         };
-                        Arc::make_mut(&mut table).compaction = Some(Arc::new(rpc));
+                        Arc::make_mut(&mut table).compaction =
+                            Some(CompactionModule::External(Arc::new(rpc)));
                     }
                 }
                 ModuleSlot::Context => {
@@ -289,7 +290,7 @@ struct ContinuationRpc {
     turn: BoundOperation,
 }
 
-struct ExternalCompaction {
+struct BusCompaction {
     policy: Unary,
     plan: BoundStream,
     options: Vec<u8>,

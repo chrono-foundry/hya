@@ -1,7 +1,7 @@
 //! An automatic check sends only model and pressure metadata. One fold
 //! exchanges a snapshot and up to two summary results on a single stream.
 use super::{
-    Error, ExternalCompaction, Items, STATUS_INTERNAL, failure, json, send,
+    BusCompaction, Error, Items, STATUS_INTERNAL, failure, json, send,
     wire::compaction::{
         DecideRequest, DecideResponse, decide_request as decide, plan_request as req,
         plan_request_tag as tag, plan_response as reply, plan_response_tag as out,
@@ -12,9 +12,9 @@ use hya_domain::domain::{
     Role, context::ReasoningReplayPolicy, context_tokens::TokenAccountingMode,
 };
 use hya_engine::modules::{
-    Compaction, CompactionDecision, CompactionInput, CompactionWindow, FoldAccess, FoldContent,
-    FoldDecision, FoldExchange, FoldInput, FoldPartKind, FoldResult, FoldSummary, FoldTrigger,
-    ModuleBinding, ModuleError,
+    CompactionDecision, CompactionInput, CompactionWindow, ExternalCompaction, FoldAccess,
+    FoldContent, FoldDecision, FoldExchange, FoldInput, FoldPartKind, FoldResult, FoldSummary,
+    FoldTrigger, ModuleBinding, ModuleError,
 };
 use prost::Message;
 use serde_json::Value;
@@ -43,9 +43,9 @@ fn window(w: CompactionWindow) -> decide::Window {
     }
 }
 
-impl Compaction for ExternalCompaction {
-    fn binding(&self) -> Option<&ModuleBinding> {
-        Some(&self.policy.binding)
+impl ExternalCompaction for BusCompaction {
+    fn binding(&self) -> &ModuleBinding {
+        &self.policy.binding
     }
 
     fn check_live(&self) -> Result<(), ModuleError> {
@@ -72,16 +72,16 @@ impl Compaction for ExternalCompaction {
         })
     }
 
-    fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
-        Ok(Box::new(Exchange {
+    fn open_plan(&self) -> Box<dyn FoldExchange + '_> {
+        Box::new(Exchange {
             module: self,
             stream: None,
-        }))
+        })
     }
 }
 
 struct Exchange<'a> {
-    module: &'a ExternalCompaction,
+    module: &'a BusCompaction,
     stream: Option<Items<'a>>,
 }
 

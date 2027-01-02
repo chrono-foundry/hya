@@ -10,9 +10,10 @@ mod routing;
 mod tools;
 
 pub use compaction::{
-    BuiltinCompaction, Compaction, CompactionDecision, CompactionInput, CompactionWindow,
-    FoldAccess, FoldAttempt, FoldContent, FoldCut, FoldDecision, FoldExchange, FoldFile, FoldInput,
-    FoldMessage, FoldPart, FoldPartKind, FoldResult, FoldSummary, FoldTrigger,
+    BuiltinCompaction, Compaction, CompactionDecision, CompactionInput, CompactionModule,
+    CompactionWindow, ExternalCompaction, FoldAccess, FoldAttempt, FoldContent, FoldCut,
+    FoldDecision, FoldExchange, FoldFile, FoldInput, FoldMessage, FoldPart, FoldPartKind,
+    FoldResult, FoldSummary, FoldTrigger,
 };
 pub use context::{
     ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,
@@ -48,7 +49,7 @@ use std::sync::Arc;
 /// Fixed slots. An absent override takes the built-in path.
 #[derive(Clone, Default)]
 pub struct EngineModules {
-    pub compaction: Option<Arc<dyn Compaction>>,
+    pub compaction: Option<CompactionModule>,
     pub context: Option<Arc<dyn ContextBuilder>>,
     pub reasoning: Option<Arc<dyn ReasoningPolicy>>,
     pub retry: Option<Arc<dyn RetryPolicy>>,
