@@ -1585,6 +1585,96 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn a_steer_keeps_its_opener_across_an_intervening_user_row() {
+        use crate::events::{extension, finished, started};
+        use crate::modules::{
+            ContextBuilder, ContextInput, ContextItem, ContextKind, ContextOrigin, ContextPlan,
+            ModuleError,
+        };
+        struct Current;
+        impl ContextBuilder for Current {
+            fn build<'a>(
+                &'a self,
+                input: &'a ContextInput<'_>,
+            ) -> futures::future::BoxFuture<'a, Result<ContextPlan, ModuleError>> {
+                Box::pin(async move {
+                    let active = input.units.last().unwrap();
+                    assert_eq!(active.kind, ContextKind::ActiveTurn);
+                    assert_eq!(
+                        active.messages.last().unwrap().origin,
+                        ContextOrigin::Steering
+                    );
+                    Ok(ContextPlan::Compose {
+                        items: vec![ContextItem::Use {
+                            unit_ref: active.unit_ref,
+                            limits: Vec::new(),
+                        }],
+                    })
+                })
+            }
+        }
+        let session = SessionId::new();
+        let [history, opener, aside, steer] = [(); 4].map(|()| MessageId::new());
+        let mut p = Projection::default();
+        for message in [history, opener, aside, steer] {
+            if message == steer {
+                apply_ev(
+                    &mut p,
+                    extension(
+                        session,
+                        "hya.steer".into(),
+                        "applied".into(),
+                        json!({"turnId":opener.to_string(),"messageId":steer.to_string()}),
+                    ),
+                );
+            }
+            let part = PartId::new();
+            for e in [
+                started(session, message, Role::User),
+                Event::TextStart {
+                    session,
+                    message,
+                    part,
+                },
+                Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta: "prompt".into(),
+                },
+                Event::TextEnd {
+                    session,
+                    message,
+                    part,
+                },
+                finished(session, message, Role::User, FinishReason::Stop),
+            ] {
+                apply_ev(&mut p, e);
+            }
+        }
+        let model = ModelRef::new("fake");
+        let mut cache = RenderedTranscriptCache::default();
+        cache.update(&"build".into(), &p, &model, &AttachmentData::new(), None);
+        let (messages, _) = cache
+            .build_context(context::ContextRequest {
+                builder: &Current,
+                deadline: None,
+                projection: &p,
+                model: &model,
+                window: None,
+                overhead: 0,
+                system: "",
+                tools: &[],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            messages.iter().map(Message::id).collect::<Vec<_>>(),
+            [opener, aside, steer]
+        );
+    }
+
     #[test]
     fn a_refusal_in_a_steered_segment_excludes_the_whole_prompt_turn() {
         use crate::events::{extension, finished, started};

@@ -15,7 +15,7 @@ use hya_domain::domain::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -59,20 +59,44 @@ impl RenderedTranscriptCache {
         );
         let turn = current_turn_start(&self.messages);
         let summary = head_marker(compacted_messages(projection)).map(|row| row.id);
-        let steering: HashSet<MessageId> = projection
+        // A later segment or delivery can be separated from its opener by
+        // another user row. Its turnId, not adjacency, defines the dependency.
+        let mut links = HashMap::<MessageId, MessageId>::new();
+        if let Some(entries) = projection
             .extensions
             .get("hya.steer")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|entry| entry["kind"] == "applied")
-            .filter_map(|entry| entry["payload"]["messageId"].as_str()?.parse().ok())
-            .collect();
+        {
+            for entry in entries {
+                let payload = &entry["payload"];
+                let Some(turn) = payload["turnId"].as_str().and_then(|id| id.parse().ok()) else {
+                    continue;
+                };
+                let field = match entry["kind"].as_str() {
+                    Some("applied") => "messageId",
+                    Some("delivered") => "noticeId",
+                    _ => continue,
+                };
+                for key in [field, "assistantId"] {
+                    if let Some(id) = payload[key].as_str().and_then(|id| id.parse().ok()) {
+                        links.insert(id, turn);
+                    }
+                }
+            }
+        }
+        let mut ends = HashMap::new();
         let mut visible = Vec::with_capacity(self.messages.len());
         let mut parts = 0;
         for row in &self.rows {
+            if visible.len() == row.msg_end {
+                continue;
+            }
+            let linked = links.get(&row.id);
+            if let Some(&turn) = linked {
+                ends.insert(turn, row.msg_end);
+            }
             let origin = match row.role {
-                Role::User if steering.contains(&row.id) => ContextOrigin::Steering,
+                Role::User if linked.is_some() => ContextOrigin::Steering,
                 Role::User => ContextOrigin::User,
                 Role::Assistant => ContextOrigin::Assistant,
                 Role::System if summary == Some(row.id) => ContextOrigin::Summary,
@@ -108,19 +132,26 @@ impl RenderedTranscriptCache {
         let mut total = 0;
         let active = visible
             .iter()
-            .rposition(|m| m.origin == ContextOrigin::User);
+            .rposition(|m| matches!(m.origin, ContextOrigin::User | ContextOrigin::Steering));
         while begin < visible.len() {
             let origin = visible[begin].origin;
             let mut end = begin + 1;
             if origin != ContextOrigin::Summary {
-                while end < visible.len() && visible[end].origin != ContextOrigin::User {
+                let mut linked_end = begin;
+                while end < visible.len() {
+                    if let Some(&last) = ends.get(&visible[end - 1].raw.id()) {
+                        linked_end = linked_end.max(last);
+                    }
+                    if end >= linked_end && visible[end].origin == ContextOrigin::User {
+                        break;
+                    }
                     end += 1;
                 }
             }
             let messages = &visible[begin..end];
             let kind = match origin {
                 ContextOrigin::Summary => ContextKind::Summary,
-                ContextOrigin::User if Some(begin) == active => ContextKind::ActiveTurn,
+                _ if active.is_some_and(|i| (begin..end).contains(&i)) => ContextKind::ActiveTurn,
                 ContextOrigin::User => ContextKind::HistoryTurn,
                 _ => ContextKind::Notice,
             };
