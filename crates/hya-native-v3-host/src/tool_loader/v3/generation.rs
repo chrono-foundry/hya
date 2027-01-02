@@ -267,7 +267,9 @@ anchor_fn!(conduit_close(a, id: ffi::Handle, out: *mut ffi::ConduitCloseResult) 
     conduit_raw::close(&a.conduits, id, out)
 });
 
+// Only the Unix-gated handshake tests drive counted calls.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct CountedCall<O> {
     call: Call,
     encoding: u32,
@@ -276,6 +278,7 @@ pub(crate) struct CountedCall<O> {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 impl<O: WireMessage> CountedCall<O> {
     pub(crate) fn grant(&self, credits: u64) -> Result<(), CallError> {
         match self.client.grant(self.call.id(), credits) {
@@ -385,6 +388,7 @@ impl V3Client {
         .await
     }
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn invoke_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
         &self,
         m: Method<I, O>,

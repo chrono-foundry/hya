@@ -107,8 +107,8 @@ fn trust_set_updates_the_active_project_alias() -> anyhow::Result<()> {
     std::fs::create_dir(&project)?;
     let first = home.join("a-link");
     let second = home.join("b-link");
-    std::os::unix::fs::symlink(&project, &first)?;
-    std::os::unix::fs::symlink(&project, &second)?;
+    crate::common::symlink_dir(&project, &first)?;
+    crate::common::symlink_dir(&project, &second)?;
     // The parser picks the first alias in lexical order, irrespective of table order.
     std::fs::write(
         home.join("config/permissions.toml"),
@@ -134,7 +134,7 @@ fn revoke_by_id_removes_only_the_listed_project_alias_rule() -> anyhow::Result<(
     let project = home.join("project");
     std::fs::create_dir(&project)?;
     let alias = home.join("alias");
-    std::os::unix::fs::symlink(&project, &alias)?;
+    crate::common::symlink_dir(&project, &alias)?;
     std::fs::write(
         home.join("config/permissions.toml"),
         format!(

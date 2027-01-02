@@ -3109,6 +3109,9 @@ async fn durable_barrier_fails_on_cancel_and_after_its_bound() {
     assert_eq!(event_log_rows(&mut external).await, 1);
 }
 
+// The halt is simulated by renaming the open database file out from under
+// the writer; Windows locks open files, so the swap cannot be staged there.
+#[cfg(unix)]
 #[tokio::test]
 async fn durable_barrier_fails_fast_on_permanent_halt() {
     let (db, store, _) = Db::open(WRITE_TIMEOUT).await;

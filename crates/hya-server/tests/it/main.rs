@@ -118,11 +118,13 @@ async fn embedded_settings_use_the_application_files_unless_overridden() -> anyh
     let state = service.app_state();
     let (status, settings) = get(state, "/v2/settings").await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(settings["config"]["path"], json!(config));
+    // The v2 contract reports paths in display form (`/` separators).
+    let display = |p: std::path::PathBuf| p.to_string_lossy().replace('\\', "/");
+    assert_eq!(settings["config"]["path"], json!(display(config.clone())));
     assert_eq!(settings["profile"], "red");
     assert_eq!(
         settings["permissions"]["path"],
-        json!(profiles.join("rules.toml"))
+        json!(display(profiles.join("rules.toml")))
     );
     let overrides = settings["overrides"]
         .as_array()
@@ -158,7 +160,7 @@ async fn embedded_settings_use_the_application_files_unless_overridden() -> anyh
     })?;
     let (status, settings) = get(service.app_state(), "/v2/settings").await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(settings["config"]["path"], json!(global));
+    assert_eq!(settings["config"]["path"], json!(display(global.clone())));
     assert_eq!(settings["profile"], "default");
     service.drain(ShutdownReason::Stop, || {}).await;
     service.finish_shutdown().await?;
@@ -633,12 +635,17 @@ async fn read_only_version_control_is_shared_by_http_and_grpc() -> anyhow::Resul
     let mut service = ServerRuntime::assemble(app, |b| b.with_version_control(vcs.clone()))?;
     {
         let state = service.app_state();
-        let (status, json) = get(state, "/v2/vcs?directory=/virtual").await?;
+        // The scope must be absolute on the host platform (`/virtual` is not, on Windows).
+        #[cfg(windows)]
+        let virtual_dir = "C:/virtual";
+        #[cfg(not(windows))]
+        let virtual_dir = "/virtual";
+        let (status, json) = get(state, &format!("/v2/vcs?directory={virtual_dir}")).await?;
         assert_eq!(status, StatusCode::OK);
         let mut grpc = pb::project_client::ProjectClient::new(V2Grpc::new(state.clone()));
         let worktree = grpc
             .get_vcs_status(pb::GetVcsStatusRequest {
-                directory: "/virtual".into(),
+                directory: virtual_dir.into(),
             })
             .await?
             .into_inner();
@@ -647,12 +654,16 @@ async fn read_only_version_control_is_shared_by_http_and_grpc() -> anyhow::Resul
         assert_eq!(worktree.files[0].status, pb::VcsFileStatus::Added as i32);
         assert_eq!(serde_json::to_value(worktree)?, json);
 
-        let (status, json) = get(state, "/v2/vcs/diff?directory=/virtual&paths=a&paths=b").await?;
+        let (status, json) = get(
+            state,
+            &format!("/v2/vcs/diff?directory={virtual_dir}&paths=a&paths=b"),
+        )
+        .await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["diff"], "a + b");
         let diff = grpc
             .get_vcs_diff(pb::GetVcsDiffRequest {
-                directory: "/virtual".into(),
+                directory: virtual_dir.into(),
                 paths: vec![" a ".into(), "".into(), "b".into()],
                 raw: false,
             })
@@ -660,15 +671,18 @@ async fn read_only_version_control_is_shared_by_http_and_grpc() -> anyhow::Resul
             .into_inner();
         assert_eq!(serde_json::to_value(diff)?, json);
         assert_eq!(
-            get(state, "/v2/vcs/diff?directory=/virtual&paths=../x")
-                .await?
-                .0,
+            get(
+                state,
+                &format!("/v2/vcs/diff?directory={virtual_dir}&paths=../x")
+            )
+            .await?
+            .0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(vcs.0.load(Ordering::Relaxed), 2);
         let error = grpc
             .apply_patch(pb::ApplyPatchRequest {
-                directory: "/virtual".into(),
+                directory: virtual_dir.into(),
                 patch: "refuse".into(),
             })
             .await

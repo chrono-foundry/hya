@@ -900,6 +900,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Killable<T> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     fn test_stream(
@@ -978,16 +979,23 @@ mod tests {
         let p = dir.join("id.json");
         let _ = std::fs::remove_file(&p);
         let first = RelayIdentity::load_or_create(&p).unwrap();
-        assert_eq!(
-            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        // Unix-only: mode bits / `chmod 600` are not checked on Windows (per-user ACL instead).
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(
             first.room_id(),
             RelayIdentity::load_or_create(&p).unwrap().room_id()
         );
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(matches!(RelayIdentity::load(&p), Err(e) if e.contains("chmod 600")));
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(RelayIdentity::load(&p), Err(e) if e.contains("chmod 600")));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,30 +1,43 @@
 //! Commands never inherit the workstation environment or a writable host
 //! directory. The same launcher is used for PTYs, direct turns and model tools.
-use crate::tool::{ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission};
-use anyhow::{Context, Result, ensure};
+use crate::tool::ResolvedTool;
+#[cfg(unix)]
+use crate::tool::{Tool, ToolCtx, ToolError, ToolPermission};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::{Context, ensure};
+#[cfg(unix)]
 use futures::future::BoxFuture;
+#[cfg(unix)]
 use hya_domain::domain::{ToolName, ToolSchema};
+#[cfg(unix)]
 use rustix::fs::{Dir, Mode, OFlags, openat};
+#[cfg(unix)]
 use serde_json::{Value, json};
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::{
     fs::File,
     io::{self, Read},
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-};
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
 const MAX_OUTPUT: u64 = 64 * 1024;
+#[cfg(unix)]
 const SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(unix)]
 const SNAPSHOT_FILES: usize = 16_384;
 
+#[cfg(unix)]
 fn allow_entry(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
@@ -44,6 +57,7 @@ fn allow_entry(name: &str) -> bool {
         .iter()
         .any(|s| name.ends_with(s))
 }
+#[cfg(unix)]
 fn root_dir(root: &Path) -> Result<File> {
     ensure!(
         root.is_absolute() && root.canonicalize()? == root,
@@ -75,6 +89,7 @@ fn root_dir(root: &Path) -> Result<File> {
     }
     Ok(dir)
 }
+#[cfg(unix)]
 fn entry(dir: &File, name: &str) -> Result<File> {
     ensure!(allow_entry(name), "unsupported file");
     let child = File::from(openat(
@@ -91,10 +106,12 @@ fn entry(dir: &File, name: &str) -> Result<File> {
     );
     Ok(child)
 }
+#[cfg(unix)]
 struct Budget {
     remaining: u64,
     items: usize,
 }
+#[cfg(unix)]
 fn snapshot(dir: &File, target: &Path, budget: &mut Budget, depth: usize) -> Result<()> {
     ensure!(depth < 48, "workspace too deep");
     for row in Dir::read_from(dir)? {
@@ -129,10 +146,12 @@ fn snapshot(dir: &File, target: &Path, budget: &mut Budget, depth: usize) -> Res
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) struct Sandbox {
     _workspace: tempfile::TempDir,
     pub(super) command: Command,
 }
+#[cfg(unix)]
 impl Sandbox {
     pub(super) async fn prepare(root: PathBuf) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
@@ -169,6 +188,13 @@ impl Sandbox {
             })
         })
         .await?
+    }
+}
+
+#[cfg(not(unix))]
+impl Sandbox {
+    pub(super) async fn prepare(_root: PathBuf) -> Result<Self> {
+        anyhow::bail!("no supported visitor sandbox")
     }
 }
 
@@ -234,16 +260,27 @@ fn launcher(work: &Path) -> Result<Command> {
     ]);
     Ok(cmd)
 }
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn launcher(_: &Path) -> Result<Command> {
     anyhow::bail!("no supported visitor sandbox")
 }
 
+#[cfg(unix)]
 struct IsolatedTool {
     root: PathBuf,
     revoked: CancellationToken,
     shell: bool,
 }
+#[cfg(not(unix))]
+pub(super) fn tools(
+    _root: PathBuf,
+    _revoked: CancellationToken,
+    _allow_bash: bool,
+    _read: bool,
+) -> Vec<ResolvedTool> {
+    Vec::new()
+}
+#[cfg(unix)]
 pub(super) fn tools(
     root: PathBuf,
     revoked: CancellationToken,
@@ -269,6 +306,7 @@ pub(super) fn tools(
     .collect()
 }
 
+#[cfg(unix)]
 impl Tool for IsolatedTool {
     fn name(&self) -> &str {
         if self.shell { "bash" } else { "read" }
@@ -306,7 +344,9 @@ impl Tool for IsolatedTool {
     }
 }
 
+#[cfg(unix)]
 struct Child(tokio::process::Child);
+#[cfg(unix)]
 impl Drop for Child {
     fn drop(&mut self) {
         if let Some(pid) = self.0.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
@@ -317,6 +357,7 @@ impl Drop for Child {
         }
     }
 }
+#[cfg(unix)]
 impl IsolatedTool {
     async fn run(&self, input: Value) -> Result<Value> {
         if !self.shell {

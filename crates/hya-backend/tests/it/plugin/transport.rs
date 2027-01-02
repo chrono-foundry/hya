@@ -356,7 +356,7 @@ async fn rpc_error_reply_maps_to_rpc_error() {
 }
 
 async fn handshake_with_fixture_reports_hooks_and_tools() {
-    let command = vec!["python3".to_string(), "-c".to_string(), FIXTURE.to_string()];
+    let command = crate::common::python_command(&["-c", FIXTURE]);
     let (client, _guard) = PluginClient::spawn(&command, None, None, false).unwrap();
     let init = client
         .initialize(crate::plugin::host("hya", "0.0.0"), None)
@@ -394,11 +394,7 @@ async fn explicit_child_shutdown_sends_rpc_before_terminating_child() {
         "HYA_SHUTDOWN_SENTINEL".to_string(),
         sentinel.to_string_lossy().into_owned(),
     );
-    let command = vec![
-        "python3".to_string(),
-        "-c".to_string(),
-        SHUTDOWN_FIXTURE.to_string(),
-    ];
+    let command = crate::common::python_command(&["-c", SHUTDOWN_FIXTURE]);
     let (client, mut guard) = PluginClient::spawn(&command, None, Some(&env), false).unwrap();
     client
         .initialize(crate::plugin::host("hya", "0.0.0"), None)
@@ -420,11 +416,7 @@ async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_despite_stderr_fl
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let command = vec![
-        "python3".to_string(),
-        "-c".to_string(),
-        BUNDLE_PROCESS_FIXTURE.to_string(),
-    ];
+    let command = crate::common::python_command(&["-c", BUNDLE_PROCESS_FIXTURE]);
     let (client, mut guard) = PluginClient::spawn(&command, Some(&dir), None, true).unwrap();
 
     let init = client
@@ -474,7 +466,7 @@ async fn spawn_in_uses_given_cwd_for_a_relative_command_with_inherited_env() {
 
     // A relative command: it only resolves to the fixture script when the
     // child's current directory is `script_dir`.
-    let command = vec!["python3".to_string(), "script.py".to_string()];
+    let command = crate::common::python_command(&["script.py"]);
     let (client, mut guard) =
         PluginClient::spawn(&command, Some(&script_dir), None, false).unwrap();
 
@@ -550,11 +542,7 @@ async fn bundle_process_terminate_reaps_without_shutdown() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let command = vec![
-        "python3".to_string(),
-        "-c".to_string(),
-        BUNDLE_PROCESS_FIXTURE.to_string(),
-    ];
+    let command = crate::common::python_command(&["-c", BUNDLE_PROCESS_FIXTURE]);
     let (client, mut guard) = PluginClient::spawn(&command, Some(&dir), None, true).unwrap();
     client
         .initialize(
@@ -585,11 +573,7 @@ async fn bundle_process_exit_is_observed_without_transparent_restart() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let command = vec![
-        "python3".to_string(),
-        "-c".to_string(),
-        BUNDLE_PROCESS_FIXTURE.to_string(),
-    ];
+    let command = crate::common::python_command(&["-c", BUNDLE_PROCESS_FIXTURE]);
     let (client, mut guard) = PluginClient::spawn(&command, Some(&dir), None, true).unwrap();
     client
         .initialize(
@@ -641,11 +625,7 @@ async fn bundle_process_is_per_activation_and_resident_process_is_stable_while_h
     std::fs::create_dir_all(&transient_b_dir).unwrap();
     std::fs::create_dir_all(&resident_dir).unwrap();
 
-    let command = vec![
-        "python3".to_string(),
-        "-c".to_string(),
-        BUNDLE_PROCESS_FIXTURE.to_string(),
-    ];
+    let command = crate::common::python_command(&["-c", BUNDLE_PROCESS_FIXTURE]);
     let (first, second) = tokio::join!(
         async { PluginClient::spawn(&command, Some(&transient_a_dir), None, true) },
         async { PluginClient::spawn(&command, Some(&transient_b_dir), None, true) },
@@ -863,6 +843,7 @@ async fn stdio_transport_rpc_handshake_and_shutdown() {
 #[tokio::test]
 async fn bundle_process_isolation_activation_and_lifecycle() {
     bundle_process_uses_activation_cwd_and_shutdown_reaps_despite_stderr_flood().await;
+    #[cfg(unix)]
     bundle_process_receives_only_explicit_configuration_environment().await;
     bundle_process_terminate_reaps_without_shutdown().await;
     bundle_process_exit_is_observed_without_transparent_restart().await;

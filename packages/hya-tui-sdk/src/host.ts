@@ -124,7 +124,10 @@ export async function bundleExtension(entry: string, extensionDir = dirname(reso
   function virtualModule(boundary: string, path: string) {
     // Bun disables macros in node_modules at parse time, including for virtual source paths.
     const virtualPath = join(sdk, "node_modules", "__hya_ext__", boundary === root ? "extension" : "sdk", relative(boundary, path));
+    // Bun spells metafile paths with forward slashes on every platform;
+    // register both spellings so Windows paths still resolve.
     modules.set(virtualPath, { path, boundary });
+    modules.set(virtualPath.replaceAll("\\", "/"), { path, boundary });
     return { path: virtualPath, namespace: sourceNamespace };
   }
   const jsx = classicJsx(root);
@@ -140,13 +143,13 @@ export async function bundleExtension(entry: string, extensionDir = dirname(reso
         if (a.importer === "entry" && a.path === "runtime") return virtualModule(sdk, runtime);
         checkImport(a.path);
         if (a.path === sdkImport) return virtualModule(sdk, requireInside(sdk, realpathSync(join(sdk, "index.ts"))));
-        const importer = modules.get(a.importer);
+        const importer = modules.get(a.importer.replaceAll("\\", "/"));
         if (!importer) throw new ExtensionBuildError(`cannot resolve import from ${a.importer}`);
         return virtualModule(importer.boundary, resolveImport(importer.boundary, importer.path, a.path));
       });
       b.onLoad({ filter: /.*/, namespace: "hya" }, () => ({ loader: "ts", contents: `import e from "extension"\nimport { TuiExtensionRunner } from "runtime"\nconst r = new TuiExtensionRunner(e, (m, p) => globalThis.__hyaHost(m, JSON.stringify(p)).then(JSON.parse))\nglobalThis.__hyaHandle = async (j) => JSON.stringify(await r.handle(JSON.parse(j)))` }));
       b.onLoad({ filter: /.*/, namespace: sourceNamespace }, (a) => {
-        const file = modules.get(a.path);
+        const file = modules.get(a.path.replaceAll("\\", "/"));
         if (!file) throw new ExtensionBuildError(`cannot load unknown module ${a.path}`);
         const path = requireInside(file.boundary, realpathSync(file.path));
         const loader = loaders[extname(path)];

@@ -1,6 +1,5 @@
 //! Reverse RPCs over the host-owned runtime, scoped to one bundle generation.
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::rpc::MAX_BATCH_WRITES;
 use super::scope::{Reservation, ToolScope};
-use super::{Attachment, CallOptions, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply, Slab};
+use super::{CallOptions, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply};
+use hya_native_v3_transport::payload::{Attachment, Slab};
 
 use hya_native_v3_wire::codec as shared;
 pub use shared::cause as wire_finish_cause;
@@ -376,8 +376,12 @@ helpers! {
     bounded(p: Encoded<Attachment>) -> Result<Encoded<Attachment>> => bounded_with(p, HOST_MESSAGE_BYTES);
     bounded_with(p: Encoded<Attachment>, max: usize) -> Result<Encoded<Attachment>> => if p.message.len() > max { Err(STATUS_RESOURCE_EXHAUSTED.into()) } else { Ok(p) };
     error(code: StatusCode, msg: String) -> CallError => CallError { code, message: msg, detail: vec![] };
-    path(b: Vec<u8>) -> PathBuf => std::ffi::OsString::from_vec(b).into();
-    path_bytes(p: &Path) -> Vec<u8> => p.as_os_str().as_bytes().to_vec();
+    path(b: Vec<u8>) -> PathBuf => {
+        // SAFETY: callers pass bytes produced by path_bytes, i.e. OsStr::as_encoded_bytes,
+        // which is a valid encoding that from_encoded_bytes_unchecked accepts round-trip.
+        unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(b) }.into()
+    };
+    path_bytes(p: &Path) -> Vec<u8> => p.as_os_str().as_encoded_bytes().to_vec();
     claim_ns(b: &str) -> &str => if b == FENCE_NAMESPACE { SESSION_FENCE_CLAIMS } else { b };
     limit(v: u32) -> usize => if v == 0 { PAGE_ITEMS } else { (v as usize).min(PAGE_ITEMS) };
     check_writes(n: usize) -> Result<()> => if n > MAX_BATCH_WRITES { Err(err(STATUS_RESOURCE_EXHAUSTED, "too many append operations")) } else { Ok(()) };

@@ -93,7 +93,7 @@ curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --profile minimal
 curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --bare
 ```
 
-> **Windows (WSL 2):** Run the Linux one-liner inside Ubuntu/Debian on WSL 2 and open `http://localhost:3250` in your Windows browser. See **[Installation — Windows (WSL 2)](docs/getting-started/installation.md#install-on-windows-wsl-2)** and **[Offline Mirrors & Source Builds](docs/advanced/offline-and-source.md)** for setup tips, offline mirrors (`hya bundle mirror`), version pinning, and source installs.
+> **Windows:** Install natively in PowerShell with `irm https://get.hyagent.ai/install.ps1 | iex`, open a new PowerShell window, and run `hya`. Or run the Linux one-liner inside Ubuntu/Debian on WSL 2 and open `http://localhost:3250` in your Windows browser. See **[Installation — Windows (native)](docs/getting-started/installation.md#install-on-windows-native)** and **[Installation — Windows (WSL 2)](docs/getting-started/installation.md#install-on-windows-wsl-2)** and **[Offline Mirrors & Source Builds](docs/advanced/offline-and-source.md)** for setup tips, offline mirrors (`hya bundle mirror`), version pinning, and source installs.
 
 [Hya bundle sources]: https://github.com/chrono-foundry/hya/tree/main/bundle
 

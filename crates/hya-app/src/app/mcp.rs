@@ -18,12 +18,10 @@ use crate::{
 use hya_api::error::Code;
 use hya_api::v2 as pb;
 use hya_domain::domain::SessionId;
-use std::{
-    collections::HashSet,
-    os::unix::fs::{FileTypeExt, MetadataExt},
-    path::Path,
-    sync::Arc,
-};
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::{collections::HashSet, path::Path, sync::Arc};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 fn mcp_server_pb(
@@ -113,44 +111,55 @@ impl McpServers<'_> {
         Ok(self.one(&name).await)
     }
 }
+#[cfg(unix)]
+async fn connect_mcp_socket_peer(peer: &pb::SessionMcpPeer) -> Result<McpClient, ApiError> {
+    let bad =
+        || ApiError::invalid_argument("expected a private hya ACP socket owned by the daemon user");
+    let p = Path::new(&peer.socket);
+    let dir = p.parent().ok_or_else(bad)?;
+    let starts = |path: &Path, pfx| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(pfx))
+    };
+    let temp_dir = std::env::temp_dir();
+    if dir.parent() != Some(temp_dir.as_path()) || !starts(dir, "hya-acp-") || !starts(p, "peer-") {
+        return Err(bad());
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let (dm, sm) = (
+        tokio::fs::symlink_metadata(dir).await.map_err(|_| bad())?,
+        tokio::fs::symlink_metadata(p).await.map_err(|_| bad())?,
+    );
+    if !dm.is_dir()
+        || dm.mode() & 0o077 != 0
+        || dm.uid() != uid
+        || !sm.file_type().is_socket()
+        || sm.uid() != uid
+    {
+        return Err(bad());
+    }
+    let stream = UnixStream::connect(p).await.map_err(|_| bad())?;
+    if stream.peer_cred().map_err(|_| bad())?.uid() != uid {
+        return Err(bad());
+    }
+    let (r, w) = stream.into_split();
+    Ok(McpClient::new(r, w))
+}
+
+/// No socket-peer transport off Unix (e.g. Windows): reject socket peers
+/// with the same error as other unsupported peers.
+#[cfg(not(unix))]
+async fn connect_mcp_socket_peer(_peer: &pb::SessionMcpPeer) -> Result<McpClient, ApiError> {
+    Err(ApiError::invalid_argument(
+        "expected a private hya ACP socket owned by the daemon user",
+    ))
+}
+
 async fn connect_mcp_peer(peer: &pb::SessionMcpPeer) -> Result<McpClient, ApiError> {
     if peer.url.is_empty() {
-        let bad = || {
-            ApiError::invalid_argument("expected a private hya ACP socket owned by the daemon user")
-        };
-        let p = Path::new(&peer.socket);
-        let dir = p.parent().ok_or_else(bad)?;
-        let starts = |path: &Path, pfx| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(pfx))
-        };
-        if dir.parent() != Some(Path::new("/tmp"))
-            || !starts(dir, "hya-acp-")
-            || !starts(p, "peer-")
-        {
-            return Err(bad());
-        }
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        let (dm, sm) = (
-            tokio::fs::symlink_metadata(dir).await.map_err(|_| bad())?,
-            tokio::fs::symlink_metadata(p).await.map_err(|_| bad())?,
-        );
-        if !dm.is_dir()
-            || dm.mode() & 0o077 != 0
-            || dm.uid() != uid
-            || !sm.file_type().is_socket()
-            || sm.uid() != uid
-        {
-            return Err(bad());
-        }
-        let stream = UnixStream::connect(p).await.map_err(|_| bad())?;
-        if stream.peer_cred().map_err(|_| bad())?.uid() != uid {
-            return Err(bad());
-        }
-        let (r, w) = stream.into_split();
-        return Ok(McpClient::new(r, w));
+        return connect_mcp_socket_peer(peer).await;
     }
     if !peer.socket.is_empty()
         || !(peer.url.starts_with("http://") || peer.url.starts_with("https://"))
@@ -345,16 +354,53 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                assert_ne!(socket.read_buf(&mut head).await.unwrap(), 0);
+            // Answer every connection with 401 until one carries the
+            // Authorization header: a client may probe with a headerless
+            // request (or retry) before the credentialed one.
+            let mut captured = String::new();
+            for _ in 0..8 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if socket.read_buf(&mut head).await.unwrap() == 0 {
+                        break;
+                    }
+                }
+                // Drain the request body before responding: closing with
+                // unread bytes makes Windows reset the connection (10054)
+                // and the client never sees the 401.
+                let text0 = String::from_utf8_lossy(&head).into_owned();
+                let len0 = text0
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let split = text0.find("\r\n\r\n").map_or(text0.len(), |i| i + 4);
+                let mut have = text0.len() - split;
+                let mut buf = [0u8; 4096];
+                while have < len0 {
+                    match socket.read(&mut buf).await.unwrap() {
+                        0 => break,
+                        n => have += n,
+                    }
+                }
+                socket
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&head).into_owned();
+                if text.to_ascii_lowercase().contains("authorization:") {
+                    captured = text;
+                    break;
+                }
+                if captured.is_empty() {
+                    captured = text;
+                }
             }
-            socket
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            String::from_utf8_lossy(&head).into_owned()
+            captured
         });
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("token");
@@ -391,6 +437,10 @@ mod tests {
             "{error}"
         );
         let head = server.await.unwrap();
-        assert!(head.contains("authorization: Bearer s3cret\r\n"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer s3cret\r\n"),
+            "{head}"
+        );
     }
 }

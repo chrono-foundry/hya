@@ -1,6 +1,7 @@
 //! Captured command output shared by foreground commands and process groups.
 use std::fs::{File, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 pub(super) const MAX_OUT: u64 = 30_000;
 
@@ -9,6 +10,8 @@ pub(super) const MAX_OUT: u64 = 30_000;
 pub(super) enum Output {
     Inline(Vec<u8>),
     Spill(tempfile::TempDir, File),
+    // Constructed only by the Unix process-group runner (`BudgetGroup::run`).
+    #[cfg_attr(not(unix), allow(dead_code))]
     File(File),
     #[default]
     Discard,
@@ -26,11 +29,11 @@ impl Output {
             }
             Self::Inline(buf) => {
                 let tmp = private_tempdir("hya-bash-")?;
-                let mut file = OpenOptions::new()
-                    .append(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(tmp.path().join("output"))?;
+                let mut opts = OpenOptions::new();
+                opts.append(true).create_new(true);
+                #[cfg(unix)]
+                opts.mode(0o600);
+                let mut file = opts.open(tmp.path().join("output"))?;
                 file.write_all(buf)?;
                 file.write_all(bytes)?;
                 *self = Self::Spill(tmp, file);
@@ -42,10 +45,11 @@ impl Output {
 
 /// A temporary directory only its owner can enter, whatever the umask.
 pub(super) fn private_tempdir(prefix: &str) -> io::Result<tempfile::TempDir> {
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder.tempdir()
 }
 
 #[test]

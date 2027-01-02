@@ -1,6 +1,7 @@
 //! Inspect the database lock and probe the recorded server without starting one.
 
 use std::fs::OpenOptions;
+#[cfg(not(windows))]
 use std::io::Read as _;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -30,7 +31,7 @@ pub(crate) fn holder(db: &str) -> std::io::Result<Option<Busy>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = match opts.open(&paths.lock) {
+    let file = match opts.open(&paths.lock) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -43,10 +44,20 @@ pub(crate) fn holder(db: &str) -> std::io::Result<Option<Busy>> {
     if !locked(&file)? {
         return Ok(None);
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    let holder_pid = text.trim().parse().ok().filter(|p| *p > 0);
-    let discovery = read_discovery(&paths.discovery).filter(|d| Some(d.pid) == holder_pid);
+    // Windows byte-range locks are mandatory: another process cannot read
+    // the locked file, so the pid comes from the discovery file there.
+    // Unix `flock` is advisory and the pid lives in the lock file itself.
+    #[cfg(not(windows))]
+    let holder_pid = {
+        let mut text = String::new();
+        (&file).read_to_string(&mut text)?;
+        text.trim().parse().ok().filter(|p| *p > 0)
+    };
+    #[cfg(windows)]
+    let holder_pid = None;
+    let discovery = read_discovery(&paths.discovery)
+        .filter(|d| holder_pid.is_none() || Some(d.pid) == holder_pid);
+    let holder_pid = holder_pid.or_else(|| discovery.as_ref().map(|d| d.pid));
     if !locked(&file)? {
         return Ok(None);
     }

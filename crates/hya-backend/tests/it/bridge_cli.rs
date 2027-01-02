@@ -34,7 +34,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::common::Scratch;
+use crate::common::{Scratch, terminate_process};
 
 const WAIT: Duration = Duration::from_secs(15);
 const TOKEN_HEADER: &str = "x-hya-bridge-token";
@@ -338,6 +338,13 @@ fn bridge_command(args: &[&str]) -> (Command, Scratch) {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // Winsock needs SystemRoot in env_clear()ed children (os error 10106).
+    #[cfg(windows)]
+    for key in ["SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     (cmd, scratch)
 }
 
@@ -508,13 +515,7 @@ async fn http_sse_websocket_and_sigterm_cross_the_bridge() {
     assert_eq!(&back, b"raw frame");
     drop(tcp);
 
-    // SAFETY: `kill` targets our unreaped child process.
-    unsafe {
-        libc::kill(
-            i32::try_from(bridge.child.id().unwrap()).unwrap(),
-            libc::SIGTERM,
-        )
-    };
+    terminate_process(i32::try_from(bridge.child.id().unwrap()).unwrap());
     assert!(
         timeout(WAIT, bridge.child.wait())
             .await

@@ -8,8 +8,32 @@ use anyhow::{Context as _, Result};
 
 use crate::paths::{
     COMPLETE_MARKER, LEASE_FILE, LEGACY_UPDATE_LOCK_NAME, STAGING_PREFIX, current_link,
-    releases_dir,
+    hya_bin_name, releases_dir,
 };
+
+/// Creates a symlink at `link` pointing to `target` (interpreted relative to
+/// `link`'s parent, as symlink resolution does).
+#[cfg(windows)]
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    // Store native separators: `Path::canonicalize` on the resulting link
+    // rejects forward-slash targets under verbatim (`\\?\`) paths.
+    let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+    let probe = if target.is_absolute() {
+        target.clone()
+    } else {
+        link.parent()
+            .map_or_else(|| target.clone(), |p| p.join(&target))
+    };
+    match fs::metadata(&probe) {
+        Ok(meta) if meta.is_dir() => std::os::windows::fs::symlink_dir(&target, link),
+        Ok(_) => std::os::windows::fs::symlink_file(&target, link),
+        // Target does not exist (yet); default to a file symlink rather than guessing a directory.
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            std::os::windows::fs::symlink_file(&target, link)
+        }
+        Err(e) => Err(e),
+    }
+}
 
 static SYMLINK_SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -34,6 +58,19 @@ pub fn atomic_symlink_swap(link: &Path, target: &Path) -> Result<()> {
             target.display()
         )
     })?;
+    #[cfg(windows)]
+    symlink(target, &tmp).with_context(|| {
+        format!(
+            "create temporary symlink {} -> {}",
+            tmp.display(),
+            target.display()
+        )
+    })?;
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, &tmp);
+        anyhow::bail!("symlinks are not supported on this platform");
+    }
     if let Err(e) = fs::rename(&tmp, link) {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| {
@@ -57,6 +94,14 @@ fn clone_tree_preserving_inodes(src: &Path, dst: &Path) -> Result<()> {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, dst)
             .with_context(|| format!("symlink {} -> {}", dst.display(), target.display()))?;
+        #[cfg(windows)]
+        symlink(&target, dst)
+            .with_context(|| format!("symlink {} -> {}", dst.display(), target.display()))?;
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = &target;
+            anyhow::bail!("symlinks are not supported on this platform");
+        }
         return Ok(());
     }
     if ft.is_dir() {
@@ -91,7 +136,7 @@ fn detect_legacy_version(prefix: &Path) -> String {
             }
         }
     }
-    let bin = prefix.join("bin/hya");
+    let bin = prefix.join("bin").join(hya_bin_name());
     if let Ok(out) = std::process::Command::new(&bin).arg("--version").output()
         && out.status.success()
         && let Ok(stdout) = String::from_utf8(out.stdout)
@@ -140,7 +185,7 @@ pub fn migrate_legacy_prefix_if_needed(prefix: &Path) -> Result<Option<PathBuf>>
     if fs::symlink_metadata(&cur).is_ok() {
         return Ok(None);
     }
-    let bin_hya = prefix.join("bin/hya");
+    let bin_hya = prefix.join("bin").join(hya_bin_name());
     let bin_meta = match fs::symlink_metadata(&bin_hya) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -174,13 +219,16 @@ pub fn migrate_legacy_prefix_if_needed(prefix: &Path) -> Result<Option<PathBuf>>
     fs::create_dir_all(staging_dir.join("lib/hya"))?;
 
     let mut migrated_bins = Vec::new();
-    for bin_name in ["hya", "hya-migration"] {
-        let src = prefix.join("bin").join(bin_name);
+    for bin_name in [
+        hya_bin_name(),
+        format!("hya-migration{}", std::env::consts::EXE_SUFFIX),
+    ] {
+        let src = prefix.join("bin").join(&bin_name);
         if let Ok(m) = fs::symlink_metadata(&src)
             && !m.file_type().is_symlink()
             && m.is_file()
         {
-            clone_tree_preserving_inodes(&src, &staging_dir.join("bin").join(bin_name))?;
+            clone_tree_preserving_inodes(&src, &staging_dir.join("bin").join(&bin_name))?;
             migrated_bins.push(bin_name);
         }
     }
@@ -217,8 +265,8 @@ pub fn migrate_legacy_prefix_if_needed(prefix: &Path) -> Result<Option<PathBuf>>
     atomic_symlink_swap(&cur, &PathBuf::from("releases").join(&release_name))?;
     for bin_name in migrated_bins {
         atomic_symlink_swap(
-            &prefix.join("bin").join(bin_name),
-            &PathBuf::from("../lib/hya/current/bin").join(bin_name),
+            &prefix.join("bin").join(&bin_name),
+            &PathBuf::from("../lib/hya/current/bin").join(&bin_name),
         )?;
     }
 

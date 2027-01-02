@@ -161,6 +161,35 @@ jobs:
           CC_aarch64_apple_darwin="$stub/cc" AR_aarch64_apple_darwin="$stub/ar" \
             cargo clippy --locked --workspace --all-targets --features xtask/codegen --target aarch64-apple-darwin -- -D warnings
 
+  # Native Windows (`x86_64-pc-windows-msvc`) check and gated test scope,
+  # running in parallel beside `build-bin`/`darwin-lint` so `cfg(windows)`
+  # divergences fail the PR gate.
+  windows-check:
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          cache-workspaces: false
+          shared-key: windows-check
+      - name: check workspace (x86_64-pc-windows-msvc)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --workspace --all-targets
+      - name: test gated crates (x86_64-pc-windows-msvc)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p hya-install-layout -p hya-version -p hya-daemon
+
   build-bin:
     needs: changes
     if: ${{ needs.changes.outputs.build_bin == 'true' }}
@@ -603,6 +632,7 @@ jobs:
       - changes
       - sdk-compatibility
       - darwin-lint
+      - windows-check
       - build-bin
       - frontend
       - tui
@@ -665,6 +695,7 @@ jobs:
               "changes": "success",
               "sdk-compatibility": "success",
               "darwin-lint": "success" if flags["rust"] else "skipped",
+              "windows-check": "success" if flags["rust"] else "skipped",
               "build-bin": "success" if flags["build_bin"] else "skipped",
               "frontend": "success" if flags["frontend"] else "skipped",
               "tui": "success" if (flags["tui"] and not flags["rust"]) else "skipped",

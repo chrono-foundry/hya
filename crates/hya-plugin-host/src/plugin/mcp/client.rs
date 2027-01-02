@@ -569,9 +569,6 @@ mod tests {
     use crate::plugin::protocol::JsonRpcRequest;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
 
-    #[cfg(unix)]
-    use crate::plugin::stdio_tests::PendingReader;
-
     crate::plugin::stdio_tests::common_stdio_cases!(McpClient, McpError);
 
     async fn stopping_guard_kills_wrapper_descendants() {

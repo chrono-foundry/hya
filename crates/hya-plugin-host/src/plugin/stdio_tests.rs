@@ -24,7 +24,10 @@ macro_rules! common_stdio_cases {
     ($client:ident, $error:ident) => {
         async fn shutdown_joins_idle_reader_while_client_clones_survive() {
             let (dropped, mut observed) = tokio::sync::oneshot::channel();
-            let client = $client::new(PendingReader(Some(dropped)), tokio::io::sink());
+            let client = $client::new(
+                crate::plugin::stdio_tests::PendingReader(Some(dropped)),
+                tokio::io::sink(),
+            );
             let retained = client.clone();
             tokio::time::timeout(std::time::Duration::from_secs(2), client.shutdown())
                 .await

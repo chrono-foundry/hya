@@ -379,7 +379,11 @@ mod tests {
         fs::rename(&root, base.join("old"))?;
         fs::create_dir(&root)?;
         fs::write(&file, "two")?;
-        fs::File::open(&file)?.set_modified(timestamp)?;
+        // Write access: Windows refuses SetFileTime on a read-only handle.
+        fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(timestamp)?;
         let rebuilt = changes()?.unwrap();
         assert_eq!(rebuilt.files, [stamp]);
         rebuilt.committed();
@@ -411,7 +415,10 @@ mod tests {
                 file.clone()
             };
             fs::write(&dst, if i % 2 == 0 { b"two" } else { b"one" })?;
-            fs::File::open(&dst)?.set_times(FileTimes::new().set_modified(timestamp))?;
+            fs::File::options()
+                .write(true)
+                .open(&dst)?
+                .set_times(FileTimes::new().set_modified(timestamp))?;
             if dst != file {
                 fs::rename(&dst, &file)?;
             }

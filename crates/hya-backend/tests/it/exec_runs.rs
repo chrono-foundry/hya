@@ -363,7 +363,8 @@ fn the_config_of_a_trusted_project_applies_to_its_own_runs_only() -> TestResult 
     let started = |name: &str| root.join(format!("started-{name}"));
     let server = |name: &str| {
         format!(
-            "[mcp.{name}]\ncommand = [\"python3\", {script:?}, {:?}]\nexposure = \"direct\"\n",
+            "[mcp.{name}]\ncommand = [{}, {script:?}, {:?}]\nexposure = \"direct\"\n",
+            crate::common::python_manifest_prefix(),
             started(name)
         )
     };
@@ -484,7 +485,8 @@ async fn a_silent_or_dead_project_mcp_server_does_not_break_a_daemon() -> TestRe
     std::fs::write(
         root.join("work/.hya/config.toml"),
         format!(
-            "[mcp.good]\ncommand = [\"python3\", {script:?}, {log:?}]\nexposure = \"direct\"\n[mcp.slow]\ncommand = [\"sleep\", \"600\"]\n"
+            "[mcp.good]\ncommand = [{}, {script:?}, {log:?}]\nexposure = \"direct\"\n[mcp.slow]\ncommand = [\"sleep\", \"600\"]\n",
+            crate::common::python_manifest_prefix()
         ),
     )?;
     let trust = ["trust", "set", "all"];

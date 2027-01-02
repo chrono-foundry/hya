@@ -105,18 +105,26 @@ mod benchmark;
 use benchmark::{LatencyStats, marker_ns, round3, wal_bytes};
 
 fn read_rss_mib() -> f64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: getrusage initializes the entire structure on success.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-        return 0.0;
+    // getrusage/RUSAGE_SELF is unix-only; report 0 elsewhere.
+    #[cfg(unix)]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: getrusage initializes the entire structure on success.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+            return 0.0;
+        }
+        // Darwin reports bytes, Linux reports KiB.
+        let units = if cfg!(target_os = "macos") {
+            1048576.0
+        } else {
+            1024.0
+        };
+        unsafe { usage.assume_init().ru_maxrss as f64 / units }
     }
-    // Darwin reports bytes, Linux reports KiB.
-    let units = if cfg!(target_os = "macos") {
-        1048576.0
-    } else {
-        1024.0
-    };
-    unsafe { usage.assume_init().ru_maxrss as f64 / units }
+    #[cfg(not(unix))]
+    {
+        0.0
+    }
 }
 
 /// Fast in-process tool for measuring parallel dispatch overhead without subprocess noise.

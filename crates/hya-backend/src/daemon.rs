@@ -9,12 +9,15 @@ use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(unix)]
+use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::daemon_handoff::ControlStream;
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::future::BoxFuture;
 pub(crate) use hya_daemon::discovery::{
@@ -22,20 +25,24 @@ pub(crate) use hya_daemon::discovery::{
 };
 use hya_domain::domain::SessionId;
 use serde_json::{Value, json};
-use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli_args::{RelayFlags, ServerCommand};
+#[cfg(unix)]
+use crate::daemon_handoff::owned_fd_to_tcp_listener;
+#[cfg(unix)]
+use crate::daemon_handoff::verify_peer_uid;
 use crate::daemon_handoff::{
     ControlReloadSummary, ControlRequest, ControlResponse, DrainClient, DrainControlHandler,
     DrainingPeers, HANDOFF_MAX_PROTOCOL_VERSION, HANDOFF_MIN_PROTOCOL_VERSION,
     HANDOFF_PROTOCOL_VERSION, HandoffFdKind, HandoffPayload, MAX_HANDOFF_FDS,
     PINNED_POLL_RECONNECT, ReloadUnpinResult, SuspendedPeers, advertised_capabilities,
-    bind_control_socket, negotiate_capabilities, negotiate_protocol_version,
-    owned_fd_to_tcp_listener, recv_json_with_fds, send_control_request, send_json_with_fds,
-    verify_peer_uid,
+    bind_control_socket, negotiate_capabilities, negotiate_protocol_version, recv_json_with_fds,
+    send_control_request, send_json_with_fds,
 };
+#[cfg(not(unix))]
+use crate::daemon_handoff::{read_control_sidecar, verify_control_token};
 use crate::discovery::{holder, running};
 use crate::relay;
 use crate::server::{ServeOutcome, ServerState, ShutdownReason, compute_tui_build_id};
@@ -48,13 +55,11 @@ pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?
-        .write_all(body)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(&tmp)?.write_all(body)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -185,6 +190,7 @@ pub(crate) async fn stop(
             busy.paths.lock.display()
         );
     };
+    #[cfg(unix)]
     let raw = i32::try_from(pid)?;
     if let Ok(b) = serde_json::to_vec(&json!({ "pid": pid, "reason": reason.as_str() })) {
         let _ = atomic_write(&busy.paths.stop, &b);
@@ -193,7 +199,12 @@ pub(crate) async fn stop(
     if !same()? {
         return Ok(Some((pid, false)));
     }
-    unsafe { libc::kill(raw, libc::SIGTERM) };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(raw, libc::SIGTERM)
+    };
+    // On Windows the daemon polls the stop file just written and drains
+    // gracefully; only the force path below terminates the process.
     let gone = async |t: Duration| -> Result<bool> {
         let dl = tokio::time::Instant::now() + t;
         loop {
@@ -217,12 +228,33 @@ pub(crate) async fn stop(
     if !same()? {
         return Ok(Some((pid, false)));
     }
-    unsafe { libc::kill(raw, libc::SIGKILL) };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(raw, libc::SIGKILL)
+    };
+    #[cfg(not(unix))]
+    terminate_process(pid);
     ensure!(
         gone(Duration::from_secs(5)).await?,
         "hya server pid {pid} still holds {db} after SIGKILL"
     );
     Ok(Some((pid, true)))
+}
+
+#[cfg(not(unix))]
+fn terminate_process(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY: `pid` was just re-validated against the database lock holder
+    // (`same()` above); OpenProcess/TerminateProcess/CloseHandle only act on
+    // the returned handle, which is closed again here.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            let _ = TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
 }
 
 pub(crate) fn human_duration(d: Duration) -> String {
@@ -309,7 +341,7 @@ impl DrainControlHandler for ServerDrainHandler {
     }
 }
 
-async fn reply_error(stream: &mut UnixStream, code: &str, message: String) {
+async fn reply_error(stream: &mut ControlStream, code: &str, message: String) {
     let error = ControlResponse::Error {
         code: code.into(),
         message,
@@ -349,7 +381,7 @@ fn drain_required(
 
 struct AdoptedHandoff {
     inherited: SuspendedPeers,
-    stream: UnixStream,
+    stream: ControlStream,
     payload: HandoffPayload,
     main_lis: tokio::net::TcpListener,
     extra_lis: Option<tokio::net::TcpListener>,
@@ -379,6 +411,29 @@ async fn legacy_active_turn(
         }
     }
     Ok(None)
+}
+
+#[cfg(unix)]
+async fn connect_control(ctl_sock: &Path) -> Result<ControlStream> {
+    let stream = tokio::net::UnixStream::connect(ctl_sock)
+        .await
+        .with_context(|| format!("connect predecessor control socket {}", ctl_sock.display()))?;
+    verify_peer_uid(&stream).context("verify predecessor uid")?;
+    Ok(stream)
+}
+
+#[cfg(not(unix))]
+async fn connect_control(ctl_sock: &Path) -> Result<ControlStream> {
+    use tokio::io::AsyncWriteExt as _;
+    let (addr, token) = read_control_sidecar(ctl_sock)
+        .with_context(|| format!("read control sidecar {}", ctl_sock.display()))?;
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect predecessor control socket {}", ctl_sock.display()))?;
+    stream
+        .write_all(format!("HYA-CTL {token}\n").as_bytes())
+        .await?;
+    Ok(stream)
 }
 
 async fn perform_successor_handoff_prepare(
@@ -420,12 +475,9 @@ async fn perform_successor_handoff_prepare(
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let (stream, fds, fd_kinds, mut payload) = loop {
-        let mut stream = UnixStream::connect(ctl_sock).await.with_context(|| {
-            format!("connect predecessor control socket {}", ctl_sock.display())
-        })?;
-        verify_peer_uid(&stream).context("verify predecessor uid")?;
+        let mut stream = connect_control(ctl_sock).await?;
         send_json_with_fds(&mut stream, &prepare, &[]).await?;
-        let (resp, fds): (ControlResponse, Vec<OwnedFd>) =
+        let (resp, fds): (ControlResponse, _) =
             recv_json_with_fds(&mut stream, MAX_HANDOFF_FDS).await?;
         let (fd_kinds, payload, capabilities) = match resp {
             ControlResponse::HandoffAccepted {
@@ -465,40 +517,59 @@ async fn perform_successor_handoff_prepare(
         .await
         .context("an older server is still running a turn, retry the upgrade when it finishes")?;
     };
-    ensure!(
-        fd_kinds.len() == fds.len(),
-        "handoff FD count mismatch (expected {}, received {})",
-        fd_kinds.len(),
-        fds.len()
-    );
-    let mut main_lis = None;
-    let mut extra_lis = None;
-    let mut inherited = Vec::new();
-    for (kind, fd) in fd_kinds.into_iter().zip(fds) {
-        match kind {
-            HandoffFdKind::MainListener => {
-                main_lis = Some(owned_fd_to_tcp_listener(fd)?);
-            }
-            HandoffFdKind::GrpcListener => {
-                extra_lis = Some(owned_fd_to_tcp_listener(fd)?);
-            }
-            HandoffFdKind::DrainPeer { instance_id } => {
-                let index = payload
-                    .inherited_peers
-                    .iter()
-                    .position(|p| p.instance_id == instance_id)
-                    .context("missing drain peer metadata")?;
-                let socket = std::os::unix::net::UnixStream::from(fd);
-                socket.set_nonblocking(true)?;
-                inherited.push((
-                    payload.inherited_peers.swap_remove(index),
-                    UnixStream::from_std(socket)?,
-                ));
+    #[cfg(not(unix))]
+    let _ = (&fd_kinds, &fds);
+    #[cfg(unix)]
+    let (main_lis, extra_lis, inherited) = {
+        ensure!(
+            fd_kinds.len() == fds.len(),
+            "handoff FD count mismatch (expected {}, received {})",
+            fd_kinds.len(),
+            fds.len()
+        );
+        let mut main_lis = None;
+        let mut extra_lis = None;
+        let mut inherited = Vec::new();
+        for (kind, fd) in fd_kinds.into_iter().zip(fds) {
+            match kind {
+                HandoffFdKind::MainListener => {
+                    main_lis = Some(owned_fd_to_tcp_listener(fd)?);
+                }
+                HandoffFdKind::GrpcListener => {
+                    extra_lis = Some(owned_fd_to_tcp_listener(fd)?);
+                }
+                HandoffFdKind::DrainPeer { instance_id } => {
+                    let index = payload
+                        .inherited_peers
+                        .iter()
+                        .position(|p| p.instance_id == instance_id)
+                        .context("missing drain peer metadata")?;
+                    let socket = std::os::unix::net::UnixStream::from(fd);
+                    socket.set_nonblocking(true)?;
+                    inherited.push((
+                        payload.inherited_peers.swap_remove(index),
+                        ControlStream::from_std(socket)?,
+                    ));
+                }
             }
         }
-    }
-    ensure!(payload.inherited_peers.is_empty(), "missing drain peer FD");
-    let main_lis = main_lis.context("predecessor did not transfer MainListener FD")?;
+        ensure!(payload.inherited_peers.is_empty(), "missing drain peer FD");
+        let main_lis = main_lis.context("predecessor did not transfer MainListener FD")?;
+        (main_lis, extra_lis, inherited)
+    };
+    #[cfg(not(unix))]
+    let (main_lis, extra_lis, inherited) = {
+        // No FD transfer on Windows: drop inherited-peer drain routing and
+        // rebind fresh loopback listeners (plain restart-bind).
+        payload.inherited_peers.clear();
+        let main_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let extra_lis = if payload.grpc_url.is_some() {
+            Some(tokio::net::TcpListener::bind("127.0.0.1:0").await?)
+        } else {
+            None
+        };
+        (main_lis, extra_lis, Vec::new())
+    };
     let new_generation = payload.old_generation.saturating_add(1).max(2);
     Ok(AdoptedHandoff {
         inherited,
@@ -510,7 +581,7 @@ async fn perform_successor_handoff_prepare(
     })
 }
 
-async fn abort_successor_handoff(mut stream: UnixStream, reason: &str) {
+async fn abort_successor_handoff(mut stream: ControlStream, reason: &str) {
     let _ = send_json_with_fds(
         &mut stream,
         &ControlRequest::HandoffAbort {
@@ -896,6 +967,7 @@ pub(crate) async fn cmd_serve(
         println!("hya grpc listening on {eu}");
     }
     crate::app::startup_trace::mark("backend_listen", Some(&url));
+    #[cfg(unix)]
     if let Some(fd) = launch::ready_pipe() {
         let body = lock
             .as_ref()
@@ -950,7 +1022,7 @@ pub(crate) async fn cmd_serve(
     // Spawn control socket acceptor forwarding HandoffPrepare requests to the main loop.
     enum CtlEvent {
         HandoffPrepare {
-            stream: UnixStream,
+            stream: ControlStream,
             protocol_version: u32,
             min_protocol_version: Option<u32>,
             max_protocol_version: Option<u32>,
@@ -966,20 +1038,41 @@ pub(crate) async fn cmd_serve(
     }
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<CtlEvent>(4);
     let ctl_stop = CancellationToken::new();
+    #[cfg(not(unix))]
+    let ctl_path = lock.as_ref().map(|l| l.paths.control_socket.clone());
     let _ctl_task = ctl_listener.map(|ctl_lis| {
         let rc = Arc::clone(&reload_control);
         let st = rt.app_state().clone();
         let stop = ctl_stop.clone();
         let tx = ctl_tx.clone();
+        #[cfg(not(unix))]
+        let ctl_token = ctl_path
+            .as_deref()
+            .and_then(|p| read_control_sidecar(p).ok())
+            .map(|(_, t)| t);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = stop.cancelled() => break,
                     res = ctl_lis.accept() => match res {
                         Ok((mut stream, _)) => {
+                            #[cfg(unix)]
                             if let Err(err) = verify_peer_uid(&stream) {
                                 tracing::warn!(%err, "rejected control socket peer");
                                 continue;
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let ok = match &ctl_token {
+                                    Some(token) => {
+                                        verify_control_token(&mut stream, token).await.is_ok()
+                                    }
+                                    None => false,
+                                };
+                                if !ok {
+                                    tracing::warn!("rejected control socket peer");
+                                    continue;
+                                }
                             }
                             let rc = Arc::clone(&rc);
                             let st = st.clone();
@@ -1145,14 +1238,42 @@ pub(crate) async fn cmd_serve(
             })
         };
 
+        // Handoff (208+ bytes on Windows) is produced once per loop iteration; boxing it
+        // would complicate the fd-payload match below for a one-off stack copy.
+        #[allow(clippy::large_enum_variant)]
         enum LoopBreak {
             Signal,
             Handoff(CtlEvent),
         }
 
+        // Windows has no SIGTERM: `hya server stop` writes the stop file
+        // and the daemon polls for it, taking the same drain path as a
+        // signal (the reason is read from the file in the signal arm).
+        #[cfg(not(unix))]
+        let stop_file_signal = {
+            let stop_path = stop_path.clone();
+            async move {
+                loop {
+                    if stop_path.as_ref().is_some_and(|p| p.exists()) {
+                        return 2;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
         let brk = tokio::select! {
             biased;
-            signal = signals.recv_sig() => {
+            signal = async {
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        s = signals.recv_sig() => s,
+                        s = stop_file_signal => s,
+                    }
+                }
+                #[cfg(unix)]
+                signals.recv_sig().await
+            } => {
                 ctl_stop.cancel();
                 let reason = stop_path
                     .as_ref()
@@ -1165,12 +1286,15 @@ pub(crate) async fn cmd_serve(
                         ShutdownReason::parse(v["reason"].as_str()?)
                     })
                     .unwrap_or(ShutdownReason::Signal);
+                #[cfg(unix)]
                 let name = match signal {
                     libc::SIGINT => "SIGINT",
                     libc::SIGTERM => "SIGTERM",
                     libc::SIGHUP => "SIGHUP",
                     _ => "unknown",
                 };
+                #[cfg(not(unix))]
+                let name = if signal == 2 { "SIGINT" } else { "unknown" };
                 eprintln!("hya: daemon shutdown reason={} signal={name} ({signal})", reason.as_str());
                 draining_peers.shutdown().await;
                 rt.drain(reason, || stopping.cancel()).await;
@@ -1345,15 +1469,21 @@ pub(crate) async fn cmd_serve(
                     continue;
                 }
                 let pinned_ptys = rt.app_state().active_pty_ids().await;
+                #[cfg(unix)]
                 let mut fds = vec![cur_main.as_raw_fd()];
                 let mut fd_kinds = vec![HandoffFdKind::MainListener];
                 if let Some(ex) = &cur_extra {
+                    #[cfg(not(unix))]
+                    let _ = ex;
+                    #[cfg(unix)]
                     fds.push(ex.as_raw_fd());
                     fd_kinds.push(HandoffFdKind::GrpcListener);
                 }
                 let mut inherited_peers = Vec::new();
                 for (meta, socket) in &suspended {
+                    #[cfg(unix)]
                     fds.push(socket.as_raw_fd());
+                    let _ = socket;
                     fd_kinds.push(HandoffFdKind::DrainPeer {
                         instance_id: meta.instance_id.clone(),
                     });
@@ -1374,7 +1504,8 @@ pub(crate) async fn cmd_serve(
                     pinned_ptys: pinned_ptys.clone(),
                     old_event_codec_version: SessionStore::EVENT_CODEC_VERSION,
                 };
-                if send_json_with_fds(
+                #[cfg(unix)]
+                let accepted = send_json_with_fds(
                     &mut stream,
                     &ControlResponse::HandoffAccepted {
                         fd_kinds,
@@ -1384,9 +1515,20 @@ pub(crate) async fn cmd_serve(
                     },
                     &fds,
                 )
-                .await
-                .is_err()
-                {
+                .await;
+                #[cfg(not(unix))]
+                let accepted = send_json_with_fds(
+                    &mut stream,
+                    &ControlResponse::HandoffAccepted {
+                        fd_kinds,
+                        payload: Box::new(payload),
+                        negotiated_protocol_version,
+                        negotiated_capabilities,
+                    },
+                    &[],
+                )
+                .await;
+                if accepted.is_err() {
                     let _ = quiesce_guard.abort();
                     resume_after_abort(suspended);
                     main_lis = cur_main;
@@ -1862,6 +2004,8 @@ fn tail_lines(f: &mut std::fs::File, n: usize) -> std::io::Result<(Vec<u8>, u64)
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use tokio::net::UnixStream;
 
     #[test]
     fn tail_lines_reads_only_the_end_and_matches_a_whole_read() {
@@ -1885,6 +2029,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_log_restricts_regular_and_rotated_logs_while_preserving_fifo_sinks() {
         use std::os::unix::ffi::OsStrExt as _;
@@ -1963,6 +2108,8 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[cfg(unix)]
     #[tokio::test]
     async fn handoff_poll_resumes_legacy_writer_before_waiting_for_an_inherited_turn() {
         use crate::daemon_handoff::InheritedDrainPeer;

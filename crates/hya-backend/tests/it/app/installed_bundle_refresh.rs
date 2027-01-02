@@ -211,7 +211,7 @@ for line in sys.stdin:
     install(
         &registry,
         bundle_source!("process",
-            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/process-fixture, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets:\n  - { id: runtime, path: runtime.py }\n  - { id: payload, path: payload.txt }\nresources:\n  tools: [{ id: echo, path: tool.json }]\n  hooks: [{ id: tool.execute.before, path: hook.json }]\n",
+            "bundle.yaml" => format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/process-fixture, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}\nassets:\n  - {{ id: runtime, path: runtime.py }}\n  - {{ id: payload, path: payload.txt }}\nresources:\n  tools: [{{ id: echo, path: tool.json }}]\n  hooks: [{{ id: tool.execute.before, path: hook.json }}]\n", crate::common::python_manifest_prefix()).as_bytes(),
             "runtime.py" => script,
             "tool.json" => "{}",
             "hook.json" => "{}",
@@ -268,7 +268,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     let refresh = hya_backend::app::installed_bundle_refresh(registry_path.clone());
     let good_source = || {
         bundle_source!("old-process",
-            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/old-process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: tool.json }]\n",
+            "bundle.yaml" => format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/old-process, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  tools: [{{ id: echo, path: tool.json }}]\n", crate::common::python_manifest_prefix()).as_bytes(),
             "tool.json" => "{}",
             "runtime.py" => "import json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n if r.get('method')=='initialize': res={'protocol_version':1,'plugin':{'id':'old-process','version':'1.0.0','kind':'rust'},'hooks':[],'tools':[{'name':'echo','description':'old','inputSchema':{'type':'object'}}]}\n elif r.get('method')=='tool/call': res={'ok':True,'output':{'generation':'OLD_PROCESS','input':r['params']['input']}}\n else: res={}\n if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':res}),flush=True)\n",
         )
@@ -429,7 +429,7 @@ for line in sys.stdin:
     install(
         &registry,
         bundle_source!("config-process",
-            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/config-fixture, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: tool.json }]\n",
+            "bundle.yaml" => format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/config-fixture, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  tools: [{{ id: echo, path: tool.json }}]\n", crate::common::python_manifest_prefix()).as_bytes(),
             "runtime.py" => script,
             "tool.json" => "{}",
         ),
@@ -514,7 +514,7 @@ async fn installed_bundles_with_bad_alias_or_incomplete_mounts_are_isolated_with
     .await;
 
     let alias_prep = prepare_package(bundle_source!("legacy-read-alias",
-        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/legacy-read-alias, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: custom, path: tool.json, aliases: [custom_alias] }]\n",
+        "bundle.yaml" => format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/legacy-read-alias, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/runtime.py'] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  tools: [{{ id: custom, path: tool.json, aliases: [custom_alias] }}]\n", crate::common::python_manifest_prefix()).as_bytes(),
         "tool.json" => "{}",
         "runtime.py" => "import sys\nfor _ in sys.stdin: pass\n",
     ))

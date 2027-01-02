@@ -7,8 +7,10 @@ use std::{
     },
 };
 
+#[cfg(unix)]
+use crate::bundle::BundleSource;
+use crate::bundle::SourceFile;
 use crate::bundle::TrustTier;
-use crate::bundle::{BundleSource, SourceFile};
 use axum::{
     Router,
     http::{HeaderMap, StatusCode, Uri, header},
@@ -207,14 +209,35 @@ async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
     std::fs::remove_file(discovery_path).unwrap();
 }
 
+/// Self-check that creates `marker` if it ever runs (refused batches must not run it).
+/// Windows-equivalent: a double-quoted YAML path would break on `\U` escapes.
+#[cfg(unix)]
+fn touch_command(marker: &Path) -> String {
+    format!("[sh, -c, \"touch '{}'\"]", marker.display())
+}
+#[cfg(not(unix))]
+fn touch_command(marker: &Path) -> String {
+    format!("[cmd, /C, type, nul, '>', '{}']", marker.display())
+}
+
+/// Self-check that exits 7, spelled for the host shell (`sh` does not exist on Windows).
+#[cfg(unix)]
+fn failing_command() -> String {
+    "[sh, -c, 'exit 7']".to_owned()
+}
+#[cfg(not(unix))]
+fn failing_command() -> String {
+    "[cmd, /C, 'exit', '7']".to_owned()
+}
+
 async fn check_empty_registry_plan(cwd: &Path) {
     let root = cwd.join("conflicting-registry");
     let marker = cwd.join("check-ran.marker");
     for (name, requires) in [("first", Vec::new()), ("second", vec!["acme/first"])] {
         let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: 1.0.0 }}\nnamespace: shared\nrequires: {}\ncheck:\n  command: [sh, -c, \"touch '{}'\"]\n",
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: 1.0.0 }}\nnamespace: shared\nrequires: {}\ncheck:\n  command: {}\n",
             json!(requires),
-            marker.display()
+            touch_command(&marker)
         );
         let artifact = write_artifact(
             &root,
@@ -333,7 +356,10 @@ async fn check_project_failed_batch(root: &Path, project: &Path, url: &str) {
         "1.0.0",
         vec![SourceFile::new(
             "bundle.yaml",
-            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/project-fail, publisher: acme, version: 1.0.0 }\nrequires: [acme/project-prefix]\ncheck:\n  command: [sh, -c, 'exit 7']\n",
+            format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/project-fail, publisher: acme, version: 1.0.0 }}\nrequires: [acme/project-prefix]\ncheck:\n  command: {}\n",
+                failing_command()
+            ),
         )],
     );
     bundle(
@@ -356,7 +382,12 @@ async fn check_project_failed_batch(root: &Path, project: &Path, url: &str) {
     )
     .await
     .unwrap_err();
-    assert!(error.to_string().contains("exit status: 7"), "{error:#}");
+    // ExitStatus spells a code `exit status: N` on Unix, `exit code: N` on Windows.
+    #[cfg(unix)]
+    let exit_7 = "exit status: 7";
+    #[cfg(not(unix))]
+    let exit_7 = "exit code: 7";
+    assert!(error.to_string().contains(exit_7), "{error:#}");
     assert!(find_project_bundle(project, "acme/project-prefix").is_err());
     assert!(find_project_bundle(project, "acme/project-fail").is_err());
 }
@@ -767,8 +798,8 @@ async fn remote_registry_cli_lifecycle() {
         vec![SourceFile::new(
             "bundle.yaml",
             format!(
-                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/unsigned-takeover, publisher: acme, version: 1.0.0 }}\nnamespace: signed\ncheck:\n  command: [sh, -c, \"touch '{}'\"]\n",
-                marker.display()
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/unsigned-takeover, publisher: acme, version: 1.0.0 }}\nnamespace: signed\ncheck:\n  command: {}\n",
+                touch_command(&marker)
             ),
         )],
     );

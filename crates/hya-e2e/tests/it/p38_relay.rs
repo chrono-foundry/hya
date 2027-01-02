@@ -545,6 +545,7 @@ async fn post(url: &str, body: Value) -> (u16, Value) {
 
 /// Echo through a PTY opened over the bridge (create, connect token,
 /// WebSocket upgrade); the marker comes back from the shell.
+#[cfg(unix)] // PTY fixture spawns `/bin/sh`
 async fn pty_echo(bridge: &str, cwd: &Path) {
     let (status, pty) = post(
         &format!("{bridge}/v2/pty"),
@@ -602,6 +603,7 @@ async fn pty_echo(bridge: &str, cwd: &Path) {
 
 // ---- scenarios ----
 
+#[cfg(unix)] // shutdown is driven with `libc::kill(SIGTERM)` and the PTY uses `/bin/sh`
 async fn golden_path(binding: &str) {
     let proxy = Proxy::start(None).await;
     let capture = Capture::start(proxy.addr).await;
@@ -884,6 +886,7 @@ async fn golden_path(binding: &str) {
 /// T2.35 (gRPC), T2.36 (WebSocket), and T2.37 (TLS with private CA) relay golden paths.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_golden_path_grpc_ws_and_tls() {
+    #[cfg(unix)]
     golden_path("grpc").await;
     t2_36_relay_over_ws().await;
     t2_37_relay_over_tls_with_a_private_ca().await;

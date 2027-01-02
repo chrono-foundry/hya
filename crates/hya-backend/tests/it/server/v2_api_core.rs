@@ -12,7 +12,9 @@ use std::time::Duration;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use hya_backend::server::{AppStateBuilder, ShutdownReason, build, router};
+#[cfg(unix)]
+use hya_backend::server::ShutdownReason;
+use hya_backend::server::{AppStateBuilder, build, router};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tower::ServiceExt;
@@ -615,6 +617,8 @@ async fn pty_normal_exit_notifies_clients_and_allows_delete() {
     let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
 }
 
+// Unix-only: drives /bin/sh and probes the background job with kill(pid, 0).
+#[cfg(unix)]
 async fn pty_process_group_stops(shutdown: Option<ShutdownReason>) {
     let state = hello_state().await.build();
     let app = router(state.clone());
@@ -674,6 +678,7 @@ async fn pty_process_group_stops(shutdown: Option<ShutdownReason>) {
         .unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn v2_api_core_pty_suite_shutdown_kills_the_shell_process_group() {
     pty_process_group_stops(Some(ShutdownReason::Signal)).await;
@@ -1651,5 +1656,6 @@ async fn v2_api_core_pty_suite() {
     pty_scrollback_trim_survives_multibyte_output().await;
     pty_attach_rounds_a_mid_char_cursor_up().await;
     pty_normal_exit_notifies_clients_and_allows_delete().await;
+    #[cfg(unix)]
     pty_process_group_stops(None).await;
 }

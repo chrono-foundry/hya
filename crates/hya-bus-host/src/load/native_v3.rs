@@ -1,7 +1,6 @@
 //! Attach a negotiated native generation to runtime services, scoped APIs and hooks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -476,7 +475,7 @@ impl NativeDriver for Driver {
             }
             let mut pkt = Packet::new(b::RunRequest {
                 handle: self.handle, session: req.session.to_string(), agent: req.agent.map(|a| a.to_string()),
-                model, workdir: req.workdir.into_os_string().into_vec(), args: None, read_only: false,
+                model, workdir: req.workdir.into_os_string().into_encoded_bytes(), args: None, read_only: false,
             });
             pkt.message.args = driver_args::attach(&mut pkt, req.args)?;
             let r = self.peer.call(driver::RUN, pkt, Some(req.session), Some(&cancel)).await?.message;
@@ -496,7 +495,7 @@ fn uri_ctx(ctx: &DynamicUriCtx<'_>, bundle: &str) -> b::UriContext {
         fence: ctx
             .actor_claim
             .map(|c| crate::tool_loader::wire_actor_claim(c, bundle)),
-        workdir: ctx.workdir.as_os_str().as_bytes().to_vec(),
+        workdir: ctx.workdir.as_os_str().as_encoded_bytes().to_vec(),
     }
 }
 fn handle_err(e: HostError) -> HandleError {

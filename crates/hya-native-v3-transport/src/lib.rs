@@ -1,16 +1,14 @@
 //! Shared ABI v3 transport for the native host and the standalone verification runner.
 
-#[cfg(unix)]
+// conduit/negotiate/runtime are pure Rust/tokio with no unix-only APIs (and
+// hya-native-v3-wire imposes no unix gating at this seam), so they are
+// available on all platforms.
 pub mod conduit;
-#[cfg(unix)]
 pub mod negotiate;
 pub mod payload;
 
-#[cfg(unix)]
 pub use conduit::{Conduit, ConduitItem, Conduits};
 pub use payload::{Attachment, Payload, Slab};
 
-#[cfg(unix)]
 mod runtime;
-#[cfg(unix)]
 pub use runtime::executor;

@@ -291,11 +291,8 @@ impl Bridge {
             "relay {proxy}: {} binding ({})",
             ch.binding, ch.reason
         ));
-        let mut bytes = [0u8; 32];
-        ensure!(
-            unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } == 0,
-            "could not make the bridge token"
-        );
+        let bytes: [u8; 32] =
+            hya_relay_host::profiles::random().context("could not make the bridge token")?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let sh = Arc::new(Shared {
             session: hya_relay_host::profiles::random()?,
@@ -463,6 +460,7 @@ async fn serve_conn(mut tcp: TcpStream, sh: &Shared) {
     }
 }
 
+#[cfg(unix)]
 fn reset_tcp(tcp: TcpStream) {
     use std::os::fd::AsRawFd as _;
     let l = libc::linger {
@@ -478,6 +476,12 @@ fn reset_tcp(tcp: TcpStream) {
             std::mem::size_of::<libc::linger>() as libc::socklen_t,
         );
     }
+}
+
+#[cfg(not(unix))]
+fn reset_tcp(tcp: TcpStream) {
+    // No SO_LINGER reset here; dropping the socket closes it.
+    drop(tcp);
 }
 
 async fn send_err(mut tcp: TcpStream, status: &str, code: &str, msg: &str) {

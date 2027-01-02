@@ -196,7 +196,7 @@ pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
         match p.canonicalize() {
             Ok(mut r) => {
                 missing.into_iter().rev().for_each(|c| r.push(c));
-                return Ok(r);
+                return Ok(strip_verbatim_prefix(r));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(p.file_name().ok_or(e)?)
@@ -205,6 +205,23 @@ pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     unreachable!("an absolute path has a root")
+}
+
+/// `fs::canonicalize` returns verbatim paths (`\\?\C:\…`, `\\?\UNC\…`) on
+/// Windows. Those never match the plain paths users write in config files
+/// (`[projects.'C:\…']`), so project keys use the plain spelling everywhere.
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    let stripped = text
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| text.strip_prefix(r"\\?\").map(str::to_owned));
+    stripped.map_or(path, PathBuf::from)
+}
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 #[cfg(test)]
 mod tests {

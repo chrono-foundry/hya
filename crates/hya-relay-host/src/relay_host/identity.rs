@@ -7,10 +7,11 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, TryRngCore as _};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::{
     fs::OpenOptions,
     io::{ErrorKind, Read as _, Write as _},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -68,34 +69,40 @@ impl RelayIdentity {
     pub(super) fn load(path: &Path) -> Result<Option<Self>, String> {
         let p = path.display();
         let io_err = |e: std::io::Error| format!("{p}: {e}");
-        let mut f = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-        {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let mut f = match opts.open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
                 return Err(format!("{p} is a symbolic link"));
             }
             Err(e) => return Err(io_err(e)),
         };
         let meta = f.metadata().map_err(io_err)?;
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let euid = unsafe { libc::geteuid() };
         if !meta.is_file() {
             return Err(format!("{p} is not a regular file"));
         }
-        if meta.uid() != euid {
-            return Err(format!(
-                "{p} is owned by uid {}, not uid {euid}",
-                meta.uid()
-            ));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(format!(
-                "{p} is accessible by other users (run `chmod 600 {p}`)"
-            ));
+        // On non-unix, skip the uid/mode checks: the file relies on the
+        // per-user profile ACL instead.
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return Err(format!(
+                    "{p} is owned by uid {}, not uid {euid}",
+                    meta.uid()
+                ));
+            }
+            if meta.mode() & 0o077 != 0 {
+                return Err(format!(
+                    "{p} is accessible by other users (run `chmod 600 {p}`)"
+                ));
+            }
         }
         let mut text = Zeroizing::new(Vec::new());
         f.read_to_end(&mut text).map_err(io_err)?;
@@ -165,12 +172,13 @@ impl RelayIdentity {
         let tmp = PathBuf::from(tmp);
         let _ = std::fs::remove_file(&tmp);
         (|| -> std::io::Result<()> {
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            // On non-unix, skip mode/O_NOFOLLOW: the tmp file relies on the
+            // per-user profile ACL instead.
+            #[cfg(unix)]
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            let mut out = opts.open(&tmp)?;
             out.write_all(&body)?;
             out.sync_all()?;
             std::fs::rename(&tmp, path)

@@ -50,6 +50,7 @@ pub(super) fn nanos(d: Duration) -> u64 {
     d.as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
+#[cfg(unix)]
 pub(super) fn monotonic_ns() -> u64 {
     let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
     assert_eq!(
@@ -60,6 +61,12 @@ pub(super) fn monotonic_ns() -> u64 {
     (ts.tv_sec as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as u64)
+}
+#[cfg(not(unix))]
+pub(super) fn monotonic_ns() -> u64 {
+    use std::sync::LazyLock;
+    static ORIGIN: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    nanos(ORIGIN.elapsed())
 }
 
 pub(super) fn apply_run(options: &mut CallOptions, run: Option<&RunDeadline>) {

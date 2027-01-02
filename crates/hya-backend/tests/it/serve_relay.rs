@@ -4,8 +4,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{BufRead as _, BufReader};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Child, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -16,7 +19,7 @@ use hya_backend::relay_net::server::{RelayServer, RelayServerConfig};
 use hya_backend::relay_net::tunnel::{NoiseStream, TunnelConfig};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::common::{Scratch, assert_success, create_db, wait_until};
+use crate::common::{Scratch, assert_success, create_db, terminate_process, wait_until};
 
 fn run(s: &Scratch, db: &Path, args: &[&str]) -> Output {
     let mut cmd = s.hya();
@@ -167,7 +170,9 @@ async fn serve_relay_joins_prints_the_link_once_and_is_controlled_over_loopback(
     assert!(human.starts_with("relay connected") && !human.contains(&secret));
     assert_eq!(stdout(&run(&s, &db, &["relay", "link"])), link);
 
+    #[cfg(unix)]
     let id = PathBuf::from(format!("{}.relay-identity.json", db.display()));
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&id).unwrap().permissions().mode() & 0o777,
         0o600
@@ -208,8 +213,7 @@ async fn serve_relay_joins_prints_the_link_once_and_is_controlled_over_loopback(
     .unwrap();
     assert!(health_through(&new).await.unwrap().contains("\"ok\":true"));
 
-    // SAFETY: `kill` targets our unreaped child process.
-    unsafe { libc::kill(i32::try_from(srv.child.id()).unwrap(), libc::SIGTERM) };
+    terminate_process(i32::try_from(srv.child.id()).unwrap());
     assert!(srv.child.wait().unwrap().success());
     while let Ok(line) = srv.lines.recv_timeout(Duration::from_millis(100)) {
         srv.seen.push(line);

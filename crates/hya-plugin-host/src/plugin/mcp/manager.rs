@@ -505,7 +505,15 @@ for line in sys.stdin:
             "PACKAGED_SIBLING|home=False|explicit=kept|rootmatch=True"
         );
         drop(server);
-        std::fs::remove_dir_all(root).unwrap();
+        // Windows removes a directory only once the killed server's handles
+        // are gone; process teardown after drop is asynchronous there.
+        for attempt in 0..50 {
+            match std::fs::remove_dir_all(&root) {
+                Ok(()) => break,
+                Err(e) if attempt == 49 => panic!("remove_dir_all: {e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
     }
 
     async fn prepare_exposes_callable_namespaced_tool() {

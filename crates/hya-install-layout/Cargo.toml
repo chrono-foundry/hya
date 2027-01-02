@@ -12,6 +12,9 @@ version-reference = "hya"
 [lints]
 workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [dependencies]
 anyhow.workspace = true
 hex = "0.4"

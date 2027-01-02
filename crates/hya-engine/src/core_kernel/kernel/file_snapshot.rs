@@ -458,6 +458,36 @@ mod tests {
         hya_bus_host::builtin_contracts::contract(tool).unwrap()
     }
 
+    /// Creates symlink `link -> target` (target interpreted relative to `link`'s parent).
+    fn symlink(target: impl AsRef<Path>, link: &Path) -> std::io::Result<()> {
+        let target = target.as_ref();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            let probe = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                link.parent()
+                    .map_or_else(|| target.to_path_buf(), |p| p.join(target))
+            };
+            match std::fs::metadata(&probe) {
+                Ok(meta) if meta.is_dir() => std::os::windows::fs::symlink_dir(target, link),
+                _ => std::os::windows::fs::symlink_file(target, link),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "symlinks not supported on this platform",
+            ))
+        }
+    }
+
     #[tokio::test]
     async fn mixed_effects_do_not_capture_an_unrelated_local_namesake() {
         use crate::tool::effects::{EffectClass, Exclusivity, ReportedEffects};
@@ -528,7 +558,7 @@ mod tests {
             "{stamps:?}"
         );
         assert!(stamps.iter().any(|s| s.path.ends_with("cache")));
-        assert_eq!(stamps.len(), 2);
+        assert_eq!(stamps.len(), 2, "{stamps:?}");
         let Some(Event::FilesChanged { files, .. }) = event else {
             panic!()
         };
@@ -539,14 +569,14 @@ mod tests {
     #[tokio::test]
     async fn a_link_retargeted_during_a_write_has_no_reliable_preimage() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::tool::resolve_path(dir.path()).unwrap();
         let link = root.join("link");
         std::fs::write(root.join("a"), "old").unwrap();
         std::fs::write(root.join("b"), "other").unwrap();
-        std::os::unix::fs::symlink("a", &link).unwrap();
+        symlink("a", &link).unwrap();
         let cap = FileCapture::before(&contract("write"), &json!({"path":"link"}), &root).await;
         std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink("b", &link).unwrap();
+        symlink("b", &link).unwrap();
         std::fs::write(&link, "new").unwrap();
 
         let store = crate::store::SessionStore::connect_memory().await.unwrap();
@@ -573,17 +603,21 @@ mod tests {
         );
         assert_eq!(files[0].path, link.to_string_lossy());
         assert!(files[0].observed);
-        assert!(!stamps.iter().any(|s| s.path.ends_with("/a")));
+        assert!(
+            !stamps
+                .iter()
+                .any(|s| s.path.replace('\\', "/").ends_with("/a"))
+        );
     }
 
     #[tokio::test]
     async fn patch_updates_every_alias_but_saves_one_destination() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::tool::resolve_path(dir.path()).unwrap();
         let target = root.join("target");
         std::fs::write(&target, "old").unwrap();
         for name in ["a", "z"] {
-            std::os::unix::fs::symlink("target", root.join(name)).unwrap();
+            symlink("target", &root.join(name)).unwrap();
         }
         let old = stamp(&root.join("z")).await.unwrap();
         let mut known = BTreeMap::from([(old.path.clone(), old)]);
@@ -626,7 +660,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join("link.txt");
         let file = dir.path().join("target.txt");
-        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        symlink("target.txt", &link).unwrap();
         let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let session = SessionId::new();
@@ -650,7 +684,8 @@ mod tests {
             )
             .await;
             if effects.is_some() {
-                cap.add_paths([file.canonicalize().unwrap()]).await;
+                cap.add_paths([crate::tool::resolve_path(&file).unwrap()])
+                    .await;
             }
             std::fs::write(&link, "bb").unwrap();
             let (_, event, stamps) = cap
@@ -673,7 +708,7 @@ mod tests {
                 panic!()
             };
             assert_eq!(files.len(), 1);
-            let target = file.canonicalize().unwrap();
+            let target = crate::tool::resolve_path(&file).unwrap();
             assert!(known.contains_key(target.to_str().unwrap()));
             assert_eq!(files[0].path, target.to_string_lossy());
         }

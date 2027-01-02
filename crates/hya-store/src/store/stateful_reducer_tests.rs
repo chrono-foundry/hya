@@ -163,5 +163,5 @@ async fn writer_publishes_owner_and_sorted_observers_at_the_same_cut() {
     assert_eq!(old.extensions[OWNER], n);
     assert_eq!(new.extensions[OWNER], m);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    crate::store::remove_test_dir(&dir);
 }

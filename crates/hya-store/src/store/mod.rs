@@ -1697,6 +1697,20 @@ pub(crate) async fn replay_projection(
     .await
 }
 
+/// Remove a test database directory. Windows cannot delete files that are
+/// still open, and background tasks release SQLite handles asynchronously
+/// after the store drops, so removal retries briefly and then, like the
+/// older teardown sites in these tests, leaves the temp dir to the OS.
+#[cfg(test)]
+pub(crate) fn remove_test_dir(path: &std::path::Path) {
+    for _ in 0..50 {
+        if std::fs::remove_dir_all(path).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Serialize unit tests in this binary that open file-backed `SessionStore`s
 /// so the process-wide SQLite trace counters observe only the benchmark
 /// test's own statements.

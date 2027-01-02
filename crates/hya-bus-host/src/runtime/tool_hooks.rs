@@ -188,7 +188,10 @@ impl HostToolHook {
                     return BeforeHookOutcome::Continue;
                 };
                 let dir = match directory {
-                    Some(p) => match wd.join(p).canonicalize() {
+                    // resolve_path, not fs::canonicalize: CachedGrant::matches
+                    // compares against resolve_path output, and only the
+                    // former strips the Windows verbatim prefix.
+                    Some(p) => match resolve_path(&wd.join(p)) {
                         Ok(p) if p.is_dir() => Some(p),
                         _ => return BeforeHookOutcome::Continue,
                     },

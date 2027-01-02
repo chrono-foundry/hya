@@ -79,6 +79,9 @@ url = "2"
 uuid = { workspace = true }
 zeroize = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [dev-dependencies]
 hya-session.workspace = true
 ed25519-dalek = { workspace = true }

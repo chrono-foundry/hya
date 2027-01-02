@@ -21,17 +21,19 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const SKILL_PATH: &str = ".hya/skills/user-playbook/SKILL.md";
 const SKILL_BODY: &str = "SKILL_BODY_USER_PLAYBOOK $ARGUMENTS\n";
 
-const PLUGIN_MANIFEST: &str = r#"id = "toolbox"
-kind = "rust"
-command = ["python3", ".hya/plugins/toolbox/plugin.py"]
-timeout_ms = 1000
-"#;
+fn plugin_manifest() -> String {
+    format!(
+        "id = \"toolbox\"\nkind = \"rust\"\ncommand = [{}, \".hya/plugins/toolbox/plugin.py\"]\ntimeout_ms = 1000\n",
+        crate::common::python_manifest_prefix()
+    )
+}
 
-const PLUGIN_MANIFEST_SECOND: &str = r#"id = "otherbox"
-kind = "rust"
-command = ["python3", ".hya/plugins/otherbox/plugin.py"]
-timeout_ms = 1000
-"#;
+fn plugin_manifest_second() -> String {
+    format!(
+        "id = \"otherbox\"\nkind = \"rust\"\ncommand = [{}, \".hya/plugins/otherbox/plugin.py\"]\ntimeout_ms = 1000\n",
+        crate::common::python_manifest_prefix()
+    )
+}
 
 const PLUGIN_SCRIPT: &str = r#"import json, os, sys
 
@@ -432,7 +434,7 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
         "/v2/mcp",
         Some(json!({
             "name": "a__b",
-            "command": {"command": "python3", "args": ["fixtures/mcp_echo.py"]}
+            "command": {"command": crate::common::python_prefix()[0].clone(), "args": ["fixtures/mcp_echo.py"]}
         })),
     )
     .await;
@@ -705,7 +707,7 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     let env = E2eEnvBuilder::new()
         .project_file(
             ".hya/plugins/toolbox/plugin.toml",
-            PLUGIN_MANIFEST.as_bytes().to_vec(),
+            plugin_manifest().as_bytes().to_vec(),
         )
         .project_file(
             ".hya/plugins/toolbox/plugin.py",
@@ -713,7 +715,7 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
         )
         .project_file(
             ".hya/plugins/otherbox/plugin.toml",
-            PLUGIN_MANIFEST_SECOND.as_bytes().to_vec(),
+            plugin_manifest_second().as_bytes().to_vec(),
         )
         .project_file(
             ".hya/plugins/otherbox/plugin.py",
@@ -880,7 +882,7 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     .unwrap();
     std::fs::write(
         env.project_path(".hya/plugins/toolbox/plugin.toml"),
-        "id = \"toolbox\"\nkind = \"rust\"\ncommand = [\"python3\", \".hya/plugins/toolbox/plugin-v2.py\"]\ntimeout_ms = 1000\n",
+        format!("id = \"toolbox\"\nkind = \"rust\"\ncommand = [{}, \".hya/plugins/toolbox/plugin-v2.py\"]\ntimeout_ms = 1000\n", crate::common::python_manifest_prefix()),
     )
     .unwrap();
     let before_edit = env.fake.request_count();
@@ -937,21 +939,26 @@ cost = { input = 2, output = 5 }
         .await
         .unwrap();
     env.fake.set_usage(200, 40, 0);
-    let output = tokio::process::Command::from(test_command("python3"))
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/acp_editor.py"
-        ))
-        .arg("--usage")
-        .arg(&env.backend.spec.binary)
-        .arg(env.backend.db())
-        .arg(parent)
-        .current_dir(env.backend.project())
-        .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
-        .env("XDG_DATA_HOME", env.backend.xdg_data_home())
-        .output()
-        .await
-        .unwrap();
+    let output = tokio::process::Command::from({
+        let python = crate::common::python_prefix();
+        let mut command = test_command(&python[0]);
+        command.args(&python[1..]);
+        command
+    })
+    .arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/acp_editor.py"
+    ))
+    .arg("--usage")
+    .arg(&env.backend.spec.binary)
+    .arg(env.backend.db())
+    .arg(parent)
+    .current_dir(env.backend.project())
+    .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
+    .env("XDG_DATA_HOME", env.backend.xdg_data_home())
+    .output()
+    .await
+    .unwrap();
     crate::common::assert_success(&output);
 }
 
@@ -967,25 +974,30 @@ async fn acp_session_system_prompts() {
         "ACP fixture initial context.",
     )
     .unwrap();
-    let output = tokio::process::Command::from(test_command("python3"))
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/acp_editor.py"
-        ))
-        .arg("--system-prompts")
-        .arg(&env.backend.spec.binary)
-        .arg(env.backend.db())
-        .arg(&env.backend.url)
-        .current_dir(env.backend.project())
-        .env_remove("HYA_HOME")
-        .env_remove("HYA_MODEL")
-        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
-        .env("HYA_DISABLE_MODELS_FETCH", "1")
-        .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
-        .env("XDG_DATA_HOME", env.backend.xdg_data_home())
-        .output()
-        .await
-        .unwrap();
+    let output = tokio::process::Command::from({
+        let python = crate::common::python_prefix();
+        let mut command = test_command(&python[0]);
+        command.args(&python[1..]);
+        command
+    })
+    .arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/acp_editor.py"
+    ))
+    .arg("--system-prompts")
+    .arg(&env.backend.spec.binary)
+    .arg(env.backend.db())
+    .arg(&env.backend.url)
+    .current_dir(env.backend.project())
+    .env_remove("HYA_HOME")
+    .env_remove("HYA_MODEL")
+    .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+    .env("HYA_DISABLE_MODELS_FETCH", "1")
+    .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
+    .env("XDG_DATA_HOME", env.backend.xdg_data_home())
+    .output()
+    .await
+    .unwrap();
     crate::common::assert_success(&output);
     let requests = env.fake.requests();
     assert_eq!(requests.len(), 5);
@@ -1044,20 +1056,25 @@ async fn acp_shared_turn_updates() {
         .build()
         .await
         .unwrap();
-    let output = tokio::process::Command::from(test_command("python3"))
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/acp_editor.py"
-        ))
-        .arg("--shared-turn")
-        .arg(&env.backend.spec.binary)
-        .arg(env.backend.db())
-        .current_dir(env.backend.project())
-        .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
-        .env("XDG_DATA_HOME", env.backend.xdg_data_home())
-        .output()
-        .await
-        .unwrap();
+    let output = tokio::process::Command::from({
+        let python = crate::common::python_prefix();
+        let mut command = test_command(&python[0]);
+        command.args(&python[1..]);
+        command
+    })
+    .arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/acp_editor.py"
+    ))
+    .arg("--shared-turn")
+    .arg(&env.backend.spec.binary)
+    .arg(env.backend.db())
+    .current_dir(env.backend.project())
+    .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
+    .env("XDG_DATA_HOME", env.backend.xdg_data_home())
+    .output()
+    .await
+    .unwrap();
     crate::common::assert_success(&output);
 }
 
@@ -1139,25 +1156,30 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         tool_step("mcp__peer__stale", json!({})),
         text_step("STALE_DECISION"),
     ]);
-    let output = tokio::process::Command::from(test_command("python3"))
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/acp_editor.py"
-        ))
-        .arg(&env.backend.spec.binary)
-        .arg(env.backend.db())
-        .arg(&env.fake.base_url)
-        .env("HYA_ACP_FIXTURE_BACKEND", &env.backend.url)
-        .current_dir(env.backend.project())
-        .env_remove("HYA_HOME")
-        .env_remove("HYA_MODEL")
-        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
-        .env("HYA_DISABLE_MODELS_FETCH", "1")
-        .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
-        .env("XDG_DATA_HOME", env.backend.xdg_data_home())
-        .output()
-        .await
-        .unwrap();
+    let output = tokio::process::Command::from({
+        let python = crate::common::python_prefix();
+        let mut command = test_command(&python[0]);
+        command.args(&python[1..]);
+        command
+    })
+    .arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/acp_editor.py"
+    ))
+    .arg(&env.backend.spec.binary)
+    .arg(env.backend.db())
+    .arg(&env.fake.base_url)
+    .env("HYA_ACP_FIXTURE_BACKEND", &env.backend.url)
+    .current_dir(env.backend.project())
+    .env_remove("HYA_HOME")
+    .env_remove("HYA_MODEL")
+    .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+    .env("HYA_DISABLE_MODELS_FETCH", "1")
+    .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
+    .env("XDG_DATA_HOME", env.backend.xdg_data_home())
+    .output()
+    .await
+    .unwrap();
     crate::common::assert_success(&output);
     let requests = env.fake.requests();
     for (index, tool, foreign) in [(0, "alpha", "beta"), (2, "beta", "alpha")] {

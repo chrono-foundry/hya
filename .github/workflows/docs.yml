@@ -10,6 +10,7 @@ on:
     paths:
       - 'public/**'
       - 'scripts/hya-install.sh'
+      - 'install.ps1'
       - 'docs/**'
       - 'proto/hya/v1/**'
       - '.github/scripts/check_web.py'

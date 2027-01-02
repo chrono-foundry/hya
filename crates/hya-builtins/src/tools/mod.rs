@@ -21,7 +21,6 @@ mod process_identity;
 mod pty;
 mod read;
 pub mod standard;
-#[cfg(unix)]
 pub mod tool_owner;
 
 pub use bash::with_bash_max_capture;

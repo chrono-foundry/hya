@@ -73,10 +73,29 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, Unresolved> {
     resolve(path, 40)
 }
 
+/// Windows `canonicalize` yields verbatim paths (`\\?\C:\…`) that never
+/// string-equal the plain paths users and watchers report. Canonical keys
+/// strip the prefix so every comparison site agrees on one spelling.
+#[cfg(windows)]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+#[cfg(not(windows))]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    path
+}
+
 fn resolve(path: &Path, hops: usize) -> Result<PathBuf, Unresolved> {
     let missing = |k| matches!(k, ErrorKind::NotFound | ErrorKind::NotADirectory);
     match std::fs::canonicalize(path) {
-        Ok(c) => Ok(c),
+        Ok(c) => Ok(strip_verbatim(c)),
         Err(e) if missing(e.kind()) => {
             let Some(Component::Normal(name)) = path.components().next_back() else {
                 return Err(Unresolved::Other);

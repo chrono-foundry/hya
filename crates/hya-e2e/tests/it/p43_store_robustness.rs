@@ -10,7 +10,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child as StdChild, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,8 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::common::{
-    FakeLlm, ScriptStep, default_backend_bin, parse_listen_url, text_step, tool_step,
+    FakeLlm, ScriptStep, default_backend_bin, is_non_root, parse_listen_url, set_mode, text_step,
+    tool_step,
 };
+#[cfg(unix)] // only the SIGTERM serve-replace section drives a daemon over the SDK
 use hya_api::sdk::Sdk;
 use hya_backend::store::SessionStore;
 use hya_e2e::test_command;
@@ -142,7 +143,7 @@ models = ["model"]
     fn make_read_only_dir(&mut self, name: &str) -> PathBuf {
         let dir = self.root.join(name);
         fs::create_dir_all(&dir).expect("create dir before chmod");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+        set_mode(&dir, 0o500).expect("chmod 0500");
         self.protected_dirs.push(dir.clone());
         dir
     }
@@ -180,7 +181,7 @@ models = ["model"]
 impl Drop for IsolatedRunEnv {
     fn drop(&mut self) {
         for dir in self.protected_dirs.iter().rev() {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            let _ = set_mode(dir, 0o700);
         }
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -452,7 +453,9 @@ async fn p43_nightly_os_fault_and_signal_drain_suite() {
     p43_open_stall_exceeding_open_timeout_falls_back_to_memory().await;
     p43_replaced_db_file_halts_writer_and_fails_turn_bare_and_full().await;
     p43_serve_shutdown_and_short_command_report_exit_durability().await;
+    #[cfg(unix)] // signal delivery via `libc::kill` is Unix-only
     p43_signal_exit_paths_drain_store().await;
+    #[cfg(unix)]
     p43_first_signal_during_exit_drain_reports_and_exits_with_signal_code().await;
 }
 
@@ -565,7 +568,7 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
 }
 
 async fn p43_unopenable_db_paths_run_in_memory_bare_and_full() {
-    let is_non_root = unsafe { libc::geteuid() } != 0;
+    let is_non_root = is_non_root();
     for kind in ["regular-file-parent", "ro-0500-dir"] {
         if kind == "ro-0500-dir" && !is_non_root {
             continue;
@@ -897,7 +900,7 @@ async fn assert_strict_open_rejects(env: &IsolatedRunEnv, bad_db: &Path, label: 
 }
 
 async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
-    let is_non_root = unsafe { libc::geteuid() } != 0;
+    let is_non_root = is_non_root();
 
     // 1a. Strict open rejects unopenable DBs in foreground serve, detached serve start, and short strict commands.
     {
@@ -913,6 +916,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
     }
 
     // 1b. A foreground server reports the writer halt on SIGTERM after DB replacement.
+    #[cfg(unix)] // `libc::kill(SIGTERM)` shutdown is Unix-only
     {
         let sync_dir = IsolatedRunEnv::new("serve-replace-sync", None);
         let ready = sync_dir.root.join("step1.ready");
@@ -1102,6 +1106,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
     }
 }
 
+#[cfg(unix)] // signal exit codes are driven with `libc::kill`
 async fn p43_signal_exit_paths_drain_store() {
     for (bare, sig, expected_code) in [
         (true, libc::SIGINT, 130),
@@ -1196,6 +1201,7 @@ async fn p43_signal_exit_paths_drain_store() {
     );
 }
 
+#[cfg(unix)] // signal exit codes are driven with `libc::kill`
 async fn p43_first_signal_during_exit_drain_reports_and_exits_with_signal_code() {
     for (bare, sig, expected_code) in [
         (true, libc::SIGINT, 130),

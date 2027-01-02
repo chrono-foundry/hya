@@ -3,12 +3,14 @@ use crate::core_kernel::kernel::file_snapshot::verify_restore_snapshot;
 use crate::tool::project_scope::resolve_path;
 use hya_domain::domain::FileChangeRecord;
 use hya_domain::domain::{FileState, MessageProjection, SessionId};
+#[cfg(unix)]
 use rustix::fs::{self, AtFlags, Mode, OFlags};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::{
     collections::{HashMap, hash_map::Entry},
     io,
-    os::fd::OwnedFd,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -83,7 +85,12 @@ impl RestorePath {
         let Some(bytes) = bytes else {
             verify_restore_snapshot(&destination, expected).await?;
             self.verify_location(&destination)?;
+            #[cfg(unix)]
             return fs::unlinkat(&dir, name, AtFlags::empty()).map_err(|e| e.to_string());
+            #[cfg(windows)]
+            return tokio::fs::remove_file(dir.join(name))
+                .await
+                .map_err(|e| e.to_string());
         };
         let permissions = match tokio::fs::metadata(&destination).await {
             Ok(meta) if meta.is_file() => Some(meta.permissions()),
@@ -103,7 +110,11 @@ impl RestorePath {
         drop(file);
         verify_restore_snapshot(&destination, expected).await?;
         self.verify_location(&destination)?;
-        fs::renameat(&dir, staged.name.as_str(), &dir, name).map_err(|e| e.to_string())
+        #[cfg(unix)]
+        fs::renameat(&dir, staged.name.as_str(), &dir, name).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        std::fs::rename(staged.dir.join(&staged.name), &destination).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn verify_location(&self, destination: &Path) -> Result<(), String> {
@@ -115,6 +126,7 @@ impl RestorePath {
 }
 
 // Hold the parent across staging and commit, even if a directory is renamed.
+#[cfg(unix)]
 fn open_parent(parent: &Path, create: bool) -> io::Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = fs::open("/", flags, Mode::empty())?;
@@ -133,11 +145,27 @@ fn open_parent(parent: &Path, create: bool) -> io::Result<OwnedFd> {
     Ok(dir)
 }
 
+// Windows has no directory-fd pinning; `destination()`/`verify_location()`
+// already pin the path via `resolve_path`, so open (or create) by path.
+#[cfg(windows)]
+fn open_parent(parent: &Path, create: bool) -> io::Result<PathBuf> {
+    if create {
+        std::fs::create_dir_all(parent)?;
+    } else {
+        std::fs::metadata(parent)?;
+    }
+    Ok(parent.to_path_buf())
+}
+
 struct Staged<'a> {
+    #[cfg(unix)]
     dir: &'a OwnedFd,
+    #[cfg(windows)]
+    dir: &'a Path,
     name: String,
 }
 
+#[cfg(unix)]
 impl<'a> Staged<'a> {
     fn create(dir: &'a OwnedFd, new_file: bool) -> io::Result<(tokio::fs::File, Self)> {
         let name = format!(".hya-{}", uuid::Uuid::new_v4());
@@ -152,8 +180,37 @@ impl<'a> Staged<'a> {
     }
 }
 
+#[cfg(windows)]
+impl<'a> Staged<'a> {
+    fn create(dir: &'a Path, _new_file: bool) -> io::Result<(tokio::fs::File, Self)> {
+        // `create_new` mirrors O_EXCL: retry with a fresh name on collision.
+        loop {
+            let name = format!(".hya-{}", uuid::Uuid::new_v4());
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(&name))
+            {
+                Ok(file) => {
+                    return Ok((tokio::fs::File::from_std(file), Self { dir, name }));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
         let _ = fs::unlinkat(self.dir, self.name.as_str(), AtFlags::empty());
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join(&self.name));
     }
 }

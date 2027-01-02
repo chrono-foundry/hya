@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -594,6 +595,7 @@ async fn run_protocol_smoke(
     fs::create_dir_all(&root)?;
     fs::create_dir_all(&cfg_dir)?;
     fs::write(&cfg_file, b"")?;
+    #[cfg(unix)]
     let execs: BTreeSet<&str> = b
         .extensions()
         .iter()
@@ -606,6 +608,7 @@ async fn run_protocol_smoke(
             fs::create_dir_all(par)?;
         }
         fs::write(&p, data)?;
+        #[cfg(unix)]
         if execs.contains(rel) {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
         }
@@ -850,6 +853,7 @@ mod verify_tests {
             .is_err()
         );
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn verify_protocol_smoke_handshake() {
         let dir = tempfile::tempdir().unwrap();

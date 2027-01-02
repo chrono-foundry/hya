@@ -55,8 +55,10 @@ fn owner_pid(path: &Path) -> Option<u32> {
 }
 
 fn block_migration(db: &Path) -> Result<Process, Box<dyn std::error::Error>> {
+    let python = crate::common::python_prefix();
     let mut child = Process(
-        Command::new("python3")
+        Command::new(&python[0])
+            .args(&python[1..])
             .args(["-u", "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('BEGIN IMMEDIATE'); print('locked', flush=True); sys.stdin.readline(); c.rollback()"])
             .arg(db)
             .stdin(Stdio::piped())

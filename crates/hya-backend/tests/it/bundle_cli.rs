@@ -7,12 +7,15 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
 use std::time::Duration;
 
 use hya_backend::bundle::{BundleSource, SourceFile};
 use hya_backend::bundle_tooling::write_public_package;
 
-use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin, run_bounded};
+#[cfg(unix)]
+use crate::common::run_bounded;
+use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin};
 
 const LIST_HEADER: &str = "NAME VERSION AGENT STATE KIND SCOPE";
 const BUNDLE_ID: &str = "hya/valid-public";
@@ -525,7 +528,9 @@ async fn bundle_live_daemon_activation_enable_disable_and_unreadable_isolation()
     let pkg = write_fixture(root)?;
     let pkg_s = pkg.to_str().ok_or("pkg")?;
     ok("install valid", root, &["install", "-y", pkg_s])?;
-    let corrupt = Command::new("python3")
+    let python = crate::common::python_prefix();
+    let corrupt = Command::new(&python[0])
+        .args(&python[1..])
         .args([
             "-c",
             "import sqlite3,json,hashlib,sys\nwith sqlite3.connect(sys.argv[1]) as db:\n row=db.execute('SELECT prepared_bytes FROM installed_bundle WHERE bundle_id=?',(sys.argv[2],)).fetchone()\n doc=json.loads(row[0]);doc['format_version']=3\n data=json.dumps(doc).encode()\n db.execute('UPDATE installed_bundle SET prepared_bytes=?,prepared_digest=? WHERE bundle_id=?',(data,hashlib.sha256(data).hexdigest(),sys.argv[2]))",
@@ -721,7 +726,7 @@ for line in sys.stdin:
         vec![
             (
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo-prov, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [python3, '${BUNDLE_ROOT}/main.py']\n  capabilities: [providers]\nassets:\n  - { id: main, path: main.py }\n",
+                format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/demo-prov, version: 0.1.0, publisher: acme }}\nruntime:\n  kind: js\n  mode: process\n  command: [{}, '${{BUNDLE_ROOT}}/main.py']\n  capabilities: [providers]\nassets:\n  - {{ id: main, path: main.py }}\n", crate::common::python_manifest_prefix()).as_bytes(),
             ),
             ("main.py", script(valid_providers).as_bytes()),
         ],
@@ -748,7 +753,7 @@ for line in sys.stdin:
         vec![
             (
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo-prov, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [python3, '${BUNDLE_ROOT}/main.py']\n  capabilities: [providers]\nassets:\n  - { id: main, path: main.py }\n",
+                format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/demo-prov, version: 0.1.0, publisher: acme }}\nruntime:\n  kind: js\n  mode: process\n  command: [{}, '${{BUNDLE_ROOT}}/main.py']\n  capabilities: [providers]\nassets:\n  - {{ id: main, path: main.py }}\n", crate::common::python_manifest_prefix()).as_bytes(),
             ),
             ("main.py", script("[]").as_bytes()),
         ],
@@ -776,7 +781,7 @@ for line in sys.stdin:
         vec![
             (
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo-prov, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [python3, '${BUNDLE_ROOT}/main.py']\nassets:\n  - { id: main, path: main.py }\n",
+                format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/demo-prov, version: 0.1.0, publisher: acme }}\nruntime:\n  kind: js\n  mode: process\n  command: [{}, '${{BUNDLE_ROOT}}/main.py']\nassets:\n  - {{ id: main, path: main.py }}\n", crate::common::python_manifest_prefix()).as_bytes(),
             ),
             ("main.py", script(valid_providers).as_bytes()),
         ],
@@ -839,7 +844,7 @@ fn bundle_verify_protocol_smoke_runs_a_declared_process_without_bun() -> TestRes
         vec![
             (
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/py-hook, version: 0.1.0, publisher: acme }\nresources:\n  hooks: [{ id: tool.execute.before, path: hooks.json }]\nruntime:\n  kind: js\n  mode: process\n  command: [python3, '${BUNDLE_ROOT}/main.py']\nassets:\n  - { id: main, path: main.py }\n",
+                format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/py-hook, version: 0.1.0, publisher: acme }}\nresources:\n  hooks: [{{ id: tool.execute.before, path: hooks.json }}]\nruntime:\n  kind: js\n  mode: process\n  command: [{}, '${{BUNDLE_ROOT}}/main.py']\nassets:\n  - {{ id: main, path: main.py }}\n", crate::common::python_manifest_prefix()).as_bytes(),
             ),
             (
                 "hooks.json",
@@ -1203,21 +1208,24 @@ for line in sys.stdin:
     if method == "shutdown":
         break
 "#;
-    let manifest = br#"kind: Bundle
+    let manifest = format!(
+        r#"kind: Bundle
 schema_version: 2
-identity: { id: acme/demo, version: 0.1.0, publisher: acme }
+identity: {{ id: acme/demo, version: 0.1.0, publisher: acme }}
 runtime:
   kind: js
   mode: process
-  command: [python3, '${BUNDLE_ROOT}/main.py']
+  command: [{}, '${{BUNDLE_ROOT}}/main.py']
   capabilities: [providers]
 assets:
-  - { id: main, path: main.py }
-"#;
+  - {{ id: main, path: main.py }}
+"#,
+        crate::common::python_manifest_prefix()
+    );
     let pkg = write_pkg(
         &scratch.0,
         "demo",
-        vec![("bundle.yaml", manifest), ("main.py", script)],
+        vec![("bundle.yaml", manifest.as_bytes()), ("main.py", script)],
     )?;
     let installed = scratch
         .hya()
@@ -1240,6 +1248,7 @@ assets:
 }
 
 /// A bundle that serves `provider` and writes down who asked it.
+#[cfg(unix)]
 fn install_recording_provider(
     scratch: &Scratch,
     name: &str,
@@ -1282,11 +1291,12 @@ identity: {{ id: acme/{name}, version: 0.1.0, publisher: acme }}
 {overrides}runtime:
   kind: js
   mode: process
-  command: [python3, '${{BUNDLE_ROOT}}/main.py']
+  command: [{}, '${{BUNDLE_ROOT}}/main.py']
   capabilities: [providers]
 assets:
   - {{ id: main, path: main.py }}
-"
+",
+        crate::common::python_manifest_prefix()
     );
     let files = vec![
         ("bundle.yaml", manifest.as_bytes()),
@@ -1352,7 +1362,9 @@ fn a_pure_run_loads_a_third_party_bundle_only_when_it_is_named() -> TestResult {
     // The list names an official provider as the runtime loads it.
     let registry = scratch.0.join("data/hya/bundles/registry.sqlite3");
     let official = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE installed_bundle SET trust_tier = 'official'\"); c.commit()";
-    let edit = Command::new("python3")
+    let python = crate::common::python_prefix();
+    let edit = Command::new(&python[0])
+        .args(&python[1..])
         .args(["-c", official])
         .arg(&registry)
         .output()?;
@@ -1486,21 +1498,24 @@ for line in sys.stdin:
     if method == "shutdown":
         break
 "#;
-    let manifest = br#"kind: Bundle
+    let manifest = format!(
+        r#"kind: Bundle
 schema_version: 2
-identity: { id: acme/local-tools, version: 0.2.0, publisher: acme }
+identity: {{ id: acme/local-tools, version: 0.2.0, publisher: acme }}
 runtime:
   kind: js
   mode: process
-  command: [python3, '${BUNDLE_ROOT}/main.py']
+  command: [{}, '${{BUNDLE_ROOT}}/main.py']
   capabilities: [providers]
 assets:
-  - { id: main, path: main.py }
-"#;
+  - {{ id: main, path: main.py }}
+"#,
+        crate::common::python_manifest_prefix()
+    );
     let pkg = write_pkg(
         &scratch.0,
         "external",
-        vec![("bundle.yaml", manifest), ("main.py", script)],
+        vec![("bundle.yaml", manifest.as_bytes()), ("main.py", script)],
     )?;
     assert_success(
         "install external provider",

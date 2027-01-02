@@ -1,5 +1,6 @@
-//! Cross-binary Tier 2 server hot-reload IPC: Unix control socket, `SCM_RIGHTS` FD
-//! handoff, delegated SQLite write transport, and zero-overhead draining peer routing.
+//! Cross-binary Tier 2 server hot-reload IPC: local control transport, FD
+//! handoff (Unix `SCM_RIGHTS`; unsupported on Windows), delegated SQLite
+//! write transport, and zero-overhead draining peer routing.
 //!
 //! In steady state (when no predecessor server is draining), [`DrainingPeers`] checks a
 //! single `AtomicBool::load(Ordering::Relaxed)` and returns `None` with zero lock or
@@ -23,7 +24,6 @@ use hya_session::store::{
     StoreError, SuccessorWriter,
 };
 use tokio::io::AsyncReadExt as _;
-use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 pub use protocol::*;
@@ -42,7 +42,7 @@ pub struct DrainingPeerHandle {
     pub drain_url: String,
     tx: mpsc::UnboundedSender<PeerCommand>,
     cleanly_drained: AtomicBool,
-    task: Mutex<Option<tokio::task::JoinHandle<Option<UnixStream>>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<Option<ControlStream>>>>,
 }
 
 fn clean_drain_fallback(req: &NewToOldReq) -> NewToOldResp {
@@ -64,7 +64,7 @@ enum PeerCommand {
     Suspend,
 }
 
-pub type SuspendedPeers = Vec<(InheritedDrainPeer, UnixStream)>;
+pub type SuspendedPeers = Vec<(InheritedDrainPeer, ControlStream)>;
 
 impl std::fmt::Debug for DrainingPeerHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -359,12 +359,12 @@ impl DrainingPeers {
         }
     }
 
-    /// Attach a committed handoff UDS stream on $G_{new}$ and spawn its background
+    /// Attach a committed handoff stream on $G_{new}$ and spawn its background
     /// delegated-write & crash-recovery service tasks.
     #[allow(clippy::too_many_arguments)]
     pub fn attach_peer(
         self: &Arc<Self>,
-        stream: UnixStream,
+        stream: ControlStream,
         instance_id: String,
         drain_url: String,
         initial_sessions: Vec<SessionId>,
@@ -685,9 +685,9 @@ impl Drop for InFlightControlRpcGuard {
 }
 
 impl DrainClient {
-    /// Start the drain client over the committed handoff UDS stream.
+    /// Start the drain client over the committed handoff stream.
     pub fn start(
-        stream: UnixStream,
+        stream: ControlStream,
         initial_sessions: HashSet<SessionId>,
         initial_ptys: HashSet<String>,
         handler: Arc<dyn DrainControlHandler>,

@@ -2,12 +2,13 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync, statSync, watch as watchPath, type FSWatcher } from "node:fs"
 import { access, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { release as osRelease } from "node:os"
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path"
 import { packageRoot } from "../packageRoot"
 import { hyaCacheDir } from "../paths"
 import { extensionApiVersion, extensionPermissions, extensionSdkMajor, JSONRPC_VERSION, MAX_FRAME_BYTES, type ExtensionPermission, type FsEvent } from "./wire"
 export type { FsEvent } from "./wire"
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex")
+export const NULL_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null"
 
 export type SandboxPolicy = "required" | "best-effort" | "disabled"; export type SandboxProbe = (argv: string[]) => Promise<string | undefined>
 export const sandboxPolicies: readonly SandboxPolicy[] = ["required", "best-effort", "disabled"], confineScript = join(packageRoot, "src/extensions/confine.ts")
@@ -55,14 +56,14 @@ export async function planSandbox(req: SandboxRequest): Promise<SandboxPlan> {
       const native = [req.confineBin, "__confine", ...readable, "--"]
       if ((await tryLauncher(native, true)) === undefined) return { argv: [...native, ...argv], isolated: true }
     }
-    const launcher = [argv[0]!, "--config=/dev/null", confineScript, ...readable, "--"]; if ((reason = await tryLauncher(launcher)) === undefined) return { argv: [...launcher, ...argv], isolated: true }
+    const launcher = [argv[0]!, `--config=${platform === "win32" ? "NUL" : "/dev/null"}`, confineScript, ...readable, "--"]; if ((reason = await tryLauncher(launcher)) === undefined) return { argv: [...launcher, ...argv], isolated: true }
   }
   const msg = `no OS sandbox on ${platform} (${reason})`; if (policy === "required") throw new SandboxUnavailableError(msg); return { argv, isolated: false, warning: `${msg}; the extension VM still applies` }
 }
 
 export interface CatalogExtension { readonly bundleId: string; readonly bundleVersion: string; readonly preparedDigest: string; readonly entry: string; readonly sdk: string; readonly permissions: readonly ExtensionPermission[]; readonly files: readonly { readonly path: string; readonly sha256: string; readonly content: string }[]; readonly firstParty: boolean; readonly cached: boolean }
 export interface InstalledSdk { readonly dir: string; readonly version: string; readonly cacheTag?: string }
-const safeRel = (p: string) => Boolean(p) && !isAbsolute(p) && !p.includes("\\") && !p.includes("\0") && normalize(p) === p && !p.startsWith("..") && !p.split(sep).includes("..")
+const safeRel = (p: string) => Boolean(p) && !posix.isAbsolute(p) && !p.includes("\\") && !p.includes("\0") && posix.normalize(p) === p && !p.startsWith("..") && !p.split("/").includes("..")
 export function parseCatalogEntry(value: unknown): CatalogExtension | string {
   if (!value || typeof value !== "object") return "catalog entry is not an object"
   const r = value as Record<string, unknown>, id = typeof r.bundleId === "string" ? r.bundleId : "", perms = Array.isArray(r.permissions) ? r.permissions : [], files = Array.isArray(r.files) ? r.files as Record<string, unknown>[] : [], cached = r.cached === true

@@ -234,7 +234,7 @@ async fn fork_copies_only_the_roots_that_still_validate() {
     .await;
     std::fs::remove_dir(&gone).unwrap();
     std::fs::remove_dir(&swapped).unwrap();
-    std::os::unix::fs::symlink(&target, &swapped).unwrap();
+    crate::common::symlink_dir(&target, &swapped).unwrap();
 
     let fork = ok_post(&app, &format!("/v2/sessions/{source}/fork"), json!({})).await;
     assert_eq!(fork["session"]["additionalRoots"], json!([kept]));

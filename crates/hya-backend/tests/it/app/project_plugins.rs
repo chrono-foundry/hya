@@ -61,7 +61,8 @@ fn write_manifest(root: &Path, dir: &str, id: &str, extra: &str) {
     std::fs::write(
         root.join(".hya/plugins").join(dir).join("plugin.toml"),
         format!(
-            "id = \"{id}\"\nkind = \"rust\"\ncommand = [\"python3\", \".hya/plugins/{dir}/plugin.py\"]\n{extra}"
+            "id = \"{id}\"\nkind = \"rust\"\ncommand = [{}, \".hya/plugins/{dir}/plugin.py\"]\n{extra}",
+            crate::common::python_manifest_prefix()
         ),
     )
     .unwrap();
@@ -222,11 +223,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
         BTreeMap::new(),
         vec![crate::plugin::spec(
             "configured",
-            vec![
-                "python3".into(),
-                "-c".into(),
-                plugin_script("configured", "config", false),
-            ],
+            crate::common::python_command(&["-c", &plugin_script("configured", "config", false)]),
             5_000,
         )],
         (

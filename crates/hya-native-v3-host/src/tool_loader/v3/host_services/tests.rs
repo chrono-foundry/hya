@@ -1,9 +1,13 @@
 use super::*;
 
+// Unix-only: dispatches through Incoming/CallOptions HostRpc.
+#[cfg(unix)]
 mod prepared;
 mod turns;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch.
+#[cfg(unix)]
 #[tokio::test]
 async fn unconfigured_host_retains_negotiation_and_default_outcomes() {
     use abi::HostRuntime as _;
@@ -70,10 +74,13 @@ async fn unconfigured_host_retains_negotiation_and_default_outcomes() {
     }
 }
 
+// Unix-only: append-counting host for Incoming/CallOptions dispatch tests.
+#[cfg(unix)]
 struct CountingHost {
     appended: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 impl abi::HostRuntime for CountingHost {
     fn append_extension_event<'a>(
         &'a self,
@@ -120,6 +127,8 @@ impl abi::HostRuntime for CountingHost {
     }
 }
 
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch and the call scope.
+#[cfg(unix)]
 #[tokio::test]
 async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
     use crate::tool::ToolCtx;
@@ -199,6 +208,8 @@ async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
     assert_eq!(appended.load(Ordering::SeqCst), 1);
 }
 
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch.
+#[cfg(unix)]
 #[tokio::test]
 async fn append_events_denies_kernel_owned_events_and_accepts_extensions() {
     use w::event::Payload;
@@ -258,6 +269,8 @@ async fn append_events_denies_kernel_owned_events_and_accepts_extensions() {
     assert_eq!(appended.load(Ordering::SeqCst), 1);
 }
 
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch.
+#[cfg(unix)]
 #[tokio::test]
 async fn append_events_rejects_oversized_response_before_persisting() {
     let appended = Arc::new(AtomicUsize::new(0));
@@ -441,6 +454,8 @@ fn control_and_batch_limits_count_encoded_bytes_only() {
     }
 }
 
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch.
+#[cfg(unix)]
 #[tokio::test]
 async fn priced_usage_is_bounded_before_the_first_write() {
     let session = SessionId::new();
@@ -525,6 +540,8 @@ async fn priced_usage_is_bounded_before_the_first_write() {
     }
 }
 
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch.
+#[cfg(unix)]
 #[tokio::test]
 async fn interaction_failure_is_dispatched_once_and_keeps_the_calling_bundle() {
     use abi::{HostError, HostRuntime as _, ports::Call};
@@ -645,6 +662,8 @@ async fn account_switch_failure_has_one_attempt_per_entry_point() {
 // alone reads the current one. After the shared registry is rewritten (for
 // example by `hya update`), the bundle SDK must still find the descriptor's
 // digest when it fetches each bundle on the same call context.
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch and the call scope.
+#[cfg(unix)]
 #[tokio::test]
 async fn get_bundle_answers_from_the_catalog_served_to_its_call_context() {
     fn bundle(digest: &str) -> p::bundle::Bundle {
@@ -745,6 +764,8 @@ async fn get_bundle_answers_from_the_catalog_served_to_its_call_context() {
 
 // Bundles built with an SDK before 4.0.0 decode every peer manifest and reject
 // unknown fields. A single bundle with `mounts` must not break their turns.
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch.
+#[cfg(unix)]
 #[tokio::test]
 async fn peer_manifest_stays_readable_for_bundles_that_predate_mounts() {
     struct Mounted;
@@ -805,6 +826,8 @@ async fn peer_manifest_stays_readable_for_bundles_that_predate_mounts() {
     assert_eq!(found.digest, "sha256:new");
 }
 
+// Unix-only: exercises Incoming/CallOptions HostRpc dispatch.
+#[cfg(unix)]
 #[tokio::test]
 async fn find_sessions_with_extension_paginates_via_store_and_validates_cursor() {
     let mut sessions: Vec<SessionId> = (0..10).map(|_| SessionId::new()).collect();

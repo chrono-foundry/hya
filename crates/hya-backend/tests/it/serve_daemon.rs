@@ -3,9 +3,13 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -32,8 +36,7 @@ fn pid_of(v: &Value) -> Result<i32, Box<dyn std::error::Error>> {
 }
 
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks process existence.
-    unsafe { libc::kill(pid, 0) == 0 }
+    crate::common::pid_alive(pid)
 }
 
 fn authority(url: &str) -> Result<&str, Box<dyn std::error::Error>> {
@@ -43,6 +46,7 @@ fn authority(url: &str) -> Result<&str, Box<dyn std::error::Error>> {
         .trim_end_matches('/'))
 }
 
+#[cfg(unix)]
 fn healthy(url: &str) -> bool {
     let Ok(addr) = authority(url) else {
         return false;
@@ -82,6 +86,8 @@ fn rest_of(mut s: TcpStream) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+// Unix-only: umask/pre-exec setsid and owner-only mode bits (700/600).
+#[cfg(unix)]
 #[test]
 fn start_runs_a_detached_daemon_that_status_reports_restart_replaces_and_stop_ends() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
@@ -355,8 +361,7 @@ fn start_waits_out_a_server_that_is_shutting_down() -> TestResult {
     let first_pid = pid_of(&first)?;
     daemons.0.push(first_pid);
     let stream = open_events(first["url"].as_str().ok_or("no url")?)?;
-    // SAFETY: `kill` targets our daemon process.
-    unsafe { libc::kill(first_pid, libc::SIGTERM) };
+    crate::common::terminate_process(first_pid);
     assert!(rest_of(stream).contains(r#""serverStopping":{"reason":"signal"}"#));
 
     let next_pid = pid_of(&json(&run(&scratch, &db, &["start", "--json"])?)?)?;

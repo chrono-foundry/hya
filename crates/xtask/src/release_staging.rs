@@ -141,7 +141,7 @@ fn stage_release_contents(
     let mut tasks: Vec<ParallelTask<'_>> = Vec::with_capacity(RUNTIMES.len() + 1);
     tasks.push((
         "top-level",
-        Box::new(move || stage_top_level(root, bin_dir, pkg)),
+        Box::new(move || stage_top_level(root, bin_dir, pkg, target)),
     ));
     for runtime in RUNTIMES {
         tasks.push((
@@ -153,8 +153,8 @@ fn stage_release_contents(
     emit_release_manifest(root, pkg, target)
 }
 
-fn stage_top_level(root: &Path, bin_dir: &Path, pkg: &Path) -> Result<()> {
-    stage_binaries(bin_dir, pkg)?;
+fn stage_top_level(root: &Path, bin_dir: &Path, pkg: &Path, target: &str) -> Result<()> {
+    stage_binaries(bin_dir, pkg, target)?;
     for f in ["README.md", "THIRD_PARTY_NOTICES"] {
         crate::workspace::copy_file(&root.join(f), &pkg.join(f))?;
     }
@@ -221,6 +221,7 @@ fn host_target() -> &'static str {
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
         ("macos", "aarch64") => "aarch64-apple-darwin",
         ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
         _ => "unknown",
     }
 }
@@ -231,6 +232,7 @@ fn opentui_native_pkg(target: &str) -> Result<(&'static str, &'static str)> {
         "aarch64-unknown-linux-gnu" => Ok(("@opentui/core-linux-arm64", "libopentui.so")),
         "aarch64-apple-darwin" => Ok(("@opentui/core-darwin-arm64", "libopentui.dylib")),
         "x86_64-apple-darwin" => Ok(("@opentui/core-darwin-x64", "libopentui.dylib")),
+        "x86_64-pc-windows-msvc" => Ok(("@opentui/core-win32-x64", "opentui.dll")),
         other => bail!("unsupported release target '{other}' for OpenTUI native library"),
     }
 }
@@ -247,9 +249,21 @@ fn runtime_pins(installer: &str) -> Result<&str> {
     Ok(&installer[begin..begin + len + END.len()])
 }
 
-fn stage_binaries(binaries: &Path, package: &Path) -> Result<()> {
-    let backend = package.join("bin/hya");
-    crate::workspace::copy_file(&binaries.join("hya"), &backend)?;
+fn stage_binaries(binaries: &Path, package: &Path, target: &str) -> Result<()> {
+    // Native release runners match `--target`, so a windows target stages
+    // `hya.exe`; keep the literal suffix when cross-staging from a
+    // non-windows host, whose `std::env::consts::EXE_SUFFIX` is empty.
+    let exe_suffix = if target.contains("windows") {
+        if std::env::consts::EXE_SUFFIX.is_empty() {
+            ".exe"
+        } else {
+            std::env::consts::EXE_SUFFIX
+        }
+    } else {
+        ""
+    };
+    let backend = package.join("bin").join(format!("hya{exe_suffix}"));
+    crate::workspace::copy_file(&binaries.join(format!("hya{exe_suffix}")), &backend)?;
     set_executable(&backend)
 }
 
@@ -493,7 +507,7 @@ fn prune_adapter(adapter: &Path, bun: &Path) -> Result<()> {
 
 fn bun_on_path() -> Result<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").context("PATH is not set")?)
-        .map(|d| d.join("bun"))
+        .map(|d| d.join(format!("bun{}", std::env::consts::EXE_SUFFIX)))
         .find(|p| p.is_file())
         .context("bun is not on PATH")
 }
@@ -897,11 +911,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (bins, pkg) = (dir.path().join("binaries"), dir.path().join("package"));
         fs::create_dir(&bins).unwrap();
+        let exe_name = format!("hya{}", std::env::consts::EXE_SUFFIX);
         for build in ["first", "second"] {
-            fs::write(bins.join("hya"), build).unwrap();
-            stage_binaries(&bins, &pkg).unwrap();
-            assert_eq!(fs::read_to_string(pkg.join("bin/hya")).unwrap(), build);
+            fs::write(bins.join(&exe_name), build).unwrap();
+            stage_binaries(&bins, &pkg, host_target()).unwrap();
+            assert_eq!(
+                fs::read_to_string(pkg.join("bin").join(&exe_name)).unwrap(),
+                build
+            );
         }
+        fs::write(bins.join("hya.exe"), "windows").unwrap();
+        stage_binaries(&bins, &pkg, "x86_64-pc-windows-msvc").unwrap();
+        assert_eq!(
+            fs::read_to_string(pkg.join("bin/hya.exe")).unwrap(),
+            "windows"
+        );
     }
 
     #[test]

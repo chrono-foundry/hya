@@ -6,10 +6,11 @@ use chacha20poly1305::{
 };
 use rand_core::{OsRng, TryRngCore};
 use serde::{Serialize, de::DeserializeOwned};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -21,18 +22,24 @@ pub fn random<const N: usize>() -> io::Result<[u8; N]> {
 }
 
 fn checked(path: &Path) -> io::Result<fs::File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let f = opts.open(path)?;
     let m = f.metadata()?;
-    // SAFETY: geteuid has no preconditions.
-    if !m.is_file()
+    // On non-unix, skip the uid/mode/hardlink checks: the file relies on the
+    // per-user profile ACL instead.
+    #[cfg(unix)]
+    let unsafe_file = !m.is_file()
         || m.nlink() != 1
+        // SAFETY: geteuid has no preconditions.
         || m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o077 != 0
-        || m.len() > 16 * 1024 * 1024
-    {
+        || m.len() > 16 * 1024 * 1024;
+    #[cfg(not(unix))]
+    let unsafe_file = !m.is_file() || m.len() > 16 * 1024 * 1024;
+    if unsafe_file {
         return Err(io::Error::other(
             "unsafe remote credential file (expected private regular file)",
         ));

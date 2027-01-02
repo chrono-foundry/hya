@@ -540,6 +540,13 @@ async fn a_changed_tool_catalog_reaches_a_running_repl() {
     assert_eq!(out, r#"[{"echoed":{"value":"x"}},"undefined",1,1]"#);
 }
 
+fn symlink_test_file(original: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(original, link).unwrap();
+    #[cfg(not(unix))]
+    std::os::windows::fs::symlink_file(original, link).unwrap();
+}
+
 #[tokio::test]
 async fn commands_give_scripts_their_whole_output() {
     let mut f = Fixture::new(false);
@@ -548,7 +555,7 @@ async fn commands_give_scripts_their_whole_output() {
     let outside = f.dir.path().join("secret.txt");
     std::fs::write(&outside, "secret").unwrap();
     std::fs::write(root.join("tool_1.txt"), "x".repeat(100_000)).unwrap();
-    std::os::unix::fs::symlink(&outside, root.join("tool_2.txt")).unwrap();
+    symlink_test_file(&outside, &root.join("tool_2.txt"));
     std::fs::File::create(root.join("tool_3.txt"))
         .unwrap()
         .set_len(MAX_TEXT_BYTES + 1)

@@ -20,6 +20,36 @@ fn path(p: &Path) -> String {
     p.to_str().unwrap().to_owned()
 }
 
+/// Creates symlink `link -> target` (target interpreted relative to `link`'s parent).
+fn symlink(target: impl AsRef<Path>, link: &Path) -> std::io::Result<()> {
+    let target = target.as_ref();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let probe = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            link.parent()
+                .map_or_else(|| target.to_path_buf(), |p| p.join(target))
+        };
+        match std::fs::metadata(&probe) {
+            Ok(meta) if meta.is_dir() => std::os::windows::fs::symlink_dir(target, link),
+            _ => std::os::windows::fs::symlink_file(target, link),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks not supported on this platform",
+        ))
+    }
+}
+
 fn spec(
     workdir: &Path,
     project: Option<ProjectId>,
@@ -68,7 +98,7 @@ async fn additional_roots_validate_before_writing_and_replay_clears() {
         std::fs::create_dir(p).unwrap();
     }
     let alias = dir.path().join("alias");
-    std::os::unix::fs::symlink(&more, &alias).unwrap();
+    symlink(&more, &alias).unwrap();
     let project = store
         .create_project("sample", &[path(&cwd)])
         .await
@@ -107,7 +137,7 @@ async fn additional_roots_validate_before_writing_and_replay_clears() {
         ))
         .await
         .unwrap();
-    let stored = path(&more.canonicalize().unwrap());
+    let stored = path(&crate::tool::resolve_path(&more).unwrap());
     let before = engine.store.read_projection_core(session).await.unwrap();
     assert_eq!(
         before.session.additional_roots,
@@ -247,7 +277,7 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
 
     let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = crate::tool::resolve_path(dir.path()).unwrap();
     let cwd = base.join("cwd");
     let more = base.join("more");
     for p in [&cwd, &more] {
@@ -394,7 +424,7 @@ async fn engine_on(
 #[tokio::test]
 async fn session_roots_replaced_by_symlinks_leave_the_scope() {
     let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path().canonicalize().unwrap();
+    let dir = crate::tool::resolve_path(dir.path()).unwrap();
     let [cwd, outer, solo, private] = ["cwd", "outer", "solo", "private"].map(|n| dir.join(n));
     let inner = outer.join("inner");
     for p in [&cwd, &outer, &inner, &solo, &private] {
@@ -436,7 +466,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
         .unwrap();
     for root in [&inner, &solo] {
         std::fs::remove_dir(root).unwrap();
-        std::os::unix::fs::symlink(&private, root).unwrap();
+        symlink(&private, root).unwrap();
     }
     let agent = super::fixture::agent("hya-main", "fake", cwd.clone());
     for session in [nested, single] {
@@ -476,7 +506,7 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
 
     let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
     let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path().canonicalize().unwrap();
+    let dir = crate::tool::resolve_path(dir.path()).unwrap();
     let (cwd, more) = (dir.join("cwd"), dir.join("more"));
     for p in [&cwd, &more] {
         std::fs::create_dir(p).unwrap();
@@ -593,7 +623,7 @@ async fn always_under_a_session_root_is_a_listed_revocable_replayed_session_gran
     let store = crate::store::SessionStore::connect_memory().await.unwrap();
     let (engine, mut asks) = engine_on(store.clone(), FakeProvider::scripted_turns(vec![])).await;
     let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path().canonicalize().unwrap();
+    let dir = crate::tool::resolve_path(dir.path()).unwrap();
     let (cwd, more) = (dir.join("cwd"), dir.join("more"));
     for p in [&cwd, &more] {
         std::fs::create_dir(p).unwrap();

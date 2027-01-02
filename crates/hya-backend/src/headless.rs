@@ -1585,6 +1585,8 @@ mod tests {
     use super::*;
     use hya_domain::domain::EventSeq;
 
+    // Unix-only: sends signals to a child process group.
+    #[cfg(unix)]
     #[tokio::test]
     async fn second_interrupt_kills_stdio_process_group() {
         assert_signal_kills_stdio_group(
@@ -1596,6 +1598,8 @@ mod tests {
         .await;
     }
 
+    // Unix-only: sends signals to a child process group.
+    #[cfg(unix)]
     #[tokio::test]
     async fn sigquit_kills_stdio_process_group() {
         for draining in [false, true] {
@@ -1609,6 +1613,8 @@ mod tests {
         }
     }
 
+    // Unix-only: helper for the signal tests above.
+    #[cfg(unix)]
     async fn assert_signal_kills_stdio_group(test: &str, sig: i32, draining: bool, code: i32) {
         use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};

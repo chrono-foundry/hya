@@ -1246,7 +1246,7 @@ fn apply_skill_entry(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn copy_skill_entry(src: &Path, dst: &Path) -> Result<()> {
     let pinned = pin_target_direct(dst)?;
     let _ = copy_skill_entry_pinned(src, &pinned, true)?;
@@ -2428,13 +2428,6 @@ fn pin_target_direct(target: &Path) -> Result<PinnedTarget> {
     })
 }
 
-#[cfg(all(test, not(unix)))]
-fn pin_target_direct(target: &Path) -> Result<PinnedTarget> {
-    Ok(PinnedTarget {
-        display_path: target.to_path_buf(),
-    })
-}
-
 #[cfg(not(unix))]
 fn ensure_base_dir_safe(base: &Path, src_roots: &[PathBuf]) -> Result<()> {
     match fs::symlink_metadata(base) {
@@ -2587,6 +2580,7 @@ fn atomic_replace_bytes(path: &Path, body: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

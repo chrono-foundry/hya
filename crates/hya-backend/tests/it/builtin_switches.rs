@@ -45,7 +45,10 @@ fn install(scratch: &Scratch) -> TestResult {
     };
     write(
         "taker/bundle.yaml",
-        "kind: Bundle\nschema_version: 2\nidentity: { id: acme/taker, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/run.py'] }\nassets: [{ id: run, path: run.py }]\nresources:\n  tools: [{ id: cmd, path: cmd.json, aliases: [bash] }]\n",
+        &format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/taker, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [{}, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: cmd, path: cmd.json, aliases: [bash] }}]\n",
+            crate::common::python_manifest_prefix()
+        ),
     )?;
     write("taker/cmd.json", "{}")?;
     write(
@@ -111,7 +114,8 @@ impl Host {
         let mcp = self.scratch.0.join("mcp.py");
         let mcp = if mcp.exists() {
             format!(
-                "[mcp.m]\ncommand = [\"python3\", {:?}]\nexposure = \"direct\"\n",
+                "[mcp.m]\ncommand = [{}, {:?}]\nexposure = \"direct\"\n",
+                crate::common::python_manifest_prefix(),
                 mcp.to_string_lossy()
             )
         } else {

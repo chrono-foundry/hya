@@ -2014,6 +2014,18 @@ async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> a
     std::fs::write(&config_file, "schema_version = 3\n")?;
     std::fs::write(&project_config, "")?;
     let canon_project = std::fs::canonicalize(&project_dir)?;
+    // `canonicalize` yields a `\\?\` verbatim path on Windows; watcher events
+    // and joined paths are plain `C:\…`, so drop the prefix to one spelling.
+    #[cfg(windows)]
+    let canon_project = {
+        let text = canon_project.to_string_lossy().into_owned();
+        std::path::PathBuf::from(
+            text.strip_prefix(r"\\?\UNC\")
+                .map(|rest| format!(r"\\{rest}"))
+                .or_else(|| text.strip_prefix(r"\\?\").map(str::to_owned))
+                .unwrap_or(text),
+        )
+    };
     std::fs::write(
         &perms_file,
         format!(
@@ -2084,7 +2096,11 @@ async fn refresh_project_skips_scope_inputs_scan_when_input_gen_unchanged() -> a
     let priority = canon_project.join(".hya/tool-priority.toml");
     std::fs::write(&priority, "[grep]\nproviders = [\"acme/b\"]\n")?;
     // Make the two equal-length writes distinct even on coarse clocks.
-    std::fs::File::open(&priority)?.set_modified(std::time::UNIX_EPOCH)?;
+    // (Write access: Windows refuses SetFileTime on a read-only handle.)
+    std::fs::File::options()
+        .write(true)
+        .open(&priority)?
+        .set_modified(std::time::UNIX_EPOCH)?;
     refresh.refresh_scope_explicit(&runtime, &scope).await?;
     let state = refresh.scope_state(&scope.key());
     assert_eq!(

@@ -533,7 +533,7 @@ async fn tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact()
     let bash_engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted_turns(tool_then_stop(
             "bash",
-            json!({ "command": "python3 -c 'import sys; sys.stdout.write(\"A\" * 51201)'" }),
+            json!({ "command": format!("{} -c 'import sys; sys.stdout.write(\"A\" * 51201)'", crate::common::python_shell_prefix()) }),
             None,
         ))),
         crate::common::policy(&["Bash"], &[]),

@@ -165,13 +165,16 @@ fn catalog_indexes_mcp_and_rejects_unsupported_hook_or_duplicate_bundle() {
     ))
     .expect("prepare");
     let mut bundle = prepared.bundles()[0].clone();
-    let content = r#"{"command": ["python3", "docs.py"]}"#;
+    let content = format!(
+        r#"{{"command": [{}, "docs.py"]}}"#,
+        crate::common::python_manifest_prefix()
+    );
     bundle.mcp.push(PreparedResource {
         local_id: "docs".into(),
         stable_id: "bundle:hya/catalog-mcp/mcp/docs".into(),
         source_path: "resources/mcp/docs.json".into(),
         digest: sha256_hex(content.as_bytes()),
-        content: content.into(),
+        content,
         binary_base64: None,
         aliases: Vec::new(),
         overrides: None,

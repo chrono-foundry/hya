@@ -137,11 +137,7 @@ fn api_spec(kind: PluginKindWire, apis: &str) -> PluginSpec {
     PluginSpec {
         id: "apis".into(),
         kind,
-        command: vec![
-            "python3".into(),
-            "-c".into(),
-            CAPABILITY_FIXTURE.replace("APIS", apis),
-        ],
+        command: crate::common::python_command(&["-c", &CAPABILITY_FIXTURE.replace("APIS", apis)]),
         timeout_ms: Some(5000),
         env,
         config: Default::default(),
@@ -355,7 +351,7 @@ for line in sys.stdin:
     PluginSpec {
         id: "toolbox".into(),
         kind: PluginKindWire::Bun,
-        command: vec!["python3".into(), "-c".into(), script.into()],
+        command: crate::common::python_command(&["-c", script]),
         timeout_ms: Some(1000),
         env: BTreeMap::from([
             ("OWNER_ROOT".into(), root.to_string_lossy().into_owned()),

@@ -80,7 +80,7 @@ pub use permission::{
     ScanFilter, ToolPermission, glob_match,
 };
 pub use post_write::{PostWriteNormalizer, PostWriteOutcome, PostWritePlane};
-pub use project_scope::ProjectScope;
+pub use project_scope::{ProjectScope, resolve_path};
 pub use skill::{
     MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, ParsedSkill, SkillCatalogEntry,
     SkillCatalogOrigin, SkillDiagnostic, SkillDiagnosticKind, SkillDiscovery, SkillError,

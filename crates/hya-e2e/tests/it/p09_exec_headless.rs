@@ -668,7 +668,7 @@ fn tool_script(db: &str) -> Vec<ScriptStep> {
         ),
         tool_step(
             "bash",
-            json!({"command": format!(r#"python3 -c 'import os; os.setsid(); open("{db}-escaped.pid", "w").write(str(os.getpid())); os.execlp("sleep", "sleep", "300")' & echo $$ > {db}-fg.pid; exec sleep 300"#), "timeout": 600}),
+            json!({"command": format!(r#"{} -c 'import os; os.setsid(); open("{db}-escaped.pid", "w").write(str(os.getpid())); os.execlp("sleep", "sleep", "300")' & echo $$ > {db}-fg.pid; exec sleep 300"#, crate::common::python_shell_prefix()), "timeout": 600}),
         ),
     ]
 }
@@ -839,7 +839,7 @@ async fn service_survives_headless_exit_and_startup_sweep() {
                 tool_step(
                     "bash",
                     json!({
-                        "command": "echo $$ > service.pid; exec python3 serve.py",
+                        "command": format!("echo $$ > service.pid; exec {} serve.py", crate::common::python_shell_prefix()),
                         "background": true,
                         "service": true
                     }),

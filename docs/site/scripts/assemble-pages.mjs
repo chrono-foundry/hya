@@ -24,6 +24,7 @@ cpSync(path.join(docsDist, 'install.md'), path.join(pagesDist, 'install.md'));
 
 // Publish the release installer verbatim, independent of the custom domains.
 cpSync(path.join(repoRoot, 'scripts/hya-install.sh'), path.join(pagesDist, 'install.sh'));
+cpSync(path.join(repoRoot, 'install.ps1'), path.join(pagesDist, 'install.ps1'));
 
 // The Worker serves these same files at the domain root. Move browser visits
 // to old Pages links, preserving deep links without redirecting the installer.

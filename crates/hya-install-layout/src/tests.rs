@@ -1,6 +1,60 @@
 use std::fs::{self, File};
-use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
+
+/// Filename of the fake `hya` binary (`hya.exe` on Windows).
+fn hya_bin() -> String {
+    format!("hya{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// `<dir>/bin/hya{EXE_SUFFIX}`
+fn bin_hya_in(dir: &Path) -> PathBuf {
+    dir.join("bin").join(hya_bin())
+}
+
+/// Creates symlink `link -> target` (target interpreted relative to `link`'s parent).
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        // Windows canonicalize() rejects forward-slash symlink targets under
+        // verbatim paths; production links are PathBuf joins (backslashes).
+        let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+        let probe = if target.is_absolute() {
+            target.clone()
+        } else {
+            link.parent()
+                .map_or_else(|| target.clone(), |p| p.join(&target))
+        };
+        match fs::metadata(&probe) {
+            Ok(meta) if meta.is_dir() => std::os::windows::fs::symlink_dir(&target, link),
+            _ => std::os::windows::fs::symlink_file(&target, link),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks not supported on this platform",
+        ))
+    }
+}
+
+/// Marks `path` executable on Unix; a no-op elsewhere (no mode-bit model).
+fn make_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
 
 use crate::gc::gc_releases;
 use crate::leases::{acquire_release_leases, has_other_active_release_leases};
@@ -17,8 +71,8 @@ fn create_fake_release(prefix: &Path, id: &str, complete: bool) -> PathBuf {
     fs::create_dir_all(rel.join("bin")).unwrap();
     fs::create_dir_all(rel.join("lib/hya/bin")).unwrap();
     fs::create_dir_all(rel.join("lib/hya/tui/node_modules/@opentui")).unwrap();
-    fs::write(rel.join("bin/hya"), "#!/bin/sh\necho hya 0.65.0\n").unwrap();
-    fs::set_permissions(rel.join("bin/hya"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(bin_hya_in(&rel), "#!/bin/sh\necho hya 0.65.0\n").unwrap();
+    make_executable(&bin_hya_in(&rel));
     File::create(rel.join(LEASE_FILE)).unwrap();
     if complete {
         fs::write(rel.join(COMPLETE_MARKER), "ok\n").unwrap();
@@ -29,27 +83,36 @@ fn create_fake_release(prefix: &Path, id: &str, complete: bool) -> PathBuf {
 #[test]
 fn resolve_install_prefix_supports_immutable_and_legacy_paths() {
     let p = Path::new("/opt/hya-prefix");
-    assert_eq!(resolve_install_prefix(&p.join("bin/hya")).unwrap(), p);
+    assert_eq!(resolve_install_prefix(&bin_hya_in(p)).unwrap(), p);
     assert_eq!(
-        resolve_install_prefix(&p.join("lib/hya/releases/0.65.0-abcd1234/bin/hya")).unwrap(),
+        resolve_install_prefix(
+            &p.join("lib/hya/releases/0.65.0-abcd1234")
+                .join("bin")
+                .join(hya_bin())
+        )
+        .unwrap(),
         p
     );
     assert_eq!(
-        resolve_install_prefix(&p.join("lib/hya/current/bin/hya")).unwrap(),
+        resolve_install_prefix(&p.join("lib/hya/current/bin").join(hya_bin())).unwrap(),
         p
     );
     assert_eq!(
-        resolve_install_prefix(&p.join("lib/hya/previous/bin/hya")).unwrap(),
+        resolve_install_prefix(&p.join("lib/hya/previous/bin").join(hya_bin())).unwrap(),
         p
     );
     assert!(resolve_install_prefix(&p.join("lib/hya/v")).is_err());
     assert!(resolve_install_prefix(Path::new("/tmp/target/debug/hya")).is_err());
 
     assert_eq!(
-        release_root_for_exe(&p.join("lib/hya/releases/0.65.0-abcd1234/bin/hya")),
+        release_root_for_exe(
+            &p.join("lib/hya/releases/0.65.0-abcd1234")
+                .join("bin")
+                .join(hya_bin())
+        ),
         Some(p.join("lib/hya/releases/0.65.0-abcd1234"))
     );
-    assert_eq!(release_root_for_exe(&p.join("bin/hya")), None);
+    assert_eq!(release_root_for_exe(&bin_hya_in(p)), None);
 }
 
 #[test]
@@ -59,14 +122,14 @@ fn flat_binary_ignores_stale_current_link() {
     let old = create_fake_release(&prefix, "old", true);
     let new = create_fake_release(&prefix, "new", true);
     let link = current_link(&prefix);
-    symlink("releases/new", &link).unwrap();
-    let bin = prefix.join("bin/hya");
+    symlink(Path::new("releases/new"), &link).unwrap();
+    let bin = bin_hya_in(&prefix);
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    symlink("../lib/hya/current/bin/hya", &bin).unwrap();
+    symlink(&Path::new("../lib/hya/current/bin").join(hya_bin()), &bin).unwrap();
 
     // An immutable binary continues to track the active release after a switch.
     let expected = Some((link, new));
-    assert_eq!(active_release_for_exe(&old.join("bin/hya")), expected);
+    assert_eq!(active_release_for_exe(&bin_hya_in(&old)), expected);
     assert_eq!(active_release_for_exe(&bin), expected);
 
     // A source install replaces only bin/hya. The old release still exists.
@@ -150,14 +213,12 @@ fn atomic_symlink_swap_replaces_existing_symlink_and_file() {
     atomic_symlink_swap(&link, Path::new("releases/0.65.0")).unwrap();
     assert_eq!(fs::read_link(&link).unwrap(), Path::new("releases/0.65.0"));
 
-    let file_link = dir.path().join("bin/hya");
+    let file_link = bin_hya_in(dir.path());
     fs::create_dir_all(file_link.parent().unwrap()).unwrap();
     fs::write(&file_link, "old").unwrap();
-    atomic_symlink_swap(&file_link, Path::new("../lib/hya/current/bin/hya")).unwrap();
-    assert_eq!(
-        fs::read_link(&file_link).unwrap(),
-        Path::new("../lib/hya/current/bin/hya")
-    );
+    let file_target = Path::new("../lib/hya/current/bin").join(hya_bin());
+    atomic_symlink_swap(&file_link, &file_target).unwrap();
+    assert_eq!(fs::read_link(&file_link).unwrap(), file_target);
 }
 
 #[test]
@@ -178,13 +239,13 @@ fn leases_block_gc_and_release_on_drop() {
 
     let r_old_leased = create_fake_release(&prefix, "0.62.0-leased", true);
     symlink(
-        "../../../../../runtimes/bun/1.4.1-old/bin/bun",
-        r_old_leased.join("lib/hya/bin/bun"),
+        Path::new("../../../../../runtimes/bun/1.4.1-old/bin/bun"),
+        &r_old_leased.join("lib/hya/bin/bun"),
     )
     .unwrap();
     symlink(
-        "../../../../../../../runtimes/opentui/0.5.11-old",
-        r_old_leased.join("lib/hya/tui/node_modules/@opentui/core-linux-x64"),
+        Path::new("../../../../../../../runtimes/opentui/0.5.11-old"),
+        &r_old_leased.join("lib/hya/tui/node_modules/@opentui/core-linux-x64"),
     )
     .unwrap();
 
@@ -192,8 +253,8 @@ fn leases_block_gc_and_release_on_drop() {
     let r_prev = create_fake_release(&prefix, "0.63.0-prev", true);
     let r_cur = create_fake_release(&prefix, "0.64.0-cur", true);
     symlink(
-        "../../../../../runtimes/bun/1.4.2-cur/bin/bun",
-        r_cur.join("lib/hya/bin/bun"),
+        Path::new("../../../../../runtimes/bun/1.4.2-cur/bin/bun"),
+        &r_cur.join("lib/hya/bin/bun"),
     )
     .unwrap();
     let r_incomplete = create_fake_release(&prefix, "0.65.0-incomplete", false);
@@ -259,8 +320,8 @@ fn migrate_legacy_prefix_preserves_inodes_and_creates_immutable_layout() {
     fs::create_dir_all(prefix.join("bin")).unwrap();
     fs::create_dir_all(prefix.join("lib/hya/tui")).unwrap();
     fs::create_dir_all(prefix.join("lib/hya/bun-adapter/src")).unwrap();
-    fs::write(prefix.join("bin/hya"), "#!/bin/sh\necho hya 0.63.1\n").unwrap();
-    fs::set_permissions(prefix.join("bin/hya"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(bin_hya_in(&prefix), "#!/bin/sh\necho hya 0.63.1\n").unwrap();
+    make_executable(&bin_hya_in(&prefix));
     fs::write(
         prefix.join("lib/hya/tui/frontend-version.ts"),
         "export const frontendVersion = \"0.63.1\"\n",
@@ -272,15 +333,15 @@ fn migrate_legacy_prefix_preserves_inodes_and_creates_immutable_layout() {
     assert_eq!(migrated, releases_dir(&prefix).join("0.63.1-legacy"));
     assert!(migrated.join(COMPLETE_MARKER).is_file());
     assert!(migrated.join(LEASE_FILE).is_file());
-    assert!(migrated.join("bin/hya").is_file());
+    assert!(bin_hya_in(&migrated).is_file());
     assert!(migrated.join("lib/hya/bun-adapter/src/main.ts").is_file());
     assert_eq!(
         fs::read_link(current_link(&prefix)).unwrap(),
         Path::new("releases/0.63.1-legacy")
     );
     assert_eq!(
-        fs::read_link(prefix.join("bin/hya")).unwrap(),
-        Path::new("../lib/hya/current/bin/hya")
+        fs::read_link(bin_hya_in(&prefix)).unwrap(),
+        Path::new("../lib/hya/current/bin").join(hya_bin())
     );
     assert_eq!(
         active_release_root_in_prefix(&prefix),

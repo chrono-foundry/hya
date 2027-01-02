@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 
 use crate::engine::hooks::*;
@@ -1298,7 +1297,11 @@ impl HostHook for ToolHook {
                 Some(Outcome::ToolBefore(o)) => Ok(match &o.decision {
                     Some(Arguments(a)) => BeforeHookOutcome::Rewrite(body(&res, a)?),
                     Some(Veto(r)) => BeforeHookOutcome::Veto(r.clone()),
-                    Some(Grant(g)) => BeforeHookOutcome::Grant { directory: g.directory.clone().map(OsString::from_vec).map(Into::into) },
+                    Some(Grant(g)) => BeforeHookOutcome::Grant { directory: g.directory.clone().map(|b| {
+                        // SAFETY: `b` came from a guest OsStr encoded with
+                        // `as_encoded_bytes` (see wire `path_bytes`).
+                        unsafe { OsString::from_encoded_bytes_unchecked(b) }
+                    }).map(Into::into) },
                     None => BeforeHookOutcome::Continue,
                 }),
                 None => Ok(BeforeHookOutcome::Continue),

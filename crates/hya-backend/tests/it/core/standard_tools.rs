@@ -354,7 +354,7 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
     ] {
         std::fs::write(root.join(path), text).unwrap();
     }
-    std::os::unix::fs::symlink(".env", root.join("alias.txt")).unwrap();
+    crate::common::symlink_file(".env", root.join("alias.txt")).unwrap();
     // A file that was opened would contribute a warning even without a match.
     std::fs::write(root.join("certificate.pem"), "x".repeat(1024 * 1024 + 1)).unwrap();
     std::fs::create_dir(root.join("private")).unwrap();
@@ -452,7 +452,7 @@ async fn grep_skips_external_ignore_symlinks_and_nonregular_sources() {
     let external_ignore = outside.path().join("rules");
     std::fs::write(&external_ignore, "visible.txt\n").unwrap();
     for source in [".gitignore", ".ignore"] {
-        std::os::unix::fs::symlink(&external_ignore, root.join(source)).unwrap();
+        crate::common::symlink_file(&external_ignore, root.join(source)).unwrap();
     }
     let grep = builtin("grep");
     let result = tool_ok!(grep, &ctx, json!({"pattern": "needle"}));
@@ -962,7 +962,6 @@ async fn artifact_reads_refuse_fifos() {
 async fn artifact_read_spills_only_into_plain_roots() {
     use hya_backend::core_kernel::output_cap::cap_tool_output_spilling;
     use hya_backend::tool::handle::ArtifactStore;
-    use std::os::unix::fs::symlink;
 
     for symlinked in [None, Some(".hya"), Some(".hya/tool-output")] {
         let dir = tempfile::tempdir().unwrap();
@@ -971,7 +970,7 @@ async fn artifact_read_spills_only_into_plain_roots() {
         if let Some(name) = symlinked {
             let link = root.join(name);
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-            symlink(target.path(), link).unwrap();
+            crate::common::symlink_dir(target.path(), link).unwrap();
         }
         let store = ArtifactStore::new(root.join(".hya/tool-output"));
         let full = "line of text\n".repeat(1000);
@@ -1255,7 +1254,7 @@ async fn bash_budget_cap_stops_a_descendant_that_closed_its_fds() {
     let (result, pid) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(
             bash.execute(&ctx, json!({
-                "command": "python3 -c 'import os,sys,time; os.closerange(0,65536); open(\"child.pid.tmp\",\"w\").write(f\"{os.getpid()} {sys.argv[1]}\"); os.replace(\"child.pid.tmp\",\"child.pid\"); time.sleep(3)' \"$$\" & wait \"$!\""
+                "command": format!("{} -c 'import os,sys,time; os.closerange(0,65536); open(\"child.pid.tmp\",\"w\").write(f\"{{os.getpid()}} {{sys.argv[1]}}\"); os.replace(\"child.pid.tmp\",\"child.pid\"); time.sleep(3)' \"$$\" & wait \"$!\"", crate::common::python_shell_prefix())
             })),
             async {
                 let pid = ready.await.unwrap();
@@ -1751,7 +1750,9 @@ fn standard_tools_suite_1() {
 async fn standard_tools_suite_2() {
     grep_regex_literal_gitignore_glob_context_and_zero_hashline().await;
     grep_enforces_limit_output_cap_permissions_and_project_scope().await;
+    #[cfg(unix)]
     grep_authorizes_each_file_before_counting_or_rendering().await;
+    #[cfg(unix)]
     grep_skips_external_ignore_symlinks_and_nonregular_sources().await;
     grep_bounds_ignore_sources_even_when_they_contain_only_comments().await;
 }
@@ -1786,10 +1787,13 @@ async fn standard_tools_suite_4() {
 
 #[tokio::test]
 async fn standard_tools_suite_5() {
+    #[cfg(unix)]
     bash_budgeted_completion_follows_shell_exit().await;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     bash_budget_cap_stops_a_descendant_that_closed_its_fds().await;
+    #[cfg(unix)]
     bash_spill_preserves_all_bytes_and_reports_the_head_and_tail().await;
+    #[cfg(unix)]
     bash_stops_at_the_capture_cap_and_prunes_old_spills().await;
     handle_router_supports_internal_handles_and_custom_uri_schema_handlers().await;
 }

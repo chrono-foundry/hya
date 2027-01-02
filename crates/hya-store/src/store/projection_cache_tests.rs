@@ -115,8 +115,10 @@ async fn retired_projection_versions_charge_budget_until_readers_drop() {
     assert!(!store.projection_cache_under_pressure());
     drop(_pin);
     store.writer_pool.close().await;
+    store.read_pool.close().await;
+    store.interactive_reads.close().await;
     drop(store);
-    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+    crate::store::remove_test_dir(db.parent().unwrap());
 }
 
 #[tokio::test]
@@ -155,8 +157,10 @@ async fn sole_growing_pinned_projection_checkpoints_without_a_read() {
     .unwrap();
     drop(_pin);
     store.writer_pool.close().await;
+    store.read_pool.close().await;
+    store.interactive_reads.close().await;
     drop(store);
-    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+    crate::store::remove_test_dir(db.parent().unwrap());
 }
 
 #[tokio::test]
@@ -195,7 +199,7 @@ async fn read_only_fold_purges_a_deleted_cached_pin() {
     drop(_pin);
     writer.writer_pool.close().await;
     drop((reader, writer));
-    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+    crate::store::remove_test_dir(db.parent().unwrap());
 }
 
 /// A fold inside a writer transaction starts from the cache and sees the

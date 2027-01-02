@@ -7,3 +7,8 @@
 # picking either side (task state lives in task.json, not index.md). See
 # .trellis/spec/cli/backend/directory-structure.md for details.
 .trellis/workspace/*/journal-*.md merge=union
+
+# Sources are LF in the index; keep them LF on every platform. Git for
+# Windows defaults core.autocrlf=true, and CRLF checkouts break proto /
+# codegen golden tests and shell scripts on native Windows checkouts.
+* text=auto eol=lf

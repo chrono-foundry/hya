@@ -337,7 +337,8 @@ for line in sys.stdin:
     std::fs::write(
         s.0.0.join("config/hya/config.toml"),
         format!(
-            "schema_version = 3\ndefault_model = \"stub/m\"\n\n[mcp.slow]\ncommand = [\"python3\", {script:?}]\nexposure = \"direct\"\n"
+            "schema_version = 3\ndefault_model = \"stub/m\"\n\n[mcp.slow]\ncommand = [{}, {script:?}]\nexposure = \"direct\"\n",
+            crate::common::python_manifest_prefix()
         ),
     )?;
     std::fs::write(

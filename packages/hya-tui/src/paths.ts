@@ -3,14 +3,18 @@ import { sep } from "node:path"
 
 type Env = Record<string, string | undefined>
 const append = (root: string, rel: string) => root + (root.endsWith(sep) || (sep === "\\" && root.endsWith("/")) ? "" : sep) + rel.replaceAll("/", sep)
-const dir = (h: string | undefined, x: string | undefined, home: string | undefined, b: string, fb: string) =>
-  h ? append(h, b) : x ? append(x, "hya") : home ? append(home, `${fb}/hya`) : undefined
+const dir = (h: string | undefined, x: string | undefined, w: string | undefined, home: string | undefined, b: string, fb: string) =>
+  h ? append(h, b) : x ? append(x, "hya") : w ? append(w, `hya/${b}`) : home ? append(home, `${fb}/hya`) : undefined
+// Mirrors `windows_join` + the APPDATA/LOCALAPPDATA selection in crates/hya-version/src/lib.rs:
+// the explicit app-data vars win, else USERPROFILE\AppData\<Roaming|Local> is synthesized.
+const winRoot = (e: Env, app: string, sub: string) =>
+  process.platform === "win32" ? e[app] || (e.USERPROFILE ? append(append(e.USERPROFILE, "AppData"), sub) : undefined) : undefined
 const profileNameRe = /^[A-Za-z0-9._-]+$/
 
-export const hyaConfigDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_CONFIG_HOME, e.HOME, "config", ".config")
-export const hyaDataDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_DATA_HOME, e.HOME, "data", ".local/share")
-export const hyaStateDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_STATE_HOME, e.HOME, "state", ".local/state")
-export const hyaCacheDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_CACHE_HOME, e.HOME, "cache", ".cache")
+export const hyaConfigDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_CONFIG_HOME, winRoot(e, "APPDATA", "Roaming"), e.HOME, "config", ".config")
+export const hyaDataDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_DATA_HOME, winRoot(e, "LOCALAPPDATA", "Local"), e.HOME, "data", ".local/share")
+export const hyaStateDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_STATE_HOME, winRoot(e, "LOCALAPPDATA", "Local"), e.HOME, "state", ".local/state")
+export const hyaCacheDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_CACHE_HOME, winRoot(e, "LOCALAPPDATA", "Local"), e.HOME, "cache", ".cache")
 // Mirrors `active_config_path` in crates/hya-app/src/app/config.rs.
 export const hyaActiveConfigPath = (e: Env = process.env) => {
   if (e.HYA_CONFIG) return e.HYA_CONFIG

@@ -3,6 +3,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -104,6 +105,8 @@ fn e2e_schema_demo_fixture_matches_the_production_package_bytes() {
     );
 }
 
+// Unix-only: asserts staging permission mode bits (0o700/0o600).
+#[cfg(unix)]
 #[test]
 fn staged_public_package_permissions_declared_files_and_conservative_cleanup() {
     let fixture = include_bytes!("../../fixtures/bundle/packages/valid_public_bundle_copy.7z");

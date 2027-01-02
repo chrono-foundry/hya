@@ -1910,7 +1910,7 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         "cat <<E; echo $(echo a\nb)\nE",
         "cd crates && cargo test --locked -p hya-backend --lib tool:: 2>&1 | tail -20",
         "for f in *.rs; do wc -l \"$f\"; done | sort -n | tail -5",
-        "python3 - <<'EOF'\nimport json\nprint(json.dumps({'a': 1}))\nEOF",
+        "__PYTHON__ - <<'EOF'\nimport json\nprint(json.dumps({'a': 1}))\nEOF",
         "if [ -f Cargo.toml ]; then cargo fmt --all -- --check || echo needs-fmt; fi",
         "export RUST_LOG=debug; cargo run -q -- --help >/tmp/out.txt 2>&1; echo $?",
         "find . -name '*.rs' -print0 | xargs -0 grep -l 'unwrap()' | head",
@@ -1939,8 +1939,9 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         })
         .unwrap();
         for (index, cmd) in cases.iter().enumerate() {
+            let cmd = cmd.replace("__PYTHON__", &crate::common::python_shell_prefix());
             let actual =
-                rules.evaluate_resource(&Action::Bash, &Resource::Command((*cmd).into()), None);
+                rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.clone()), None);
             if actual != expected {
                 failures.push(format!(
                     "case {} {default_mode:?}: {actual:?} for {cmd:?}",

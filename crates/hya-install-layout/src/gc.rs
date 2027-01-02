@@ -23,7 +23,7 @@ pub struct GcReport {
     pub skipped_leased_runtimes: Vec<String>,
 }
 
-/// Returns `true` if a Unix process with `pid` is still alive.
+/// Returns `true` if a process with `pid` is still alive.
 fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -40,7 +40,31 @@ fn is_pid_alive(pid: u32) -> bool {
         }
         std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: `OpenProcess` with query-limited access only needs the pid; the
+        // returned handle is closed on every path below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // ACCESS_DENIED means the process exists but is not ours to query.
+            return std::io::Error::last_os_error().raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32);
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` is a live process handle and `exit_code` outlives the call.
+        let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        // SAFETY: `handle` came from `OpenProcess` above and is closed exactly once.
+        unsafe { CloseHandle(handle) };
+        queried != 0 && exit_code == STILL_ACTIVE as u32
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false

@@ -1,10 +1,8 @@
 //! Translate the source workspace into a build tree and a public bundle.
-use super::command::checked;
 use crate::bundle::BundleSource;
 use anyhow::{Context as _, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Use the same SDK for workspace path dependencies and Cargo patches. The
 /// checkout is private. Never merge into an existing directory or follow a
@@ -18,10 +16,42 @@ pub(super) fn workspace_sdk(root: &Path) -> Result<PathBuf> {
 /// Archives extract directly into the fresh workspace. Only a local SDK
 /// directory needs a copy.
 pub(super) fn copy_local_sdk(sdk: &Path, dest: &Path) -> Result<()> {
-    checked(
-        Command::new("cp").arg("-R").arg(sdk.join(".")).arg(dest),
-        "stage SDK",
-    )?;
+    copy_tree(sdk, dest)
+}
+
+/// Recursively copy the contents of `src` into the existing directory `dest`.
+fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    for ent in fs::read_dir(src)? {
+        let ent = ent?;
+        let from = ent.path();
+        let to = dest.join(ent.file_name());
+        let ft = ent.file_type()?;
+        if ft.is_dir() {
+            fs::create_dir(&to)?;
+            copy_tree(&from, &to)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&from)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &to)?;
+            #[cfg(not(unix))]
+            {
+                use std::os::windows::fs::{symlink_dir, symlink_file};
+                let resolved = if target.is_absolute() {
+                    target.clone()
+                } else {
+                    from.parent()
+                        .map_or_else(|| target.clone(), |p| p.join(&target))
+                };
+                if resolved.is_dir() {
+                    symlink_dir(&target, &to)?;
+                } else {
+                    symlink_file(&target, &to)?;
+                }
+            }
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
     Ok(())
 }
 

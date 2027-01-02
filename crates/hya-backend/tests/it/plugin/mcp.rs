@@ -33,7 +33,9 @@ fn fixture_path(name: &str) -> PathBuf {
 /// Start a fixture on a port the fixture itself binds (`0`) and reports on its
 /// first stdout line, so parallel tests never race for a port.
 pub(crate) fn spawn_fixture(script: &str, args: &[&str]) -> (u16, FixtureServer) {
-    let mut child = Command::new("python3")
+    let python = crate::common::python_prefix();
+    let mut child = Command::new(&python[0])
+        .args(&python[1..])
         .arg(fixture_path(script))
         .args(args)
         .arg("0")
@@ -299,7 +301,9 @@ async fn stdio_server_exit_mid_call_surfaces_closed() {
 
     // The child exits without answering: the reader sees EOF while a request
     // is pending, so the call resolves as Closed rather than hanging.
-    let mut child = AsyncCommand::new("python3")
+    let python = crate::common::python_prefix();
+    let mut child = AsyncCommand::new(&python[0])
+        .args(&python[1..])
         .arg("-c")
         .arg("import sys; sys.stdin.readline(); sys.exit(0)")
         .stdin(Stdio::piped())

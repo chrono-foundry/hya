@@ -686,6 +686,46 @@ impl ChildReaper {
     }
 }
 
+/// Resolve a bare program name against the effective `PATH` (the env map's
+/// `PATH` when set, else this process's), trying each `PATHEXT` extension.
+/// Names that already carry a path, and names nothing matches, pass through.
+#[cfg(windows)]
+fn resolve_program(prog: &str, env: Option<&BTreeMap<String, String>>) -> String {
+    if Path::new(prog).components().count() > 1 {
+        return prog.to_string();
+    }
+    let path_var = env
+        .and_then(|e| e.get("PATH"))
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    let Some(path_var) = path_var else {
+        return prog.to_string();
+    };
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    let extensions: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+    let has_extension = Path::new(prog).extension().is_some();
+    for dir in std::env::split_paths(&path_var) {
+        if has_extension {
+            let candidate = dir.join(prog);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        } else {
+            for ext in &extensions {
+                let candidate = dir.join(format!("{prog}{ext}"));
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+            let candidate = dir.join(prog);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    prog.to_string()
+}
+
 pub fn spawn_child<E: RpcError>(
     command: &[String],
     cwd: Option<&Path>,
@@ -694,9 +734,24 @@ pub fn spawn_child<E: RpcError>(
     inherit_stderr: bool,
 ) -> Result<(ChildReaper, ChildStdout, ChildStdin), E> {
     let (prog, args) = command.split_first().ok_or_else(E::empty_command)?;
+    // With a cleared environment the Windows spawn lookup loses the PATH an
+    // execvp-style search would still consult (Unix falls back to a default
+    // path), so a bare program name stops resolving. Resolve it up front
+    // against the effective PATH, exactly as the un-cleared lookup would.
+    #[cfg(windows)]
+    let prog = &resolve_program(prog, env);
     let mut cmd = Command::new(prog);
     if clear_env {
         cmd.env_clear();
+        // Winsock cannot initialize without SystemRoot on Windows
+        // (WSAEPROVIDERFAILEDINIT, os error 10106), so a cleared child
+        // that opens sockets still needs the Windows system variables.
+        #[cfg(windows)]
+        for key in ["SystemRoot", "windir"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
     }
     cmd.args(args)
         .stdin(Stdio::piped())

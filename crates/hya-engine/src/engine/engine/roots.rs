@@ -12,7 +12,10 @@ impl SessionEngine {
         proj: &Projection,
         workdir: &Path,
     ) -> Result<SessionWorkspace, CoreError> {
-        let mut roots = vec![workdir.to_path_buf()];
+        // Roots are compared against resolve_path-canonical resource paths;
+        // keep the workdir in that same (verbatim-prefix-free) spelling.
+        let mut roots =
+            vec![crate::tool::resolve_path(workdir).unwrap_or_else(|_| workdir.to_path_buf())];
         let mut grant_scope = GrantScope::Session(session);
         if let (SessionKind::Project, Some(project)) = (proj.session.kind, proj.session.project) {
             match self.projects.get_project(project).await {
@@ -90,9 +93,11 @@ impl SessionEngine {
                     "additional root must be absolute with no '..' components: {raw}"
                 )));
             }
-            let canonical = path.canonicalize().map_err(|error| {
-                CoreError::Invalid(format!("invalid additional root {raw}: {error}"))
-            })?;
+            // resolve_path canonicalizes like fs::canonicalize but strips
+            // the Windows verbatim prefix, so stored roots compare equal
+            // to the plain paths ProjectScope produces from the workdir.
+            let canonical = crate::tool::resolve_path(path)
+                .map_err(|_| CoreError::Invalid(format!("invalid additional root {raw}")))?;
             if !canonical.is_dir() {
                 return Err(CoreError::Invalid(format!(
                     "additional root is not a directory: {raw}"
@@ -120,11 +125,12 @@ pub(super) fn intact_session_roots(stored: &[String]) -> impl Iterator<Item = Pa
     stored
         .iter()
         .map(PathBuf::from)
-        .filter(|root| std::fs::canonicalize(root).is_ok_and(|c| c == *root))
+        .filter(|root| crate::tool::resolve_path(root).is_ok_and(|c| c == *root))
 }
 
 fn extend_roots(merged: &mut Vec<PathBuf>, roots: &[String]) {
     for root in roots.iter().map(PathBuf::from) {
+        let root = crate::tool::resolve_path(&root).unwrap_or(root);
         if !merged.contains(&root) {
             merged.push(root);
         }

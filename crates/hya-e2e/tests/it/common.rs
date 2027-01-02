@@ -2,7 +2,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use hya_api::sdk::Client;
@@ -16,6 +16,147 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 pub const MCP_ECHO_SCRIPT_REL: &str = "fixtures/mcp_echo.py";
+
+/// Set Unix permission bits; on Windows map the write bit to the readonly flag.
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_readonly(mode & 0o200 == 0);
+    std::fs::set_permissions(path, permissions)
+}
+
+/// Mark a fixture script executable (mode bits on Unix, no-op effect on Windows).
+pub fn make_executable(path: &Path) -> std::io::Result<()> {
+    set_mode(path, 0o755)
+}
+
+/// Whether the current user is not root; Windows test accounts are never root.
+#[cfg(unix)]
+pub fn is_non_root() -> bool {
+    // SAFETY: `geteuid` has no memory-safety preconditions.
+    let uid = unsafe { libc::geteuid() };
+    uid != 0
+}
+
+#[cfg(not(unix))]
+pub fn is_non_root() -> bool {
+    true
+}
+
+/// Argv prefix that runs a Python program on this host: `python3` where it
+/// exists; on Windows fall back to `python`, the `py -3` launcher, then a
+/// per-user Python install (this repo's test fixtures are Python scripts).
+pub fn python_prefix() -> Vec<String> {
+    static PREFIX: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(resolve_python_prefix).clone()
+}
+
+/// [`python_prefix`] followed by `args`.
+pub fn python_command(args: &[&str]) -> Vec<String> {
+    let mut command = python_prefix();
+    command.extend(args.iter().map(|arg| (*arg).to_string()));
+    command
+}
+
+/// `python_prefix` joined for embedding in a shell command string, with
+/// Windows paths rewritten to forward-slash form and quoted when needed.
+pub fn python_shell_prefix() -> String {
+    python_prefix()
+        .iter()
+        .map(|part| shell_quote(part))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_quote(part: &str) -> String {
+    let slashy = if cfg!(windows) {
+        part.replace('\\', "/")
+    } else {
+        part.to_string()
+    };
+    if !slashy.is_empty()
+        && slashy
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_@%+=:,./".contains(c))
+    {
+        slashy
+    } else {
+        format!("'{}'", slashy.replace('\'', "'\\''"))
+    }
+}
+
+/// Manifest-ready `python_prefix`: every element double-quoted
+/// (TOML/JSON/YAML-compatible), comma-joined for an array literal.
+pub fn python_manifest_prefix() -> String {
+    python_prefix()
+        .iter()
+        .map(|part| format!("{part:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn resolve_python_prefix() -> Vec<String> {
+    if let Ok(program) = std::env::var("HYA_TEST_PYTHON") {
+        if !program.trim().is_empty() {
+            return vec![program];
+        }
+    }
+    for candidate in [&["python3"][..], &["python"][..], &["py", "-3"][..]] {
+        if python_probe(&candidate) {
+            return candidate.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+    if let Some(program) = per_user_python() {
+        return vec![program.to_string_lossy().into_owned()];
+    }
+    vec!["python3".to_string()]
+}
+
+fn python_probe(candidate: &[&str]) -> bool {
+    Command::new(candidate[0])
+        .args(&candidate[1..])
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn per_user_python() -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let programs = Path::new(&local_app_data).join("Programs").join("Python");
+    let mut best: Option<(u32, PathBuf)> = None;
+    for entry in std::fs::read_dir(&programs).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(digits) = name.strip_prefix("Python") else {
+            continue;
+        };
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(version) = digits.parse::<u32>() else {
+            continue;
+        };
+        let candidate = entry.path().join("python.exe");
+        if candidate.is_file()
+            && match &best {
+                Some((best_version, _)) => version > *best_version,
+                None => true,
+            }
+        {
+            best = Some((version, candidate));
+        }
+    }
+    best.map(|(_, path)| path)
+}
 
 pub fn text_step(s: impl Into<String>) -> ScriptStep {
     ScriptStep::Text(s.into())
@@ -326,10 +467,8 @@ impl E2eEnvBuilder {
             MCP_ECHO_SCRIPT_REL.into(),
             mcp_echo_script().as_bytes().to_vec(),
         ));
-        self.mcp.push((
-            "echo".into(),
-            vec!["python3".into(), MCP_ECHO_SCRIPT_REL.into()],
-        ));
+        self.mcp
+            .push(("echo".into(), python_command(&[MCP_ECHO_SCRIPT_REL])));
         self
     }
     pub fn skill_file(self, relative: impl Into<String>, body: impl Into<String>) -> Self {

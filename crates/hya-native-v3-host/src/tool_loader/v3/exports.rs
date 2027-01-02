@@ -2,7 +2,6 @@
 
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -711,7 +710,7 @@ impl crate::tool::effects::EffectQuery for NativeTool {
             for chunk in cands.chunks(MAX_CALLS) {
                 let mut pkt = Packet::new(b::EffectsRequest {
                     handle: self.handle,
-                    workdir: wd.as_os_str().as_bytes().to_vec(),
+                    workdir: wd.as_os_str().as_encoded_bytes().to_vec(),
                     arguments: Vec::with_capacity(chunk.len()),
                 });
                 for c in chunk {
@@ -835,9 +834,9 @@ impl Tool for NativeTool {
                 workspace_roots: ctx
                     .roots
                     .iter()
-                    .map(|p| p.as_os_str().as_bytes().to_vec())
+                    .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
                     .collect(),
-                workdir: ctx.workdir.as_os_str().as_bytes().to_vec(),
+                workdir: ctx.workdir.as_os_str().as_encoded_bytes().to_vec(),
                 fence: ctx
                     .operation
                     .actor_claim()

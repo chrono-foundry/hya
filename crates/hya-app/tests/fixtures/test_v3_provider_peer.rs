@@ -1,4 +1,6 @@
 //! A negotiated test peer for incremental provider and rewrite operations.
+// Unix-only native peer fixture (std::os::unix and the v3 bundle runtime); empty crate elsewhere.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
 use std::{

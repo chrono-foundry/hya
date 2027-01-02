@@ -331,8 +331,11 @@ pub fn list_project_trusts(cfg: &Path) -> anyhow::Result<Vec<(PathBuf, PT)>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     #[test]
     fn unresolvable_or_colliding_project_keys_keep_the_file_loadable() -> anyhow::Result<()> {
         let Some(tmp) = crate::app::test_env::isolated_home(

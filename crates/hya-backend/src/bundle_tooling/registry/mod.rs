@@ -1324,13 +1324,7 @@ fn atomic_json(path: &Path, data: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 fn hya_cache_dir() -> anyhow::Result<PathBuf> {
-    let (h, x, home) = (
-        std::env::var_os("HYA_HOME"),
-        std::env::var_os("XDG_CACHE_HOME"),
-        std::env::var_os("HOME"),
-    );
-    crate::version::paths::cache_dir_from(h.as_deref(), x.as_deref(), home.as_deref())
-        .context("set HYA_HOME, XDG_CACHE_HOME, or HOME")
+    crate::version::paths::cache_dir().context("set HYA_HOME, XDG_CACHE_HOME, or HOME")
 }
 fn sigstore_sidecar(url: &Url) -> Url {
     let mut s = url.clone();
