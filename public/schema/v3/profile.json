@@ -783,7 +783,7 @@
               "$ref": "#/$defs/EnginePolicy"
             },
             "context": {
-              "$ref": "#/$defs/EnginePolicy"
+              "$ref": "#/$defs/EngineCachePolicy"
             }
           }
         },
@@ -824,6 +824,32 @@
               }
             }
           }
+        }
+      }
+    },
+    "EngineCachePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "on_failure": {
+          "enum": [
+            "error",
+            "builtin"
+          ],
+          "default": "error"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cache_bytes": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     }

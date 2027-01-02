@@ -38,12 +38,16 @@ To test trusted local archives, unpack the six packages into separate folders na
 Ship `engine.gen.ts`, `engine.ts`, `context.ts` and `process.ts` together. Use the pure `CONTEXT_BUILD` contract with `supports_stream: true` and declare `streams: true` in the manifest. In `streamOpen`, match the exact contract before calling the SDK. The SDK handles acceptance, grouping, byte credits and both ends of the response.
 
 ```ts
-import { serveContext } from "./context";
+import { ContextService } from "./context";
 
-await serveContext(stream, input => {
+// One per instance, shared by its stream handlers.
+const service = new ContextService();
+
+// Inside streamOpen, after matching the contract.
+await service.serve(stream, input => {
   if (input.units.at(-1)?.kind !== "active_turn") return "preserve";
   return { compose: input.units.filter(u => u.required).map(u => ({ use: u.unit_ref })) };
 });
 ```
 
-Return `"preserve"` or `{ compose: [...] }`. An item is `{ use: unit_ref, limits?: [{ result_ref, max_tokens }] }` or `{ inject: string, sources?: bigint[] }`. Use the current input's `bigint` references. The full protocol and authorization rules are in [Context construction](../../../docs/developers/hya-bus.md#context-construction).
+The SDK supplies a complete input on every call. Treat tools and parts as immutable. Return `"preserve"` or `{ compose: [...] }`. An item is `{ use: unit_ref, limits?: [{ result_ref, max_tokens }] }` or `{ inject: string, sources?: bigint[] }`. Use the current input's `bigint` references. The full protocol and authorization rules are in [Context construction](../../../docs/developers/hya-bus.md#context-construction).

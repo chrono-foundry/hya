@@ -4,6 +4,7 @@ use hya_domain::domain::{
     Message, ModelRef, Part, Role, ToolPartState, ToolSchema, context::ReasoningReplayPolicy,
 };
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Select a temporary model view. The host applies the plan before chat.params.
 pub trait ContextBuilder: Send + Sync {
@@ -17,7 +18,25 @@ pub trait ContextBuilder: Send + Sync {
     ) -> BoxFuture<'a, Result<ContextPlan, ModuleError>>;
 }
 
+/// Transport state for a bound external builder. A reference is good for
+/// one successor only. No journal or session identifier leaves the host.
+pub struct ContextTransfer {
+    pub target: [u8; 16],
+    pub base: Option<[u8; 16]>,
+    pub keep: usize,
+    pub replace_prompt: bool,
+    pub(crate) retained: AtomicBool,
+}
+
+impl ContextTransfer {
+    /// Only after a matching terminal reply and clean EOF.
+    pub fn confirm_retained(&self) {
+        self.retained.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct ContextInput<'a> {
+    pub transfer: Option<ContextTransfer>,
     /// Absolute slot deadline, including any permitted local recovery.
     pub deadline: Option<tokio::time::Instant>,
     pub model: &'a ModelRef,

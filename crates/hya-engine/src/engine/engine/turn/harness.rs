@@ -1596,6 +1596,7 @@ impl Harness for EngineHarness<'_> {
                 let limit = binding.map(|b| b.deadline(deadline::current().map(|d| d.remaining())));
                 let request = ContextRequest {
                     builder,
+                    prompt_rev: self.s.prompt_rev,
                     deadline: limit,
                     projection: view.projection,
                     model: &self.model,

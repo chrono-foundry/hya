@@ -30,6 +30,90 @@ fn note(text: &str, sources: Vec<u64>) -> Item {
     })
 }
 
+// A small conformance input, echoed to the test adapter before the hook.
+// Keep structured JSON as strings so object order and -0.0 remain observable.
+fn echo(input: &Input) -> String {
+    use hya_bus::serde_json::json;
+    let b = &input.begin;
+    assert!(b.sync.is_none());
+    let raw = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let tools = input
+        .prompt
+        .tools
+        .iter()
+        .map(|t| {
+            json!([
+                t.name,
+                t.description,
+                raw(&t.input_schema_json),
+                t.output_schema_json.as_deref().map(raw)
+            ])
+        })
+        .collect::<Vec<_>>();
+    let units = input
+        .units
+        .iter()
+        .map(|u| {
+            let batches = u
+                .messages
+                .iter()
+                .map(|m| {
+                    let parts = m
+                        .parts
+                        .iter()
+                        .map(|p| match p {
+                            Part::Text(s) => json!(["text", s]),
+                            Part::Reasoning(s) => json!(["reasoning", s]),
+                            Part::Media(m, s) => json!(["media", m.media_type, m.filename, s]),
+                            Part::Tool(c, o) => {
+                                let value = match o {
+                                    Outcome::Pending => json!(null),
+                                    Outcome::Json(b) => json!(["json", raw(b)]),
+                                    Outcome::Error(s) => json!(["error", s]),
+                                    Outcome::Text(s) => json!(["text", s]),
+                                };
+                                json!([
+                                    "tool",
+                                    c.name,
+                                    c.state,
+                                    raw(&c.input_json),
+                                    c.error_value_json.as_deref().map(raw),
+                                    c.time_ms,
+                                    value
+                                ])
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    json!([
+                        m.layout.origin,
+                        m.layout.role,
+                        m.layout.batch,
+                        m.layout.result_refs,
+                        parts
+                    ])
+                })
+                .collect::<Vec<_>>();
+            json!([
+                u.info.unit_ref,
+                u.info.kind,
+                u.info.required,
+                u.info.estimated_tokens,
+                batches
+            ])
+        })
+        .collect::<Vec<_>>();
+    json!([
+        b.model,
+        b.max_context,
+        b.overhead_tokens,
+        b.reserved_output_tokens,
+        input.prompt.system,
+        tools,
+        units
+    ])
+    .to_string()
+}
+
 pub(super) fn build(input: &Input) -> Result<Plan, CallError> {
     let Some((active, history)) = input.units.split_last() else {
         return Ok(Plan::Preserve);
@@ -42,6 +126,7 @@ pub(super) fn build(input: &Input) -> Result<Plan, CallError> {
         return Err(STATUS_INTERNAL.into());
     }
     let items = match first(active).unwrap_or_default() {
+        "echo context" => vec![note(&echo(input), vec![]), keep(active)],
         "find lime" => {
             let [a, b] = history else {
                 return Err(STATUS_INTERNAL.into());

@@ -12,7 +12,7 @@ use hya_bus_host::load::engine_stream::items::Items;
 use hya_domain::domain::{Role, ToolPartState};
 use hya_engine::modules::{
     ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage, ContextOrigin,
-    ContextPart, ContextPlan, ModuleBinding, ModuleError, ResultLimit,
+    ContextPart, ContextPlan, ContextTransfer, ModuleBinding, ModuleError, ResultLimit,
 };
 use prost::Message;
 use serde_json::Value;
@@ -168,12 +168,41 @@ async fn body(io: &mut Items<'_>, message: &ContextMessage<'_>) -> Result<(), Er
     Ok(())
 }
 
-async fn plan(mut io: Items<'_>, input: &ContextInput<'_>) -> Result<ContextPlan, Error> {
+async fn plan(
+    mut io: Items<'_>,
+    input: &ContextInput<'_>,
+    transfer: &ContextTransfer,
+    can_retain: bool,
+) -> Result<ContextPlan, Error> {
+    let mut repairable = transfer.base.is_some();
     let mut items = Vec::new();
     let mut used = 0;
     loop {
         let (kind, data) = io.read().await?;
         let item = match kind {
+            reply::NEED_BASE if repairable && items.is_empty() => {
+                let request = resp::NeedBase::decode(data).map_err(|_| Error::BadReply)?;
+                if request.target != transfer.target {
+                    return Err(Error::BadReply);
+                }
+                io.resume_upload()?;
+                repairable = false;
+                // The peer cannot select a range or ask for a different snapshot.
+                if !transfer.replace_prompt {
+                    prompt(&mut io, input).await?;
+                }
+                for message in input
+                    .units
+                    .iter()
+                    .flat_map(|u| u.messages)
+                    .take(transfer.keep)
+                {
+                    body(&mut io, message).await?;
+                }
+                io.bytes(tag::REPAIR_END, &[]).await?;
+                io.flush().await?;
+                continue;
+            }
             reply::USE => {
                 used += 1;
                 if used > input.units.len() {
@@ -208,12 +237,18 @@ async fn plan(mut io: Items<'_>, input: &ContextInput<'_>) -> Result<ContextPlan
             }
             reply::RESULT => {
                 let result = resp::Result::decode(data).map_err(|_| Error::BadReply)?;
+                if result.target != transfer.target || (result.retained && !can_retain) {
+                    return Err(Error::BadReply);
+                }
                 let plan = match result.plan() {
                     resp::Plan::Preserve if items.is_empty() => ContextPlan::Preserve,
                     resp::Plan::Compose => ContextPlan::Compose { items },
                     _ => return Err(Error::BadReply),
                 };
                 io.finish().await?;
+                if result.retained {
+                    transfer.confirm_retained();
+                }
                 return Ok(plan);
             }
             _ => return Err(Error::BadReply),
@@ -225,6 +260,7 @@ async fn plan(mut io: Items<'_>, input: &ContextInput<'_>) -> Result<ContextPlan
 impl Streaming {
     async fn build_context(&self, input: &ContextInput<'_>) -> Result<ContextPlan, Error> {
         let binding = &self.binding;
+        let transfer = input.transfer.as_ref().ok_or(Error::BadReply)?;
         let deadline = input.deadline.ok_or(Error::Deadline)?;
         let records = self
             .operation
@@ -240,6 +276,13 @@ impl Streaming {
             &mut io,
             tag::BEGIN,
             req::Begin {
+                sync: Some(req::Sync {
+                    target: transfer.target.to_vec(),
+                    base: transfer.base.map(|b| b.to_vec()),
+                    keep: count(transfer.keep)?,
+                    replace_prompt: transfer.replace_prompt,
+                    cache_bytes: self.cache_bytes as u64,
+                }),
                 model: input.model.as_str().into(),
                 max_context: input.budget.max_context,
                 overhead_tokens: input.budget.overhead_tokens as u64,
@@ -250,14 +293,21 @@ impl Streaming {
             },
         )
         .await?;
-        prompt(&mut io, input).await?;
+        if transfer.replace_prompt {
+            prompt(&mut io, input).await?;
+        }
         layout(&mut io, input).await?;
-        for message in input.units.iter().flat_map(|u| u.messages) {
+        for message in input
+            .units
+            .iter()
+            .flat_map(|u| u.messages)
+            .skip(transfer.keep)
+        {
             body(&mut io, message).await?;
         }
         io.bytes(tag::INPUT_END, &[]).await?;
         io.flush().await?;
-        plan(io, input).await
+        plan(io, input, transfer, self.cache_bytes > 0).await
     }
 }
 

@@ -880,8 +880,11 @@ payloads in `payload_base64`.
 
 For [context construction](hya-bus.md#context-construction), use
 `hya_bus::engine::context_build()` with a pure stream mount. In the service
-worker bind both conduits with `hya_bus::engine_stream::DecisionStream::new(ctx, &request)`
-and call `hya_bus::engine_stream::context::serve(stream, build).await`. The
+start handler, call `hya_bus::engine_stream::context::Cache::start(ctx)?` once.
+Share the cache among workers and stop the returned `ServiceTask` when stopping
+the service. Each worker binds both conduits with
+`hya_bus::engine_stream::DecisionStream::new(ctx, &request)`
+and calls `hya_bus::engine_stream::context::serve(stream, &cache, build).await`. The
 builder receives `&Input` and returns `Result<Plan, CallError>`. The SDK
 reassembles the stream before calling it and reports a builder error without
 forwarding the diagnostic.

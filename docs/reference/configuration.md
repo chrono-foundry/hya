@@ -130,7 +130,7 @@ reasoning = "medium"
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `context` | `{token_accounting?, compact_max_context?}` | `{token_accounting = "auto", compact_max_context = 400000}` | Context window occupancy accounting and auto-compaction window cap. |
-| [`engine`](#engine-modules) | `{ modules?, module_policy? }` | Built-in | Choose a policy bundle by ID in user settings or a user-selected profile. |
+| [`engine`](#engine-modules) | `{ modules?, module_policy?, grants? }` | Built-in | Choose a policy bundle by ID in user settings or a user-selected profile. |
 | `provider_retry` | `{max_attempts?, backoff_base_ms?, backoff_max_ms?}` | Engine defaults | Global retry budget for upstream provider routes. |
 | `catalog_scopes` | `{directory_max?, project_max?, max?, idle_ttl_secs?}` | `{directory_max = 1024, project_max = 32, idle_ttl_secs = 1800}` | Cached Directory and Project catalog overlay limits. |
 | `projection_cache_budget_bytes` | `u64` (`>= 1`) | `1610612736` (1.5 GiB) | In-memory byte budget for folded session projections. |
@@ -396,6 +396,8 @@ context = "acme/context"
 [engine.grants.by_id]
 "acme/context" = ["context"]
 ```
+
+During a turn, the SDK can keep the last acknowledged system prompt, tool definitions and message bodies in memory. Each request still has fresh references, layout and budget. Set `cache_bytes` under `[engine.module_policy.context]` to change the default of 67108864 bytes (64 MiB). Set it to `0` to send the full input every round. A session tree keeps the limit it bound on first use. The SDK skips entries too large to retain, evicts older entries to stay within the current insertion budget, and expires idle entries after 60 seconds. An eviction can require one extra exchange on the same stream. The limit covers retained input. It does not constrain in-flight requests or the bundle process's memory.
 
 The builder can read every visible message, tool argument and result, replayable reasoning, media and system instruction on each model round. It can omit or reorder optional history and insert attributed reference material. It has no storage or model callback. Pure mode cannot prevent a bundle from retaining the data. Hooks still run once after the builder. The resulting view is temporary and does not change the session log or compaction policy.
 

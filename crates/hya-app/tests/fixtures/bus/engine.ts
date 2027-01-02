@@ -1,8 +1,9 @@
 import { CONTEXT_BUILD, RETRY_DECIDE } from "./engine.gen";
-import { serveContext, type ContextInput, type ContextPlan, type Unit } from "./context";
-import { check, DecisionStream, proto } from "./engine";
+import { ContextService, type ContextInput, type ContextPlan, type Unit } from "./context";
+import { check, DecisionStream, Fields, proto } from "./engine";
 import { BusRpcError, ProcessBus, declareMounts, sendFrame } from "./process";
 
+const context = new ContextService();
 const bus = new ProcessBus({ defaultStreamByteCredit: WINDOW });
 const mounts = declareMounts([
   { point: "engine.context/build", topology: "exclusive", mode: MODE, supports_stream: true, contract: CONTEXT_BUILD },
@@ -36,6 +37,28 @@ function first(unit: Unit) {
   return part?.type === "text" ? part.text : "";
 }
 
+function echo(input: ContextInput) {
+  const tools = input.tools.map(t => [t.name, t.description, t.input_schema_json, t.output_schema_json]);
+  const units = input.units.map(u => [u.unit_ref,
+    ["", "summary", "history_turn", "active_turn", "notice"].indexOf(u.kind), u.required, u.estimated_tokens,
+    u.messages.map(m => {
+      check(Object.isFrozen(m.parts) && m.parts.every(Object.isFrozen));
+      return [["", "summary", "user", "steering", "assistant", "notice"].indexOf(m.origin),
+        ["", "user", "assistant", "system"].indexOf(m.role), m.batch, m.result_refs,
+        m.parts.map(p => {
+          if (p.type === "media") return ["media", p.media_type, p.filename, p.data];
+          if (p.type !== "tool") return [p.type, p.text];
+          const output = p.error !== undefined ? ["error", p.error] : p.output_json !== undefined ?
+            ["json", p.output_json] : p.output_text !== undefined ? ["text", p.output_text] : null;
+          return ["tool", p.name, ["", "pending", "running", "completed", "error"].indexOf(p.state),
+            p.input_json, p.error_value_json, p.time_ms, output];
+        })];
+    })]);
+  check(Object.isFrozen(input.tools) && input.tools.every(Object.isFrozen));
+  return JSON.stringify([input.model, input.max_context, input.overhead_tokens, input.reserved_output_tokens,
+    input.system, tools, units], (_, value) => typeof value === "bigint" ? Number(value) : value);
+}
+
 async function build(input: ContextInput): Promise<ContextPlan> {
   const active = input.units.at(-1)!;
   check(active.kind === "active_turn" && active.required && input.model && input.units.every(u => u.estimated_tokens));
@@ -43,6 +66,7 @@ async function build(input: ContextInput): Promise<ContextPlan> {
   const own = keep(active);
   const [a, b] = input.units;
   switch (first(active)) {
+    case "echo context": return { compose: [{ inject: echo(input) }, own] };
     case "find lime": {
       const [x, y] = first(a) === "lime" ? [a, b] : [b, a];
       return { compose: [keep(x), keep(y), {inject: "combined", sources: [a.unit_ref,b.unit_ref]}, {inject:"local"}, own] };
@@ -75,18 +99,48 @@ async function build(input: ContextInput): Promise<ContextPlan> {
   }
 }
 
+// Bypass the SDK only to exercise malformed peer replies.
+async function malformed(stream: import("./process").BusStream) {
+  stream.accept();
+  const io = new DecisionStream(stream);
+  const begin = await io.fields(1);
+  const sync = new Fields(begin.bytes(8));
+  const target = sync.bytes(1);
+  while ((await io.read())[0] !== 15) {}
+  const result = proto([1, 1], [2, target], [3, true]);
+  if (fault === "wrong target") {
+    await io.write(3, proto([1, 1], [2, new Uint8Array(16)]));
+  } else if (fault === "double terminal") {
+    await io.write(3, result);
+    await io.write(3, result);
+  } else if (fault === "no base") {
+    await io.write(5, proto([1, target]));
+    await io.write(3, result);
+  } else if (!sync.has(2)) {
+    await io.write(3, result);
+  } else {
+    check(sync.number(3) === 1 && !sync.number(4));
+    await io.write(5, proto([1, fault === "wrong repair" ? new Uint8Array(16) : target]));
+    if (fault === "early result") await io.write(3, result);
+    await io.flush();
+    await io.read(2);
+    for (let i = 0; i < begin.number(5); i++) await io.read(3);
+    await io.read(6);
+    check((await io.read(7))[1].toString() === fault);
+    await io.read(16);
+    if (fault === "double repair") await io.write(5, proto([1, target]));
+    if (fault !== "early result") await io.write(3, result);
+  }
+  await io.finish();
+}
+
 await bus.serve({
   async streamOpen(stream, p) {
     if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point || p.metadata != null)
       throw BusRpcError.fromBusStatus(7, "unexpected scope");
-    if (p.exact?.schema_sha256 === CONTEXT_BUILD.schema_sha256) return serveContext(stream, async (input) => {
+    if (fault && p.exact?.schema_sha256 === CONTEXT_BUILD.schema_sha256) return malformed(stream);
+    if (p.exact?.schema_sha256 === CONTEXT_BUILD.schema_sha256) return context.serve(stream, async (input) => {
       const command = first(input.units.at(-1)!);
-      if (command === "double terminal") {
-        const io = new DecisionStream(stream);
-        await io.write(3, proto([1, 1]));
-        await io.flush();
-        return "preserve";
-      }
       if (command === "early end") {
         await stream.end();
         return "preserve";

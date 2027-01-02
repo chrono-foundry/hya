@@ -22,6 +22,11 @@ fn process(f: &Fixture, mode: &str) -> PreparedCatalog {
 
 #[cfg(feature = "builtins")]
 fn process_with_window(f: &Fixture, mode: &str, window: usize) -> PreparedCatalog {
+    process_variant(f, mode, window, "")
+}
+
+#[cfg(feature = "builtins")]
+fn process_variant(f: &Fixture, mode: &str, window: usize, fault: &str) -> PreparedCatalog {
     let spec = crate::app::engine_modules::wire::retry_decide();
     let manifest = format!(
         r#"mounts:
@@ -61,7 +66,7 @@ fn process_with_window(f: &Fixture, mode: &str, window: usize) -> PreparedCatalo
         hex::encode([7; 32])
     );
     let script = format!(
-        "const WINDOW = {window}, MODE = {mode:?}, MARKER = {:?};\n{}",
+        "const WINDOW = {window}, MODE = {mode:?}, fault = {fault:?}, MARKER = {:?};\n{}",
         f._dir.path().join("started"),
         include_str!("engine.ts")
     );

@@ -164,6 +164,20 @@ impl<'a> Items<'a> {
         Ok((tag, &self.split))
     }
 
+    /// A request for more input ends the peer's phase. No result or second
+    /// request can already be waiting before the host supplies that input.
+    pub fn resume_upload(&mut self) -> Result<(), Error> {
+        use futures::FutureExt as _;
+        if self.offset != self.received.len() {
+            return Err(Error::BadReply);
+        }
+        if let Some(early) = self.records.reader.recv().now_or_never() {
+            early?;
+            return Err(Error::BadReply);
+        }
+        Ok(())
+    }
+
     /// The business layer has accepted one terminal item. Require EOF and
     /// reject any bytes left in this record or any subsequent record.
     pub async fn finish(mut self) -> Result<(), Error> {

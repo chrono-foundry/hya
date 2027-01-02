@@ -4,6 +4,14 @@ package hya.engine.context.v1;
 // Each item is a single length-delimited stream item. Large fields are
 // separate byte strings so a host can send slices of the rendered view.
 message BuildRequest {
+  // Transport metadata. Never pass this to the builder.
+  message Sync {
+    bytes target = 1;
+    optional bytes base = 2;
+    uint32 keep = 3;
+    bool replace_prompt = 4;
+    uint64 cache_bytes = 5;
+  }
   message Begin {
     string model = 1;
     optional uint32 max_context = 2;
@@ -12,6 +20,7 @@ message BuildRequest {
     uint32 tool_count = 5;
     uint32 unit_count = 6;
     uint32 message_count = 7;
+    Sync sync = 8;
   }
   message Tool {
     string name = 1;
@@ -89,6 +98,7 @@ message BuildRequest {
     bytes output_json = 13;
     bytes error = 14;
     Empty input_end = 15;
+    Empty repair_end = 16;
   }
 }
 
@@ -110,13 +120,19 @@ message BuildResponse {
     PRESERVE = 1;
     COMPOSE = 2;
   }
-  message Result { Plan plan = 1; }
+  message NeedBase { bytes target = 1; }
+  message Result {
+    Plan plan = 1;
+    bytes target = 2;
+    bool retained = 3;
+  }
   message Failed {}
   oneof item {
     Use use = 1;
     Inject inject = 2;
     Result result = 3;
     Failed failed = 4;
+    NeedBase need_base = 5;
   }
 }
 

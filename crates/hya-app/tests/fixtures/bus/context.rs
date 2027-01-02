@@ -284,13 +284,7 @@ async fn process_context() {
 #[cfg(feature = "builtins")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_context_decisions_never_reach_hooks_or_the_model() {
-    for case in [
-        "double terminal",
-        "early end",
-        "timeout",
-        "cancel",
-        "revoke",
-    ] {
+    for case in ["early end", "timeout", "cancel", "revoke"] {
         let f = Fixture::build_without_direct_load().await;
         let (refresh, _) = install(&f, &process(&f, "pure")).await;
         configure_context(
@@ -308,7 +302,7 @@ async fn lost_context_decisions_never_reach_hooks_or_the_model() {
         let engine = host(&f, &refresh, provider.clone(), &observer);
         let s = session(&f, &engine, None).await;
         let prompt = match case {
-            "double terminal" | "early end" => case,
+            "early end" => case,
             _ => "block",
         };
         engine.admit_user_prompt(s, prompt.into()).await.unwrap();
@@ -349,3 +343,6 @@ async fn lost_context_decisions_never_reach_hooks_or_the_model() {
 #[cfg(feature = "builtins")]
 #[path = "context_cost.rs"]
 mod cost;
+
+#[path = "context_sync.rs"]
+mod sync;

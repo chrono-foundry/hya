@@ -113,6 +113,7 @@ impl Grants {
                             .acquire(&config.grants, id, official, Some(ContentScope::Context))
                             .map_err(problem)?;
                         let rpc = Streaming {
+                            cache_bytes: policy.cache_bytes.unwrap_or(64 << 20),
                             operation,
                             root,
                             binding: policy.binding(id, revoked, Duration::from_secs(30), 8 << 20),
@@ -143,6 +144,7 @@ impl Grants {
 }
 
 struct Streaming {
+    cache_bytes: usize,
     operation: BoundStream,
     root: SessionId,
     binding: ModuleBinding,

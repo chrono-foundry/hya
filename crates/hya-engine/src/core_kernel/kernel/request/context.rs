@@ -1,9 +1,11 @@
 //! Temporary composition of the rendered transcript. Nothing here is journalled.
-use super::{RenderedTranscriptCache, compacted_messages, head_marker, score_prefixes};
+use super::{
+    ContextBaseline, RenderedTranscriptCache, compacted_messages, head_marker, score_prefixes,
+};
 use crate::{
     modules::{
         ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,
-        ContextOrigin, ContextPlan, ContextUnit, ModuleError, ResultLimit,
+        ContextOrigin, ContextPlan, ContextTransfer, ContextUnit, ModuleError, ResultLimit,
     },
     tool::rewrite::ModelWindow,
 };
@@ -20,6 +22,7 @@ use std::{
 };
 
 pub(crate) struct ContextRequest<'a> {
+    pub prompt_rev: u64,
     pub builder: &'a dyn ContextBuilder,
     pub deadline: Option<tokio::time::Instant>,
     pub projection: &'a Projection,
@@ -37,6 +40,7 @@ impl RenderedTranscriptCache {
     ) -> Result<(Vec<Message>, Option<ContextEdits>), ModuleError> {
         let ContextRequest {
             builder,
+            prompt_rev,
             deadline,
             projection,
             model,
@@ -169,7 +173,26 @@ impl RenderedTranscriptCache {
             total = through;
             begin = end;
         }
+        let binding = builder.binding();
+        let transfer = binding.map(|_| {
+            // Consume before awaiting. Cancellation and failed decisions leave
+            // no basis for reuse, even if the receiver stored a candidate.
+            let base = self.context_base.take().filter(|b| {
+                b.keep > 0
+                    && !visible.is_empty()
+                    && b.replay == replay
+                    && (replay != ReasoningReplayPolicy::SignedCurrentTurn || b.turn == turn)
+            });
+            ContextTransfer {
+                target: uuid::Uuid::new_v4().into_bytes(),
+                base: base.as_ref().map(|b| b.id),
+                keep: base.as_ref().map_or(0, |b| b.keep.min(visible.len())),
+                replace_prompt: base.is_none_or(|b| b.prompt_rev != prompt_rev),
+                retained: false.into(),
+            }
+        });
         let input = ContextInput {
+            transfer,
             deadline,
             model,
             system,
@@ -182,19 +205,37 @@ impl RenderedTranscriptCache {
             },
         };
         let plan = builder.build(&input).await?;
-        let ContextPlan::Compose { items } = plan else {
-            return Ok((self.take_messages(), None));
+        let confirmed = input
+            .transfer
+            .filter(|t| t.retained.load(Ordering::Relaxed))
+            .map(|t| ContextBaseline {
+                id: t.target,
+                keep: visible.len(),
+                prompt_rev,
+                replay,
+                turn,
+            });
+        let view = match plan {
+            ContextPlan::Preserve => (self.take_messages(), None),
+            ContextPlan::Compose { items } => {
+                let identity = binding.map_or("embedded", |b| b.provider.as_str());
+                let order = validate(&units, items, identity)?;
+                let user = turn.map(|i| self.messages[i].id());
+                let (messages, edits) = compose(self.take_messages(), order);
+                if current_turn_start(&messages).map(|i| messages[i].id()) != user {
+                    return Err(InvalidDecision);
+                }
+                (messages, Some(edits))
+            }
         };
-        let identity = builder
-            .binding()
-            .map_or("embedded", |b| b.provider.as_str());
-        let order = validate(&units, items, identity)?;
-        let user = turn.map(|i| self.messages[i].id());
-        let (messages, edits) = compose(self.take_messages(), order);
-        if current_turn_start(&messages).map(|i| messages[i].id()) != user {
-            return Err(InvalidDecision);
+        if binding.is_some_and(|b| b.revoked.is_cancelled()) {
+            return Err(ModuleError::Cancelled);
         }
-        Ok((messages, Some(edits)))
+        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            return Err(ModuleError::Timeout);
+        }
+        self.context_base = confirmed;
+        Ok(view)
     }
 }
 

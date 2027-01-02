@@ -1,4 +1,9 @@
 //! Receive and compose an authorized model view without managing stream frames.
+mod cache;
+mod view;
+pub use cache::Cache;
+pub use view::{Batch, Input, Item, Outcome, Part, Plan, Prompt, Unit};
+
 use super::DecisionStream;
 use crate::{
     CallError, INVALID,
@@ -9,80 +14,6 @@ use crate::{
 };
 use prost::Message;
 use std::sync::Arc;
-
-/// One call. References are valid only until its decision.
-pub struct Input {
-    /// Model, token budget and counts.
-    pub begin: req::Begin,
-    /// Complete prompt at build time.
-    pub prompt: Arc<Prompt>,
-    /// Indivisible groups in transcript order.
-    pub units: Vec<Unit>,
-}
-
-/// System and tool definitions before chat.params.
-pub struct Prompt {
-    /// System text including project instructions.
-    pub system: String,
-    /// Visible tool schemas.
-    pub tools: Vec<req::Tool>,
-}
-
-/// One group of messages that can only move together.
-pub struct Unit {
-    /// Reference, kind, requirement and estimated size.
-    pub info: req::Unit,
-    /// Original rendered batches.
-    pub messages: Vec<Batch>,
-}
-
-/// A single rendered batch.
-pub struct Batch {
-    /// Origin, role, batch number and references in text-result order.
-    pub layout: req::Layout,
-    /// Authorized content, excluding provider-private state.
-    pub parts: Arc<[Part]>,
-}
-
-/// A complete part. JSON fields retain their encoded representation.
-pub enum Part {
-    /// Ordinary UTF-8 text.
-    Text(String),
-    /// Replayable reasoning only.
-    Reasoning(String),
-    /// MIME type, optional name and original inline data or reference.
-    Media(req::Media, String),
-    /// Call and its corresponding result.
-    Tool(req::Call, Outcome),
-}
-
-/// The result as presented on this turn.
-pub enum Outcome {
-    /// Pending or running.
-    Pending,
-    /// Eligible for a token limit.
-    Text(String),
-    /// Structured output.
-    Json(Vec<u8>),
-    /// Error message. Any structured details are in the call.
-    Error(String),
-}
-
-/// A temporary context decision.
-pub enum Plan {
-    /// Keep the original request.
-    Preserve,
-    /// Reuse or insert material in this order.
-    Compose(Vec<Item>),
-}
-
-/// One placement in an ordered plan.
-pub enum Item {
-    /// Keep the original group and optionally limit plain-text tool results.
-    Use(resp::Use),
-    /// Reference material attributed to this bundle.
-    Inject(resp::Inject),
-}
 
 async fn expect(io: &mut DecisionStream<'_>, expected: u8) -> Result<Vec<u8>, CallError> {
     let (tag, data) = io.read().await?;
@@ -174,20 +105,50 @@ async fn bodies(
     }
 }
 
-async fn receive(io: &mut DecisionStream<'_>) -> Result<Input, CallError> {
-    let begin: req::Begin = read(io, tag::BEGIN).await?;
-    let prompt = prompt(io, begin.tool_count).await?;
+async fn receive(
+    io: &mut DecisionStream<'_>,
+    cache: &Cache,
+) -> Result<(Input, [u8; 16], u64), CallError> {
+    let mut begin: req::Begin = read(io, tag::BEGIN).await?;
+    let sync = begin.sync.take().ok_or(INVALID)?;
+    let target: [u8; 16] = sync.target.try_into().map_err(|_| INVALID)?;
+    let keep = sync.keep as usize;
+    if sync.keep > begin.message_count
+        || sync.base.is_some() != (keep != 0)
+        || (keep == 0 && !sync.replace_prompt)
+        || sync
+            .base
+            .as_ref()
+            .is_some_and(|id| id.len() != 16 || *id == target)
+    {
+        return Err(INVALID.into());
+    }
+    let base = sync.base.as_ref().and_then(|id| cache.take(id));
+    let mut group = if sync.replace_prompt {
+        Some(prompt(io, begin.tool_count).await?)
+    } else {
+        None
+    };
+    let mut references = std::collections::HashSet::new();
     let mut units = Vec::new();
     let mut layouts = Vec::new();
     for _ in 0..begin.unit_count {
         let info: req::Unit = read(io, tag::UNIT).await?;
-        if info.message_count == 0 || info.unit_ref == 0 || info.kind() == req::Kind::Unspecified {
+        if info.message_count == 0
+            || info.unit_ref == 0
+            || !references.insert(info.unit_ref)
+            || info.kind() == req::Kind::Unspecified
+        {
             return Err(INVALID.into());
         }
         for _ in 0..info.message_count {
             let layout: req::Layout = read(io, tag::LAYOUT).await?;
             if layout.origin() == req::Origin::Unspecified
                 || layout.role() == req::Role::Unspecified
+                || layout
+                    .result_refs
+                    .iter()
+                    .any(|&id| id == 0 || !references.insert(id))
             {
                 return Err(INVALID.into());
             }
@@ -201,8 +162,35 @@ async fn receive(io: &mut DecisionStream<'_>) -> Result<Input, CallError> {
     if layouts.len() != begin.message_count as usize {
         return Err(INVALID.into());
     }
-    let bodies = bodies(io, layouts.len(), tag::INPUT_END).await?;
-    let mut messages = layouts.into_iter().zip(bodies);
+    let suffix = bodies(io, layouts.len() - keep, tag::INPUT_END).await?;
+    let prefix = if let Some(mut base) = base {
+        if keep > base.messages.len() {
+            return Err(INVALID.into());
+        }
+        base.messages.truncate(keep);
+        group = group.or(Some(base.prompt));
+        base.messages
+    } else if keep != 0 {
+        io.message(
+            out::NEED_BASE,
+            &resp::NeedBase {
+                target: target.to_vec(),
+            },
+        )
+        .await?;
+        io.flush().await?;
+        if group.is_none() {
+            group = Some(prompt(io, begin.tool_count).await?);
+        }
+        bodies(io, keep, tag::REPAIR_END).await?
+    } else {
+        Vec::new()
+    };
+    let prompt = group.ok_or(INVALID)?;
+    if prompt.tools.len() != begin.tool_count as usize {
+        return Err(INVALID.into());
+    }
+    let mut messages = layouts.into_iter().zip(prefix.into_iter().chain(suffix));
     for unit in &mut units {
         for (layout, parts) in messages.by_ref().take(unit.info.message_count as usize) {
             if parts
@@ -216,20 +204,25 @@ async fn receive(io: &mut DecisionStream<'_>) -> Result<Input, CallError> {
             unit.messages.push(Batch { layout, parts });
         }
     }
-    Ok(Input {
-        begin,
-        prompt,
-        units,
-    })
+    Ok((
+        Input {
+            begin,
+            prompt,
+            units,
+        },
+        target,
+        sync.cache_bytes,
+    ))
 }
 
 /// Read the full authorized snapshot, call the builder once and end the reply.
 /// A builder error reports an execution failure without the private diagnostic.
 pub async fn serve(
     mut io: DecisionStream<'_>,
+    cache: &Cache,
     build: impl FnOnce(&Input) -> Result<Plan, CallError>,
 ) -> Result<(), CallError> {
-    let input = receive(&mut io).await?;
+    let (input, target, limit) = receive(&mut io, cache).await?;
     let plan = match build(&input) {
         Ok(Plan::Preserve) => resp::Plan::Preserve,
         Ok(Plan::Compose(items)) => {
@@ -246,7 +239,15 @@ pub async fn serve(
             return io.finish().await;
         }
     };
-    io.message(out::RESULT, &resp::Result { plan: plan.into() })
-        .await?;
+    let retained = cache.retain(target, input, limit);
+    io.message(
+        out::RESULT,
+        &resp::Result {
+            plan: plan.into(),
+            target: target.to_vec(),
+            retained,
+        },
+    )
+    .await?;
     io.finish().await
 }

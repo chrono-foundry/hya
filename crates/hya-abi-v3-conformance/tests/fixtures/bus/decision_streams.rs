@@ -4,6 +4,7 @@
 pub(super) struct Decisions(std::sync::Mutex<Workers>);
 use hya_bus::bus::{AcceptBusStreamRequest, MountBuilder, Spec};
 use hya_bus::dispatch::bundle::service;
+use hya_bus::engine_stream::context;
 use hya_bus::status::*;
 use hya_bus::wire::{
     Empty, bundle as b,
@@ -93,10 +94,14 @@ impl Decisions {
     }
 }
 
-async fn serve(ctx: &CallContext<'_>, req: AcceptBusStreamRequest) -> Result<(), CallError> {
+async fn serve(
+    ctx: &CallContext<'_>,
+    req: AcceptBusStreamRequest,
+    cache: &context::Cache,
+) -> Result<(), CallError> {
     if req.handle == CONTEXT {
         let io = hya_bus::engine_stream::DecisionStream::new(ctx, &req)?;
-        return hya_bus::engine_stream::context::serve(io, context_builder::build).await;
+        return context::serve(io, cache, context_builder::build).await;
     }
     let recv = ctx.conduit(req.recv_conduit.ok_or(STATUS_INVALID_ARGUMENT)?.id)?;
     let send = ctx.conduit(req.send_conduit.ok_or(STATUS_INVALID_ARGUMENT)?.id)?;
@@ -163,7 +168,10 @@ impl service::Handler<CallContext<'_>, AttachmentData> for Decisions {
     ) -> Result<Packet<Empty, AttachmentData>, CallError> {
         let (tx, rx) = mpsc::channel(8);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let (cache, expiry) = context::Cache::start(ctx)?;
+        self.workers().tasks.push(expiry);
         for _ in 0..4 {
+            let cache = cache.clone();
             let rx = rx.clone();
             self.workers().tasks.push(ctx.spawn_service(move |ctx| {
                 Box::pin(async move {
@@ -175,7 +183,7 @@ impl service::Handler<CallContext<'_>, AttachmentData> for Decisions {
                         let Some(job) = job else { return Ok(()) };
                         tokio::select! {
                             () = ctx.cancellation().cancelled() => return Ok(()),
-                            _ = serve(ctx, job) => {}
+                            _ = serve(ctx, job, &cache) => {}
                         }
                     }
                 })

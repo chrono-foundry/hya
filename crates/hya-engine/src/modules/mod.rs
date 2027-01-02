@@ -5,7 +5,7 @@ mod retry;
 
 pub use context::{
     ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,
-    ContextOrigin, ContextPart, ContextPlan, ContextUnit, ResultLimit,
+    ContextOrigin, ContextPart, ContextPlan, ContextTransfer, ContextUnit, ResultLimit,
 };
 pub use error::{ModuleBinding, ModuleError, module_fallback_summary};
 

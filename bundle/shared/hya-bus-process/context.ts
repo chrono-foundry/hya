@@ -25,7 +25,7 @@ export interface Unit {
 
 interface Prompt {
   system: string;
-  tools: { name: string; description: string; input_schema_json: string; output_schema_json?: string }[];
+  tools: readonly Readonly<{ name: string; description: string; input_schema_json: string; output_schema_json?: string }>[];
 }
 export interface ContextInput extends Prompt {
   model: string;
@@ -58,7 +58,8 @@ async function prompt(io: DecisionStream, count: number): Promise<Prompt> {
     tools.push({ name: t.text(1), description: t.text(2), input_schema_json: t.text(3),
       output_schema_json: t.has(4) ? t.text(4) : undefined });
   }
-  return { system, tools };
+  for (const tool of tools) Object.freeze(tool);
+  return { system, tools: Object.freeze(tools) };
 }
 
 async function bodies(io: DecisionStream, count: number, end: number) {
@@ -68,6 +69,10 @@ async function bodies(io: DecisionStream, count: number, end: number) {
     const [field, data] = await io.read();
     if (field === end) {
       check(!data.length && bodies.length === count);
+      for (const body of bodies) {
+        for (const part of body) Object.freeze(part);
+        Object.freeze(body);
+      }
       return bodies;
     }
     if (field === request.message) {
@@ -108,17 +113,36 @@ async function bodies(io: DecisionStream, count: number, end: number) {
   }
 }
 
-async function receive(io: DecisionStream): Promise<ContextInput> {
+interface Snapshot {
+  group: Prompt;
+  messages: Part[][];
+}
+
+async function receive(io: DecisionStream, take: (id: string) => Snapshot | undefined) {
   const begin = await io.fields(request.begin);
-  const group = await prompt(io, begin.number(5));
+  const sync = new Fields(begin.bytes(8));
+  const target = Buffer.from(sync.bytes(1));
+  const base = Buffer.from(sync.bytes(2));
+  const keep = sync.number(3);
+  const replace = sync.long(4) !== 0n;
+  check(target.length === 16 && keep <= begin.number(7) &&
+    (keep ? base.length === 16 && !base.equals(target) : !sync.has(2) && replace));
+  const previous = keep ? take(base.toString("hex")) : undefined;
+  let group = replace ? await prompt(io, begin.number(5)) : previous?.group;
+  const refs = new Set<bigint>();
+  function reference(id: bigint) {
+    check(id && !refs.has(id));
+    refs.add(id);
+    return id;
+  }
   const units: Unit[] = [];
   let count = 0;
   for (let i = 0; i < begin.number(6); i++) {
     const info = await io.fields(request.unit);
     const n = info.number(5);
-    check(n && info.long(1));
+    check(n);
     const unit: Unit = {
-      unit_ref: info.long(1), required: !!info.number(3), estimated_tokens: info.number(4),
+      unit_ref: reference(info.long(1)), required: !!info.number(3), estimated_tokens: info.number(4),
       kind: variant(info.number(2), ["summary", "history_turn", "active_turn", "notice"]), messages: [],
     };
     for (let j = 0; j < n; j++) {
@@ -126,14 +150,27 @@ async function receive(io: DecisionStream): Promise<ContextInput> {
       unit.messages.push({
         origin: variant(m.number(1), ["summary", "user", "steering", "assistant", "notice"]),
         role: variant(m.number(2), ["user", "assistant", "system"]),
-        batch: m.number(3), result_refs: m.longs(4), parts: [],
+        batch: m.number(3), result_refs: m.longs(4).map(reference), parts: [],
       });
     }
     count += n;
     units.push(unit);
   }
   check(count === begin.number(7));
-  const messages = await bodies(io, count, request.input_end);
+  const suffix = await bodies(io, count - keep, request.input_end);
+  let messages = suffix;
+  if (previous) {
+    check(previous.messages.length >= keep);
+    messages = previous.messages;
+    messages.length = keep;
+  } else if (keep) {
+    await io.write(reply.need_base, proto([1, target]));
+    await io.flush();
+    group ??= await prompt(io, begin.number(5));
+    messages = await bodies(io, keep, request.repair_end);
+  }
+  if (keep) for (const body of suffix) messages.push(body);
+  check(group && group.tools.length === begin.number(5));
   let i = 0;
   for (const unit of units) for (const message of unit.messages) {
     message.parts = messages[i++];
@@ -141,30 +178,96 @@ async function receive(io: DecisionStream): Promise<ContextInput> {
     for (const part of message.parts) if (part.type === "tool" && part.output_text !== undefined) results++;
     check(results === message.result_refs.length);
   }
-  return { model: begin.text(1), max_context: begin.has(2) ? begin.number(2) : undefined,
+  const input = { model: begin.text(1), max_context: begin.has(2) ? begin.number(2) : undefined,
     overhead_tokens: begin.number(3), reserved_output_tokens: begin.has(4) ? begin.number(4) : undefined,
     ...group, units };
+  return { input, snapshot: { group, messages }, target, limit: sync.long(5) };
 }
 
 type Builder = (input: ContextInput) => ContextPlan | Promise<ContextPlan>;
 
-/** Call from streamOpen after checking the exact pure engine.context/build spec. */
-export async function serveContext(stream: BusStream, build: Builder) {
-  stream.accept();
-  const io = new DecisionStream(stream);
-  const input = await receive(io);
-  const plan = await build(input);
-  if (plan !== "preserve") {
-    for (const item of plan.compose) {
-      if ("use" in item) {
-        const limits = (item.limits ?? []).map(l => [2, proto([1, l.result_ref], [2, l.max_tokens])] as [number, Buffer]);
-        await io.write(reply.use, proto([1, item.use], ...limits));
-      } else {
-        const sources = (item.sources ?? []).map(s => [2, s] as [number, bigint]);
-        await io.write(reply.inject, proto([1, item.inject], ...sources));
+// Charge the UTF-16 representation and per-object storage. This is an
+// input budget, independent of the process heap and garbage collector.
+function charge({group, messages}: Snapshot) {
+  let bytes = 256 + group.system.length * 2;
+  const add = (entry: object) => {
+    bytes += 256;
+    for (const value of Object.values(entry)) {
+      if (typeof value === "string") bytes += value.length * 2;
+    }
+  };
+  for (const tool of group.tools) add(tool);
+  for (const parts of messages) {
+    bytes += 64;
+    for (const part of parts) add(part);
+  }
+  return bytes;
+}
+
+/** Share one instance among the stream handlers of this service only. */
+export class ContextService {
+  readonly #entries = new Map<string, { snapshot: Snapshot; bytes: number; until: number }>();
+  #total = 0;
+  #timer?: ReturnType<typeof setTimeout>;
+
+  #take(key: string) {
+    const entry = this.#entries.get(key);
+    if (!entry) return;
+    this.#entries.delete(key);
+    this.#total -= entry.bytes;
+    if (!this.#entries.size) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    if (entry.until > performance.now()) return entry.snapshot;
+  }
+
+  #expire() {
+    this.#timer = undefined;
+    for (const [key, entry] of this.#entries) {
+      const delay = entry.until - performance.now();
+      if (delay > 0) {
+        this.#timer = setTimeout(() => this.#expire(), Math.ceil(delay));
+        this.#timer.unref();
+        return;
       }
+      this.#take(key);
     }
   }
-  await io.write(reply.result, proto([1, plan === "preserve" ? 1 : 2]));
-  await io.finish();
+
+  #retain(target: Buffer, snapshot: Snapshot, limit: bigint) {
+    if (!limit) return false;
+    const bytes = charge(snapshot);
+    if (bytes > limit) return false;
+    for (const key of this.#entries.keys()) {
+      if (this.#total + bytes <= limit) break;
+      this.#take(key);
+    }
+    this.#entries.set(target.toString("hex"), { snapshot, bytes, until: performance.now() + 60_000 });
+    this.#total += bytes;
+    if (!this.#timer) this.#expire();
+    return true;
+  }
+
+  /** Call from streamOpen after checking the exact pure engine.context/build spec. */
+  async serve(stream: BusStream, build: Builder) {
+    stream.accept();
+    const io = new DecisionStream(stream);
+    const { input, snapshot, target, limit } = await receive(io, id => this.#take(id));
+    const plan = await build(input);
+    if (plan !== "preserve") {
+      for (const item of plan.compose) {
+        if ("use" in item) {
+          const limits = (item.limits ?? []).map(l => [2, proto([1, l.result_ref], [2, l.max_tokens])] as [number, Buffer]);
+          await io.write(reply.use, proto([1, item.use], ...limits));
+        } else {
+          const sources = (item.sources ?? []).map(s => [2, s] as [number, bigint]);
+          await io.write(reply.inject, proto([1, item.inject], ...sources));
+        }
+      }
+    }
+    const retained = this.#retain(target, snapshot, limit);
+    await io.write(reply.result, proto([1, plan === "preserve" ? 1 : 2], [2, target], [3, retained]));
+    await io.finish();
+  }
 }

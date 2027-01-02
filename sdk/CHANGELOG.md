@@ -3,6 +3,8 @@
 - Rust bundles can offer `engine.context/build` with `hya_bus::engine::context_build()`.
   The `engine_stream` module handles ordered native streams. Its `context`
   module supplies the authorized input and returns a temporary request plan.
+  Start one `context::Cache` per service and pass it to `context::serve` for
+  bounded reuse of acknowledged input across rounds in the same turn.
 
 - Rust bundles can use `hya_bus::engine::retry_decide()` and the protobuf
   messages in `hya_bus::engine::retry` for a pure round retry policy. These

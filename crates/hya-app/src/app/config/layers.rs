@@ -118,6 +118,7 @@ pub(crate) struct ModulePolicy {
     pub on_failure: OnFailure,
     pub timeout_ms: Option<NonZeroU32>,
     pub max_output_bytes: Option<NonZeroUsize>,
+    pub cache_bytes: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize)]
@@ -400,6 +401,13 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
         f.schema_version == Some(CONFIG_SCHEMA_VERSION),
         "config.toml requires schema_version = 3"
     );
+    for (slot, policy) in &f.engine.module_policy {
+        ensure!(
+            *slot == ModuleSlot::Context || policy.cache_bytes.is_none(),
+            "engine.module_policy.{} does not support cache_bytes",
+            slot.name()
+        );
+    }
     for (slot, id) in &f.engine.modules {
         if id != "builtin" {
             split_bundle_id(id)
