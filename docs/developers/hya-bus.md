@@ -194,7 +194,16 @@ Advertise the unary `engine.retry/decide` major 1, revision 1 capability with `h
 - `retries_used` starts at zero. `max_retries` counts extra attempts in the current sequence. `suggested_delay_ms` comes from the host schedule. The provider hint is advisory. `remaining_budget_ms` is absent without a deadline and excludes the final window.
 - Return `stop` or `retry_after` with an explicit `delay_ms` between zero and `max_delay_ms` inclusive. Hya rechecks that the wait fits strictly inside the remaining time. The policy never sleeps or sends requests. An accepted retry reuses the prepared model request and records a single `round_retry` event.
 
-Rust hosts can use `SessionEngine::with_retry_policy`, `with_context_builder` and `with_compaction` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
+Rust hosts can use `SessionEngine::with_retry_policy`, `with_model_selector`, `with_fallback_policy`, `with_context_builder` and `with_compaction` to supply typed implementations directly. The native test provider in `crates/hya-abi-v3-conformance/tests/fixtures/bus/engine.rs` shows how to register and serve the operation.
+
+### Routing
+
+The independent pure unary operations in `proto/hya/engine/routing.proto` use major 1, revision 1. Each request identifies the agent, role when known and nesting depth. Each candidate carries an opaque 16-byte ID, provider and model identifiers, optional configured effort, original zero-based configuration index, known capabilities and any known prices in USD per million tokens. Absent prices and limits are unknown. IDs expire at the end of each call.
+
+- For `engine.model/select`, decode `ModelSelectionInput`. The host sets `requires_image` and supplies eligible candidates with the first as `default_id`. Return a `ModelSelection` with one of their IDs. The host skips this call for an explicit model, an explicit route or fewer than two eligible candidates.
+- For `engine.fallback/select`, decode `FallbackInput`. The last of the ordered `tried` candidates failed before the stream opened. The request gives a failure class, optional HTTP status, remaining attempt count and eligible alternatives in configuration order. Return a `FallbackDecision` with a `candidate_id` from `available` or an explicit `stop`. The host calls this operation even for a single alternative. Authentication failures skip the ordinary chain. A missing, stale or tried ID terminates the decision.
+
+These operations receive no endpoint, account, raw error, tool arguments or conversation data. The host validates the final request and permission for each actual open. The host alone accounts for provider calls and invokes [fallback hooks](plugins-and-hooks.md#scoped-chatparams-patches).
 
 ### Pure decision streams
 

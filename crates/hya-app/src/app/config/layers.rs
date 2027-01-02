@@ -93,6 +93,8 @@ impl Default for BundlesConfig {
 pub(crate) enum ModuleSlot {
     Compaction,
     Context,
+    Model,
+    Fallback,
     Retry,
 }
 
@@ -101,6 +103,8 @@ impl ModuleSlot {
         match self {
             Self::Compaction => "compaction",
             Self::Context => "context",
+            Self::Model => "model",
+            Self::Fallback => "fallback",
             Self::Retry => "retry",
         }
     }

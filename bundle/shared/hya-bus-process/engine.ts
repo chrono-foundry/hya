@@ -62,11 +62,19 @@ export class Fields {
       const [key, afterKey] = varint(data, i);
       const tag = Number(key >> 3n);
       const wire = Number(key & 7n);
-      check(tag > 0 && tag < 1 << 29 && (wire === 0 || wire === 2));
-      const [value, start] = varint(data, afterKey);
-      i = start + (wire === 0 ? 0 : Number(value));
-      check(i <= data.length);
-      const field = wire === 0 ? value : data.subarray(start, i);
+      check(tag > 0 && tag < 1 << 29);
+      let field: Scalar;
+      if (wire === 1) {
+        i = afterKey + 8;
+        check(i <= data.length);
+        field = new DataView(data.buffer, data.byteOffset + afterKey, 8).getFloat64(0, true);
+      } else {
+        check(wire === 0 || wire === 2);
+        const [value, start] = varint(data, afterKey);
+        i = start + (wire === 0 ? 0 : Number(value));
+        check(i <= data.length);
+        field = wire === 0 ? value : data.subarray(start, i);
+      }
       const prev = this.values.get(tag);
       if (prev) prev.push(field);
       else this.values.set(tag, [field]);
@@ -90,6 +98,12 @@ export class Fields {
   number(tag: number) {
     const value = Number(this.long(tag));
     check(Number.isSafeInteger(value));
+    return value;
+  }
+
+  double(tag: number) {
+    const value = this.field(tag) ?? 0;
+    check(typeof value === "number");
     return value;
   }
 

@@ -2,6 +2,7 @@
 //! or an operation handle. The implementation receives its typed decision input.
 mod compaction;
 mod context;
+mod routing;
 #[rustfmt::skip]
 pub(super) mod wire;
 
@@ -100,6 +101,8 @@ impl Grants {
                 ModuleSlot::Compaction => defaults.compaction.is_some(),
                 ModuleSlot::Context => defaults.context.is_some(),
                 ModuleSlot::Retry => defaults.retry.is_some(),
+                ModuleSlot::Model => defaults.model.is_some(),
+                ModuleSlot::Fallback => defaults.fallback.is_some(),
             };
             if injected {
                 return Err(format!(
@@ -114,6 +117,18 @@ impl Grants {
                 return Err(problem(Error::Missing));
             }
             let official = catalog.is_official(id);
+            let mut unary = |spec: &crate::engine::hya_bus::Spec| -> Result<_, String> {
+                let operation = publication.bind_pure(id, spec).map_err(problem)?;
+                let Some(root) = root else { return Ok(None) };
+                let revoked = self
+                    .acquire(&config.grants, id, official, None)
+                    .map_err(problem)?;
+                Ok(Some(Arc::new(Unary {
+                    operation,
+                    root,
+                    binding: policy.binding(id, revoked, Duration::from_millis(1500), 1024),
+                })))
+            };
             match slot {
                 ModuleSlot::Compaction => {
                     if !config.grants.allows(id, official, ContentScope::History) {
@@ -178,19 +193,18 @@ impl Grants {
                     }
                 }
                 ModuleSlot::Retry => {
-                    let operation = publication
-                        .bind_pure(id, &wire::retry_decide())
-                        .map_err(problem)?;
-                    if let Some(root) = root {
-                        let revoked = self
-                            .acquire(&config.grants, id, official, None)
-                            .map_err(problem)?;
-                        let rpc = Unary {
-                            operation,
-                            root,
-                            binding: policy.binding(id, revoked, Duration::from_millis(1500), 1024),
-                        };
-                        Arc::make_mut(&mut table).retry = Some(Arc::new(rpc));
+                    if let Some(rpc) = unary(&wire::retry_decide())? {
+                        Arc::make_mut(&mut table).retry = Some(rpc);
+                    }
+                }
+                ModuleSlot::Model => {
+                    if let Some(rpc) = unary(&wire::model_select())? {
+                        Arc::make_mut(&mut table).model = Some(rpc);
+                    }
+                }
+                ModuleSlot::Fallback => {
+                    if let Some(rpc) = unary(&wire::fallback_select())? {
+                        Arc::make_mut(&mut table).fallback = Some(rpc);
                     }
                 }
             }

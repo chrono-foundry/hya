@@ -1,5 +1,5 @@
 import { decideInput, thresholds, servePlan, type FoldInput, type FoldDecision } from "./compaction";
-import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, RETRY_DECIDE } from "./engine.gen";
+import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, RETRY_DECIDE, MODEL_SELECT, FALLBACK_SELECT } from "./engine.gen";
 import { ContextService, type ContextInput, type ContextPlan, type Unit } from "./context";
 import { check, DecisionStream, Fields, proto } from "./engine";
 import { BusRpcError, ProcessBus, declareMounts, sendFrame } from "./process";
@@ -15,6 +15,8 @@ const mounts = declareMounts([
   { point: "engine.context/build", topology: "exclusive", mode: MODE, supports_stream: true, contract: CONTEXT_BUILD },
   { point: "engine.test/records", topology: "exclusive", mode: MODE, supports_stream: true,
     contract: { namespace: "engine.test", operation: "records", major: 1, revision: 1, schema_sha256: "07".repeat(32) } },
+  { point: "engine.model/select", topology: "exclusive", mode: MODE, contract: MODEL_SELECT },
+  { point: "engine.fallback/select", topology: "exclusive", mode: MODE, contract: FALLBACK_SELECT },
   { point: "engine.retry/decide", topology: "exclusive", mode: MODE, contract: RETRY_DECIDE },
 ]);
 
@@ -276,6 +278,27 @@ await bus.serve({
   invoke: async (p) => {
     if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point)
       throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    if (p.exact?.schema_sha256 === MODEL_SELECT.schema_sha256) {
+      const req = new Fields(Buffer.from(p.payload_base64!, "base64"));
+      const role = req.text(2), [a,b] = req.list(4).map(m => new Fields(m));
+      check(a && b && Buffer.from(a.bytes(1)).equals(req.bytes(5)) && b.bytes(1).length === 16);
+      if (role === "review") {
+        check(b.text(2) === "fake" && b.text(3) === "b" && b.number(5) === 1 && b.number(6) === 200000);
+        check(!b.has(7) && !b.has(8) && new Fields(b.bytes(13)).double(3) === 0.125);
+      }
+      if (role === "errmodel") throw BusRpcError.fromBusStatus(13, "private diagnostic");
+      return { payload_base64: role === "invalidmodel" ? "" : proto([1,b.bytes(1)]).toString("base64") };
+    }
+    if (p.exact?.schema_sha256 === FALLBACK_SELECT.schema_sha256) {
+      const req = new Fields(Buffer.from(p.payload_base64!, "base64"));
+      const role = req.text(2), tried = req.list(4), available = req.list(5);
+      check(tried.length && available.length && available.length === req.number(8));
+      if (role === "review") check(req.number(6) === 3 && req.number(7) === 503);
+      if (role === "errfallback") throw BusRpcError.fromBusStatus(13, "private diagnostic");
+      const target = new Fields(role === "invalidfallback" ? tried[0] : available.at(-1)!);
+      const result = role === "stop" ? proto([1, Buffer.alloc(0)]) : proto([2,target.bytes(1)]);
+      return { payload_base64: result.toString("base64") };
+    }
     if (p.exact?.schema_sha256 === COMPACTION_DECIDE.schema_sha256) {
       const input = decideInput(Buffer.from(p.payload_base64!, "base64"));
       check(input.model && input.used >= input.overhead_tokens);

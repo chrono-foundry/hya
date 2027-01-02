@@ -94,14 +94,14 @@ pub(crate) fn generate(root: &Path) -> Result<()> {
     let mut rust = String::new();
     for file in &schema.file {
         ensure!(file.syntax() == "proto3", "Engine contracts use proto3");
-        let (slot, major) = file
+        let (module, major) = file
             .package()
             .strip_prefix("hya.engine.")
             .and_then(|n| n.rsplit_once(".v"))
-            .context("expected hya.engine.<slot>.v<major>")?;
+            .context("expected hya.engine.<module>.v<major>")?;
         let major = major.parse::<u32>()?;
         let source = fs::read_to_string(out.path().join(format!("{}.rs", file.package())))?;
-        writeln!(rust, "pub mod {slot} {{")?;
+        writeln!(rust, "pub mod {module} {{")?;
         for line in source.lines() {
             if !line.is_empty() {
                 rust.push_str("    ");
@@ -142,7 +142,7 @@ pub(crate) fn generate(root: &Path) -> Result<()> {
             writeln!(rust, "    }}")?;
             let name = format!(
                 "{}_{}_TAG",
-                slot.to_shouty_snake_case(),
+                module.to_shouty_snake_case(),
                 message.name().to_shouty_snake_case()
             );
             writeln!(
@@ -152,24 +152,28 @@ pub(crate) fn generate(root: &Path) -> Result<()> {
             )?;
         }
         writeln!(rust, "}}")?;
-        for method in file.service.iter().flat_map(|s| &s.method) {
-            let op = method.name().to_snake_case();
-            let revision = 1;
-            let sha = digest(&schema, method)?;
-            let name = format!("{slot}_{op}");
-            let spec = serde_json::json!({
-                "namespace": format!("engine.{slot}"), "operation": op,
-                "major": major, "revision": revision, "schema_sha256": format!("{:x}", sha2::digest::Output::<Sha256>::from(sha))
-            });
-            writeln!(
-                js,
-                "export const {} = {spec} as const;",
-                name.to_shouty_snake_case()
-            )?;
-            writeln!(
-                rust,
-                "pub fn {name}() -> Spec {{ Spec {{ namespace: \"engine.{slot}\".into(), operation: \"{op}\".into(), major: {major}, revision: {revision}, schema_sha256: {sha:?}.into() }} }}"
-            )?;
+        for service in &file.service {
+            // Services sharing a message family still bind to independent slots.
+            let slot = service.name().to_snake_case();
+            for method in &service.method {
+                let op = method.name().to_snake_case();
+                let revision = 1;
+                let sha = digest(&schema, method)?;
+                let name = format!("{slot}_{op}");
+                let spec = serde_json::json!({
+                    "namespace": format!("engine.{slot}"), "operation": op,
+                    "major": major, "revision": revision, "schema_sha256": format!("{:x}", sha2::digest::Output::<Sha256>::from(sha))
+                });
+                writeln!(
+                    js,
+                    "export const {} = {spec} as const;",
+                    name.to_shouty_snake_case()
+                )?;
+                writeln!(
+                    rust,
+                    "pub fn {name}() -> Spec {{ Spec {{ namespace: \"engine.{slot}\".into(), operation: \"{op}\".into(), major: {major}, revision: {revision}, schema_sha256: {sha:?}.into() }} }}"
+                )?;
+            }
         }
     }
     for (path, imports) in [

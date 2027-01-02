@@ -883,6 +883,12 @@ is invalid. A ProcessBus provider can import `RETRY_DECIDE` from
 `bundle/shared/hya-bus-process/engine.gen.ts` and use the same protobuf
 payloads in `payload_base64`.
 
+For [routing](hya-bus.md#routing), register either or both pure unary
+specifications `hya_bus::engine::model_select()` and
+`hya_bus::engine::fallback_select()`. Their message types live in
+`hya_bus::engine::routing`. ProcessBus providers can use `MODEL_SELECT`
+and `FALLBACK_SELECT` with the same protobufs.
+
 For [context construction](hya-bus.md#context-construction), use
 `hya_bus::engine::context_build()` with a pure stream mount. In the service
 start handler, call `hya_bus::engine_stream::context::Cache::start(ctx)?` once.

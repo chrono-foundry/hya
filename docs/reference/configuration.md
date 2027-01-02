@@ -399,9 +399,28 @@ Hya checks every selection at startup. A missing, disabled, scoped or incompatib
 | --- | --- | ---: | ---: |
 | `compaction` | Automatic pressure thresholds and a plan for folding earlier history. Requires the `history` grant. | 120000 ms | 8388608 bytes |
 | `context` | The authorized model view, including system, tool schemas, rendered history and attachments. Preserve or compose a temporary request. Requires the `context` grant. | 30000 ms | 8388608 bytes |
+| `model` | Choose one of two or more eligible models in a role for this turn. | 1500 ms | 1024 bytes |
+| `fallback` | Choose an eligible untried model after an opening failure, or stop switching. | 1500 ms | 1024 bytes |
 | `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1500 ms | 1024 bytes |
 
-Each slot accepts a positive `timeout_ms` and `max_output_bytes`. Turn time and transport limits still apply. The retry delay itself runs under the turn deadline. The default `on_failure = "error"` stops retries with the original model error if the policy fails. With `"builtin"`, Hya can recompute a failed decision once on the same input while time and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+Each slot accepts a positive `timeout_ms` and `max_output_bytes`. Turn time and transport limits still apply. The retry delay itself runs under the turn deadline. The default `on_failure = "error"` ends the operation on failure. A failed retry policy preserves the original model error. With `"builtin"`, Hya can recompute a failed decision once on the same input while time and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+
+#### Model selection and failover
+
+Select either slot or both. The two slots can come from different bundles.
+
+```toml
+[engine.modules]
+model = "acme/selector"
+fallback = "acme/failover"
+```
+
+Both receive model metadata, including known capabilities and prices. They
+have no access to prompts or attachments through these calls. If the role
+lists A, B and C and the selector chooses B, the default failover order is
+A then C. A fallback policy can choose either or stop. Stopping skips
+`model.fallback` for this attempt. The independent retry policy still applies.
+After a stream opens, a retry stays on the serving model for that round.
 
 #### Context builder
 

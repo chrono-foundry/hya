@@ -1,5 +1,10 @@
 # 5.0.0 (major)
 
+- A bundle can independently offer `engine.model/select` and
+  `engine.fallback/select` using `model_select()` and `fallback_select()`
+  from `hya_bus::engine`. Both use `hya_bus::engine::routing` messages.
+  Select one host-issued candidate ID per call or stop failover.
+
 - Event readers can receive `SessionModelRoleRecorded` as an attached
   `session_model_role_recorded` event after session creation. It records the
   role used for the default model. An explicit switch or clear ends that role.

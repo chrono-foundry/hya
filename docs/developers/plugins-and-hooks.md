@@ -569,6 +569,15 @@ A reply of `{"outcome":"grant","directory":"docs"}` lets Hya reuse the grant for
 
 ### Scoped `chat.params` Patches
 
+An explicit user model or route cannot be changed by a hook. With a
+[model or fallback module](hya-bus.md#routing), a final target inside the
+original role keeps its eligible alternatives. A target outside that chain
+can still use `model.fallback`, but gets no automatic cross-model failover.
+An ordinary retry reuses the patched request. A fallback hook that takes
+over owns the remaining switches for that attempt, up to eight total
+attempts including earlier models. This limit only governs entry to the hook.
+A policy's explicit stop skips the hook, even for the last alternative.
+
 The chain runs once after the context builder and tool feedback. Each patch sees the previous edits within its scope. A failing hook leaves the last valid request available to the next hook. A `full_history` patch can remove or replace the current input. The final request still needs a message. User parts must be text or media. Each assistant tool call must have a unique call ID within its batch and a completed or failed outcome. Hya rejects malformed history before sending it to the model. Tool permissions, preview ranking and replay still use the original user input.
 
 By default, `chat.params` sends `scope: "params_only"` so system-prompt and sampling tweaks don't copy long transcripts over stdio. Request a wider scope only when needed:

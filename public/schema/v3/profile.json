@@ -775,6 +775,12 @@
             },
             "compaction": {
               "$ref": "#/$defs/EngineModule"
+            },
+            "model": {
+              "$ref": "#/$defs/EngineModule"
+            },
+            "fallback": {
+              "$ref": "#/$defs/EngineModule"
             }
           }
         },
@@ -789,6 +795,12 @@
               "$ref": "#/$defs/EngineCachePolicy"
             },
             "compaction": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "model": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "fallback": {
               "$ref": "#/$defs/EnginePolicy"
             }
           }
