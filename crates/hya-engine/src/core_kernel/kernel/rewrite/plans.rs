@@ -440,3 +440,110 @@ async fn cancellation_after_report_before_eof_settles_once_without_a_marker() {
     assert_eq!((usage.input, usage.output), (131, 17));
     assert_eq!(after.last_seq, proj.last_seq + 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_bound_fold_shares_one_clock_and_can_recover_only_before_the_first_summary() {
+    use crate::modules::FoldExchange;
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep};
+    struct External(ModuleBinding, &'static str);
+    impl Compaction for External {
+        fn binding(&self) -> Option<&ModuleBinding> {
+            Some(&self.0)
+        }
+        fn open_plan(&self, _: Instant) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
+            Ok(Box::new(Exchange(self.1)))
+        }
+    }
+    struct Exchange(&'static str);
+    impl FoldExchange for Exchange {
+        fn plan<'a>(
+            &'a mut self,
+            input: &'a FoldInput<'_>,
+        ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>> {
+            Box::pin(async move {
+                sleep(Duration::from_millis(60)).await;
+                match self.0 {
+                    "first" => Err(ModuleError::ExecutionFailed),
+                    "bad" => Err(ModuleError::InvalidDecision),
+                    _ if input.attempts.is_empty() => Ok(request(input.cuts[0].cut_ref)),
+                    _ => Err(ModuleError::ExecutionFailed),
+                }
+            })
+        }
+        fn interrupted(&mut self) -> BoxFuture<'_, ModuleError> {
+            if self.0 == "early" {
+                Box::pin(async { ModuleError::Unavailable })
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+    }
+    for (mode, timeout, paid) in [
+        ("first", 200, 1),
+        ("bad", 200, 0),
+        ("early", 200, 0),
+        ("late", 200, 1),
+        ("deadline", 100, 1),
+    ] {
+        let policy = External(
+            ModuleBinding {
+                provider: "test/external".into(),
+                timeout: Duration::from_millis(timeout),
+                max_output_bytes: 1024,
+                fallback: true,
+                revoked: CancellationToken::new(),
+            },
+            mode,
+        );
+        let (s, model) = (SessionId::new(), ModelRef::new("p/m"));
+        let log = MemLog(Mutex::default());
+        let m = seed(s, &log);
+        let proj = log.snap();
+        let transcript = MemTranscript(model.clone());
+        let summaries = Summaries {
+            replies: vec!["one"],
+            ..Default::default()
+        };
+        let cx = RewriteCtx {
+            models: Some(&summaries),
+            ..context(s, m, &model, &proj, &log, &transcript)
+        };
+        let start = Instant::now();
+        let result = run_rewrite(cx, &[], None, true, Some(&policy), None, None).await;
+        if mode == "deadline" {
+            assert_eq!(start.elapsed(), Duration::from_millis(timeout));
+            assert!(
+                result
+                    .as_ref()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("deadline")
+            );
+        }
+        let after = log.snap();
+        assert_eq!(
+            summaries.prompts.into_inner().unwrap().len() as u64,
+            paid,
+            "{mode}"
+        );
+        if mode == "first" {
+            assert!(result.unwrap());
+            let marker = head_marker(compacted_messages(&after)).unwrap();
+            assert_eq!(summary(marker).as_deref(), Some("one"));
+        } else {
+            assert!(result.is_err(), "{mode}");
+            assert_eq!(proj.session.messages, after.session.messages);
+        }
+        assert_eq!(
+            after
+                .session
+                .usage
+                .by_purpose
+                .get(&UsagePurpose::Compaction)
+                .map_or(0, |u| u.input),
+            paid * 10,
+            "{mode}"
+        );
+    }
+}

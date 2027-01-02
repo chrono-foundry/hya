@@ -1,6 +1,6 @@
 //! Thresholds precede rewriters. A fold sees only the authorized view left
 //! by the chain, and can request at most two host-owned summary attempts.
-use super::error::ModuleError;
+use super::error::{ModuleBinding, ModuleError};
 use crate::tool::rewrite::Pressure;
 use futures::future::BoxFuture;
 use hya_domain::domain::{
@@ -17,7 +17,35 @@ use std::{
     fmt::Write as _,
 };
 
+/// State for one externally planned fold. Send the snapshot once, then
+/// forward only the latest attempt from each subsequent input.
+pub trait FoldExchange: Send {
+    fn plan<'a>(
+        &'a mut self,
+        input: &'a FoldInput<'_>,
+    ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>>;
+
+    /// Fail on peer loss or unsolicited data while the host runs a summary.
+    fn interrupted(&mut self) -> BoxFuture<'_, ModuleError>;
+}
+
 pub trait Compaction: Send + Sync {
+    /// Only host adapters supply a binding and keep a live exchange per fold.
+    fn binding(&self) -> Option<&ModuleBinding> {
+        None
+    }
+
+    fn check_live(&self) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
+    fn open_plan(
+        &self,
+        _deadline: tokio::time::Instant,
+    ) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
+        Err(ModuleError::Incompatible)
+    }
+
     fn decide<'a>(
         &'a self,
         input: &'a CompactionInput<'_>,

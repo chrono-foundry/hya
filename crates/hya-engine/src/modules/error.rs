@@ -25,7 +25,44 @@ pub struct ModuleBinding {
     pub revoked: tokio_util::sync::CancellationToken,
 }
 
+/// One budget across all exchanges in a single module decision.
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleCall<'a> {
+    pub binding: &'a ModuleBinding,
+    pub deadline: tokio::time::Instant,
+}
+
+impl ModuleCall<'_> {
+    pub fn check(self) -> Result<(), ModuleError> {
+        if self.binding.revoked.is_cancelled() {
+            Err(ModuleError::Cancelled)
+        } else if tokio::time::Instant::now() >= self.deadline {
+            Err(ModuleError::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn interrupted(call: Option<Self>) -> ModuleError {
+        let Some(call) = call else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            biased;
+            () = call.binding.revoked.cancelled() => ModuleError::Cancelled,
+            () = tokio::time::sleep_until(call.deadline) => ModuleError::Timeout,
+        }
+    }
+}
+
 impl ModuleBinding {
+    pub(crate) fn start(&self) -> ModuleCall<'_> {
+        ModuleCall {
+            binding: self,
+            deadline: self.deadline(crate::tool::deadline::current().map(|d| d.remaining())),
+        }
+    }
+
     /// Compute once at the start of the logical operation, including any
     /// local recovery. Opening a stream or changing phases grants no extra time.
     pub fn deadline(&self, remaining: Option<std::time::Duration>) -> tokio::time::Instant {

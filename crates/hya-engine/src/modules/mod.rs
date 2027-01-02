@@ -6,13 +6,14 @@ mod retry;
 
 pub use compaction::{
     BuiltinCompaction, Compaction, CompactionDecision, CompactionInput, CompactionWindow,
-    FoldAccess, FoldAttempt, FoldContent, FoldCut, FoldDecision, FoldFile, FoldInput, FoldMessage,
-    FoldPart, FoldPartKind, FoldResult, FoldSummary, FoldTrigger,
+    FoldAccess, FoldAttempt, FoldContent, FoldCut, FoldDecision, FoldExchange, FoldFile, FoldInput,
+    FoldMessage, FoldPart, FoldPartKind, FoldResult, FoldSummary, FoldTrigger,
 };
 pub use context::{
     ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,
     ContextOrigin, ContextPart, ContextPlan, ContextTransfer, ContextUnit, ResultLimit,
 };
+pub(crate) use error::ModuleCall;
 pub use error::{ModuleBinding, ModuleError, module_fallback_summary};
 
 pub use retry::{

@@ -83,6 +83,13 @@ system and user strings in `summarize_window`. Write usage into the supplied
 settles that usage even if the operation is cancelled before stream EOF.
 Return the optional summary text separately.
 
+An external host adapter supplies a `ModuleBinding`, checks the pinned
+instance in `check_live`, and opens a fresh `FoldExchange` in `open_plan`.
+The exchange lives on the stack of one fold. Its `plan` calls share the same
+snapshot and absolute deadline. Its `interrupted` future watches for peer
+loss or unexpected input while a summary is running. Direct Rust planners
+need only the decision methods described above.
+
 </div>
 
 <div id="arch-server" data-tab="Server">

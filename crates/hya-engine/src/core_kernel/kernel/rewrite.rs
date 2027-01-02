@@ -10,7 +10,10 @@ use crate::modules::FoldTrigger;
 #[cfg(test)]
 use crate::modules::compaction::MARKER_USER_CHARS;
 use crate::{
-    modules::{BuiltinCompaction, Compaction, CompactionInput, CompactionWindow},
+    modules::{
+        BuiltinCompaction, Compaction, CompactionInput, CompactionWindow, ModuleBinding,
+        ModuleCall, ModuleError,
+    },
     tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
 };
 #[cfg(test)]
@@ -103,13 +106,38 @@ pub(crate) async fn run_rewrite(
                     used,
                     overhead_tokens: cx.overhead_tokens,
                 };
-                tokio::select! {
+                let problem = |e| match e {
+                    ModuleError::Cancelled => ToolError::Cancelled,
+                    other => ToolError::Other(format!("compaction decide: {other}")),
+                };
+                let call = module.binding().map(ModuleBinding::start);
+                let live = || {
+                    if let Some(c) = call {
+                        c.check()
+                            .and_then(|()| module.check_live())
+                            .map_err(problem)?;
+                    }
+                    Ok::<_, ToolError>(())
+                };
+                live()?;
+                let result = tokio::select! {
                     biased;
-                    ()=super::round::wait_preempt(cancel)=>return Err(ToolError::Cancelled),
-                    result=module.decide(&input)=>result,
+                    () = super::round::wait_preempt(cancel) => return Err(ToolError::Cancelled),
+                    err = ModuleCall::interrupted(call) => return Err(problem(err)),
+                    result = module.decide(&input) => result,
+                };
+                live()?;
+                match (result, call) {
+                    (Ok(d), _) => d.validate(w.max_context).map_err(problem)?,
+                    (Err(e), Some(c)) if c.binding.may_fallback(e, c.deadline) => {
+                        let decision = BuiltinCompaction::thresholds(w.max_context);
+                        let notice = c.binding.notice(cx.session, "compaction", e, true);
+                        cx.log.append(cx.session, vec![notice]).await?;
+                        live()?;
+                        decision
+                    }
+                    (Err(e), _) => return Err(problem(e)),
                 }
-                .and_then(|d| d.validate(w.max_context))
-                .map_err(|e| ToolError::Other(format!("compaction decide: {e}")))?
             } else {
                 BuiltinCompaction::thresholds(w.max_context)
             };
