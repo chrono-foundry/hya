@@ -1,10 +1,8 @@
 //! Spawn target authorization and model/category/effort precedence for
 //! `hya/multi-agent` (`CHR-43`).
 //!
-//! All spawn-specific policy (the default `"hya-task"` target, caller roster
-//! authorization, exact/substring dispatch model matching, category failover
-//! precedence, and reasoning-effort validation) lives in this bundle rather
-//! than in core `hya-engine`.
+//! The bundle picks a target and model and forwards the requested level.
+//! The host checks the caller's authority and the actual provider.
 
 use std::collections::HashSet;
 
@@ -75,74 +73,6 @@ impl std::fmt::Display for SpawnModelError {
 }
 
 impl std::error::Error for SpawnModelError {}
-
-/// Canonical reasoning effort levels accepted by [`apply_spawn_effort`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ParsedEffort {
-    Off,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    XHigh,
-    Max,
-    Ultra,
-    Persistent,
-}
-
-impl ParsedEffort {
-    fn parse(label: &str) -> Option<Self> {
-        match label.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" => Some(Self::Off),
-            "minimal" => Some(Self::Minimal),
-            "low" => Some(Self::Low),
-            "medium" | "med" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "xhigh" => Some(Self::XHigh),
-            "max" => Some(Self::Max),
-            "ultra" => Some(Self::Ultra),
-            "persistent" | "persist" | "presist" => Some(Self::Persistent),
-            _ => None,
-        }
-    }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-            Self::Ultra => "ultra",
-            Self::Persistent => "persistent",
-        }
-    }
-
-    /// The level tried when a model does not advertise this one. Mirrors the
-    /// host's `ReasoningEffort::fallback_next`.
-    const fn fallback(self) -> Option<Self> {
-        match self {
-            Self::Ultra | Self::Persistent => Some(Self::Max),
-            Self::Max => Some(Self::XHigh),
-            Self::XHigh => Some(Self::High),
-            Self::High => Some(Self::Medium),
-            Self::Medium | Self::Minimal => Some(Self::Low),
-            Self::Low | Self::Off => None,
-        }
-    }
-}
-
-/// A spawned child's model, and what changed when its requested effort was
-/// lowered to one the model advertises.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpawnModel {
-    /// Model reference, with any `#effort` suffix.
-    pub model: ModelRef,
-    /// Warning for the caller when the effort was lowered or is not sent.
-    pub effort_warning: Option<String>,
-}
 
 /// Normalize a requested target agent id, defaulting empty strings to [`TASK_AGENT_ID`].
 #[must_use]
@@ -245,7 +175,6 @@ pub async fn resolve_authorized_spawn_model_for_host(
         call_options.as_ref(),
         request,
     )
-    .map(|resolved| resolved.model)
     .map_err(|error| HostError::InvalidInput(error.to_string()))
 }
 
@@ -270,14 +199,14 @@ pub fn resolve_spawn_model(
     definition: Option<&PreparedAgent>,
     call_options: Option<&AgentCallOptions>,
     request: SpawnModelRequest,
-) -> Result<SpawnModel, SpawnModelError> {
+) -> Result<ModelRef, SpawnModelError> {
     let base_model = call_options
         .and_then(|options| options.model.clone())
         .or_else(|| parent_model.and_then(|model| inherited_model(catalog, model)))
         .unwrap_or_else(|| catalog.default_model.clone());
     let request = resolve_request_model(catalog, request);
     let model = apply_spawn_model_policy(base_model, definition, &request, catalog);
-    apply_spawn_effort(catalog, model, request.effort.as_deref())
+    apply_spawn_effort(model, request.effort.as_deref())
 }
 
 /// The base model a child takes from its parent session, or `None` when the
@@ -402,62 +331,28 @@ pub fn apply_spawn_model_policy(
     model
 }
 
-/// Apply a spawn-time `effort` as the model's `#effort` suffix, the effort
-/// resolver's highest layer. A level the model's catalog row does not
-/// advertise is lowered to the next one it does, with a warning. When there is
-/// none the suffix stays, so that no default effort replaces it, and the host
-/// sends no effort. `none` / `off` is always kept, and a row without variants
-/// accepts every level.
-///
-/// # Errors
-/// Returns [`SpawnModelError::InvalidEffort`] when `effort` is not a known label.
-pub fn apply_spawn_effort(
-    catalog: &ModelCatalogSnapshot,
-    model: ModelRef,
-    effort: Option<&str>,
-) -> Result<SpawnModel, SpawnModelError> {
-    let Some(label) = effort.map(str::trim).filter(|label| !label.is_empty()) else {
-        return Ok(SpawnModel {
-            model,
-            effort_warning: None,
-        });
+/// Preserve the request until the host knows the actual model and user limits.
+fn apply_spawn_effort(model: ModelRef, effort: Option<&str>) -> Result<ModelRef, SpawnModelError> {
+    let Some(label) = non_empty(effort) else {
+        return Ok(model);
     };
-    let base = without_effort(&model).to_owned();
-    let parsed = ParsedEffort::parse(label).ok_or_else(|| SpawnModelError::InvalidEffort {
-        effort: label.to_owned(),
-        model: base.clone(),
-    })?;
-    // A bare model ID can read like another provider's `provider/model`.
-    let rows = &catalog.models;
-    let advertised: Vec<ParsedEffort> = rows
-        .iter()
-        .find(|row| base == format!("{}/{}", row.provider_id, row.model_id))
-        .or_else(|| rows.iter().find(|row| base == row.model_id))
-        .into_iter()
-        .flat_map(|row| &row.reasoning_variants)
-        .filter_map(|variant| ParsedEffort::parse(variant))
-        .collect();
-    let applied = if parsed == ParsedEffort::Off || advertised.is_empty() {
-        Some(parsed)
-    } else {
-        std::iter::successors(Some(parsed), |effort| effort.fallback())
-            .find(|effort| advertised.contains(effort))
+    let base = without_effort(&model);
+    let lower = label.to_ascii_lowercase();
+    let level = match lower.as_str() {
+        "default" => return Ok(ModelRef::new(base)),
+        "off" => "none",
+        "med" => "medium",
+        "persist" | "presist" => "persistent",
+        s @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        | "persistent") => s,
+        _ => {
+            return Err(SpawnModelError::InvalidEffort {
+                effort: label.into(),
+                model: base.into(),
+            });
+        }
     };
-    let effort_warning = (applied != Some(parsed)).then(|| {
-        let used = applied.map_or_else(
-            || "no effort is sent".to_owned(),
-            |effort| format!("using `{}`", effort.as_str()),
-        );
-        format!(
-            "Warning: `{base}` does not support `{}` effort; {used}.",
-            parsed.as_str()
-        )
-    });
-    let suffix = applied.unwrap_or(parsed).as_str();
-    Ok(SpawnModel {
-        model: ModelRef::new(format!("{base}#{suffix}")),
-        effort_warning,
-    })
+    Ok(ModelRef::new(format!("{base}#{level}")))
 }
 
 /// Resolve a dispatch-time model request against the current catalog.
@@ -707,7 +602,7 @@ mod tests {
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: {e}"));
-            assert_eq!(resolved.model.as_str(), expected, "{label}");
+            assert_eq!(resolved.as_str(), expected, "{label}");
         }
 
         // Remembered preference + effort suffix + explicit effort override + invalid effort.
@@ -730,7 +625,7 @@ mod tests {
                     effort: effort.map(str::to_string),
                 },
             )
-            .map(|resolved| resolved.model.to_string())
+            .map(|resolved| resolved.to_string())
         };
         assert_eq!(resolve(None, None).unwrap(), "remembered/model");
         assert_eq!(
@@ -753,12 +648,12 @@ mod tests {
             resolve(None, Some("ludicrous")),
             Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "ludicrous"
         ));
-        // `none` is always allowed even if not listed in reasoning_variants.
+        // Preserve an explicit request to turn thinking off.
         assert_eq!(
             resolve(Some("offline"), Some("none")).unwrap(),
             "hya/offline#none"
         );
-        // `max`, `ultra`, and `persistent` (with `presist` alias) validate against advertised variants.
+        // Normalize aliases without consulting the catalog for effort support.
         assert_eq!(
             resolve(Some("gpt-6.3-astra"), Some("max")).unwrap(),
             "openai/gpt-6.3-astra#max"
@@ -771,49 +666,21 @@ mod tests {
             resolve(Some("gpt-6.3-astra"), Some("presist")).unwrap(),
             "openai/gpt-6.3-astra#persistent"
         );
-        // An unadvertised level is lowered to the next advertised one, or kept but not
-        // sent when there is none; the caller is told. `none` never becomes active.
-        let warned = |effort: &str, variants: &[&str]| {
-            let mut catalog = sample_catalog();
-            for row in &mut catalog.models {
-                row.reasoning_variants = variants.iter().map(|v| (*v).to_string()).collect();
-            }
-            let resolved =
-                apply_spawn_effort(&catalog, ModelRef::new("hya/offline"), Some(effort)).unwrap();
-            (resolved.model.to_string(), resolved.effort_warning)
-        };
-        for (effort, variants, expected, used) in [
-            ("medium", &["low", "high"][..], "hya/offline#low", "`low`"),
-            ("ultra", &["low", "high"], "hya/offline#high", "`high`"),
-            ("presist", &["low", "max"], "hya/offline#max", "`max`"),
-            ("minimal", &["low", "high"], "hya/offline#low", "`low`"),
-            ("low", &["high"], "hya/offline#low", "no effort is sent"),
-        ] {
-            let (model, warning) = warned(effort, variants);
-            assert_eq!(model, expected, "{effort}");
-            let warning = warning.unwrap();
-            assert!(warning.contains(used), "{warning}");
+        // Preserve a limit even when this catalog lists only low and high.
+        for requested in ["minimal", "medium", "max", "persistent"] {
+            assert_eq!(
+                resolve(Some("offline"), Some(requested)).unwrap(),
+                format!("hya/offline#{requested}")
+            );
         }
-        // Another provider's model ID can read like this model's reference.
-        let mut catalog = sample_catalog();
-        let row = |provider: &str, model: &str, variants: &[&str]| ModelCatalogEntry {
-            provider_id: provider.into(),
-            model_id: model.into(),
-            servable: true,
-            reasoning_variants: variants.iter().map(|v| (*v).to_string()).collect(),
-        };
-        catalog.models = vec![
-            row("aihub", "openai/gpt-5", &["low"]),
-            row("openai", "gpt-5", &["low", "high", "max"]),
-        ];
-        let resolved =
-            apply_spawn_effort(&catalog, ModelRef::new("openai/gpt-5"), Some("max")).unwrap();
-        assert_eq!(resolved.model.as_str(), "openai/gpt-5#max");
-        assert_eq!(resolved.effort_warning, None);
-        for (effort, variants) in [("none", &["low"][..]), ("high", &["high"]), ("ultra", &[])] {
-            let expected = format!("hya/offline#{effort}");
-            assert_eq!(warned(effort, variants), (expected, None));
-        }
+        assert_eq!(
+            resolve(Some("offline#high"), Some("default")).unwrap(),
+            "hya/offline"
+        );
+        assert_eq!(
+            resolve(Some("offline#high"), Some("  ")).unwrap(),
+            "hya/offline#high"
+        );
     }
 
     #[test]
@@ -837,7 +704,6 @@ mod tests {
                 },
             )
             .unwrap()
-            .model
             .to_string()
         };
         let own = ModelPolicy {
