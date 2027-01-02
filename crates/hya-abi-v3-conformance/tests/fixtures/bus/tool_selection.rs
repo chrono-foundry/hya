@@ -5,6 +5,17 @@ pub(super) fn select(i: ToolSelectionInput, stream: bool) -> Result<ToolSelectio
     let candidates = &i.candidates;
     let first = candidates.first().ok_or(STATUS_INVALID_ARGUMENT)?.tool_ref;
     let tool_refs = match i.model.as_str() {
+        "edge" => {
+            let c = &candidates[0];
+            if candidates.len() != 1
+                || c.description.len() as u64 != c.estimated_tokens
+                || !c.description.ends_with('尾')
+                || !c.description.starts_with("edge")
+            {
+                return Err(STATUS_INVALID_ARGUMENT.into());
+            }
+            if stream { vec![first] } else { vec![] }
+        }
         "small" | "bulk" | "huge" => {
             let size = match i.model.as_str() {
                 "small" => 0,

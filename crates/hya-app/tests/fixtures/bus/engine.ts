@@ -241,6 +241,12 @@ function select(i: ToolInput, stream: boolean): Selection {
   const c = i.candidates;
   check(c.length);
   switch (i.model) {
+    case "edge": {
+      const [item] = c;
+      check(c.length === 1 && BigInt(Buffer.byteLength(item.description)) === item.estimated_tokens);
+      check(item.description.startsWith("edge") && item.description.endsWith("尾"));
+      return stream ? [item.tool_ref] : [];
+    }
     case "small":
     case "bulk": {
       const size = i.model === "small" ? 0 : 1600;

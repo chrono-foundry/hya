@@ -4,6 +4,7 @@ use hya_engine::modules::EngineModules;
 use std::fmt::Write as _;
 
 mod binding;
+mod edge;
 mod route;
 
 #[derive(Clone, Copy, Debug)]
