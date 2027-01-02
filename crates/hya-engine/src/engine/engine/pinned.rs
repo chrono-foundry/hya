@@ -102,9 +102,15 @@ impl SessionEngine {
     /// selects in the current catalog if the default follows the configuration.
     #[must_use]
     pub fn default_model(&self, startup: &ModelRef) -> ModelRef {
+        self.default_model_with_role(startup).0
+    }
+
+    /// Preserve the configured role for new sessions, independently of its concrete default.
+    #[must_use]
+    pub fn default_model_with_role(&self, startup: &ModelRef) -> (ModelRef, Option<String>) {
         let current = self.current_generation();
         let Some(configured) = &current.default_model else {
-            return startup.clone();
+            return (startup.clone(), None);
         };
         let catalog = current.provider_catalog();
         let serves = |m: &ModelRef| {
@@ -115,7 +121,8 @@ impl SessionEngine {
             .as_ref()
             .and_then(|m| m.as_str().strip_prefix('@'))
             .and_then(|r| current.model_categories().resolve_servable(r, serves));
-        catalog.default_for(role.as_ref().map(|r| &r.model).or(configured.as_ref()))
+        let model = catalog.default_for(role.as_ref().map(|r| &r.model).or(configured.as_ref()));
+        (model, role.map(|r| r.category))
     }
 
     /// Rebind `session` to the latest [`RuntimeGeneration`] if only that one can

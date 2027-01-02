@@ -329,22 +329,17 @@ impl FileConfig {
     }
     pub(in crate::app) fn configured_agents(
         &self,
-        servable: impl Fn(&hya_domain::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
-        self.agents(&resolve_categories(self)?, servable)
+        self.agents(&resolve_categories(self)?)
     }
     fn agents(
         &self,
         cats: &CategoryRegistry,
-        servable: impl Fn(&hya_domain::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
-        let (mut ms, eff) = agent_configuration(&self.agents)?;
-        for m in ms.builtin.values_mut() {
+        let (ms, eff) = agent_configuration(&self.agents)?;
+        for m in ms.builtin.values() {
             if let Some(r) = m.as_str().strip_prefix('@') {
-                *m = cats
-                    .resolve_servable(r, &servable)
-                    .with_context(|| format!("unknown agent model role @{r}"))?
-                    .model;
+                ensure!(cats.contains(r), "unknown agent model role @{r}");
             }
         }
         Ok((ms, eff))
@@ -839,6 +834,35 @@ pub(in crate::app) fn split_bundle_id(id: &str) -> anyhow::Result<(&str, &str)> 
 #[cfg(test)]
 mod module_tests {
     use super::*;
+
+    #[test]
+    fn agent_role_keeps_its_name_through_nested_aliases() -> anyhow::Result<()> {
+        let config = parse_config(
+            r#"schema_version = 3
+[roles]
+coding = ["p/a", "p/b"]
+initial = "p/a"
+review = ["@initial", "p/c#high"]
+[agents.hya-main]
+model = "@review"
+"#,
+        )?;
+        let (agents, _) = config.configured_agents()?;
+        assert_eq!(agents.builtin["hya-main"].as_str(), "@review");
+        let roles = resolve_categories(&config)?;
+        let review = roles.resolve("review").context("missing review")?;
+        assert_eq!(
+            review
+                .fallback_chain
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>(),
+            ["p/a", "p/c#high"]
+        );
+        let bad = parse_config("schema_version=3\n[agents.hya-main]\nmodel='@unknown'")?;
+        assert!(bad.configured_agents().is_err());
+        Ok(())
+    }
 
     #[test]
     fn engine_policy_inherits_fields_and_project_profiles_cannot_choose_it() -> anyhow::Result<()> {

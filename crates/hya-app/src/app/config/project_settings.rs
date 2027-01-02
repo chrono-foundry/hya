@@ -13,6 +13,7 @@ pub(crate) struct ProjectSettings {
     pub mcp: BTreeMap<String, ProjectMcpServer>,
     /// The default model, or the candidates of the role it names, in order.
     pub models: Vec<ModelRef>,
+    pub model_role: Option<String>,
     pub agent: Option<String>,
     /// What the Project sets and cannot apply.
     pub warnings: Vec<String>,
@@ -41,15 +42,17 @@ impl ProjectSettings {
             (name, ProjectMcpServer { config, dir })
         });
 
-        let models = default_models(merged)?;
+        let defaults = default_models(merged)?;
+        let (models, model_role) = if defaults == default_models(&user)? {
+            (Vec::new(), None)
+        } else {
+            defaults
+        };
         let changed = |key: &str| merged.table.get(key) != user.table.get(key);
         let mut out = Self {
             mcp: mcp.collect(),
-            models: if models == default_models(&user)? {
-                Vec::new()
-            } else {
-                models
-            },
+            models,
+            model_role,
             agent: changed("default_agent")
                 .then(|| merged.settings.file.default_agent.clone())
                 .flatten(),
@@ -117,17 +120,20 @@ fn project_dir(report: &EffectiveConfigReport, name: &str) -> Option<PathBuf> {
     Some(command.unwrap_or(first).1)
 }
 
-fn default_models(report: &EffectiveConfigReport) -> anyhow::Result<Vec<ModelRef>> {
+fn default_models(
+    report: &EffectiveConfigReport,
+) -> anyhow::Result<(Vec<ModelRef>, Option<String>)> {
     let file = &report.settings.file;
     let Some(model) = &file.default_model else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let Some(role) = model.strip_prefix('@') else {
-        return Ok(vec![ModelRef::new(model)]);
+        return Ok((vec![ModelRef::new(model)], None));
     };
-    let roles = resolve_categories(file)?.resolution_candidates();
-    let found = roles.into_iter().find(|(name, _)| name == role);
-    Ok(found.with_context(|| format!("unknown role @{role}"))?.1)
+    let found = resolve_categories(file)?
+        .resolve(role)
+        .with_context(|| format!("unknown role @{role}"))?;
+    Ok((found.fallback_chain, Some(found.category)))
 }
 
 #[cfg(test)]
@@ -157,6 +163,11 @@ mod tests {
         )?;
         assert_eq!(set.models, [ModelRef::new("b/one"), ModelRef::new("b/two")]);
         assert_eq!(set.agent.as_deref(), Some("lead"));
+        assert_eq!(set.model_role.as_deref(), Some("fast"));
+        // A role is distinct from a fixed default even if expansion gives the same model.
+        let same = load("default_model = '@same'\n[roles]\nsame = 'a/user'\n")?;
+        assert_eq!(same.model_role.as_deref(), Some("same"));
+        assert_eq!(same.models, [ModelRef::new("a/user")]);
         assert_eq!(set.mcp.keys().collect::<Vec<_>>(), ["off", "own"]);
         assert_eq!(set.mcp["own"].dir.as_ref(), Some(&root));
         let named = |key: &str| set.warnings.iter().any(|w| w.contains(&format!("`{key}`")));

@@ -476,6 +476,11 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 
 <div id="abi-observe" data-tab="Observe">
 
+The host records a session's default role as a `session_model_role_recorded`
+attached event with a string `role` (without the leading `@`). `SessionCreated`
+still names the concrete model. A model switch or clear removes the role.
+This event is host-owned.
+
 **Observations (`OBSERVE` mode):** Bind a `HookInterest` (such as `event`, `session.idle`, `session.error`, `provider.attempt`, or `compaction.after`, filtered by `tools`, `agents`, or `event_kinds`) to a declared `HookObservation` conduit (`LOSSLESS_ORDERED` or `CONFLATABLE`). The host filters events before buffering and wakes your bundle via `conduit_notify` to drain batches. If the host has not loaded your library yet (it defers loading bundles whose descriptor is cached), the first observation starts the load in the background, and observations raised before the load finishes are dropped.
 
 **Filtered live & replay feeds (`host.EventBus.Subscribe`):** Open a `HOST_TO_BUNDLE` conduit filtered by `sessions`, `event_kinds`, and `owner_bundles`. Pass `after_seq` on a single session to replay durable events from SQLite and seamlessly tail live events.

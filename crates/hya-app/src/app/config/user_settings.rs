@@ -315,9 +315,7 @@ fn validate_candidate(
     let path = &ctx.config;
     let base: toml::Table = super::parse_toml_err(raw, "config.toml")?;
     let report = super::load_layers_from_base(path, &[], None, Some(base.clone()))?;
-    report
-        .settings
-        .agents(&report.settings.categories()?, |_| true)?;
+    report.settings.agents(&report.settings.categories()?)?;
     let pending = super::permissions_path_from_report(path, &report);
     if pending != ctx.permissions {
         // A malformed old file leaves the daemon on its last valid snapshot.

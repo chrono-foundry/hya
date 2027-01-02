@@ -296,6 +296,7 @@ pub struct RuntimeSource {
 pub struct ScopeDefaults {
     /// The default model: the first of these that a provider serves.
     pub models: Vec<ModelRef>,
+    pub model_role: Option<String>,
     pub agent: Option<String>,
 }
 #[derive(Clone)]
@@ -3370,7 +3371,13 @@ impl TurnBinding {
             return d;
         };
         let mut p = d.model_policy.into_owned();
-        p.model = Some(m.as_str().into());
+        if let Some(role) = m.as_str().strip_prefix('@') {
+            p.model = None;
+            p.category = Some(role.into());
+        } else {
+            p.model = Some(m.as_str().into());
+            p.category = None;
+        }
         AgentDefinition {
             model_policy: std::borrow::Cow::Owned(p),
             ..d

@@ -20,7 +20,7 @@ use crate::app::{
     BuiltSessionEngine, LeadPrompt, RunFlags, open_store, prepare_driver, run_headless_lead,
 };
 use crate::cli_args::Cli;
-use crate::engine::{AgentSpec, CreateSession, SessionEngine};
+use crate::engine::{AgentSpec, CreateSession, SessionEngine, SessionInit};
 use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::tool::deadline::shutdown_background_jobs;
@@ -181,20 +181,27 @@ impl HeadlessRt {
             if !self.explicit_model {
                 a.model = model;
             }
-            let model = if self.explicit_model {
-                a.model.clone()
+            let (model, model_role) = if self.explicit_model {
+                (a.model.clone(), None)
             } else {
                 self.built.effective_root_model(a, &a.workdir).await?
             };
-            eng.create(CreateSession {
-                parent: None,
-                agent: a.name.clone(),
-                model,
-                workdir: a.workdir.to_string_lossy().into_owned(),
-                project: Some(proj.id),
-                kind: hya_domain::domain::SessionKind::Project,
-                additional_roots: Vec::new(),
-            })
+            eng.create_initialized(
+                None,
+                CreateSession {
+                    parent: None,
+                    agent: a.name.clone(),
+                    model,
+                    workdir: a.workdir.to_string_lossy().into_owned(),
+                    project: Some(proj.id),
+                    kind: hya_domain::domain::SessionKind::Project,
+                    additional_roots: Vec::new(),
+                },
+                SessionInit {
+                    model_role,
+                    ..Default::default()
+                },
+            )
             .await?
         };
         eng.headless_run_lines(s, crate::tool::host_runtime::HeadlessRunPhase::Start)

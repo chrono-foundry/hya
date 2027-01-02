@@ -80,9 +80,8 @@ impl PersistentAgentModelControl {
     }
 
     pub async fn with_configuration(self, files: AgentModelConfigFiles) -> Res<Self> {
-        let (r, router) = (files.clone(), self.engine.provider_router());
-        let (cfg, eff) =
-            run_cfg_io(move || r.load_with_efforts(|m| router.resolve(m).is_some())).await?;
+        let r = files.clone();
+        let (cfg, eff) = run_cfg_io(move || r.load_with_efforts()).await?;
         self.runtime.publish_agent_effort_configuration(eff);
         Ok(self.with_configuration_snapshot(files, cfg).await)
     }
@@ -104,6 +103,15 @@ impl PersistentAgentModelControl {
         id: &str,
         base: &ModelRef,
     ) -> Res<ModelRef> {
+        Ok(self.initial_model(binding, id, (base.clone(), None))?.0)
+    }
+
+    pub(crate) fn initial_model(
+        &self,
+        binding: &TurnBinding,
+        id: &str,
+        base: (ModelRef, Option<String>),
+    ) -> Res<(ModelRef, Option<String>)> {
         let def = binding
             .resolve_agent(id)
             .filter(|d| d.stable_id == id)
@@ -111,13 +119,16 @@ impl PersistentAgentModelControl {
                 agent_id: id.into(),
             })?;
         let router = self.engine.provider_router();
-        Ok(effective(
-            &self.categories,
-            router.as_ref(),
-            base_model(binding, router.as_ref(), base),
-            binding.agent_model_preference(def.stable_id),
-            &def,
-        ))
+        let r = router.as_ref();
+        let pref = binding.agent_model_preference(def.stable_id);
+        if let Some(m) = agent_model(&self.categories, r, pref, &def) {
+            // Agent policies are resolved afresh on each binding, never inherited by other agents.
+            return Ok((m, None));
+        }
+        if let Some((m, role)) = project_default(binding, r) {
+            return Ok((m.clone(), role.cloned()));
+        }
+        Ok(base)
     }
 
     pub async fn set(&self, b: &TurnBinding, id: &str, ident: Option<AgentModelIdentity>) -> Res {
@@ -341,7 +352,16 @@ impl PersistentAgentModelControl {
         a: AgentDefinition<'_>,
         path: String,
     ) -> pb::AgentModelState {
-        let configuration = b.configured_agent_model(a.stable_id).map(sel);
+        let configuration = b.configured_agent_model(a.stable_id).map(|m| {
+            if let Some(role) = m.as_str().strip_prefix('@')
+                && let Some(c) = self
+                    .categories
+                    .resolve_servable(role, |m| r.resolve(m).is_some())
+            {
+                return sel(&c.model);
+            }
+            sel(m)
+        });
         let configured = configuration.is_some()
             || a.model_policy.model.is_some()
             || a.model_policy.category.is_some();
@@ -351,7 +371,8 @@ impl PersistentAgentModelControl {
         let preference_available = preference
             .as_ref()
             .is_some_and(|x| avail(ms, &x.provider_id, &x.model_id));
-        let eff = effective(&self.categories, r, base_model(b, r, base), pref, &a);
+        let eff = agent_model(&self.categories, r, pref, &a)
+            .unwrap_or_else(|| base_model(b, r, base).clone());
         let src = if session_override.is_some() {
             pb::AgentModelSource::Session
         } else if configured {
@@ -417,25 +438,28 @@ pub(super) fn base_model<'a>(
     r: &dyn ModelRouting,
     base: &'a ModelRef,
 ) -> &'a ModelRef {
-    b.scope_defaults()
-        .and_then(|d| d.models.iter().find(|m| r.resolve(m).is_some()))
-        .unwrap_or(base)
+    project_default(b, r).map_or(base, |(m, _)| m)
 }
 
-fn effective(
+fn project_default<'a>(
+    b: &'a TurnBinding,
+    r: &dyn ModelRouting,
+) -> Option<(&'a ModelRef, Option<&'a String>)> {
+    let d = b.scope_defaults()?;
+    let m = d.models.iter().find(|m| r.resolve(m).is_some())?;
+    Some((m, d.model_role.as_ref()))
+}
+
+fn agent_model(
     cats: &CategoryRegistry,
     r: &dyn ModelRouting,
-    base: &ModelRef,
     pref: Option<&ModelRef>,
     a: &AgentDefinition<'_>,
-) -> ModelRef {
+) -> Option<ModelRef> {
     if a.model_policy.model.is_some() || a.model_policy.category.is_some() {
-        return resolve_configured_agent_model(&a.model_policy, cats, &|m| r.resolve(m).is_some())
-            .unwrap_or_else(|| base.clone());
+        return resolve_configured_agent_model(&a.model_policy, cats, &|m| r.resolve(m).is_some());
     }
-    pref.filter(|m| r.resolve(m).is_some())
-        .cloned()
-        .unwrap_or_else(|| base.clone())
+    pref.filter(|m| r.resolve(m).is_some()).cloned()
 }
 
 fn sel(m: &ModelRef) -> pb::AgentModelSelection {

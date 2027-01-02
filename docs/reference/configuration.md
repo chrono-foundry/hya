@@ -218,6 +218,12 @@ reasoning = "low"
 
 </details>
 
+When you use a role as the default, a new session records both the role name
+and the concrete model it resolved to. Forks keep that choice. Switching or
+clearing the session model ends the role selection, even if you pick the same
+model. An agent's own model or role still takes precedence over the session
+default unless you override that agent's model.
+
 ### `mcp.<server>`
 
 Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../guide/skills-commands-and-mcp.md)). Server names may use ASCII letters, digits, `-`, and `_`.

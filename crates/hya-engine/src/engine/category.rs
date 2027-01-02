@@ -84,6 +84,9 @@ impl CategoryRegistry {
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         out
     }
+    pub fn contains(&self, cat: &str) -> bool {
+        self.entries.contains_key(cat)
+    }
     pub fn resolve(&self, cat: &str) -> Option<ResolvedCategory> {
         let e = self.entries.get(cat)?;
         Some(ResolvedCategory {

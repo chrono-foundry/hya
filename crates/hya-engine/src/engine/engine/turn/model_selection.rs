@@ -77,13 +77,11 @@ impl SessionEngine {
             return (m.clone(), ModelSource::SessionAgent);
         }
         let configured = overlays.and_then(|b| {
-            b.configured_agent_model(sid).cloned().or_else(|| {
-                crate::engine::category::resolve_configured_agent_model(
-                    &b.agent_catalog().resolve(sid)?.model_policy,
-                    gen_.model_categories(),
-                    &|c| router.resolve(c).is_some(),
-                )
-            })
+            crate::engine::category::resolve_configured_agent_model(
+                &b.resolve_agent(sid)?.model_policy,
+                gen_.model_categories(),
+                &|c| router.resolve(c).is_some(),
+            )
         });
         if let Some(m) = configured {
             return (m, ModelSource::Fixed);

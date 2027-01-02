@@ -55,6 +55,7 @@ event_enum! {
             parent: Option<SessionId>, agent: AgentName, model: ModelRef, workdir: String,
             #[serde(default)] project: Option<ProjectId>, #[serde(default)] kind: SessionKind,
         },
+        SessionModelRoleRecorded { role: String },
         InitialContextRecorded { text: String },
         InitialContextInvalidated {},
         SessionAgentModelOverrideSet { agent: AgentName, model: Option<ModelRef> },

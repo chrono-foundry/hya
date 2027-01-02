@@ -7,7 +7,7 @@ use hya_domain::domain::{AgentName, Event, ModelRef, Projection, SessionId};
 use sha2::{Digest as _, Sha256};
 
 use crate::engine::{
-    AgentSpec, CreateSession, EventBus, MAX_SESSION_INSTRUCTIONS_BYTES, SessionEngine,
+    AgentSpec, CreateSession, EventBus, MAX_SESSION_INSTRUCTIONS_BYTES, SessionEngine, SessionInit,
 };
 use crate::permission::{PermissionPlane, PermissionPolicy};
 use crate::provider::ProviderRouter;
@@ -55,13 +55,13 @@ async fn run(engine: &SessionEngine, session: SessionId, agent: &AgentSpec) {
 async fn session_instructions_change_system_prompt_and_digest_without_inheriting() {
     let (engine, provider, agent) = fixture().await;
     let root = engine
-        .create_with_instructions(
+        .create_initialized(
             None,
             spec(&agent, None),
-            None,
-            false,
-            None,
-            Some(FIRST.into()),
+            SessionInit {
+                instructions: Some(FIRST.into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -193,13 +193,13 @@ async fn session_instructions_validate_utf8_bytes_before_writing() {
     for invalid in [String::new(), over.clone()] {
         assert!(
             engine
-                .create_with_instructions(
+                .create_initialized(
                     Some(session),
                     spec(&agent, None),
-                    None,
-                    false,
-                    None,
-                    Some(invalid)
+                    SessionInit {
+                        instructions: Some(invalid),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .is_err()
@@ -207,13 +207,13 @@ async fn session_instructions_validate_utf8_bytes_before_writing() {
         assert!(!engine.store().session_exists(session).await.unwrap());
     }
     engine
-        .create_with_instructions(
+        .create_initialized(
             Some(session),
             spec(&agent, None),
-            None,
-            false,
-            None,
-            Some(exact.clone()),
+            SessionInit {
+                instructions: Some(exact.clone()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -252,4 +252,43 @@ async fn turn_templates_are_scoped_to_the_lifetime_of_one_engine_family() {
     assert!(caches.upgrade().is_some());
     drop(clone);
     assert!(caches.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn model_role_replays_until_a_concrete_choice_even_of_the_same_model() {
+    let (engine, _, agent) = fixture().await;
+    for clear in [false, true] {
+        let s = engine
+            .create_initialized(
+                None,
+                spec(&agent, None),
+                SessionInit {
+                    model_role: Some("review".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let p = engine.store.read_projection_core(s).await.unwrap();
+        assert_eq!(p.session.model_role.as_deref(), Some("review"));
+        assert_eq!(p.session.model.as_ref(), Some(&agent.model));
+        assert_eq!(
+            Projection::from_events(&engine.replay(s).await.unwrap())
+                .session
+                .model_role,
+            p.session.model_role
+        );
+        if clear {
+            engine.clear_model(s).await.unwrap();
+        } else {
+            engine.switch_model(s, agent.model.clone()).await.unwrap();
+        }
+        let replay = Projection::from_events(&engine.replay(s).await.unwrap());
+        assert!(replay.session.model_role.is_none());
+        assert_eq!(replay.session.model, (!clear).then(|| agent.model.clone()));
+        assert_eq!(
+            engine.store.read_projection_core(s).await.unwrap().session,
+            replay.session
+        );
+    }
 }

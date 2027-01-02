@@ -45,6 +45,16 @@ pub struct CreateSession {
     pub kind: SessionKind,
 }
 
+/// Additional facts committed atomically with session creation.
+#[derive(Default)]
+pub struct SessionInit<'a> {
+    pub metadata: Option<serde_json::Value>,
+    pub ephemeral: bool,
+    pub interaction_starter: Option<&'a str>,
+    pub instructions: Option<String>,
+    pub model_role: Option<String>,
+}
+
 macro_rules! emit_events {
     ($(pub async fn $fn:ident(&$self:ident, $s:ident: SessionId $(, $a:ident: $t:ty)*) $([$check:ident])? => $ev:expr;)*) => {
         $(pub async fn $fn(&$self, $s: SessionId $(, $a: $t)*) -> Result<(), CoreError> {
@@ -211,27 +221,32 @@ impl SessionEngine {
         ephemeral: bool,
         interaction_starter: Option<&str>,
     ) -> Result<SessionId, CoreError> {
-        self.create_with_instructions(
+        self.create_initialized(
             id,
             spec,
-            initial_metadata,
-            ephemeral,
-            interaction_starter,
-            None,
+            SessionInit {
+                metadata: initial_metadata,
+                ephemeral,
+                interaction_starter,
+                ..Default::default()
+            },
         )
         .await
     }
 
-    /// Create a session and record its initial instructions in the same event batch.
-    pub async fn create_with_instructions(
+    pub async fn create_initialized(
         &self,
         id: Option<SessionId>,
         spec: CreateSession,
-        initial_metadata: Option<serde_json::Value>,
-        ephemeral: bool,
-        interaction_starter: Option<&str>,
-        instructions: Option<String>,
+        init: SessionInit<'_>,
     ) -> Result<SessionId, CoreError> {
+        let SessionInit {
+            metadata: initial_metadata,
+            ephemeral,
+            interaction_starter,
+            instructions,
+            model_role,
+        } = init;
         Self::validate_session_instructions(instructions.as_deref())?;
         let id = id.unwrap_or_default();
         if self.store.session_exists(id).await? {
@@ -264,6 +279,9 @@ impl SessionEngine {
             project,
             kind,
         }];
+        if let Some(role) = model_role {
+            events.push(Event::SessionModelRoleRecorded { session: id, role });
+        }
         if !roots.is_empty() {
             events.push(Event::SessionRootsSet { session: id, roots });
         }

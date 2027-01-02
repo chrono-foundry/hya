@@ -212,9 +212,8 @@ impl EngineSettings {
     pub(crate) fn agents(
         &self,
         cats: &CategoryRegistry,
-        servable: impl Fn(&hya_domain::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
-        self.file.agents(cats, servable)
+        self.file.agents(cats)
     }
     pub(crate) fn scopes(&self) -> CatalogScopeCacheConfig {
         let (d, f) = (

@@ -287,8 +287,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         lifecycle.io_tasks.clone(),
         Arc::new(super::bundle_config::for_sidecar),
     ));
-    let (agent_cfg, agent_efforts) =
-        settings.agents(&categories, |m| router.resolve(m).is_some())?;
+    let (agent_cfg, agent_efforts) = settings.agents(&categories)?;
     let mut engine = SessionEngine::new(store.clone(), router, runtime, permission, bus);
     if !installed_refresh.builtin_selection().is_bare() {
         engine = engine.with_module_source(installed_refresh.clone());

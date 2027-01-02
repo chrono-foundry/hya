@@ -43,7 +43,9 @@ pub use {
         SessionGrantChangeKind, SessionScopeWorkLease, SideCallOptions, SteerOutcome,
         StepApprovalBatch, StoreHostAdapter, StreamGovernorPolicy, TurnLease, TurnOutcome,
         TurnOutcomeWatch, fork_cut,
-        session_state::{CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES},
+        session_state::{
+            CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES, SessionInit,
+        },
         shell::{ClaimedUserTool, SHELL_NOTE, ShellTurnOutcome},
         turn::{
             DrivenTurn, DrivenTurnAdmission, ExplicitModelRoute, ExplicitModelRouteCandidate,

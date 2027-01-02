@@ -353,13 +353,23 @@ async fn reducer_leases_and_attached_event_round_trip() {
             },
         },
     };
-    let mut packet = Packet::new(w::Empty {});
-    let encoded_grant = encode_envelope(&mut packet, &grant_row).unwrap();
-    assert!(matches!(
-        encoded_grant.event.as_ref().unwrap().payload,
-        Some(w::event::Payload::AttachedEvent(_))
-    ));
-    assert_eq!(decode_envelope(&packet, encoded_grant).unwrap(), grant_row);
+    let role_row = Envelope {
+        seq: EventSeq(2),
+        ts_millis: 8,
+        event: Event::SessionModelRoleRecorded {
+            session: SessionId::new(),
+            role: "review".into(),
+        },
+    };
+    for row in [grant_row, role_row] {
+        let mut packet = Packet::new(w::Empty {});
+        let encoded = encode_envelope(&mut packet, &row).unwrap();
+        assert!(matches!(
+            encoded.event.as_ref().unwrap().payload,
+            Some(w::event::Payload::AttachedEvent(_))
+        ));
+        assert_eq!(decode_envelope(&packet, encoded).unwrap(), row);
+    }
 }
 
 #[tokio::test]

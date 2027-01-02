@@ -1,5 +1,9 @@
 # 5.0.0 (major)
 
+- Event readers can receive `SessionModelRoleRecorded` as an attached
+  `session_model_role_recorded` event after session creation. It records the
+  role used for the default model. An explicit switch or clear ends that role.
+
 - A Rust bundle can provide the pure `engine.compaction/decide` and
   `engine.compaction/plan` contracts together using `compaction_decide()`
   and `compaction_plan()` from `hya_bus::engine`. The
