@@ -266,6 +266,12 @@ impl SessionEngine {
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
         with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
+    /// Select optional tools after visibility and model filtering.
+    pub fn with_tool_selector(mut self, selector: Arc<dyn crate::modules::ToolSelector>) -> Self {
+        Arc::make_mut(&mut self.modules).tools = Some(selector);
+        self
+    }
+
     /// Adjust an unprotected reasoning default for one actual candidate.
     pub fn with_reasoning_policy(
         mut self,

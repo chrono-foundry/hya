@@ -49,6 +49,23 @@ to carry a resolved default's original role into `create_initialized`,
 or set `pin_agent_model` for a user's explicit root model. In a `DrivenTurn`,
 set `explicit_model` when the caller specified the agent's concrete model.
 
+Use `engine.with_tool_selector(Arc::new(selector))` to implement
+`hya_engine::modules::ToolSelector::select(&ToolSelectionInput)`. The input
+borrows optional tool names and descriptions after visibility, model and
+mode filtering. It includes each declaration's estimated token cost and
+the model's context capacity when known. Return `ToolSelection::Preserve`
+or `ToolSelection::Select(Vec<ToolRef>)`. An empty vector removes every
+optional tool. Use distinct references from this call only. Hya keeps the
+original order and protects the required declarations. It reuses a valid
+choice within the turn while the input stays the same.
+
+With a selector installed, each `chat.params` hook may only remove optional
+tools from the list it receives. Hya adds tool guidance to the edited system
+prompt after the last hook. Only the exact names sent to the provider are
+available for direct calls in that round. Permissions, approval, nested
+calls and host operations retain their own checks. Without a selector Hya
+keeps the original prompt and hook behavior.
+
 Use `engine.with_context_builder(Arc::new(builder))` to supply a
 `hya_engine::modules::ContextBuilder`. Its `build(&ContextInput)` receives
 the system prompt, tool schemas, model, budget and ordered units of rendered

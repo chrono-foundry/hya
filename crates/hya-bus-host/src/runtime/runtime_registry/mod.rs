@@ -4736,8 +4736,17 @@ impl CompiledResourceView {
     pub const fn effect_ceiling(&self) -> Option<EffectClass> {
         self.effect_ceiling
     }
+    pub fn is_undeniable(&self, name: &str) -> bool {
+        self.undeniable.contains(name)
+    }
+    pub fn has_code_only_tools(&self) -> bool {
+        self.tools.values().any(|tool| tool.is_code_only())
+    }
     pub fn advertises(&self, n: &str) -> bool {
         self.advertise.is_empty() || self.advertise.contains(n) || self.undeniable.contains(n)
+    }
+    pub fn tool_declarations(&self) -> &[ToolSchema] {
+        &self.schemas
     }
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.schemas.clone()
@@ -4752,8 +4761,11 @@ impl CompiledResourceView {
         let first = names.clone().next();
         names.find(|name| contract(name).is_some()).or(first)
     }
+    pub fn tool(&self, n: &str) -> Option<&ResolvedTool> {
+        self.tools.get(n)
+    }
     pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
-        self.tools.get(n).cloned()
+        self.tool(n).cloned()
     }
     /// The providers of a tool that may serve this agent, highest first. Empty
     /// when there is no choice: the tool has one provider, or the agent names it.

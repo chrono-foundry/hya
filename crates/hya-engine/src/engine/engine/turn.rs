@@ -40,6 +40,7 @@ mod model_selection;
 mod reasoning;
 pub(super) mod rewrite_host;
 mod routes;
+mod tool_selection;
 use harness::RoundStart;
 use messages::binding_recorded;
 use routes::core_route_failure_class;

@@ -1005,6 +1005,9 @@ impl OwnedGate {
     ) -> Result<(StepEnv, HashMap<ToolCallId, Result<PreparedCall, String>>), CoreError> {
         let ctx = &self.ctx;
         ctx.validate().await?;
+        if !ctx.own_call {
+            ctx.check_tools()?;
+        }
         let act_hooks = activation_hook_for(ctx.session);
         let tool_hooks = ctx.engine.active_hook_dispatcher(ctx.session);
         // Everything below applies to the provider that will run.
@@ -1780,6 +1783,9 @@ impl OwnedGate {
     ) -> Result<Progress, CoreError> {
         let consent = consent.unwrap_or_else(|| unreachable!("ready call has consent"));
         ctx.validate().await?;
+        if !ctx.own_call {
+            ctx.check_tools()?;
+        }
         let (act_hooks, disp) = (&env.act_hooks, &env.tool_hooks);
         let before_hooks = disp
             .as_ref()
@@ -2038,6 +2044,10 @@ impl OwnedGate {
                                         return Err(ToolError::Other(
                                             "Path changed after authorization. Submit the call again.".into(),
                                         ));
+                                    }
+                                    if !ctx.own_call && ctx.check_tools().is_err(){
+                                        lock(&leaf).take();
+                                        return Err(ToolError::Cancelled);
                                     }
                                     if cancel.is_cancelled()
                                         || preempt.is_cancelled()

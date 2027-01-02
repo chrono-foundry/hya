@@ -140,6 +140,10 @@ pub trait ToolGate: Send {
 }
 pub trait Harness: ToolGate {
     fn offered_tools(&self) -> &[hya_domain::domain::ToolSchema];
+    /// Exact display names sent on the successful request, after all edits.
+    fn direct_tools(&self) -> Result<Option<&[hya_domain::domain::ToolSchema]>, CoreError> {
+        Ok(None)
+    }
     fn before_round<'a>(&'a mut self, projection: &'a Projection) -> Res<'a, bool>;
     fn request<'a, 'b>(&'a mut self, view: &'a View<'b>) -> Res<'a, CompletionRequest>;
     fn open<'a>(
@@ -289,14 +293,30 @@ async fn execute_calls(
 ) -> Result<(), CoreError> {
     let (emit, session) = (scope.emit, scope.session);
     let mut before = vec![finish];
-    // A kernel tool that this round did not offer goes to the harness, which
-    // knows no tool of that name.
+    // Reject unoffered names before kernel dispatch, provider probes or
+    // batching. Other calls in the same response still run in their order.
+    let direct = gate.direct_tools()?;
+    let unavailable = direct.map(|offered| {
+        calls
+            .iter()
+            .filter(|c| !tools::is_offered(offered, &c.name))
+            .map(|c| c.call)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    let blocked = |c: &ToolCall| {
+        unavailable
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&c.call))
+    };
+    let offered = direct.unwrap_or_else(|| gate.offered_tools());
     let kernel: Vec<&str> = tools::RESERVED
         .into_iter()
-        .filter(|name| tools::is_offered(gate.offered_tools(), name))
+        .filter(|name| tools::is_offered(offered, name))
         .collect();
     let del = |c: &ToolCall| {
-        !kernel.contains(&c.name.as_str()) && invalid_tool_arguments(&c.input).is_none()
+        !blocked(c)
+            && !kernel.contains(&c.name.as_str())
+            && invalid_tool_arguments(&c.input).is_none()
     };
     let mut rem = calls.iter().filter(|c| del(c)).count();
     let mixed = (rem != 0 && rem < calls.len()).then(|| calls.iter().map(|c| c.call).collect());
@@ -337,7 +357,20 @@ async fn execute_calls(
             break;
         }
         let (started, mut events) = (Instant::now(), Vec::with_capacity(2));
-        let outcome = if let Some(err) = invalid_tool_arguments(&call.input) {
+        if unavailable.is_some() {
+            gate.direct_tools()?;
+        }
+        let outcome = if blocked(&call) {
+            Err(ToolFailure::new(
+                FailureKind::Input,
+                "TOOL_UNAVAILABLE",
+                format!(
+                    "Tool {} was not offered on this request. Nothing was run.",
+                    call.name
+                ),
+            )
+            .retryable(false))
+        } else if let Some(err) = invalid_tool_arguments(&call.input) {
             Err(ToolFailure::new(
                 FailureKind::Input,
                 "INVALID_JSON",

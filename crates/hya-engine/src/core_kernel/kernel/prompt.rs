@@ -1,7 +1,7 @@
 use crate::tool::kernel::{REWRITE, TODO};
 use std::path::Path;
 const INTRO: &str = "You are a coding assistant running inside hya, a coding agent harness. Help users inspect files, run commands, and modify code.";
-const KERNEL_TOOLS: [(&str, &str); 2] = [
+pub(crate) const KERNEL_TOOLS: [(&str, &str); 2] = [
     (
         TODO,
         "track completion criteria as checkable end states with status; survives rewrites",
@@ -20,9 +20,11 @@ const RULES: [&str; 7] = [
     "Before repeating or reversing an external action (submit, file, publish), check its status and workflow; if uncertain, report rather than retry.",
     "Keep responses concise unless a specific format or detail is requested; show file paths clearly.",
 ];
+const ACTION_WRITE: &str = "Use write for artifacts. Reconcile the content with source evidence. A write receipt confirms the write alone. ";
+pub(crate) const WRITE_GUIDANCE: &str = "for artifacts. A write receipt confirms the write alone.";
 /// A terminal task can use a narrow tool vocabulary without losing its
 /// workspace or project policy. Never infer this mode from user content.
-pub(crate) fn actions(cwd: &Path) -> String {
+pub(crate) fn actions(cwd: &Path, write: bool) -> String {
     format!(
         "Follow the requested interface exactly. Group all currently independent reads \
          as separate calls in one response. Never join shell commands. Serialize changes \
@@ -32,13 +34,17 @@ pub(crate) fn actions(cwd: &Path) -> String {
          identifiers, units, versions, constraints and totals before acting. Never \
          submit a guess.\n\
          {}\n{}\n{}\n{}\n\
-         Use write for artifacts. Reconcile the content with source evidence. A write \
-         receipt confirms the write alone. Verify through permitted interfaces. \
+         {}Verify through permitted interfaces. \
          Do not retry a denied check through another command. End briefly.\n<cwd>\n{}\n</cwd>",
         RULES[0],
         RULES[3],
         RULES[4],
         RULES[5],
+        if write {
+            ACTION_WRITE
+        } else {
+            "Reconcile the content with source evidence. "
+        },
         cwd.display()
     )
 }
@@ -51,6 +57,23 @@ pub fn compose(
     lead: &[(String, String)],
     extra: &[(&str, &str)],
     file_operations: Option<&str>,
+) -> String {
+    let tools = tool_lines(offered, lead, extra);
+    let rules: String = file_operations
+        .into_iter()
+        .chain(RULES)
+        .map(|r| format!("- {r}\n"))
+        .collect();
+    format!(
+        "{INTRO}\n\n{tools}<rules>\n{rules}</rules>\n\n<cwd>\n{}\n</cwd>",
+        cwd.display()
+    )
+}
+
+pub(crate) fn tool_lines(
+    offered: impl Fn(&str) -> bool,
+    lead: &[(String, String)],
+    extra: &[(&str, &str)],
 ) -> String {
     let lead = lead.iter().map(|(n, l)| (n.as_str(), l.as_str()));
     let mut seen = Vec::new();
@@ -65,20 +88,11 @@ pub fn compose(
         })
         .map(|(n, l)| format!("- {n}: {l}\n"))
         .collect();
-    let tools = if tools.is_empty() {
+    if tools.is_empty() {
         tools
     } else {
         format!("<tools>\n{tools}</tools>\n\n")
-    };
-    let rules: String = file_operations
-        .into_iter()
-        .chain(RULES)
-        .map(|r| format!("- {r}\n"))
-        .collect();
-    format!(
-        "{INTRO}\n\n{tools}<rules>\n{rules}</rules>\n\n<cwd>\n{}\n</cwd>",
-        cwd.display()
-    )
+    }
 }
 
 /// The rule that sends file operations to `tools` rather than to `shell`.
@@ -103,7 +117,7 @@ mod tests {
 
     #[test]
     fn actions_keep_workspace_receipt_and_verification_rules() {
-        let prompt = actions(Path::new("/bounded"));
+        let prompt = actions(Path::new("/bounded"), true);
         for i in [0, 3, 4, 5] {
             assert!(prompt.contains(RULES[i]));
         }

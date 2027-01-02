@@ -540,6 +540,62 @@ fn retry_once(e: SessionEngine) -> SessionEngine {
 }
 
 #[tokio::test]
+async fn a_selected_request_survives_round_retry_and_only_compatible_failover() {
+    use hya_engine::modules::{ToolSelection, ToolSelectionInput, ToolSelector};
+    #[derive(Default)]
+    struct Keep(AtomicUsize);
+    impl ToolSelector for Keep {
+        fn select<'a>(
+            &'a self,
+            i: &'a ToolSelectionInput<'_>,
+        ) -> BoxFuture<'a, Result<ToolSelection, ModuleError>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Relaxed);
+                assert_eq!(i.model, "gpt-5.5");
+                assert!(i.candidates.iter().any(|c| c.name == "apply_patch"));
+                Ok(ToolSelection::Preserve)
+            })
+        }
+    }
+    let policy = Arc::new(Keep::default());
+    let routing = Arc::new(Policy {
+        fallback: Some(3),
+        ..Policy::default()
+    });
+    let (fx, attempts) = role_fixture(
+        "review",
+        &["gpt-5.5", "glm-5.3", "tiny", "gpt-5.4"],
+        vec![
+            ("gpt-5.5", vec![fail(503)]),
+            ("glm-5.3", vec![ok()]),
+            ("tiny", vec![ok()]),
+            (
+                "gpt-5.4",
+                vec![
+                    FallbackOutcome::MidStreamFailure(ProviderError::StreamInterrupted(
+                        "closed".into(),
+                    )),
+                    ok(),
+                ],
+            ),
+        ],
+        |e| {
+            retry_once(e)
+                .with_tool_selector(policy.clone())
+                .with_fallback_policy(routing.clone())
+        },
+    )
+    .await;
+    fx.expect_stop().await;
+    assert_eq!(*attempts.lock().unwrap(), ["gpt-5.5", "gpt-5.4", "gpt-5.4"]);
+    assert_eq!(
+        *routing.failures.lock().unwrap(),
+        [(FallbackFailure::Server, vec![0], vec![3])]
+    );
+    assert_eq!(policy.0.load(Relaxed), 1);
+}
+
+#[tokio::test]
 async fn stream_retry_stays_with_serving_model_then_the_next_step_uses_the_original_choice() {
     let policy = Arc::new(Policy {
         pick: 1,

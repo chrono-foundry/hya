@@ -19,6 +19,7 @@ use super::{
         ExplicitTurnRoute, TurnRoutes, can_advance, can_failover_account, check_request,
         classify_attempt_error, core_route_failure_class, provider_route_failure_class,
     },
+    tool_selection::SelectedTools,
 };
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::effort_fallback::{
@@ -33,8 +34,8 @@ use crate::engine::RuntimeGeneration;
 use crate::engine::hooks::chat_params::ChatParamsEdits;
 use crate::engine::hooks::{
     ChatParamsContext, HookChain, HookPoint, NativeProviderAccountSelectInput,
-    NativeProviderAttemptError, NativeProviderAttemptObservation, ToolVisibilityOutcome,
-    activation_hook_for, replace_activation_hooks,
+    NativeProviderAttemptError, NativeProviderAttemptObservation, activation_hook_for,
+    replace_activation_hooks,
 };
 use crate::engine::prompt::{
     PromptEnv, discover_context_files_async, render_environment_and_context, today,
@@ -146,7 +147,11 @@ impl SessionEngine {
             instructions: proj.session.instructions.clone(),
         };
         drop(proj);
-        let tools = self.offered_tools(&tc, model).await;
+        let mut tool_view = None;
+        let tools = tc
+            .tools_for_prompt(model, &mut tool_view, 0)
+            .await?
+            .ok_or_else(|| CoreError::Invalid("missing initial tools".into()))?;
         let system = messages::system_prompt(
             &tc,
             &workdir,
@@ -155,13 +160,13 @@ impl SessionEngine {
             &tools,
         );
         let prompt = RoundPrompt::new(
-            tc.binding.generation(),
+            &tc,
             model.clone(),
             workdir,
             prompt_context,
             system,
             tools,
-            self,
+            tool_view.as_deref(),
         )?;
         let recorded_digests = prompt.digests.clone();
         evs.push(binding_recorded(
@@ -191,6 +196,7 @@ impl SessionEngine {
             explicit_route,
             ran_known_tool,
             recorded_digests,
+            tool_view,
             prompt,
             transcript_changes: self.store.track_transcript(session),
             reserved_step,
@@ -361,30 +367,6 @@ impl SessionEngine {
         }
         Ok(finish)
     }
-    async fn offered_tools(&self, tc: &TurnContext, m: &ModelRef) -> Vec<ToolSchema> {
-        let (s, res) = (tc.session, &tc.resources);
-        let vis = self
-            .tool_visibility_outcome(s, Some(&tc.agent.name), res, tc.depth)
-            .await;
-        let gen_ = self.generation_for_session(Some(s));
-        let code_tool = gen_.code_tool.as_ref();
-        if self.action_mode.is_some() {
-            // This per-run subset must never enter the normal shared cache.
-            let schemas = messages::filtered_tool_schemas(res, &vis, code_tool, m);
-            let narrow = |s: ToolSchema| res.resolve_tool(s.name.as_str())?.action_schema(s);
-            return schemas.into_iter().filter_map(narrow).collect();
-        }
-        let build = || {
-            let mut tools = messages::filtered_tool_schemas(res, &vis, code_tool, m);
-            tools.extend_from_slice(tc.binding.kernel_tools());
-            tools
-        };
-        if matches!(vis, ToolVisibilityOutcome::Preserve) {
-            self.turn_caches.offered(res, m, code_tool, build)
-        } else {
-            build()
-        }
-    }
 }
 
 struct PromptContext {
@@ -406,27 +388,40 @@ struct RoundPrompt {
 
 impl RoundPrompt {
     fn new(
-        generation: ConfigGeneration,
+        tc: &TurnContext,
         model: ModelRef,
         workdir: PathBuf,
         context: PromptContext,
         system: String,
         tools: Vec<ToolSchema>,
-        engine: &SessionEngine,
+        view: Option<&SelectedTools>,
     ) -> Result<Self, CoreError> {
+        let generation = tc.binding.generation();
+        let engine = &tc.engine;
         let acc = &engine.token_accounting;
-        let (digests, overhead_tokens) = engine.turn_caches.prompt(
-            generation,
-            acc.tokenizer().name(),
-            &system,
-            &tools,
-            || {
-                let digests = messages::prompt_digests(&system, &tools)?;
-                let overhead_tokens =
-                    acc.estimate_request(&[], Some(&system), &tools, ReasoningReplayPolicy::None);
-                Ok((digests, overhead_tokens))
-            },
-        )?;
+        let (digests, overhead_tokens) = if let Some(view) = view {
+            let overhead = acc.tokenizer().count_text(&system)
+                + view.tokens
+                + messages::guidance_estimate(tc, &tools);
+            (messages::prompt_digests(&system, &tools)?, overhead)
+        } else {
+            engine.turn_caches.prompt(
+                generation,
+                acc.tokenizer().name(),
+                &system,
+                &tools,
+                || {
+                    let digests = messages::prompt_digests(&system, &tools)?;
+                    let overhead_tokens = acc.estimate_request(
+                        &[],
+                        Some(&system),
+                        &tools,
+                        ReasoningReplayPolicy::None,
+                    );
+                    Ok((digests, overhead_tokens))
+                },
+            )?
+        };
         Ok(Self {
             generation,
             model,
@@ -544,6 +539,7 @@ struct EngineHarness<'a> {
     ran_known_tool: Option<&'a mut bool>,
     recorded_digests: (String, String),
     prompt: RoundPrompt,
+    tool_view: Option<Box<SelectedTools>>,
     transcript_changes: Box<dyn crate::store::ports::TranscriptCursor>,
     reserved_step: Option<StepReservation>,
     routes: TurnRoutes,
@@ -625,6 +621,7 @@ impl EngineHarness<'_> {
             && (self.selection.role.is_some()
                 || self.modules.model.is_some()
                 || self.modules.fallback.is_some()
+                || self.tool_view.is_some()
                 || self.s.active_choice.is_some());
         if self.selection.revoked(&self.tc)
             || (self.s.used_fallback
@@ -702,6 +699,12 @@ impl EngineHarness<'_> {
                     "reasoning effort required".into(),
                 ));
             }
+        }
+        if self.tool_view.is_some() {
+            self.tc
+                .check_tools()
+                .map_err(|e| ProviderError::Encode(e.to_string()))?;
+            self.tc.check_offered(model, &req.tools)?;
         }
         let mut view = CompletionRequestView::new(req, model, reasoning)
             .with_body_cache(&mut self.s.request_bodies);
@@ -929,14 +932,15 @@ impl EngineHarness<'_> {
         let Some(route) = self.routes.resolve(model) else {
             return Ok(fixed.or(req.reasoning));
         };
-        if check_request(
-            &mut self.s.request_tokens,
-            req,
-            model,
-            &route,
-            self.selection.requires_image,
-        )
-        .is_err()
+        if self.tc.check_offered(model, &req.tools).is_err()
+            || check_request(
+                &mut self.s.request_tokens,
+                req,
+                model,
+                &route,
+                self.selection.requires_image,
+            )
+            .is_err()
         {
             // Leave ineligible candidates to the ordinary routing error path.
             return Ok(fixed.or(req.reasoning));
@@ -1297,6 +1301,7 @@ impl EngineHarness<'_> {
             && self.prompt.workdir == wd
             && self.prompt.context.initial.as_deref() == init;
         if key_ok
+            && self.tc.modules.tools.is_none()
             && !self
                 .tc
                 .engine
@@ -1307,14 +1312,23 @@ impl EngineHarness<'_> {
         {
             return Ok(());
         }
-        let tools = self
+        let next = self
             .tc
-            .engine
-            .offered_tools(&self.tc, &self.selection.model)
-            .await;
-        if key_ok && tools == self.prompt.tools.as_deref().unwrap_or(&self.s.offered) {
+            .tools_for_prompt(&self.selection.model, &mut self.tool_view, self.s.rounds)
+            .await?;
+        if key_ok
+            && next.as_deref().is_none_or(|tools| {
+                tools == self.prompt.tools.as_deref().unwrap_or(&self.s.offered)
+            })
+        {
             return Ok(());
         }
+        let tools = next.unwrap_or_else(|| {
+            self.prompt
+                .tools
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut self.s.offered))
+        });
         let context = PromptContext {
             initial: init.map(str::to_owned),
             instructions: self.prompt.context.instructions.clone(),
@@ -1323,13 +1337,13 @@ impl EngineHarness<'_> {
             messages::system_prompt(&self.tc, wd, context.instructions.as_deref(), init, &tools);
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(
-            gen_id,
+            &self.tc,
             self.selection.model.clone(),
             wd.to_owned(),
             context,
             sys,
             tools,
-            &self.tc.engine,
+            self.tool_view.as_deref(),
         )?;
         Ok(())
     }
@@ -1629,6 +1643,10 @@ impl Harness for EngineHarness<'_> {
     fn offered_tools(&self) -> &[ToolSchema] {
         self.prompt.tools.as_deref().unwrap_or(&self.s.offered)
     }
+    fn direct_tools(&self) -> Result<Option<&[ToolSchema]>, CoreError> {
+        self.tc.check_tools()?;
+        Ok(self.tool_view.as_ref().map(|_| self.s.offered.as_slice()))
+    }
 
     fn before_round<'a>(
         &'a mut self,
@@ -1873,7 +1891,7 @@ impl Harness for EngineHarness<'_> {
                             || self.modules.reasoning.is_some()
                             || self.child.is_some()
                             || intent.protected,
-                        None,
+                        self.tool_view.as_deref().map(|v| v.required.as_slice()),
                     )
                     .await;
                 let start = self
@@ -1891,13 +1909,23 @@ impl Harness for EngineHarness<'_> {
                 }
             }
             let tracked = !self.s.request_edits.untracked && self.s.request_edits.tools.is_none();
-            let same_prompt = tracked && req.system.as_deref() == Some(self.prompt.system.as_str());
+            let overhead = if let Some(view) = self.tool_view.as_deref() {
+                self.tc.check_tools()?;
+                let declared =
+                    view.final_tokens(self.s.request_edits.tools.as_deref(), &req.tools)?;
+                messages::append_guidance(&self.tc, &req.tools, &mut req.system);
+                Some(
+                    declared
+                        + req.system.as_deref().map_or(0, |s| {
+                            self.engine.token_accounting.tokenizer().count_text(s)
+                        }),
+                )
+            } else {
+                (tracked && req.system.as_deref() == Some(self.prompt.system.as_str()))
+                    .then_some(self.prompt.overhead_tokens)
+            };
             let unchanged = self.s.unchanged(req.messages.len());
-            self.s.request_tokens = self.s.transcript.request_tokens(
-                &req,
-                unchanged,
-                same_prompt.then_some(self.prompt.overhead_tokens),
-            );
+            self.s.request_tokens = self.s.transcript.request_tokens(&req, unchanged, overhead);
             // Actions owns a lossless JSON/table view of successful commands.
             // Only select excerpts when the model can also request a reread.
             self.s.preview = preview
@@ -1950,7 +1978,7 @@ impl Harness for EngineHarness<'_> {
         self.prompt.tools = edits.tools.take();
         if edits.untracked {
             self.s.transcript = RenderedTranscriptCache::default();
-            if self.prompt.tools.is_none() {
+            if self.tool_view.is_none() && self.prompt.tools.is_none() {
                 self.s.prompt_rev += 1;
                 self.prompt.overhead_tokens = self.engine.token_accounting.estimate_request(
                     &[],
@@ -2150,7 +2178,8 @@ impl Harness for EngineHarness<'_> {
             if self.ran_known_tool.as_deref() == Some(&false) {
                 let known = round.tool_calls.iter().any(|c| {
                     kernel::tools::is_offered(offered, &c.name)
-                        || self.tc.resources.resolve_tool(&c.name).is_some()
+                        || (self.tool_view.is_none()
+                            && self.tc.resources.resolve_tool(&c.name).is_some())
                 });
                 if let Some(ran) = self.ran_known_tool.as_deref_mut() {
                     *ran = known;

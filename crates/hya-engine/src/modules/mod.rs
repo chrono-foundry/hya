@@ -5,6 +5,7 @@ mod error;
 mod reasoning;
 mod retry;
 mod routing;
+mod tools;
 
 pub use compaction::{
     BuiltinCompaction, Compaction, CompactionDecision, CompactionInput, CompactionWindow,
@@ -26,6 +27,10 @@ pub use retry::{
     RetryPolicy,
 };
 
+pub use tools::{
+    ToolCandidate, ToolCodeMode, ToolRef, ToolSelection, ToolSelectionInput, ToolSelector,
+};
+
 pub use routing::{
     CandidateId, FallbackDecision, FallbackFailure, FallbackInput, FallbackPolicy, ModelCandidate,
     ModelSelection, ModelSelectionInput, ModelSelector,
@@ -42,6 +47,7 @@ pub struct EngineModules {
     pub retry: Option<Arc<dyn RetryPolicy>>,
     pub model: Option<Arc<dyn ModelSelector>>,
     pub fallback: Option<Arc<dyn FallbackPolicy>>,
+    pub tools: Option<Arc<dyn ToolSelector>>,
 }
 
 /// The host resolves all selected implementations in a single publication.

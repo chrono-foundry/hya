@@ -59,6 +59,7 @@ impl EngineHarness<'_> {
         let router = self.routes.router();
         let mut eligible = remaining.filter_map(|(index, m)| {
             let r = router.route(m)?;
+            self.tc.check_offered(m, &req.tools).ok()?;
             check_request(
                 &mut self.s.request_tokens,
                 req,
