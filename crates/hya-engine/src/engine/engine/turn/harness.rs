@@ -508,6 +508,8 @@ struct HarnessState {
     /// The session's effort limits plus what this round's rejections have taught.
     efforts: EffortLimits,
     intent: Option<EffortIntent>,
+    /// When the preferences behind a choice were last read or confirmed.
+    intent_read: Option<tokio::time::Instant>,
     decisions: Vec<(ModelRef, Option<ReasoningEffort>, Choice)>,
     active_choice: Option<Choice>,
     /// The attempt that opened the current stream.
@@ -639,12 +641,21 @@ impl EngineHarness<'_> {
                 "context builder grant revoked".into(),
             ));
         }
+        // A policy, hook, queue or retry can hold a choice long enough for the
+        // user to change a preference. A plain round has only just read them.
+        let recheck = self.s.active_choice.is_some_and(|c| {
+            c.used_policy
+                || self
+                    .s
+                    .intent_read
+                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+        });
         let routing = self.explicit_route.is_none()
             && (self.selection.role.is_some()
                 || self.modules.model.is_some()
                 || self.modules.fallback.is_some()
                 || self.tool_view.is_some()
-                || self.s.active_choice.is_some());
+                || recheck);
         if self.selection.revoked(&self.tc)
             || (self.s.used_fallback
                 && self
@@ -671,7 +682,7 @@ impl EngineHarness<'_> {
             self.selection.requires_image,
         )?;
         if let Some(choice) = self.s.active_choice {
-            if self.child.is_some() || choice.used_policy {
+            if recheck {
                 let current = self
                     .tc
                     .engine
@@ -694,6 +705,7 @@ impl EngineHarness<'_> {
                         "reasoning preferences changed during selection".into(),
                     ));
                 }
+                self.s.intent_read = Some(tokio::time::Instant::now());
             }
             if choice.used_policy
                 && self
@@ -1798,6 +1810,7 @@ impl Harness for EngineHarness<'_> {
                 )
                 .await?;
             self.s.intent = Some(intent);
+            self.s.intent_read = Some(tokio::time::Instant::now());
             let fixed = self
                 .explicit_route
                 .and_then(|r| r.plan().candidates.get(r.plan().selected_index))
