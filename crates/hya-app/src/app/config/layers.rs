@@ -91,12 +91,14 @@ impl Default for BundlesConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ModuleSlot {
+    Context,
     Retry,
 }
 
 impl ModuleSlot {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Context => "context",
             Self::Retry => "retry",
         }
     }

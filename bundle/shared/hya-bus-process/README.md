@@ -32,3 +32,18 @@ bun bundle/shared/hya-bus-process/smoke.ts
 ```
 
 To test trusted local archives, unpack the six packages into separate folders named `provider-anthropic`, `disk-inspector`, `jev-model-router`, `model-fallback`, `orchestrator`, and `token-summary`. Pass the parent directory to `smoke.ts`. It starts each process, checks initialization (including `mounts`), a notification and shutdown, interleaves a token-summary reverse request with an incoming request using the same ID, and exercises `ProcessBus` v2 `invoke`, `invokeNext`, `AsyncLocalStorage` concurrency, `BusRpcError` `1..16` status fidelity, dual byte+frame credit-windowed streaming, accepting or refusing a stream in `streamOpen`, and ending one direction.
+
+## Engine context builder
+
+Ship `engine.gen.ts`, `engine.ts`, `context.ts` and `process.ts` together. Use the pure `CONTEXT_BUILD` contract with `supports_stream: true` and declare `streams: true` in the manifest. In `streamOpen`, match the exact contract before calling the SDK. The SDK handles acceptance, grouping, byte credits and both ends of the response.
+
+```ts
+import { serveContext } from "./context";
+
+await serveContext(stream, input => {
+  if (input.units.at(-1)?.kind !== "active_turn") return "preserve";
+  return { compose: input.units.filter(u => u.required).map(u => ({ use: u.unit_ref })) };
+});
+```
+
+Return `"preserve"` or `{ compose: [...] }`. An item is `{ use: unit_ref, limits?: [{ result_ref, max_tokens }] }` or `{ inject: string, sources?: bigint[] }`. Use the current input's `bigint` references. The full protocol and authorization rules are in [Context construction](../../../docs/developers/hya-bus.md#context-construction).

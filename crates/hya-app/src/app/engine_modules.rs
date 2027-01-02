@@ -1,5 +1,6 @@
 //! User-selected Engine Bus implementations. Only the host sees a session ID
 //! or an operation handle. The implementation receives its typed decision input.
+mod context;
 #[rustfmt::skip]
 pub(super) mod wire;
 
@@ -8,7 +9,7 @@ use super::config::{
 };
 use crate::engine::{
     hya_bus::Error,
-    runtime_registry::{BoundOperation, RuntimeSnapshot},
+    runtime_registry::{BoundOperation, BoundStream, RuntimeSnapshot},
 };
 use crate::plugin::monotonic_ns;
 use futures::future::BoxFuture;
@@ -100,6 +101,25 @@ impl Grants {
             }
             let official = catalog.is_official(id);
             match slot {
+                ModuleSlot::Context => {
+                    if !config.grants.allows(id, official, ContentScope::Context) {
+                        return Err(problem(Error::Denied));
+                    }
+                    let operation = publication
+                        .bind_pure_stream(id, &wire::context_build())
+                        .map_err(problem)?;
+                    if let Some(root) = root {
+                        let revoked = self
+                            .acquire(&config.grants, id, official, Some(ContentScope::Context))
+                            .map_err(problem)?;
+                        let rpc = Streaming {
+                            operation,
+                            root,
+                            binding: policy.binding(id, revoked, Duration::from_secs(30), 8 << 20),
+                        };
+                        Arc::make_mut(&mut table).context = Some(Arc::new(rpc));
+                    }
+                }
                 ModuleSlot::Retry => {
                     let operation = publication
                         .bind_pure(id, &wire::retry_decide())
@@ -120,6 +140,12 @@ impl Grants {
         }
         Ok(table)
     }
+}
+
+struct Streaming {
+    operation: BoundStream,
+    root: SessionId,
+    binding: ModuleBinding,
 }
 
 struct Unary {

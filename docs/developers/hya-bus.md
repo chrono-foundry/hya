@@ -701,3 +701,18 @@ Use [`hya.v2.Bus`](protocol-and-sdk.md#bus-inspection--logical-api-routing-bus) 
 </div>
 
 </div>
+
+### Context construction
+
+The [context slot](../reference/configuration.md#context-builder) uses the pure, bidirectional `engine.context/build` contract. Register `hya_bus::engine::context_build()` in Rust or `CONTEXT_BUILD` in ProcessBus. A Rust service worker passes its `DecisionStream` to `engine_stream::context::serve`. A process handler calls `serveContext(stream, build)` from `bundle/shared/hya-bus-process/context.ts`. Both receive complete authorized inputs, including inline media. They never resolve external URLs or expose hidden provider state.
+
+The request follows `proto/hya/engine/context.proto`. Use the generated field tags with the [stream framing rules](#pure-decision-streams).
+
+1. `begin` gives the model, the context and output budgets when known, the overhead in tokens (including system and tools), and the tool, unit and message counts. Read one UTF-8 `system` and the specified number of `tool` definitions. Each schema is JSON.
+2. Each `unit` is followed by its declared number of `layout` items. A layout gives the original source, rendered role, zero-based batch in the original row and references for plain text results in order. A single assistant row may have several batches. A notice can have user role.
+3. Each `message` starts the next batch body in layout order. Parts are UTF-8 `text`, replayable `reasoning`, `media` followed by `data`, or `call`. A completed call is followed by `output_text` or `output_json`. An error is followed by `error`. Structured inputs, results and error values use JSON bytes. `input_end` finishes the snapshot.
+4. Return either a single `result` with `PRESERVE` or ordered `use` and `inject` items followed by a `result` with `COMPOSE`. An explicit execution failure is a single empty `failed` item. End the response direction after the terminal item.
+
+A plan can use a group once. Keep required groups in order, including the effective summary, notices, current input, steering and dependent tool batches. Reorder optional groups only between fixed boundaries. Only a referenced plain-text result within its own group accepts a positive token limit. Insertions precede the active input and follow any summary. Each contains nonempty text with optional group references, including references to omitted history. References are local to this call. Hya attributes material to the selected bundle and treats sources as reported claims. The builder cannot set roles, sign reasoning or authorize tools.
+
+The host fits tool feedback, runs the [scoped hook chain](plugins-and-hooks.md#scoped-chatparams-patches) once, estimates the edited request and checks each actual route's window. Retries reuse the request. The host discards the temporary view after the round. Replay recovers the original events. A request digest cannot reproduce temporary material.

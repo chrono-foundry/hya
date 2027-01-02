@@ -769,6 +769,9 @@
           "properties": {
             "retry": {
               "$ref": "#/$defs/EngineModule"
+            },
+            "context": {
+              "$ref": "#/$defs/EngineModule"
             }
           }
         },
@@ -777,6 +780,9 @@
           "additionalProperties": false,
           "properties": {
             "retry": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "context": {
               "$ref": "#/$defs/EnginePolicy"
             }
           }

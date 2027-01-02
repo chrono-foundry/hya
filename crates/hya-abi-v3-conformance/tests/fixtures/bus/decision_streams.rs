@@ -13,7 +13,11 @@ use hya_bus::{AttachmentData, CallContext, CallError, Packet, ServiceTask};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+#[path = "context_builder.rs"]
+mod context_builder;
+
 const RECORDS: u64 = 2;
+const CONTEXT: u64 = 3;
 
 fn records() -> Spec {
     Spec {
@@ -42,6 +46,14 @@ pub(super) fn describe(desc: &mut DescribeResponse) {
     });
     hya_bus::mount(
         desc,
+        MountBuilder::exclusive("engine.context/build", CONTEXT)
+            .contract(hya_bus::engine::context_build())
+            .pure_mode()
+            .needs_start()
+            .with_streams(),
+    );
+    hya_bus::mount(
+        desc,
         MountBuilder::exclusive("engine.test/records", RECORDS)
             .contract(records())
             .pure_mode()
@@ -63,8 +75,12 @@ impl Decisions {
             || !req.metadata.is_empty()
             || req.recv_conduit.is_none()
             || req.send_conduit.is_none()
-            || req.handle != RECORDS
-            || req.exact != Some(records())
+            || req.exact
+                != Some(match req.handle {
+                    RECORDS => records(),
+                    CONTEXT => hya_bus::engine::context_build(),
+                    _ => return Err(STATUS_INVALID_ARGUMENT.into()),
+                })
         {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
@@ -78,6 +94,10 @@ impl Decisions {
 }
 
 async fn serve(ctx: &CallContext<'_>, req: AcceptBusStreamRequest) -> Result<(), CallError> {
+    if req.handle == CONTEXT {
+        let io = hya_bus::engine_stream::DecisionStream::new(ctx, &req)?;
+        return hya_bus::engine_stream::context::serve(io, context_builder::build).await;
+    }
     let recv = ctx.conduit(req.recv_conduit.ok_or(STATUS_INVALID_ARGUMENT)?.id)?;
     let send = ctx.conduit(req.send_conduit.ok_or(STATUS_INVALID_ARGUMENT)?.id)?;
     let mut held = hya_bus::conduit::ConduitBatch::new();

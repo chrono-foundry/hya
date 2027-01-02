@@ -380,9 +380,26 @@ Hya checks every selection at startup. A missing, disabled, scoped or incompatib
 
 | Slot | Input and decision | Default timeout | Default output limit |
 | --- | --- | ---: | ---: |
+| `context` | The authorized model view, including system, tool schemas, rendered history and attachments. Preserve or compose a temporary request. Requires the `context` grant. | 30000 ms | 8388608 bytes |
 | `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1500 ms | 1024 bytes |
 
 Each slot accepts a positive `timeout_ms` and `max_output_bytes`. Turn time and transport limits still apply. The retry delay itself runs under the turn deadline. The default `on_failure = "error"` stops retries with the original model error if the policy fails. With `"builtin"`, Hya can recompute a failed decision once on the same input while time and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+
+#### Context builder
+
+For ordinary prompt changes, use [scoped chat.params hooks](../developers/plugins-and-hooks.md#scoped-chatparams-patches). To let a bundle choose the underlying model view, select it explicitly and authorize its access. For a trusted local bundle with ID `acme/context`, add the following to the user file or profile.
+
+```toml
+[engine.modules]
+context = "acme/context"
+
+[engine.grants.by_id]
+"acme/context" = ["context"]
+```
+
+The builder can read every visible message, tool argument and result, replayable reasoning, media and system instruction on each model round. It can omit or reorder optional history and insert attributed reference material. It has no storage or model callback. Pure mode cannot prevent a bundle from retaining the data. Hooks still run once after the builder. The resulting view is temporary and does not change the session log or compaction policy.
+
+If the builder fails, the default is to stop before hooks and model execution. Set `on_failure = "builtin"` in `[engine.module_policy.context]` to allow recovery from an execution failure using the untouched view. A malformed or oversized plan always stops the request.
 
 #### Access to conversation content
 

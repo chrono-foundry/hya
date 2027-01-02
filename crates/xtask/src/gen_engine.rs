@@ -108,6 +108,49 @@ pub(crate) fn generate(root: &Path) -> Result<()> {
             }
             writeln!(rust, "{line}")?;
         }
+        for message in &file.message_type {
+            let full_name = format!(".{}.{}", file.package(), message.name());
+            if !file.service.iter().flat_map(|s| &s.method).any(|method| {
+                (method.client_streaming() && method.input_type() == full_name)
+                    || (method.server_streaming() && method.output_type() == full_name)
+            }) {
+                continue;
+            }
+            ensure!(
+                message.oneof_decl.len() == 1 && message.oneof_decl[0].name() == "item",
+                "a stream direction needs a single item union"
+            );
+            writeln!(
+                rust,
+                "    pub mod {}_tag {{",
+                message.name().to_snake_case()
+            )?;
+            let mut tags = BTreeMap::new();
+            for field in &message.field {
+                use prost_types::field_descriptor_proto::Type;
+                ensure!(
+                    field.oneof_index == Some(0)
+                        && matches!(field.r#type(), Type::Message | Type::Bytes)
+                        && (1..=255).contains(&field.number()),
+                    "invalid stream item {}",
+                    field.name()
+                );
+                let name = field.name().to_shouty_snake_case();
+                writeln!(rust, "        pub const {name}: u8 = {};", field.number())?;
+                tags.insert(field.name(), field.number());
+            }
+            writeln!(rust, "    }}")?;
+            let name = format!(
+                "{}_{}_TAG",
+                slot.to_shouty_snake_case(),
+                message.name().to_shouty_snake_case()
+            );
+            writeln!(
+                js,
+                "export const {name} = {} as const;",
+                serde_json::to_string(&tags)?
+            )?;
+        }
         writeln!(rust, "}}")?;
         for method in file.service.iter().flat_map(|s| &s.method) {
             let op = method.name().to_snake_case();

@@ -1,7 +1,11 @@
+import { CONTEXT_BUILD, RETRY_DECIDE } from "./engine.gen";
+import { serveContext, type ContextInput, type ContextPlan, type Unit } from "./context";
+import { check, DecisionStream, proto } from "./engine";
 import { BusRpcError, ProcessBus, declareMounts, sendFrame } from "./process";
 
 const bus = new ProcessBus({ defaultStreamByteCredit: WINDOW });
 const mounts = declareMounts([
+  { point: "engine.context/build", topology: "exclusive", mode: MODE, supports_stream: true, contract: CONTEXT_BUILD },
   { point: "engine.test/records", topology: "exclusive", mode: MODE, supports_stream: true,
     contract: { namespace: "engine.test", operation: "records", major: 1, revision: 1, schema_sha256: "07".repeat(32) } },
   { point: "engine.retry/decide", topology: "exclusive", mode: MODE, contract: RETRY_DECIDE },
@@ -27,10 +31,69 @@ function retryFields(input: Uint8Array) {
   return fields;
 }
 
+function first(unit: Unit) {
+  const part = unit.messages[0].parts[0];
+  return part?.type === "text" ? part.text : "";
+}
+
+async function build(input: ContextInput): Promise<ContextPlan> {
+  const active = input.units.at(-1)!;
+  check(active.kind === "active_turn" && active.required && input.model && input.units.every(u => u.estimated_tokens));
+  const keep = (unit: Unit) => ({ use: unit.unit_ref });
+  const own = keep(active);
+  const [a, b] = input.units;
+  switch (first(active)) {
+    case "find lime": {
+      const [x, y] = first(a) === "lime" ? [a, b] : [b, a];
+      return { compose: [keep(x), keep(y), {inject: "combined", sources: [a.unit_ref,b.unit_ref]}, {inject:"local"}, own] };
+    }
+    case "check media":
+      check(active.messages[0].parts.some(p => p.type === "media" && p.media_type === "image/png" &&
+        p.filename === "sample.png" && p.data.endsWith("iVBORw0KGgpwMjc=")));
+      return { compose: [{inject:"media received"}, own] };
+    case "verify large": {
+      const large = first(a);
+      check(large.length === 17000001 && large.endsWith("終") && !/[^x]/.test(large.slice(0, -1)));
+      return { compose: [{inject:"large received",sources: [a.unit_ref]}, own] };
+    }
+    case "check tools":
+      check(input.system && input.tools.length && input.tools.every(t => t.name && JSON.parse(t.input_schema_json)));
+      if (active.messages.length === 1) return "preserve";
+      check(active.messages.some(m => m.parts.some(p => p.type === "tool" && p.name === "missing" &&
+        p.input_json === '{"n":1}' && p.error)));
+      return { compose: [{inject:"tool received"}, own] };
+    case "bad ref": return { compose: [{use:0n}] };
+    case "duplicate": return { compose: [own,own] };
+    case "omit": return { compose: [] };
+    case "fail build": throw new Error("private diagnostic");
+    case "note": return { compose: [{inject:"extra"}, own] };
+    case "block":
+      await Bun.write(MARKER,"started");
+      await Bun.sleep(500);
+      return "preserve";
+    default: return "preserve";
+  }
+}
+
 await bus.serve({
   async streamOpen(stream, p) {
-    if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point || p.metadata != null ||
-        p.exact?.schema_sha256 !== "07".repeat(32)) throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point || p.metadata != null)
+      throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    if (p.exact?.schema_sha256 === CONTEXT_BUILD.schema_sha256) return serveContext(stream, async (input) => {
+      const command = first(input.units.at(-1)!);
+      if (command === "double terminal") {
+        const io = new DecisionStream(stream);
+        await io.write(3, proto([1, 1]));
+        await io.flush();
+        return "preserve";
+      }
+      if (command === "early end") {
+        await stream.end();
+        return "preserve";
+      }
+      return build(input);
+    });
+    if (p.exact?.schema_sha256 !== "07".repeat(32)) throw BusRpcError.fromBusStatus(7, "wrong contract");
     stream.accept();
     let seq = 0;
     const held: string[] = [];

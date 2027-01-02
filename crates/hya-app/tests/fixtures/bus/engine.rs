@@ -35,6 +35,16 @@ fn process_with_window(f: &Fixture, mode: &str, window: usize) -> PreparedCatalo
         major: 1
         revision: 1
         schema_sha256: "{}"
+    - point: engine.context/build
+      topology: exclusive
+      mode: {mode}
+      streams: true
+      contract:
+        namespace: engine.context
+        operation: build
+        major: 1
+        revision: 1
+        schema_sha256: "{}"
     - point: engine.test/records
       topology: exclusive
       mode: {mode}
@@ -47,15 +57,34 @@ fn process_with_window(f: &Fixture, mode: &str, window: usize) -> PreparedCatalo
         schema_sha256: "{}"
 "#,
         hex::encode(spec.schema_sha256),
+        hex::encode(crate::app::engine_modules::wire::context_build().schema_sha256),
         hex::encode([7; 32])
     );
     let script = format!(
-        "{}\nconst WINDOW = {window}, MODE = {mode:?}, MARKER = {:?};\n{}",
-        include_str!("../../../../../bundle/shared/hya-bus-process/engine.gen.ts"),
+        "const WINDOW = {window}, MODE = {mode:?}, MARKER = {:?};\n{}",
         f._dir.path().join("started"),
         include_str!("engine.ts")
     );
-    process_v2::js_bundle_catalog(PROCESS, "js-engine", &manifest, &script)
+    process_v2::js_bundle_with_assets(
+        PROCESS,
+        "js-engine",
+        &manifest,
+        &script,
+        &[
+            (
+                "engine.gen.ts",
+                include_str!("../../../../../bundle/shared/hya-bus-process/engine.gen.ts"),
+            ),
+            (
+                "engine.ts",
+                include_str!("../../../../../bundle/shared/hya-bus-process/engine.ts"),
+            ),
+            (
+                "context.ts",
+                include_str!("../../../../../bundle/shared/hya-bus-process/context.ts"),
+            ),
+        ],
+    )
 }
 
 async fn install(
@@ -498,3 +527,6 @@ async fn explicit_provider_wins_even_with_competing_contracts_and_after_upgrade(
 
 #[path = "record_streams.rs"]
 mod record_streams;
+
+#[path = "context.rs"]
+mod context;

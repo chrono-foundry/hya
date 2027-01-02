@@ -1,0 +1,125 @@
+syntax = "proto3";
+package hya.engine.context.v1;
+
+// Each item is a single length-delimited stream item. Large fields are
+// separate byte strings so a host can send slices of the rendered view.
+message BuildRequest {
+  message Begin {
+    string model = 1;
+    optional uint32 max_context = 2;
+    uint64 overhead_tokens = 3;
+    optional uint32 reserved_output_tokens = 4;
+    uint32 tool_count = 5;
+    uint32 unit_count = 6;
+    uint32 message_count = 7;
+  }
+  message Tool {
+    string name = 1;
+    string description = 2;
+    bytes input_schema_json = 3;
+    optional bytes output_schema_json = 4;
+  }
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    SUMMARY = 1;
+    HISTORY_TURN = 2;
+    ACTIVE_TURN = 3;
+    NOTICE = 4;
+  }
+  message Unit {
+    uint64 unit_ref = 1;
+    Kind kind = 2;
+    bool required = 3;
+    uint64 estimated_tokens = 4;
+    uint32 message_count = 5;
+  }
+  enum Origin {
+    ORIGIN_UNSPECIFIED = 0;
+    ORIGIN_SUMMARY = 1;
+    ORIGIN_USER = 2;
+    ORIGIN_STEERING = 3;
+    ORIGIN_ASSISTANT = 4;
+    ORIGIN_NOTICE = 5;
+  }
+  enum Role {
+    ROLE_UNSPECIFIED = 0;
+    USER = 1;
+    ASSISTANT = 2;
+    SYSTEM = 3;
+  }
+  message Layout {
+    Origin origin = 1;
+    Role role = 2;
+    uint32 batch = 3;
+    // One call-local reference per output_text part in order.
+    repeated uint64 result_refs = 4;
+  }
+  message Media {
+    string media_type = 1;
+    optional string filename = 2;
+  }
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    PENDING = 1;
+    RUNNING = 2;
+    COMPLETED = 3;
+    ERROR = 4;
+  }
+  message Call {
+    string name = 1;
+    State state = 2;
+    bytes input_json = 3;
+    optional bytes error_value_json = 4;
+    optional uint64 time_ms = 5;
+  }
+  message Empty {}
+  oneof item {
+    Begin begin = 1;
+    bytes system = 2;
+    Tool tool = 3;
+    Unit unit = 4;
+    Layout layout = 5;
+    Empty message = 6;
+    bytes text = 7;
+    bytes reasoning = 8;
+    Media media = 9;
+    bytes data = 10;
+    Call call = 11;
+    bytes output_text = 12;
+    bytes output_json = 13;
+    bytes error = 14;
+    Empty input_end = 15;
+  }
+}
+
+message BuildResponse {
+  message Limit {
+    uint64 result_ref = 1;
+    uint32 max_tokens = 2;
+  }
+  message Use {
+    uint64 unit_ref = 1;
+    repeated Limit limits = 2;
+  }
+  message Inject {
+    string text = 1;
+    repeated uint64 sources = 2;
+  }
+  enum Plan {
+    PLAN_UNSPECIFIED = 0;
+    PRESERVE = 1;
+    COMPOSE = 2;
+  }
+  message Result { Plan plan = 1; }
+  message Failed {}
+  oneof item {
+    Use use = 1;
+    Inject inject = 2;
+    Result result = 3;
+    Failed failed = 4;
+  }
+}
+
+service Context {
+  rpc Build(stream BuildRequest) returns (stream BuildResponse);
+}

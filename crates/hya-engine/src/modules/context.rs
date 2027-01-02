@@ -1,4 +1,4 @@
-use super::error::ModuleError;
+use super::error::{ModuleBinding, ModuleError};
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     Message, ModelRef, Part, Role, ToolPartState, ToolSchema, context::ReasoningReplayPolicy,
@@ -7,6 +7,10 @@ use serde_json::Value;
 
 /// Select a temporary model view. The host applies the plan before chat.params.
 pub trait ContextBuilder: Send + Sync {
+    fn binding(&self) -> Option<&ModuleBinding> {
+        None
+    }
+
     fn build<'a>(
         &'a self,
         input: &'a ContextInput<'_>,
@@ -14,6 +18,8 @@ pub trait ContextBuilder: Send + Sync {
 }
 
 pub struct ContextInput<'a> {
+    /// Absolute slot deadline, including any permitted local recovery.
+    pub deadline: Option<tokio::time::Instant>,
     pub model: &'a ModelRef,
     pub budget: ContextBudget,
     pub system: &'a str,

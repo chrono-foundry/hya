@@ -595,6 +595,18 @@ impl EngineHarness<'_> {
         account_selector: Option<String>,
         skip_transient_retry: bool,
     ) -> Result<BatchEventStream, ProviderError> {
+        if self
+            .tc
+            .modules
+            .context
+            .as_ref()
+            .and_then(|b| b.binding())
+            .is_some_and(|b| b.revoked.is_cancelled())
+        {
+            return Err(ProviderError::Encode(
+                "context builder grant revoked".into(),
+            ));
+        }
         let mut view = CompletionRequestView::new(req, model, reasoning)
             .with_body_cache(&mut self.s.request_bodies);
         if account_selector.is_some() {
@@ -1580,9 +1592,11 @@ impl Harness for EngineHarness<'_> {
                 .map(|route| rewrite_host::resolved_window(route, 0));
             let messages = if let Some(builder) = self.tc.modules.context.as_deref() {
                 let preempt = self.sampling_preempt();
+                let binding = builder.binding();
+                let limit = binding.map(|b| b.deadline(deadline::current().map(|d| d.remaining())));
                 let request = ContextRequest {
                     builder,
-                    identity: "embedded",
+                    deadline: limit,
                     projection: view.projection,
                     model: &self.model,
                     window,
@@ -1590,11 +1604,25 @@ impl Harness for EngineHarness<'_> {
                     system: &self.prompt.system,
                     tools: &tools,
                 };
-                let (messages, edits) = tokio::select! {
+                let result = tokio::select! {
                     biased;
                     () = self.tc.cancel.cancelled() => return Err(CoreError::Cancelled),
                     () = kernel::wait_preempt(preempt.as_ref()) => return Err(CoreError::Cancelled),
-                    result = self.s.transcript.build_context(request) => result.map_err(|e| CoreError::Invalid(format!("context builder: {e}")))?,
+                    result = self.s.transcript.build_context(request) => result,
+                };
+                let (messages, edits) = match (result, binding.zip(limit)) {
+                    (Ok(value), _) => value,
+                    (Err(error), Some((binding, limit)))
+                        if binding.may_fallback(error, limit) && !self.tc.cancel.is_cancelled() =>
+                    {
+                        // Preserve uses the same, still untouched transcript.
+                        let notice = binding.notice(self.session, "context", error, true);
+                        self.emit_batch(vec![notice]).await?;
+                        (self.s.transcript.take_messages(), None)
+                    }
+                    (Err(error), _) => {
+                        return Err(CoreError::Invalid(format!("context builder: {error}")));
+                    }
                 };
                 self.s.context_edits = edits;
                 messages

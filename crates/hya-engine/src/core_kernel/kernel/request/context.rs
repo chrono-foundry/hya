@@ -21,7 +21,7 @@ use std::{
 
 pub(crate) struct ContextRequest<'a> {
     pub builder: &'a dyn ContextBuilder,
-    pub identity: &'a str,
+    pub deadline: Option<tokio::time::Instant>,
     pub projection: &'a Projection,
     pub model: &'a ModelRef,
     pub window: Option<ModelWindow>,
@@ -37,7 +37,7 @@ impl RenderedTranscriptCache {
     ) -> Result<(Vec<Message>, Option<ContextEdits>), ModuleError> {
         let ContextRequest {
             builder,
-            identity,
+            deadline,
             projection,
             model,
             window,
@@ -139,6 +139,7 @@ impl RenderedTranscriptCache {
             begin = end;
         }
         let input = ContextInput {
+            deadline,
             model,
             system,
             tools,
@@ -153,6 +154,9 @@ impl RenderedTranscriptCache {
         let ContextPlan::Compose { items } = plan else {
             return Ok((self.take_messages(), None));
         };
+        let identity = builder
+            .binding()
+            .map_or("embedded", |b| b.provider.as_str());
         let order = validate(&units, items, identity)?;
         let user = turn.map(|i| self.messages[i].id());
         let (messages, edits) = compose(self.take_messages(), order);
