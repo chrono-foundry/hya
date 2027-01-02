@@ -677,3 +677,7 @@ async fn process_decide_accounts_for_the_whole_envelope() {
     let (refresh, _) = install(&f, &process(&f, "pure")).await;
     pressure_limits(&f, &refresh, PROCESS).await;
 }
+
+#[cfg(feature = "builtins")]
+#[path = "fold_cost.rs"]
+mod cost;

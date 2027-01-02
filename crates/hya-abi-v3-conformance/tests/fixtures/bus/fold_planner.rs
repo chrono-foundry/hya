@@ -35,11 +35,13 @@ pub(super) fn decide(data: &[u8]) -> Result<Vec<u8>, CallError> {
         Some("fail-decide") => return Err(STATUS_INTERNAL.into()),
         Some("bad-decide") => None,
         Some("zero") => Some(0),
+        Some("benchmark") => Some(u64::from(w.effective_tokens) * 4 / 5),
         _ => Some(u64::from(w.effective_tokens) * 7 / 10),
     };
     Ok(DecideResponse {
         compact_above,
-        checkpoint_at: None,
+        checkpoint_at: (opts["mode"] == "benchmark")
+            .then(|| (u64::from(w.effective_tokens) * 3).div_ceil(5)),
     }
     .encode_to_vec())
 }
@@ -81,6 +83,13 @@ pub(super) fn plan(input: &Input) -> Result<Decision, CallError> {
         }))
     };
     match mode {
+        "benchmark" if input.attempts.is_empty() => {
+            return Ok(Decision::NeedSummary(res::NeedSummary {
+                cut_ref: initial.cut_ref,
+                system: opts["prefix"][0].as_str().ok_or(INVALID)?.into(),
+                user: opts["prefix"][1].as_str().ok_or(INVALID)?.into(),
+            }));
+        }
         "fail" => return Err(STATUS_INTERNAL.into()),
         "invalid" => return Ok(Decision::Fold(res::Fold::default())),
         "dup" => users.push(first.info.message_ref),
@@ -97,7 +106,7 @@ pub(super) fn plan(input: &Input) -> Result<Decision, CallError> {
         "twice" if input.attempts.len() == 1 && input.attempts[0].text.is_none() => {
             return ask(last.cut_ref);
         }
-        "once" | "twice" | "large-prompt" => {
+        "once" | "twice" | "large-prompt" | "benchmark" => {
             let attempt = input.attempts.last().ok_or(INVALID)?;
             if attempt.text.as_deref() != Some("paid") {
                 return Err(INVALID.into());

@@ -166,6 +166,11 @@ async function plan(i: FoldInput): Promise<FoldDecision> {
     case "dup": users.push(row.message_ref); break;
     case "paid-none": case "none": return "no_change";
     case "repeat": return ask(initial.cut_ref);
+    case "benchmark":
+      if (!i.attempts.length) return { need_summary: cut.cut_ref, system: prefix[0], user: prefix[1] };
+      check(i.attempts[0].text === "paid");
+      summary = "generated";
+      break;
     case "once": case "twice": case "large-prompt":
       if (mode === "twice" && i.attempts.length === 1 && !i.attempts[0].text) return ask(last.cut_ref);
       check(i.attempts.at(-1)?.text === "paid");
@@ -276,7 +281,9 @@ await bus.serve({
       check(input.model && input.used >= input.overhead_tokens);
       const { mode } = foldOptions(input.options_json);
       if (mode === "fail-decide") throw BusRpcError.fromBusStatus(13, "private diagnostic");
-      const limit = mode === "zero" ? 0n : BigInt(input.window.effective_tokens) * 7n / 10n;
+      const window = BigInt(input.window.effective_tokens);
+      if (mode === "benchmark") return { payload_base64: thresholds(window * 4n / 5n, (window * 3n + 4n) / 5n).toString("base64") };
+      const limit = mode === "zero" ? 0n : window * 7n / 10n;
       return { payload_base64: mode === "bad-decide" ? "" : thresholds(limit).toString("base64") };
     }
     if (p.exact?.schema_sha256 !== RETRY_DECIDE.schema_sha256) throw BusRpcError.fromBusStatus(7, "wrong contract");
