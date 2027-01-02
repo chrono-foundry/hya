@@ -16,6 +16,7 @@ use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Rout
 use hya_bus::bus::{AcceptBusStreamRequest, AcceptBusStreamResponse};
 use hya_bus::dispatch::bundle::service;
 
+mod continuation;
 mod decision_streams;
 mod fold_planner;
 mod reasoning;
@@ -58,6 +59,16 @@ impl BundleAuthor for Decisions {
             "reasoning",
             false,
             [hya_bus::engine::reasoning_resolve()],
+        );
+        bus::offer(
+            &mut desc,
+            10,
+            "continuation",
+            false,
+            [
+                hya_bus::engine::continuation_after_round(),
+                hya_bus::engine::continuation_after_turn(),
+            ],
         );
         decision_streams::describe(&mut desc);
         desc
@@ -141,6 +152,12 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Decisions {
             }
             8 if msg.exact == Some(hya_bus::engine::reasoning_resolve()) => {
                 reasoning::resolve(&msg.payload)?
+            }
+            10 if msg.exact == Some(hya_bus::engine::continuation_after_round()) => {
+                continuation::round(&msg.payload)?
+            }
+            10 if msg.exact == Some(hya_bus::engine::continuation_after_turn()) => {
+                continuation::turn(&msg.payload)?
             }
             4 if msg.exact == Some(hya_bus::engine::compaction_decide()) => {
                 fold_planner::decide(&msg.payload)?

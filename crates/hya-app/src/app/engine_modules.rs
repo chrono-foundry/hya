@@ -2,6 +2,7 @@
 //! or an operation handle. The implementation receives its typed decision input.
 mod compaction;
 mod context;
+mod continuation;
 mod reasoning;
 mod routing;
 mod tools;
@@ -21,8 +22,8 @@ use hya_bus_host::load::process_bus::{
 };
 use hya_domain::domain::SessionId;
 use hya_engine::modules::{
-    EngineModules, ModuleBinding, ModuleError, RetryDecision, RetryFailureClass, RetryInput,
-    RetryPhase, RetryPolicy,
+    Continuation, EngineModules, ModuleBinding, ModuleError, RetryDecision, RetryFailureClass,
+    RetryInput, RetryPhase, RetryPolicy,
 };
 use prost::Message;
 use serde_json::Value;
@@ -102,6 +103,7 @@ impl Grants {
             let injected = match slot {
                 ModuleSlot::Compaction => defaults.compaction.is_some(),
                 ModuleSlot::Context => defaults.context.is_some(),
+                ModuleSlot::Continuation => defaults.continuation.is_some(),
                 ModuleSlot::Retry => defaults.retry.is_some(),
                 ModuleSlot::Model => defaults.model.is_some(),
                 ModuleSlot::Fallback => defaults.fallback.is_some(),
@@ -196,6 +198,46 @@ impl Grants {
                         Arc::make_mut(&mut table).context = Some(Arc::new(rpc));
                     }
                 }
+                ModuleSlot::Continuation => {
+                    let round = publication
+                        .bind_pure(id, &wire::continuation_after_round())
+                        .map_err(|e| format!("{} (after_round)", problem(e)))?;
+                    let turn = publication
+                        .bind_pure(id, &wire::continuation_after_turn())
+                        .map_err(|e| format!("{} (after_turn)", problem(e)))?;
+                    if !round.same_instance(&turn) {
+                        return Err(problem(Error::Incompatible));
+                    }
+                    if let Some(root) = root {
+                        let answer_tail =
+                            config.grants.allows(id, official, ContentScope::AnswerTail);
+                        let revoked = self
+                            .acquire(
+                                &config.grants,
+                                id,
+                                official,
+                                answer_tail.then_some(ContentScope::AnswerTail),
+                            )
+                            .map_err(problem)?;
+                        let rpc = ContinuationRpc {
+                            round: Unary {
+                                operation: round,
+                                root,
+                                binding: policy.binding(
+                                    id,
+                                    revoked,
+                                    Duration::from_millis(1500),
+                                    1024,
+                                ),
+                            },
+                            turn,
+                        };
+                        Arc::make_mut(&mut table).continuation = Some(Continuation {
+                            policy: Arc::new(rpc),
+                            answer_tail,
+                        });
+                    }
+                }
                 ModuleSlot::Tools => {
                     let spec = wire::tools_select();
                     let operation = publication.bind_pure(id, &spec).map_err(problem)?;
@@ -251,6 +293,11 @@ fn json(value: &Value) -> Result<Vec<u8>, Error> {
 async fn send(io: &mut Items<'_>, tag: u8, message: impl Message) -> Result<(), Error> {
     io.encode(tag, message.encoded_len(), |buf| message.encode_raw(buf))
         .await
+}
+
+struct ContinuationRpc {
+    round: Unary,
+    turn: BoundOperation,
 }
 
 struct ExternalCompaction {
@@ -330,15 +377,22 @@ impl Unary {
         request: impl Message,
         remaining: Option<Duration>,
     ) -> Result<T, ModuleError> {
+        self.call_on(&self.operation, request, remaining).await
+    }
+
+    async fn call_on<T: Message + Default>(
+        &self,
+        operation: &BoundOperation,
+        request: impl Message,
+        remaining: Option<Duration>,
+    ) -> Result<T, ModuleError> {
         let deadline = self.binding.deadline(remaining);
         let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mono =
             monotonic_ns().saturating_add(u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX));
         self.check(deadline)?;
         let payload = request.encode_to_vec();
-        let call = self
-            .operation
-            .invoke(self.root, self.binding.revoked.clone(), mono, payload);
+        let call = operation.invoke(self.root, self.binding.revoked.clone(), mono, payload);
         let reply = tokio::time::timeout_at(deadline, call)
             .await
             .map_err(|_| ModuleError::Timeout)?

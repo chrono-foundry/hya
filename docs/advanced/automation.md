@@ -90,6 +90,16 @@ This run cannot resume with `-c` or `-s`. Files the agent creates or changes in 
 
 </div>
 
+### Continuing a headless run
+
+By default Hya reminds the lead about unfinished work and waits for finite
+background jobs. A user-selected [continuation policy](../reference/configuration.md#continuation)
+can end the run early. Hya reports unfinished work, missing outputs, skipped
+waits and possible incomplete answers on stderr. This warning leaves the
+assistant answer and JSON output unchanged. Check the requested outputs
+before treating the run as complete. Ready job notices are delivered first,
+and the usual job cleanup at exit still applies.
+
 ### Set a time budget
 
 Use `--time-budget <SECS>` to limit wall-clock time. Hya sends wrap-up notices as the deadline approaches and limits individual shell commands. This example allows five minutes.
@@ -103,7 +113,7 @@ hya exec --ephemeral --time-budget 300 "Run the test suite and report any flaky 
 
 With a time budget, Hya tracks absolute paths mentioned in the prompt that do not exist at startup. For example, if you ask it to save a file as `/app/model.xml`, it checks for that path before finishing.
 
-If files are missing, Hya lists them and asks the model to create the requested outputs. The model can explain that a path was only an example. The run then ends after at most two more turns.
+By default, if files are missing, Hya lists them and asks the model to create the requested outputs. The model can explain that a path was only an example. The run then ends after at most two more turns.
 
 Relative paths and single-component paths such as `/health` are excluded. Without `--time-budget`, Hya skips this check.
 
@@ -127,7 +137,7 @@ for the tool's default and argument range.
 A `bash` call with `background: true` starts a
 [background job](../reference/tools-and-bundles.md#background-jobs) instead. When the lead
 would end the run while one of its finite background jobs is still running, `hya exec`
-waits for its notices and continues with another turn. Without a budget it waits for all
+normally waits for its notices and continues with another turn. Without a budget it waits for all
 finite jobs to finish. With `--time-budget` it waits until the final window begins, then
 stops any remaining finite jobs at exit. Use `background: true, service: true` to start a
 service that survives headless exit. It runs in its own process session, and `hya exec`

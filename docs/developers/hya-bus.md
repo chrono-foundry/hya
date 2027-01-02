@@ -234,6 +234,46 @@ when reached. A policy choice alone never rewrites a preference or emits a
 provider rejection. Probes, summary generation and standalone model calls
 keep their own effort handling.
 
+### Continuation
+
+Offer both pure unary operations on one instance at major 1, revision 1.
+Use `proto/hya/engine/continuation.proto`. Each request has an `EndContext`
+with the serving provider and base model, agent, depth, `STOP` or `LENGTH`,
+ending signal and budget stage. `NONE` is a valid signal. Answer text is
+absent by default. Even with an [`answer_tail` grant](../reference/configuration.md#continuation),
+only a single eligible visible text part from the last step can contribute.
+Hya checks the whole part before taking up to 200 trailing Unicode scalars.
+Reasoning, tool data, system messages, hook text and earlier steps stay out.
+
+- `engine.continuation/after_round` accepts `RoundEndInput` after an
+  incomplete step without pending tools, before the final window. It reports
+  visible text, reasoning evidence, `requests_used` and `requests_left`.
+  Answer with `RoundDecision`. `ROUND_FINISH` ends this phase.
+  `REQUEST_COMPLETION` adds a host prompt and makes a separately billed
+  request in the same turn. Empty answers with reasoning, length limits,
+  malformed tool markup, spurious summaries and announcements of a next
+  step share two requests per stretch without progress. Hya never executes
+  markup from the text. Complete answers and plain empty stops without
+  reasoning bypass this operation.
+- `engine.continuation/after_turn` accepts `TurnEndInput` only for a
+  headless lead. After `run.headless(TurnEnded)`, Hya combines work reported
+  by hooks, missing deliverables, the last step, job status, known tool
+  requests and reminder counts. Return a `TurnDecision` from `allowed`.
+  `TURN_FINISH` ends active continuation. The other choice is `REMIND` for
+  unfinished work, `WAIT_FOR_JOBS` for running finite jobs before the final
+  window, or `CHECK_COMPLETION` for a timed run with a known tool request,
+  no earlier check and more than two final windows left. The driver sends
+  at most 12 reminders without a time budget. It stops reminding after two
+  ignored prompts, or one in the final window.
+
+The host delivers ready job notices once at the waiting point and rechecks
+them before honoring an early finish. A wait consumes no policy timeout.
+A new choice after a wait uses the same turn end. Hya sends no RPC for a
+forced action. A zero, unknown or disallowed action fails validation.
+A driver error preserves the committed turn. Explicit user stop still
+dispatches `turn.stop` independently. A policy cannot cancel work, provide
+prompt text, set a delay or reopen a cancelled turn.
+
 ### Tool selection
 
 Offer the pure unary `engine.tools/select` (major 1, revision 1). Decode

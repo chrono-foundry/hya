@@ -51,15 +51,21 @@ fn process_variant(f: &Fixture, mode: &str, window: usize, fault: &str) -> Prepa
         (wire::model_select(), false),
         (wire::fallback_select(), false),
         (wire::reasoning_resolve(), false),
+        (wire::continuation_after_round(), false),
+        (wire::continuation_after_turn(), false),
         (wire::tools_select(), fault != "unary tools"),
         (wire::context_build(), true),
         (wire::compaction_decide(), false),
         (wire::compaction_plan(), true),
     ] {
-        if spec.operation == "plan" && fault == "missing plan" {
+        if (spec.operation == "plan" && fault == "missing plan")
+            || (spec.operation == "after_turn" && fault == "missing turn")
+        {
             continue;
         }
-        let digest = if spec.operation == "plan" && fault == "wrong plan" {
+        let digest = if (spec.operation == "plan" && fault == "wrong plan")
+            || (spec.operation == "after_round" && fault == "wrong round")
+        {
             hex::encode([0xaa; 32])
         } else {
             hex::encode(spec.schema_sha256)
@@ -559,12 +565,14 @@ async fn explicit_provider_wins_even_with_competing_contracts_and_after_upgrade(
 #[path = "record_streams.rs"]
 mod record_streams;
 
-#[path = "tools.rs"]
-mod tools;
+#[path = "continuation.rs"]
+mod continuation;
 #[path = "reasoning.rs"]
 mod reasoning;
 #[path = "routing.rs"]
 mod routing;
+#[path = "tools.rs"]
+mod tools;
 
 #[path = "context.rs"]
 mod context;

@@ -787,6 +787,9 @@
             },
             "tools": {
               "$ref": "#/$defs/EngineModule"
+            },
+            "continuation": {
+              "$ref": "#/$defs/EngineModule"
             }
           }
         },
@@ -813,6 +816,9 @@
               "$ref": "#/$defs/EnginePolicy"
             },
             "tools": {
+              "$ref": "#/$defs/EnginePolicy"
+            },
+            "continuation": {
               "$ref": "#/$defs/EnginePolicy"
             }
           }

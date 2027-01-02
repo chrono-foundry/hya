@@ -894,6 +894,13 @@ For [reasoning](hya-bus.md#reasoning), register the pure unary
 Use `reasoning::ReasoningInput` and `reasoning::ReasoningDecision`. Select
 an allowed label, or return the separate `Omit` arm when permitted.
 
+For [continuation](hya-bus.md#continuation), offer both
+`hya_bus::engine::continuation_after_round()` and
+`hya_bus::engine::continuation_after_turn()` on the same pure provider.
+Decode `RoundEndInput` or `TurnEndInput` from `hya_bus::engine::continuation`
+and return `RoundDecision` or `TurnDecision` respectively. ProcessBus
+providers use `CONTINUATION_AFTER_ROUND` and `CONTINUATION_AFTER_TURN`.
+
 For [tool selection](hya-bus.md#tool-selection), offer
 `hya_bus::engine::tools_select()` and use `tools::ToolSelectionInput` and
 `tools::ToolSelection` in `Execute`. To accept larger inputs, also enable

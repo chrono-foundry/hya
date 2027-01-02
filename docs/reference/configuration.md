@@ -399,6 +399,7 @@ Hya checks every selection at startup. A missing, disabled, scoped or incompatib
 | --- | --- | ---: | ---: |
 | `compaction` | Automatic pressure thresholds and a plan for folding earlier history. Requires the `history` grant. | 120000 ms | 8388608 bytes |
 | `context` | The authorized model view, including system, tool schemas, rendered history and attachments. Preserve or compose a temporary request. Requires the `context` grant. | 30000 ms | 8388608 bytes |
+| `continuation` | Decide whether to ask for another answer step or continue a headless run. Optional `answer_tail` grant. | 1500 ms | 1024 bytes |
 | `model` | Choose one of two or more eligible models in a role for this turn. | 1500 ms | 1024 bytes |
 | `fallback` | Choose an eligible untried model after an opening failure, or stop switching. | 1500 ms | 1024 bytes |
 | `reasoning` | Select an authorized default for the actual model or leave the field out. | 1500 ms | 1024 bytes |
@@ -406,6 +407,30 @@ Hya checks every selection at startup. A missing, disabled, scoped or incompatib
 | `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1500 ms | 1024 bytes |
 
 Each slot accepts a positive `timeout_ms` and `max_output_bytes`. Turn time and transport limits still apply. The retry delay itself runs under the turn deadline. The default `on_failure = "error"` ends the operation on failure. A failed retry policy preserves the original model error. With `"builtin"`, Hya can recompute a failed decision once on the same input while time and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+
+#### Continuation
+
+```toml
+[engine.modules]
+continuation = "acme/finish"
+
+[engine.module_policy.continuation]
+on_failure = "builtin"
+```
+
+A [continuation policy](../developers/hya-bus.md#continuation) can ask the
+model to finish an incomplete response in the same turn. Each extra request
+incurs its own usage. In `hya exec` it can also choose whether to remind the
+lead, wait for a finite job or check completion, whenever Hya offers that
+choice. Hya supplies the prompts, applies the limits and delivers ready job
+notices. An early exit can leave work unfinished. Check stderr for the reasons.
+
+By default the policy gets structured signals only. The optional
+[content grant](#access-to-conversation-content) `answer_tail` allows up to
+200 Unicode characters from the final visible step. Hya omits the field
+unless it can recognize a single plain-text answer made up of supported
+English or Chinese progress phrases. Removing the grant cancels in-flight
+decisions and invalidates the affected binding.
 
 #### Tool selection
 

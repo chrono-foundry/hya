@@ -1,5 +1,11 @@
 # 5.0.0 (major)
 
+- Offer `engine.continuation/after_round` and `engine.continuation/after_turn`
+  together with `continuation_after_round()` and `continuation_after_turn()`
+  from `hya_bus::engine`. Use the `continuation` messages for separate
+  completion and headless decisions. Process bundles can import
+  `CONTINUATION_AFTER_ROUND` and `CONTINUATION_AFTER_TURN`.
+
 - Offer `engine.tools/select` using `hya_bus::engine::tools_select()` with
   the `tools` messages. Return `Preserve` or a set of request-local references.
   An optional stream on the same provider accepts larger candidate lists via

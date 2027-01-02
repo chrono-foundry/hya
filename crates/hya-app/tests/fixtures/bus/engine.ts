@@ -1,5 +1,5 @@
 import { decideInput, thresholds, servePlan, type FoldInput, type FoldDecision } from "./compaction";
-import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, RETRY_DECIDE, MODEL_SELECT, FALLBACK_SELECT, REASONING_RESOLVE, TOOLS_SELECT } from "./engine.gen";
+import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, CONTINUATION_AFTER_ROUND, CONTINUATION_AFTER_TURN, RETRY_DECIDE, MODEL_SELECT, FALLBACK_SELECT, REASONING_RESOLVE, TOOLS_SELECT } from "./engine.gen";
 import { toolInput, selection, serveTools, type ToolInput, type Selection } from "./tools";
 import { ContextService, type ContextInput, type ContextPlan, type Unit } from "./context";
 import { check, DecisionStream, Fields, proto } from "./engine";
@@ -20,6 +20,11 @@ const mounts = declareMounts([
   { point: "engine.fallback/select", topology: "exclusive", mode: MODE, contract: FALLBACK_SELECT },
   { point: "engine.tools/select", topology: "exclusive", mode: MODE, supports_stream: fault !== "unary tools", contract: TOOLS_SELECT },
   { point: "engine.reasoning/resolve", topology: "exclusive", mode: MODE, contract: REASONING_RESOLVE },
+  { point: "engine.continuation/after_round", topology: "exclusive", mode: MODE,
+    contract: fault === "wrong round" ? { ...CONTINUATION_AFTER_ROUND, schema_sha256: "aa".repeat(32) } : CONTINUATION_AFTER_ROUND },
+  ...fault === "missing turn" ? [] : [{
+    point: "engine.continuation/after_turn", topology: "exclusive" as const, mode: MODE, contract: CONTINUATION_AFTER_TURN,
+  }],
   { point: "engine.retry/decide", topology: "exclusive", mode: MODE, contract: RETRY_DECIDE },
 ]);
 
@@ -312,6 +317,35 @@ await bus.serve({
       if (fault === "unary tools") await Bun.write(MARKER, input.model);
       const reply = input.model === "missing" ? Buffer.alloc(0) : selection(select(input, false));
       return { payload_base64: reply.toString("base64") };
+    }
+    const round = p.exact?.schema_sha256 === CONTINUATION_AFTER_ROUND.schema_sha256;
+    if (round || p.exact?.schema_sha256 === CONTINUATION_AFTER_TURN.schema_sha256) {
+      const r = new Fields(Buffer.from(p.payload_base64!, "base64")), c = new Fields(r.bytes(1));
+      const model = c.text(5), signal = c.number(2);
+      check(c.text(4) && model && c.text(6) && c.number(1) && c.number(3));
+      if ((model === "tail" && signal === 5) || model === "late-round" || model === "late-turn")
+        check(c.text(8) === "Now let me check the tests.");
+      else check(!c.has(8));
+      const stage = round ? "round" : "turn";
+      if (model === "late-" + stage) {
+        await Bun.write(MARKER, stage);
+        await Bun.sleep(750);
+      }
+      if (model === "fail-" + stage) throw BusRpcError.fromBusStatus(13, "private diagnostic");
+      let action: number;
+      if (round) {
+        check(r.number(4) + r.number(5) === 2 && r.number(5) && c.number(3) !== 4);
+        check(signal > 0 && signal < 6 && (signal === 2) === (c.number(1) === 2));
+        action = r.number(4) ? 1 : 2;
+      } else {
+        const allowed = r.longs(8).map(Number);
+        check(allowed.length === 2 && allowed[1] === 1 && allowed[0] >= 2 && allowed[0] <= 4);
+        action = model === "wrong-turn" ? 4 : allowed[0];
+      }
+      if (model === "exit" || model === "private" || model === "late-turn" && round) action = 1;
+      if (model === "zero-" + stage) action = 0;
+      if (model === "unknown-" + stage) action = 42;
+      return { payload_base64: proto([1, action]).toString("base64") };
     }
     if (p.exact?.schema_sha256 === REASONING_RESOLVE.schema_sha256) {
       const req = new Fields(Buffer.from(p.payload_base64!, "base64")), model = req.text(2);
