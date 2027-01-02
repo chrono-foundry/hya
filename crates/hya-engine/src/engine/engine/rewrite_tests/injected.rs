@@ -70,6 +70,21 @@ impl Compaction for Extract {
     }
 }
 
+fn engine(store: crate::store::SessionStore, provider: &Arc<FakeProvider>) -> SessionEngine {
+    let runtime = Arc::new(RuntimeRegistry::new(
+        ToolRegistry::default(),
+        Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default())).unwrap()),
+    ));
+    SessionEngine::new(
+        store,
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime,
+        PermissionPlane::new(PermissionPolicy::default()).0,
+        EventBus::default(),
+    )
+    .with_pure_context(true)
+}
+
 #[tokio::test]
 async fn replacement_and_builtin_share_cuts_and_replay_across_all_three_triggers() {
     for trigger in [
@@ -124,18 +139,10 @@ async fn replacement_and_builtin_share_cuts_and_replay_across_all_three_triggers
                     .with_price(ModelRef::new("fake"), price),
             );
             let dir = tempfile::tempdir().unwrap();
-            let runtime = Arc::new(RuntimeRegistry::new(
-                ToolRegistry::default(),
-                Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::default())).unwrap()),
-            ));
-            let eng = SessionEngine::new(
+            let eng = engine(
                 crate::store::SessionStore::connect_memory().await.unwrap(),
-                Arc::new(ProviderRouter::new().with(provider.clone())),
-                runtime,
-                PermissionPlane::new(PermissionPolicy::default()).0,
-                EventBus::default(),
-            )
-            .with_pure_context(true);
+                &provider,
+            );
             let eng = if injected {
                 eng.with_compaction(module.clone())
             } else {
@@ -255,4 +262,97 @@ async fn replacement_and_builtin_share_cuts_and_replay_across_all_three_triggers
             }
         }
     }
+}
+
+#[tokio::test]
+async fn child_and_root_folds_survive_reopen_fork_and_undo_without_the_planner() {
+    use crate::engine::RevertTarget;
+    use crate::store::SessionStore;
+    use session::TestTurn;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fold.db");
+    let path = db.to_str().unwrap();
+    let model = Arc::new(
+        FakeProvider::scripted_turns(
+            ["one", "two", "one", "two"]
+                .map(FakeStep::text_round)
+                .to_vec(),
+        )
+        .with_max_context(100_000),
+    );
+    let planner = Arc::new(Extract::default());
+    let spec = |parent| session::project(parent, "main", "fake", dir.path().to_string_lossy());
+    let agent = session::agent("main", "fake", dir.path().into());
+    let (root, child, saved) = {
+        let app = engine(SessionStore::connect(path).await.unwrap(), &model)
+            .with_compaction(planner.clone());
+        let root = app.create(spec(None)).await.unwrap();
+        let child = app.create(spec(Some(root))).await.unwrap();
+        for id in [root, child] {
+            for prompt in ["first", "second"] {
+                app.admit_ok(id, prompt.into()).await;
+                app.expect_stop(id, &agent).await;
+            }
+            app.summarize_session(id).await.unwrap();
+        }
+        (root, child, app.read_projection(child).await.unwrap())
+    };
+    assert_eq!(model.requests().len(), 4);
+    let builtin = Arc::new(
+        FakeProvider::scripted_turns(vec![
+            FakeStep::text_round("new answer"),
+            FakeStep::text_round("new summary"),
+        ])
+        .with_max_context(100_000),
+    );
+    let app = engine(SessionStore::connect(path).await.unwrap(), &builtin);
+    assert_eq!(saved, app.read_projection(child).await.unwrap());
+    assert_eq!(
+        saved,
+        Projection::from_events(&app.replay(child).await.unwrap())
+    );
+    let fork = app.create(spec(None)).await.unwrap();
+    app.copy_messages_to_session(fork, &saved, None)
+        .await
+        .unwrap();
+    let marker = |p: &Projection| super::summary(&super::compacted_messages(p)[0]);
+    for id in [root, child, fork] {
+        assert_eq!(
+            marker(&app.read_projection(id).await.unwrap()).as_deref(),
+            Some("excerpt first </summary>")
+        );
+    }
+    app.revert_session(root, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    let rejection = app.summarize_session(root).await.unwrap_err();
+    assert!(rejection.to_string().contains("revert is pending"));
+    app.unrevert_session(root).await.unwrap();
+    assert_eq!(
+        marker(&app.read_projection(root).await.unwrap()),
+        marker(&saved)
+    );
+    assert!(builtin.requests().is_empty());
+    app.admit_ok(child, "third".into()).await;
+    app.expect_stop(child, &agent).await;
+    app.summarize_session(child).await.unwrap();
+    let live = app.read_projection(child).await.unwrap();
+    assert_eq!(marker(&live).as_deref(), Some("new summary"));
+    assert_eq!(
+        live,
+        Projection::from_events(&app.replay(child).await.unwrap())
+    );
+    assert_eq!(
+        marker(&app.read_projection(fork).await.unwrap()),
+        marker(&saved)
+    );
+    let calls = builtin.requests();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].tools.is_empty());
+    assert!(calls[1].messages.iter().any(|m| matches!(m,Message::User { parts, .. } if parts.iter().any(|p|matches!(p,Part::Text {text,..} if text.contains("excerpt first </summary>"))))));
+    assert_eq!(
+        *planner.0.lock().unwrap(),
+        [FoldTrigger::Manual, FoldTrigger::Manual]
+    );
 }

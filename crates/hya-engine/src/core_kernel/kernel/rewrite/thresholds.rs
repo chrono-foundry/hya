@@ -273,3 +273,33 @@ async fn zero_is_a_real_threshold_and_an_absent_checkpoint_disables_reminders() 
             .all(|(w, _, _)| w.physical_tokens.is_none())
     );
 }
+
+#[tokio::test]
+async fn manual_stops_at_first_native_marker_without_dispatching_the_remaining_chain() {
+    let (s, model) = (SessionId::new(), ModelRef::new("p/m"));
+    let log = MemLog(Mutex::default());
+    let (_, message) = seed_two_turns(s, &log);
+    let proj = log.snap();
+    let transcript = MemTranscript(model.clone());
+    let before = Arc::new(Stage::default());
+    let after = Arc::new(Stage::default());
+    let cx = RewriteCtx {
+        window: Some(model_window(100_000, true)),
+        models: Some(&FakeSummarizer(Some("native".into()))),
+        ..context(s, message, &model, &proj, &log, &transcript)
+    };
+    assert!(
+        rewrite_now(
+            cx,
+            &[before.clone(), Arc::new(NativeRewriter), after.clone()]
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(before.pressure.lock().unwrap()[0].unwrap().threshold, 0);
+    assert!(after.pressure.lock().unwrap().is_empty());
+    let result = log.snap();
+    let visible = compacted_messages(&result);
+    assert_eq!(summary(&visible[0]).as_deref(), Some("native"));
+    assert_eq!(visible.iter().filter(|m| m.role == Role::System).count(), 1);
+}
