@@ -894,6 +894,13 @@ For [reasoning](hya-bus.md#reasoning), register the pure unary
 Use `reasoning::ReasoningInput` and `reasoning::ReasoningDecision`. Select
 an allowed label, or return the separate `Omit` arm when permitted.
 
+For [tool selection](hya-bus.md#tool-selection), offer
+`hya_bus::engine::tools_select()` and use `tools::ToolSelectionInput` and
+`tools::ToolSelection` in `Execute`. To accept larger inputs, also enable
+streams on that mount and call `hya_bus::engine_stream::serve_tools(io, select)`
+in a worker. A ProcessBus provider uses `TOOLS_SELECT` and imports `toolInput`,
+`selection` and `serveTools` from `bundle/shared/hya-bus-process/tools.ts`.
+
 For [context construction](hya-bus.md#context-construction), use
 `hya_bus::engine::context_build()` with a pure stream mount. In the service
 start handler, call `hya_bus::engine_stream::context::Cache::start(ctx)?` once.

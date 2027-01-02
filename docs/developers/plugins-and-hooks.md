@@ -586,6 +586,13 @@ A policy's explicit stop skips the hook, even for the last alternative.
 
 The chain runs once after the context builder and tool feedback. Each patch sees the previous edits within its scope. A failing hook leaves the last valid request available to the next hook. A `full_history` patch can remove or replace the current input. The final request still needs a message. User parts must be text or media. Each assistant tool call must have a unique call ID within its batch and a completed or failed outcome. Hya rejects malformed history before sending it to the model. Tool permissions, preview ranking and replay still use the original user input.
 
+With a [tool selector](hya-bus.md#tool-selection), a `tools` patch can only
+remove optional declarations from the list this hook received. Keep every
+remaining declaration unchanged and in order. A patch that restores an earlier
+removal, changes a schema or drops a required tool loses its entire `tools`
+edit. Valid edits to other fields still apply. The system prompt passed to
+these hooks omits tool guidance. Hya adds it once using the final list.
+
 By default, `chat.params` sends `scope: "params_only"` so system-prompt and sampling tweaks don't copy long transcripts over stdio. Request a wider scope only when needed:
 
 | `scope` | Included fields in `request` | Frame cap |

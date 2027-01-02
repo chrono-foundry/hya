@@ -51,3 +51,13 @@ await service.serve(stream, input => {
 ```
 
 The SDK supplies a complete input on every call. Treat tools and parts as immutable. Return `"preserve"` or `{ compose: [...] }`. An item is `{ use: unit_ref, limits?: [{ result_ref, max_tokens }] }` or `{ inject: string, sources?: bigint[] }`. Use the current input's `bigint` references. The full protocol and authorization rules are in [Context construction](../../../docs/developers/hya-bus.md#context-construction).
+
+### Tool selection
+
+Use `TOOLS_SELECT` from `engine.gen.ts` with `tools.ts`, `engine.ts` and
+`process.ts`. In the pure unary handler, use
+`selection(select(toolInput(Buffer.from(p.payload_base64!, "base64")))).toString("base64")`
+for `payload_base64`. The selector receives the full candidate list and returns
+`"preserve"` or an array of unique numeric `tool_ref` values. To support large
+catalogs, declare streams on that mount and return `serveTools(stream, select)`
+in `streamOpen` after matching the same contract. The helper accepts the stream.

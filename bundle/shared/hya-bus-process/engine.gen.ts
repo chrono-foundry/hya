@@ -10,3 +10,6 @@ export const REASONING_RESOLVE = {"namespace":"engine.reasoning","operation":"re
 export const RETRY_DECIDE = {"namespace":"engine.retry","operation":"decide","major":1,"revision":1,"schema_sha256":"2d7fbcd0dc1880f8d3a27e715d3f0bc8f255f350afd7eb81e174a68c5904fb0e"} as const;
 export const MODEL_SELECT = {"namespace":"engine.model","operation":"select","major":1,"revision":1,"schema_sha256":"c4125cf2b017e615c96857621fba194026fd8c63c4e3ec35617756a49a30becd"} as const;
 export const FALLBACK_SELECT = {"namespace":"engine.fallback","operation":"select","major":1,"revision":1,"schema_sha256":"4a098570a4ab2bfcf65cb554f799ba58fc1f9ba2667deb38a4db45c8652d344d"} as const;
+export const TOOLS_SELECT_REQUEST_TAG = {"input":1} as const;
+export const TOOLS_SELECT_RESPONSE_TAG = {"decision":1} as const;
+export const TOOLS_SELECT = {"namespace":"engine.tools","operation":"select","major":1,"revision":1,"schema_sha256":"854875dd0ab684aa7935c1e3519e62deb0591d461baa0011ad737f35c1dc4ffc"} as const;

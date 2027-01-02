@@ -1,5 +1,6 @@
 import { decideInput, thresholds, servePlan, type FoldInput, type FoldDecision } from "./compaction";
-import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, RETRY_DECIDE, MODEL_SELECT, FALLBACK_SELECT, REASONING_RESOLVE } from "./engine.gen";
+import { COMPACTION_DECIDE, COMPACTION_PLAN, CONTEXT_BUILD, RETRY_DECIDE, MODEL_SELECT, FALLBACK_SELECT, REASONING_RESOLVE, TOOLS_SELECT } from "./engine.gen";
+import { toolInput, selection, serveTools, type ToolInput, type Selection } from "./tools";
 import { ContextService, type ContextInput, type ContextPlan, type Unit } from "./context";
 import { check, DecisionStream, Fields, proto } from "./engine";
 import { BusRpcError, ProcessBus, declareMounts, sendFrame } from "./process";
@@ -17,6 +18,7 @@ const mounts = declareMounts([
     contract: { namespace: "engine.test", operation: "records", major: 1, revision: 1, schema_sha256: "07".repeat(32) } },
   { point: "engine.model/select", topology: "exclusive", mode: MODE, contract: MODEL_SELECT },
   { point: "engine.fallback/select", topology: "exclusive", mode: MODE, contract: FALLBACK_SELECT },
+  { point: "engine.tools/select", topology: "exclusive", mode: MODE, supports_stream: fault !== "unary tools", contract: TOOLS_SELECT },
   { point: "engine.reasoning/resolve", topology: "exclusive", mode: MODE, contract: REASONING_RESOLVE },
   { point: "engine.retry/decide", topology: "exclusive", mode: MODE, contract: RETRY_DECIDE },
 ]);
@@ -230,10 +232,36 @@ async function badFold(stream: import("./process").BusStream) {
   await io.finish();
 }
 
+function select(i: ToolInput, stream: boolean): Selection {
+  const c = i.candidates;
+  check(c.length);
+  switch (i.model) {
+    case "small":
+    case "bulk": {
+      const size = i.model === "small" ? 0 : 1600;
+      check(stream === !!size && i.provider === "p" && i.agent === "a" && i.depth === 2 &&
+        i.interactive && i.actions && i.code_mode === "shared" && i.window_tokens === (1n << 64n) - 1n);
+      check(c.length === 512 && c.every((v,j) => v.tool_ref === 123 + j && v.name === "tool_" + j &&
+        v.estimated_tokens === BigInt(j + 10) && Buffer.byteLength(v.description) === size &&
+        (!size || v.description.endsWith("尾"))));
+      return c.map(v => v.tool_ref).reverse();
+    }
+    case "bad": return [c[0].tool_ref, c[0].tool_ref];
+    case "empty": return [];
+    case "zero": return [0];
+    case "unknown": return [4294967295];
+    case "fail": throw BusRpcError.fromBusStatus(13, "private diagnostic");
+    case "preserve": return "preserve";
+    default: return c.filter(v => v.name === "read").map(v => v.tool_ref);
+  }
+}
+
 await bus.serve({
   async streamOpen(stream, p) {
     if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point || p.metadata != null)
       throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    if (p.exact?.schema_sha256 === TOOLS_SELECT.schema_sha256)
+      return serveTools(stream, i => select(i, true));
     if (p.exact?.schema_sha256 === COMPACTION_PLAN.schema_sha256)
       return fault ? badFold(stream) : servePlan(stream, plan);
     if (fault && p.exact?.schema_sha256 === CONTEXT_BUILD.schema_sha256) return malformed(stream);
@@ -279,6 +307,12 @@ await bus.serve({
   invoke: async (p) => {
     if (p.session || p.stack_cursor != null || p.host_capability || p.mount_point)
       throw BusRpcError.fromBusStatus(7, "unexpected scope");
+    if (p.exact?.schema_sha256 === TOOLS_SELECT.schema_sha256) {
+      const input = toolInput(Buffer.from(p.payload_base64!, "base64"));
+      if (fault === "unary tools") await Bun.write(MARKER, input.model);
+      const reply = input.model === "missing" ? Buffer.alloc(0) : selection(select(input, false));
+      return { payload_base64: reply.toString("base64") };
+    }
     if (p.exact?.schema_sha256 === REASONING_RESOLVE.schema_sha256) {
       const req = new Fields(Buffer.from(p.payload_base64!, "base64")), model = req.text(2);
       check(req.text(1) && req.text(3) && req.number(4) && req.number(5) && req.number(11) && req.list(10).length);

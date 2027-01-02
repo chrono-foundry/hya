@@ -4,6 +4,7 @@ mod compaction;
 mod context;
 mod reasoning;
 mod routing;
+mod tools;
 #[rustfmt::skip]
 pub(super) mod wire;
 
@@ -105,6 +106,7 @@ impl Grants {
                 ModuleSlot::Model => defaults.model.is_some(),
                 ModuleSlot::Fallback => defaults.fallback.is_some(),
                 ModuleSlot::Reasoning => defaults.reasoning.is_some(),
+                ModuleSlot::Tools => defaults.tools.is_some(),
             };
             if injected {
                 return Err(format!(
@@ -194,6 +196,28 @@ impl Grants {
                         Arc::make_mut(&mut table).context = Some(Arc::new(rpc));
                     }
                 }
+                ModuleSlot::Tools => {
+                    let spec = wire::tools_select();
+                    let operation = publication.bind_pure(id, &spec).map_err(problem)?;
+                    let stream = match publication.bind_pure_stream(id, &spec) {
+                        Ok(stream) if operation.same_instance(&stream) => Some(stream),
+                        Ok(_) => return Err(problem(Error::Incompatible)),
+                        Err(Error::Unsupported) => None,
+                        Err(e) => return Err(problem(e)),
+                    };
+                    if let Some(root) = root {
+                        let revoked = self
+                            .acquire(&config.grants, id, official, None)
+                            .map_err(problem)?;
+                        let policy = Unary {
+                            operation,
+                            root,
+                            binding: policy.binding(id, revoked, Duration::from_secs(5), 1 << 20),
+                        };
+                        Arc::make_mut(&mut table).tools =
+                            Some(Arc::new(Selector { policy, stream }));
+                    }
+                }
                 ModuleSlot::Reasoning => {
                     if let Some(rpc) = unary(&wire::reasoning_resolve())? {
                         Arc::make_mut(&mut table).reasoning = Some(rpc);
@@ -242,6 +266,11 @@ struct Streaming {
     binding: ModuleBinding,
 }
 
+struct Selector {
+    policy: Unary,
+    stream: Option<BoundStream>,
+}
+
 struct Unary {
     operation: BoundOperation,
     root: SessionId,
@@ -286,6 +315,16 @@ impl ModulePolicy {
 }
 
 impl Unary {
+    fn check(&self, deadline: tokio::time::Instant) -> Result<(), ModuleError> {
+        if self.binding.revoked.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ModuleError::Timeout);
+        }
+        Ok(())
+    }
+
     async fn call<T: Message + Default>(
         &self,
         request: impl Message,
@@ -295,14 +334,11 @@ impl Unary {
         let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mono =
             monotonic_ns().saturating_add(u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX));
-        let revoked = &self.binding.revoked;
-        if revoked.is_cancelled() {
-            return Err(ModuleError::Cancelled);
-        }
+        self.check(deadline)?;
         let payload = request.encode_to_vec();
         let call = self
             .operation
-            .invoke(self.root, revoked.clone(), mono, payload);
+            .invoke(self.root, self.binding.revoked.clone(), mono, payload);
         let reply = tokio::time::timeout_at(deadline, call)
             .await
             .map_err(|_| ModuleError::Timeout)?
@@ -311,12 +347,7 @@ impl Unary {
             return Err(ModuleError::InvalidDecision);
         }
         let result = T::decode(reply.as_slice()).map_err(|_| ModuleError::InvalidDecision)?;
-        if revoked.is_cancelled() {
-            return Err(ModuleError::Cancelled);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(ModuleError::Timeout);
-        }
+        self.check(deadline)?;
         Ok(result)
     }
 }

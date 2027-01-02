@@ -1,5 +1,11 @@
 # 5.0.0 (major)
 
+- Offer `engine.tools/select` using `hya_bus::engine::tools_select()` with
+  the `tools` messages. Return `Preserve` or a set of request-local references.
+  An optional stream on the same provider accepts larger candidate lists via
+  `engine_stream::serve_tools`. Process providers can use `toolInput`,
+  `selection` and `serveTools` from `tools.ts`.
+
 - Offer `engine.reasoning/resolve` with `hya_bus::engine::reasoning_resolve()`
   and the `reasoning` messages to choose an allowed default. Use the
   canonical label `none` for explicit disablement or the separate `omit` arm

@@ -26,6 +26,20 @@ async fn read<T: Message + Default>(io: &mut DecisionStream<'_>, tag: u8) -> Res
     T::decode(data.as_ref()).map_err(|_| INVALID.into())
 }
 
+/// Answer one tools/select stream with the same decision as unary Execute.
+pub async fn serve_tools(
+    mut io: DecisionStream<'_>,
+    select: impl FnOnce(
+        crate::engine::tools::ToolSelectionInput,
+    ) -> Result<crate::engine::tools::ToolSelection, CallError>,
+) -> Result<(), CallError> {
+    use crate::engine::tools::{select_request_tag, select_response_tag};
+    let input = read(&mut io, select_request_tag::INPUT).await?;
+    io.message(select_response_tag::DECISION, &select(input)?)
+        .await?;
+    io.finish().await
+}
+
 fn text(data: Vec<u8>) -> Result<String, CallError> {
     String::from_utf8(data).map_err(|_| INVALID.into())
 }

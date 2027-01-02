@@ -7,6 +7,7 @@ use hya_bus::engine::{
         retry_response::{Decision, RetryAfter, Stop},
     },
     retry_decide,
+    tools::ToolSelectionInput,
 };
 use hya_bus::status::*;
 use hya_bus::wire::handshake::DescribeResponse;
@@ -19,6 +20,7 @@ mod decision_streams;
 mod fold_planner;
 mod reasoning;
 mod routing;
+mod tool_selection;
 use decision_streams::Decisions;
 
 impl BundleAuthor for Decisions {
@@ -131,6 +133,11 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Decisions {
             }
             7 if msg.exact == Some(hya_bus::engine::fallback_select()) => {
                 routing::fallback(&msg.payload)?
+            }
+            9 if msg.exact == Some(hya_bus::engine::tools_select()) => {
+                let input = ToolSelectionInput::decode(msg.payload.as_slice())
+                    .map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                tool_selection::select(input, false)?.encode_to_vec()
             }
             8 if msg.exact == Some(hya_bus::engine::reasoning_resolve()) => {
                 reasoning::resolve(&msg.payload)?

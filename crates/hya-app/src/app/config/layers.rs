@@ -97,6 +97,7 @@ pub(crate) enum ModuleSlot {
     Fallback,
     Reasoning,
     Retry,
+    Tools,
 }
 
 impl ModuleSlot {
@@ -108,6 +109,7 @@ impl ModuleSlot {
             Self::Fallback => "fallback",
             Self::Reasoning => "reasoning",
             Self::Retry => "retry",
+            Self::Tools => "tools",
         }
     }
 }

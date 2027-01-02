@@ -65,6 +65,24 @@ impl<'a> Items<'a> {
         self.append(body).await
     }
 
+    /// One protobuf item assembled from borrowed fields. Only records
+    /// currently being sent need a contiguous allocation.
+    pub async fn segments<'b>(
+        &mut self,
+        tag: u8,
+        len: usize,
+        parts: impl IntoIterator<Item = &'b [u8]>,
+    ) -> Result<(), Error> {
+        self.append(&Self::header(tag, len)?).await?;
+        let mut written = 0;
+        for part in parts {
+            written += part.len();
+            self.append(part).await?;
+        }
+        debug_assert_eq!(written, len);
+        Ok(())
+    }
+
     async fn append(&mut self, mut data: &[u8]) -> Result<(), Error> {
         let cap = self.records.writer.record_bytes();
         if !self.sending.is_empty() {

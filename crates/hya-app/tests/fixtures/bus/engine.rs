@@ -51,6 +51,7 @@ fn process_variant(f: &Fixture, mode: &str, window: usize, fault: &str) -> Prepa
         (wire::model_select(), false),
         (wire::fallback_select(), false),
         (wire::reasoning_resolve(), false),
+        (wire::tools_select(), fault != "unary tools"),
         (wire::context_build(), true),
         (wire::compaction_decide(), false),
         (wire::compaction_plan(), true),
@@ -84,6 +85,10 @@ fn process_variant(f: &Fixture, mode: &str, window: usize, fault: &str) -> Prepa
             (
                 "engine.ts",
                 include_str!("../../../../../bundle/shared/hya-bus-process/engine.ts"),
+            ),
+            (
+                "tools.ts",
+                include_str!("../../../../../bundle/shared/hya-bus-process/tools.ts"),
             ),
             (
                 "compaction.ts",
@@ -554,6 +559,8 @@ async fn explicit_provider_wins_even_with_competing_contracts_and_after_upgrade(
 #[path = "record_streams.rs"]
 mod record_streams;
 
+#[path = "tools.rs"]
+mod tools;
 #[path = "reasoning.rs"]
 mod reasoning;
 #[path = "routing.rs"]

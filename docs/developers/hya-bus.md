@@ -234,6 +234,37 @@ when reached. A policy choice alone never rewrites a preference or emits a
 provider rejection. Probes, summary generation and standalone model calls
 keep their own effort handling.
 
+### Tool selection
+
+Offer the pure unary `engine.tools/select` (major 1, revision 1). Decode
+`ToolSelectionInput` from `proto/hya/engine/tools.proto`. The provider,
+base model, agent, depth, interaction and Actions flags, effective Code Mode and
+optional context capacity describe the request. The capacity is the whole
+window. Each optional candidate has an opaque nonzero `tool_ref`, displayed
+name, description and estimated cost including its input schema. The schema,
+history, arguments and tool results stay out of this call.
+
+Return `ToolSelection.Preserve` to keep the list or `Select` with a set of
+references from this call. An empty set removes every optional tool. The host
+keeps its original order and mandatory declarations. A missing decision or a
+zero, duplicate or unknown reference fails the decision. With no candidates
+the host skips the call. It can reuse a successful selection within a turn
+while its inputs and authorization stay valid.
+
+For large catalogs, offer a [stream](#pure-decision-streams) on the same mount
+with the same exact specification. Hya checks the encoded request and room for
+a complete reply before dispatch, including the process envelope and base64.
+If either exceeds unary capacity, the stream carries one `SelectRequest.input`
+and one `SelectResponse.decision` across as many records as needed. Unsupported
+streaming stops that request. A dispatched unary call never retries as a stream.
+
+Each [chat parameter hook](plugins-and-hooks.md#lifecycle-hooks-reference)
+can further reduce this round's tools. A direct call from the model must match
+a displayed name in the actual request. An unoffered call gets a paired
+`TOOL_UNAVAILABLE` result before provider lookup or tool hooks. Offered calls
+still undergo normal permission checks. Subsequent rounds start from the
+selector's result and run the hooks again.
+
 ### Pure decision streams
 
 For a streaming decision, expose the exact contract at the matching point. In Rust use `MountBuilder::exclusive(point, handle).contract(spec).pure_mode().with_streams()` and implement `CapabilityProvider.OpenStream` (112 revision 2). If a service owns the workers, declare it, add `.needs_start()`, hand off both conduit IDs and the stream ID to a running worker, then accept with the exact spec. In a process bundle use `streams: true` in the manifest and `supports_stream: true` in the pure mount returned by initialization. Check the exact spec and call `stream.accept()` before waiting for data. No callback token, session, cursor or opening metadata is supplied.

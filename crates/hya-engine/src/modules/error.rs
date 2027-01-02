@@ -9,6 +9,10 @@ pub enum ModuleError {
     Cancelled,
     #[error("incompatible module")]
     Incompatible,
+    #[error(
+        "module request or reply exceeds unary capacity and the provider has no matching stream"
+    )]
+    StreamRequired,
     #[error("invalid module decision")]
     InvalidDecision,
     #[error("module execution failed")]

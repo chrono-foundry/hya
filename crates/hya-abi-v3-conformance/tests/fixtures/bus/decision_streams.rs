@@ -20,6 +20,7 @@ mod context_builder;
 const RECORDS: u64 = 2;
 const CONTEXT: u64 = 3;
 const PLAN: u64 = 5;
+const TOOLS: u64 = 9;
 pub(super) const BAD_ECHO: u64 = 99;
 
 fn records() -> Spec {
@@ -47,6 +48,14 @@ pub(super) fn describe(desc: &mut DescribeResponse) {
         name: "decisions".into(),
         ..Default::default()
     });
+    hya_bus::mount(
+        desc,
+        MountBuilder::exclusive("engine.tools/select", TOOLS)
+            .contract(hya_bus::engine::tools_select())
+            .pure_mode()
+            .needs_start()
+            .with_streams(),
+    );
     hya_bus::mount(
         desc,
         MountBuilder::exclusive("engine.compaction/plan", PLAN)
@@ -100,6 +109,7 @@ impl Decisions {
                 != Some(match req.handle {
                     RECORDS => records(),
                     CONTEXT => hya_bus::engine::context_build(),
+                    TOOLS => hya_bus::engine::tools_select(),
                     PLAN => hya_bus::engine::compaction_plan(),
                     _ => return Err(STATUS_INVALID_ARGUMENT.into()),
                 })
@@ -120,6 +130,13 @@ async fn serve(
     req: AcceptBusStreamRequest,
     cache: &context::Cache,
 ) -> Result<(), CallError> {
+    if req.handle == TOOLS {
+        let io = hya_bus::engine_stream::DecisionStream::new(ctx, &req)?;
+        return hya_bus::engine_stream::serve_tools(io, |input| {
+            super::tool_selection::select(input, true)
+        })
+        .await;
+    }
     if req.handle == PLAN {
         let io = hya_bus::engine_stream::DecisionStream::new(ctx, &req)?;
         return hya_bus::engine_stream::compaction::serve(io, super::fold_planner::plan).await;

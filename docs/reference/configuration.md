@@ -402,9 +402,26 @@ Hya checks every selection at startup. A missing, disabled, scoped or incompatib
 | `model` | Choose one of two or more eligible models in a role for this turn. | 1500 ms | 1024 bytes |
 | `fallback` | Choose an eligible untried model after an opening failure, or stop switching. | 1500 ms | 1024 bytes |
 | `reasoning` | Select an authorized default for the actual model or leave the field out. | 1500 ms | 1024 bytes |
+| `tools` | Narrow optional tool declarations before building the request. | 5000 ms | 1048576 bytes |
 | `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1500 ms | 1024 bytes |
 
 Each slot accepts a positive `timeout_ms` and `max_output_bytes`. Turn time and transport limits still apply. The retry delay itself runs under the turn deadline. The default `on_failure = "error"` ends the operation on failure. A failed retry policy preserves the original model error. With `"builtin"`, Hya can recompute a failed decision once on the same input while time and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+
+#### Tool selection
+
+```toml
+[engine.modules]
+tools = "acme/tools"
+```
+
+The [selector](../developers/hya-bus.md#tool-selection) sees the model, agent,
+mode flags, window size and the names, descriptions and estimated token costs of
+eligible optional tools. This metadata needs no content grant. Required tools
+stay available. A selector can hide optional tools, including all of them.
+The final list still goes through chat parameter hooks and ordinary permission
+checks. Install a provider with stream support for large tool catalogs.
+If the request or its complete reply cannot fit a unary call and the provider
+has no matching stream, the turn stops before sending the request.
 
 #### Reasoning policy
 

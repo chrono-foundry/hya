@@ -78,6 +78,38 @@ fn digest(schema: &FileDescriptorSet, method: &MethodDescriptorProto) -> Result<
     Ok(hash.finalize().into())
 }
 
+// A companion FooStream describes the optional stream for Foo. Both
+// transports negotiate one operation, including both schemas in its digest.
+fn operation_digest(
+    schema: &FileDescriptorSet,
+    method: &MethodDescriptorProto,
+    methods: &[MethodDescriptorProto],
+) -> Result<Option<[u8; 32]>> {
+    if let Some(unary) = method.name().strip_suffix("Stream") {
+        ensure!(
+            method.client_streaming()
+                && method.server_streaming()
+                && methods.iter().any(|m| m.name() == unary),
+            "expected a bidirectional companion to {unary}"
+        );
+        return Ok(None);
+    }
+    let first = digest(schema, method)?;
+    let name = format!("{}Stream", method.name());
+    let Some(stream) = methods.iter().find(|m| m.name() == name) else {
+        return Ok(Some(first));
+    };
+    ensure!(
+        !method.client_streaming() && !method.server_streaming(),
+        "expected a unary method with an optional stream"
+    );
+    let mut hash = Sha256::new();
+    hash.update(b"hya.engine.unary+stream/v1");
+    hash.update(first);
+    hash.update(digest(schema, stream)?);
+    Ok(Some(hash.finalize().into()))
+}
+
 pub(crate) fn generate(root: &Path) -> Result<()> {
     let out = tempfile::tempdir()?;
     let descriptor = root.join("target/xtask/hya-engine.bin");
@@ -116,9 +148,11 @@ pub(crate) fn generate(root: &Path) -> Result<()> {
             }) {
                 continue;
             }
+            // A direction with exactly one item type needs no discriminated union.
+            let single = message.oneof_decl.is_empty() && message.field.len() == 1;
             ensure!(
-                message.oneof_decl.len() == 1 && message.oneof_decl[0].name() == "item",
-                "a stream direction needs a single item union"
+                single || (message.oneof_decl.len() == 1 && message.oneof_decl[0].name() == "item"),
+                "expected a single stream item or one item union"
             );
             writeln!(
                 rust,
@@ -129,7 +163,8 @@ pub(crate) fn generate(root: &Path) -> Result<()> {
             for field in &message.field {
                 use prost_types::field_descriptor_proto::Type;
                 ensure!(
-                    field.oneof_index == Some(0)
+                    (single || field.oneof_index == Some(0))
+                        && field.label() != prost_types::field_descriptor_proto::Label::Repeated
                         && matches!(field.r#type(), Type::Message | Type::Bytes)
                         && (1..=255).contains(&field.number()),
                     "invalid stream item {}",
@@ -158,7 +193,9 @@ pub(crate) fn generate(root: &Path) -> Result<()> {
             for method in &service.method {
                 let op = method.name().to_snake_case();
                 let revision = 1;
-                let sha = digest(&schema, method)?;
+                let Some(sha) = operation_digest(&schema, method, &service.method)? else {
+                    continue;
+                };
                 let name = format!("{slot}_{op}");
                 let spec = serde_json::json!({
                     "namespace": format!("engine.{slot}"), "operation": op,
@@ -202,6 +239,48 @@ pub(crate) fn generate(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use prost_types::{FieldDescriptorProto, FileDescriptorProto};
+
+    #[test]
+    fn optional_transport_versions_its_unary_operation_only() -> Result<()> {
+        let method = |name: &str, stream: bool| MethodDescriptorProto {
+            name: Some(name.into()),
+            input_type: Some(".engine.Input".into()),
+            output_type: Some(".engine.Output".into()),
+            client_streaming: Some(stream),
+            server_streaming: Some(stream),
+            ..Default::default()
+        };
+        let mut schema = FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                package: Some("engine".into()),
+                message_type: ["Input", "Output", "Upload"]
+                    .into_iter()
+                    .map(|name| DescriptorProto {
+                        name: Some(name.into()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+        };
+        let unary = method("Select", false);
+        let mut stream = method("SelectStream", true);
+        stream.input_type = Some(".engine.Upload".into());
+        let methods = [unary.clone(), stream.clone(), method("Other", false)];
+        let combined = operation_digest(&schema, &unary, &methods)?;
+        assert_ne!(combined, Some(digest(&schema, &unary)?));
+        assert_eq!(operation_digest(&schema, &stream, &methods)?, None);
+        assert!(operation_digest(&schema, &stream, &methods[1..]).is_err());
+        schema.file[0].message_type[2]
+            .field
+            .push(FieldDescriptorProto::default());
+        assert_ne!(combined, operation_digest(&schema, &unary, &methods)?);
+        assert_eq!(
+            operation_digest(&schema, &methods[2], &methods)?,
+            Some(digest(&schema, &methods[2])?)
+        );
+        Ok(())
+    }
 
     #[test]
     fn unrelated_messages_do_not_version_sibling_methods() -> Result<()> {
