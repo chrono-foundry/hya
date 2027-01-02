@@ -2,7 +2,7 @@ use super::{AppHostRuntime, bad, map_core, unavail};
 use crate::core_kernel::CoreError;
 use crate::engine::{
     AgentSpec, CreateSession, DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
-    ExplicitModelRouteCandidate, ExplicitTurnRoute, SessionEngine,
+    ExplicitModelRouteCandidate, ExplicitTurnRoute, SessionEngine, SessionInit,
 };
 use crate::provider::ReasoningEffort;
 use crate::tool::host_runtime::{
@@ -110,31 +110,38 @@ impl AppHostRuntime {
             return Err(HostError::Cancelled);
         }
         let engine = self.engine()?;
-        let pm = match req.parent {
-            Some(p) => ports::SessionRead::session_metadata(self, p)
-                .await
-                .ok()
-                .flatten(),
+        let parent = match req.parent {
+            Some(p) => Some(
+                engine
+                    .store()
+                    .read_projection_core(p)
+                    .await
+                    .map_err(|e| map_core(e.into()))?,
+            ),
             None => None,
         };
+        let pm = parent.as_ref().map(|p| &p.session);
         let wd = req
             .workdir
-            .or_else(|| {
-                pm.as_ref()
-                    .and_then(|m| m.workdir.as_ref())
-                    .map(PathBuf::from)
-            })
+            .or_else(|| pm.and_then(|m| m.workdir.as_ref()).map(PathBuf::from))
             .unwrap_or_else(|| self.default_agent.workdir.clone());
-        let model = req
-            .model
-            .or_else(|| pm.as_ref().and_then(|m| m.model.clone()))
-            .unwrap_or_else(|| self.default_model());
+        let explicit_model = req.model.is_some();
+        let (model, model_role) = if let Some(m) = req.model {
+            (m, None)
+        } else if let Some(p) = pm
+            && let Some(m) = &p.model
+        {
+            (m.clone(), p.model_role.clone())
+        } else {
+            engine.default_model_with_role(&self.default_agent.model)
+        };
+        drop(parent);
         let agent = match req.parent {
             Some(parent) => self.agent_named_by(parent, &req.agent).await?,
             None => req.agent,
         };
         let child = engine
-            .create_with_options(
+            .create_initialized(
                 None,
                 CreateSession {
                     parent: req.parent,
@@ -145,9 +152,12 @@ impl AppHostRuntime {
                     kind: SessionKind::Project,
                     additional_roots: Vec::new(),
                 },
-                req.metadata,
-                false,
-                starter,
+                SessionInit {
+                    metadata: req.metadata,
+                    interaction_starter: starter,
+                    model_role,
+                    ..Default::default()
+                },
             )
             .await
             .map_err(map_core)?;
@@ -194,6 +204,7 @@ impl AppHostRuntime {
         };
         let turn = DrivenTurn {
             agent: spec,
+            explicit_model,
             binding: b,
             resolved: None,
             claim: None,
@@ -295,6 +306,7 @@ impl AppHostRuntime {
         if let (Some(started), Some(turn_id)) = (started, turn_id) {
             started(session, turn_id).await?;
         }
+        let explicit_model = req.model.is_some();
         let (binding, spec, resolved) = if fenced {
             let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
                 bad(format!(
@@ -429,6 +441,7 @@ impl AppHostRuntime {
         });
         let turn = DrivenTurn {
             agent: spec,
+            explicit_model,
             binding,
             resolved,
             claim: req.actor_claim,

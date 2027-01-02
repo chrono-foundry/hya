@@ -198,6 +198,7 @@ impl HeadlessRt {
                     additional_roots: Vec::new(),
                 },
                 SessionInit {
+                    pin_agent_model: self.explicit_model,
                     model_role,
                     ..Default::default()
                 },

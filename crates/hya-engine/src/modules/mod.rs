@@ -3,6 +3,7 @@ pub(crate) mod compaction;
 mod context;
 mod error;
 mod retry;
+mod routing;
 
 pub use compaction::{
     BuiltinCompaction, Compaction, CompactionDecision, CompactionInput, CompactionWindow,
@@ -21,6 +22,11 @@ pub use retry::{
     RetryPolicy,
 };
 
+pub use routing::{
+    CandidateId, FallbackDecision, FallbackFailure, FallbackInput, FallbackPolicy, ModelCandidate,
+    ModelSelection, ModelSelectionInput, ModelSelector,
+};
+
 use std::sync::Arc;
 
 /// Fixed slots. An absent override takes the built-in path.
@@ -29,6 +35,8 @@ pub struct EngineModules {
     pub compaction: Option<Arc<dyn Compaction>>,
     pub context: Option<Arc<dyn ContextBuilder>>,
     pub retry: Option<Arc<dyn RetryPolicy>>,
+    pub model: Option<Arc<dyn ModelSelector>>,
+    pub fallback: Option<Arc<dyn FallbackPolicy>>,
 }
 
 /// The host resolves all selected implementations in a single publication.

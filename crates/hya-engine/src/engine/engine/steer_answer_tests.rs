@@ -290,6 +290,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
             })
         });
         let turn = DrivenTurn {
+            explicit_model: false,
             agent: agent.clone(),
             binding,
             resolved: None,

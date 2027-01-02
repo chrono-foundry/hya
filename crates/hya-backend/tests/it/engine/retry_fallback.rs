@@ -3,6 +3,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod routing;
+
 use crate::engine::support;
 use crate::fixtures::TestTurn as _;
 use futures::future::BoxFuture;
@@ -584,10 +586,31 @@ enum FallbackOutcome {
     PreStreamFailure(ProviderError),
     MidStreamFailure(ProviderError),
     Complete(&'static str),
+    Round(Vec<FakeStep>),
+}
+
+impl FallbackOutcome {
+    fn stream(self, session: SessionId, message: MessageId) -> Result<EventStream, ProviderError> {
+        let steps = match self {
+            Self::PreStreamFailure(error) => return Err(error),
+            Self::MidStreamFailure(error) => {
+                return Ok(Box::pin(stream::once(async move { Err(error) })));
+            }
+            Self::Complete(text) => vec![
+                FakeStep::Text(text.into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            Self::Round(steps) => steps,
+        };
+        let events = FakeProvider::materialize(&steps, session, message);
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
 }
 
 struct ScriptedModelProvider {
     claimed_model: &'static str,
+    image_input: Option<bool>,
+    cost: Option<hya_backend::provider::ModelCost>,
     max_context: u32,
     outcomes: Mutex<VecDeque<FallbackOutcome>>,
     attempts: Arc<Mutex<Vec<String>>>,
@@ -603,6 +626,8 @@ impl ScriptedModelProvider {
     ) -> Self {
         Self {
             claimed_model,
+            image_input: None,
+            cost: None,
             max_context: 200_000,
             outcomes: Mutex::new(outcomes.into()),
             attempts,
@@ -620,6 +645,8 @@ impl Provider for ScriptedModelProvider {
 
     fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
         (model.as_str() == self.claimed_model).then(|| Capabilities {
+            image_input: self.image_input,
+            cost: self.cost,
             streaming_tool_calls: true,
             usage_reporting: true,
             max_context: self.max_context,
@@ -651,25 +678,7 @@ impl Provider for ScriptedModelProvider {
                     "script exhausted".into(),
                 ))
             });
-        match outcome {
-            FallbackOutcome::PreStreamFailure(error) => Err(error),
-            FallbackOutcome::MidStreamFailure(error) => {
-                Ok(Box::pin(stream::once(async move { Err(error) })))
-            }
-            FallbackOutcome::Complete(text) => {
-                let events = FakeProvider::materialize(
-                    &[
-                        FakeStep::Text(text.into()),
-                        FakeStep::Finish(FinishReason::Stop),
-                    ],
-                    session,
-                    message,
-                );
-                Ok(Box::pin(stream::iter(
-                    events.into_iter().map(Ok::<Event, ProviderError>),
-                )))
-            }
-        }
+        outcome.stream(session, message)
     }
 }
 
@@ -2078,25 +2087,7 @@ impl Provider for EffortChainTestProvider {
             .unwrap()
             .pop_front()
             .expect("effort test outcomes exhausted");
-        match outcome {
-            FallbackOutcome::PreStreamFailure(err) => Err(err),
-            FallbackOutcome::MidStreamFailure(err) => {
-                Ok(Box::pin(stream::once(async move { Err(err) })))
-            }
-            FallbackOutcome::Complete(text) => {
-                let events = FakeProvider::materialize(
-                    &[
-                        FakeStep::Text(text.into()),
-                        FakeStep::Finish(FinishReason::Stop),
-                    ],
-                    session,
-                    message,
-                );
-                Ok(Box::pin(stream::iter(
-                    events.into_iter().map(Ok::<Event, ProviderError>),
-                )))
-            }
-        }
+        outcome.stream(session, message)
     }
 }
 

@@ -1785,6 +1785,7 @@ async fn fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent() {
             .run_driven_turn(
                 child,
                 hya_backend::engine::DrivenTurn {
+                    explicit_model: false,
                     agent: agent_spec(own, "fake", dir.path()),
                     binding,
                     resolved: Some((agents, resources)),

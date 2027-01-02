@@ -348,6 +348,7 @@ async fn explicit_route_candidate_steps_down_in_stream() {
         reasoning: E::Max,
     };
     let turn = DrivenTurn {
+        explicit_model: false,
         agent: fx.agent.clone(),
         binding,
         resolved: None,

@@ -277,7 +277,8 @@ fn exec_prints_effort_downgrades() -> TestResult {
     std::fs::create_dir_all(s.0.0.join("config/hya"))?;
     std::fs::write(
         s.0.0.join("config/hya/config.toml"),
-        "schema_version = 3\ndefault_model = \"stub/listed\"\n",
+        // --model must win even when the agent has an unrelated role.
+        "schema_version = 3\ndefault_model = \"stub/listed\"\n[roles]\nreview = [\"missing/a\", \"missing/b\"]\n[agents.hya-main]\nmodel = \"@review\"\n",
     )?;
     std::fs::write(
         s.0.0.join("config/hya/models.toml"),

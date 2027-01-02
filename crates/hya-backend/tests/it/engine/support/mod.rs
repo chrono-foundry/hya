@@ -355,6 +355,7 @@ pub async fn run_fenced_child(
         .run_driven_turn(
             child,
             hya_backend::engine::DrivenTurn {
+                explicit_model: false,
                 agent: agent.clone(),
                 binding,
                 resolved: Some((agents, resources)),

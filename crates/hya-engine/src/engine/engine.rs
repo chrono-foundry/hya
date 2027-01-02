@@ -266,6 +266,18 @@ impl SessionEngine {
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
         with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
+    /// Choose the first model from a named role.
+    pub fn with_model_selector(mut self, selector: Arc<dyn crate::modules::ModelSelector>) -> Self {
+        Arc::make_mut(&mut self.modules).model = Some(selector);
+        self
+    }
+
+    /// Choose whether and where to switch after a pre-stream failure.
+    pub fn with_fallback_policy(mut self, policy: Arc<dyn crate::modules::FallbackPolicy>) -> Self {
+        Arc::make_mut(&mut self.modules).fallback = Some(policy);
+        self
+    }
+
     /// Replace only the policy for retrying interrupted model rounds.
     pub fn with_retry_policy(mut self, policy: Arc<dyn crate::modules::RetryPolicy>) -> Self {
         Arc::make_mut(&mut self.modules).retry = Some(policy);

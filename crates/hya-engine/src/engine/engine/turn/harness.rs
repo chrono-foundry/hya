@@ -12,11 +12,11 @@ use super::{
     exec::{GateCtx, ToolState, TurnToolGate},
     invocation::TurnContext,
     messages::{self, binding_recorded},
-    model_selection::ModelSource,
+    model_selection::{ModelSource, TurnModel},
     rewrite_host,
     routes::{
-        ExplicitTurnRoute, TurnRoutes, can_advance, can_failover_account, classify_attempt_error,
-        core_route_failure_class, provider_route_failure_class, sanitized_provider_error_summary,
+        ExplicitTurnRoute, TurnRoutes, can_advance, can_failover_account, check_request,
+        classify_attempt_error, core_route_failure_class, provider_route_failure_class,
     },
 };
 use crate::core_kernel::CoreError;
@@ -31,9 +31,9 @@ use crate::core_kernel::kernel::{self, Failure, Harness, Round, ToolCall, ToolGa
 use crate::engine::RuntimeGeneration;
 use crate::engine::hooks::chat_params::ChatParamsEdits;
 use crate::engine::hooks::{
-    ChatParamsContext, HookChain, HookPoint, ModelFailureClass, NativeModelFallbackInput,
-    NativeProviderAccountSelectInput, NativeProviderAttemptError, NativeProviderAttemptObservation,
-    ToolVisibilityOutcome, activation_hook_for, replace_activation_hooks,
+    ChatParamsContext, HookChain, HookPoint, NativeProviderAccountSelectInput,
+    NativeProviderAttemptError, NativeProviderAttemptObservation, ToolVisibilityOutcome,
+    activation_hook_for, replace_activation_hooks,
 };
 use crate::engine::prompt::{
     PromptEnv, discover_context_files_async, render_environment_and_context, today,
@@ -59,11 +59,13 @@ use std::{
     sync::Arc,
 };
 
-const MODEL_FALLBACK_MAX_ATTEMPTS: usize = 8;
+mod routing;
+
 const ACCOUNT_FAILOVER_MAX_ATTEMPTS: usize = 8;
 const SELECTOR_WRITE_ATTEMPTS: usize = 8;
 
 pub(super) struct RoundStart<'a> {
+    pub(super) selection: TurnModel,
     pub(super) tc: Arc<TurnContext>,
     pub(super) base_agent: &'a AgentSpec,
     pub(super) rebind: Option<RebindState<'a>>,
@@ -82,6 +84,7 @@ impl SessionEngine {
         proj: Arc<Projection>,
     ) -> Result<FinishReason, CoreError> {
         let RoundStart {
+            selection,
             tc,
             base_agent,
             rebind,
@@ -97,7 +100,6 @@ impl SessionEngine {
         let actor_claim = actor.as_ref();
         let cancel = tc.cancel.clone();
         let parent_session = proj.session.parent;
-        let overlays = rebind.is_some();
         let router = Arc::clone(turn_gen.provider_router());
         let (mut evs, workdir) = (Vec::with_capacity(2), session_workdir(&tc.agent, &proj));
         let init_ctx = match &proj.session.initial_context {
@@ -135,21 +137,15 @@ impl SessionEngine {
             .unwrap_or(&tc.agent.name)
             .as_str()
             .to_string();
-        let (model, model_source) = self.turn_model_with_source(
-            turn_gen,
-            overlays.then_some(&tc.binding),
-            &stable_id,
-            explicit_model,
-            &proj,
-            &tc.agent,
-        );
+        let model = &selection.model;
         let projected_model = proj.session.model.clone();
+        let projected_role = proj.session.model_role.clone();
         let prompt_context = PromptContext {
             initial: Some(init_ctx),
             instructions: proj.session.instructions.clone(),
         };
         drop(proj);
-        let tools = self.offered_tools(&tc, &model).await;
+        let tools = self.offered_tools(&tc, model).await;
         let system = messages::system_prompt(
             &tc,
             &workdir,
@@ -190,7 +186,6 @@ impl SessionEngine {
             tc,
             base_agent,
             rebind,
-            overlays,
             explicit_model,
             explicit_route,
             ran_known_tool,
@@ -202,8 +197,8 @@ impl SessionEngine {
             compact_max_context: turn_gen.compact_max_context(),
             stable_id,
             projected_model,
-            model,
-            model_source,
+            projected_role,
+            selection,
             effort_fb,
             s: HarnessState {
                 parent_session,
@@ -235,6 +230,21 @@ impl SessionEngine {
                     finish
                 });
             };
+            // Steering can change eligibility before the next assistant is recorded.
+            let refresh = async {
+                let current = self.store.read_projection_core(session).await?;
+                let needs_image = batch
+                    .inputs
+                    .iter()
+                    .any(|input| !input.attachments.is_empty())
+                    || messages::attachment_blobs(&current).next().is_some();
+                h.refresh_model(&current, needs_image).await
+            }
+            .await;
+            if let Err(e) = refresh {
+                batch.acknowledge(inbox.turn, Err(e.clone()));
+                break Err(e);
+            }
             let next = MessageId::new();
             // Leave the message lock free during the driver call.
             let checkpoints = if self.visitor.is_some() {
@@ -276,7 +286,7 @@ impl SessionEngine {
                 message: next,
                 role: Role::Assistant,
                 agent: Some(h.agent.name.clone()),
-                model: Some(h.model.clone()),
+                model: Some(h.selection.model.clone()),
             });
             events.extend(checkpoints);
             events.push(binding_recorded(
@@ -473,6 +483,7 @@ struct HarnessState {
     offered: Vec<ToolSchema>,
     retries: usize,
     serving_model: Option<ModelRef>,
+    used_fallback: bool,
     reasoning_tokens: Option<u64>,
     empty_turns: usize,
     output_tokens: Option<u64>,
@@ -524,7 +535,6 @@ struct EngineHarness<'a> {
     tc: Arc<TurnContext>,
     base_agent: &'a AgentSpec,
     rebind: Option<RebindState<'a>>,
-    overlays: bool,
     explicit_model: Option<&'a ModelRef>,
     explicit_route: Option<&'a ExplicitTurnRoute>,
     ran_known_tool: Option<&'a mut bool>,
@@ -535,8 +545,8 @@ struct EngineHarness<'a> {
     routes: TurnRoutes,
     stable_id: String,
     projected_model: Option<ModelRef>,
-    model: ModelRef,
-    model_source: ModelSource,
+    projected_role: Option<String>,
+    selection: TurnModel,
     effort_fb: TurnEffortFallback,
     s: HarnessState,
 }
@@ -607,6 +617,35 @@ impl EngineHarness<'_> {
                 "context builder grant revoked".into(),
             ));
         }
+        let routing = self.explicit_route.is_none()
+            && (self.selection.role.is_some()
+                || self.modules.model.is_some()
+                || self.modules.fallback.is_some());
+        if self.selection.revoked(&self.tc)
+            || (self.s.used_fallback
+                && self
+                    .tc
+                    .modules
+                    .fallback
+                    .as_ref()
+                    .and_then(|p| p.binding())
+                    .is_some_and(|b| b.revoked.is_cancelled()))
+        {
+            return Err(ProviderError::Encode("routing grant revoked".into()));
+        }
+        let route = if routing {
+            self.routes.refresh(model)
+        } else {
+            self.routes.resolve(model)
+        }
+        .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
+        check_request(
+            &mut self.s.request_tokens,
+            req,
+            model,
+            &route,
+            self.selection.requires_image,
+        )?;
         let mut view = CompletionRequestView::new(req, model, reasoning)
             .with_body_cache(&mut self.s.request_bodies);
         if account_selector.is_some() {
@@ -615,25 +654,6 @@ impl EngineHarness<'_> {
         if skip_transient_retry {
             view = view.with_skip_transient_retry(true);
         }
-        let route = self
-            .routes
-            .resolve(model)
-            .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
-        let caps = route.capabilities();
-        let est = self
-            .s
-            .request_tokens
-            .estimate(view.request(), rewrite_host::resolved_window(&route, 0));
-        let req_toks = est.saturating_add(view.request().max_output_tokens.unwrap_or(0) as usize);
-        if caps.max_context > 0 && req_toks > caps.max_context as usize {
-            return Err(ProviderError::Incompatible(format!(
-                "final request for {} exceeds context window: estimated {} input tokens + {} output tokens > {} tokens after context reduction",
-                view.model(),
-                est,
-                view.request().max_output_tokens.unwrap_or(0),
-                caps.max_context
-            )));
-        }
         route
             .stream_view(view, self.tc.session, self.tc.message)
             .await
@@ -641,13 +661,13 @@ impl EngineHarness<'_> {
 
     /// The effort in the session's own selector, which the user picked.
     fn picked_effort(&self) -> Option<(&str, ReasoningEffort)> {
-        let own = match self.model_source {
+        let own = match self.selection.source {
             ModelSource::Session => true,
             // A child reads this from its root, where it applies to every run.
             ModelSource::SessionAgent => self.s.parent_session.is_none(),
             ModelSource::Fixed => false,
         };
-        let (base, effort) = split_effort(&self.model);
+        let (base, effort) = split_effort(&self.selection.model);
         (own && self.explicit_route.is_none()).then_some((base, effort?))
     }
 
@@ -737,14 +757,15 @@ impl EngineHarness<'_> {
         for _ in 0..SELECTOR_WRITE_ATTEMPTS {
             let proj = self.engine.store.read_projection_shared(session).await?;
             let (mut events, s) = (Vec::with_capacity(3), &proj.session);
-            let switched = s.model.as_ref() == Some(&self.model);
+            let switched = s.model.as_ref() == Some(&self.selection.model);
             if switched {
                 events.push(Event::ModelSwitched {
                     session,
                     model: model.clone(),
                 });
             }
-            let overridden = s.agent_model_overrides.get(&self.stable_id) == Some(&self.model);
+            let overridden =
+                s.agent_model_overrides.get(&self.stable_id) == Some(&self.selection.model);
             if overridden {
                 events.push(Event::SessionAgentModelOverrideSet {
                     session,
@@ -764,12 +785,13 @@ impl EngineHarness<'_> {
             }
             if switched {
                 self.projected_model = Some(model.clone());
+                self.projected_role = None;
             }
             if overridden {
                 self.engine.scope_invalidations.advance();
             }
             if switched || overridden {
-                self.model = model;
+                self.selection.model = model;
             }
             return Ok(());
         }
@@ -1047,7 +1069,7 @@ impl EngineHarness<'_> {
         self.s.transcript.update_profile(
             &self.tc.agent.name,
             proj,
-            &self.model,
+            &self.selection.model,
             &self.s.attachments,
             changes.as_deref(),
             self.tc.engine.action_mode,
@@ -1068,7 +1090,7 @@ impl EngineHarness<'_> {
             self.tc.binding.generation(),
         );
         let key_ok = self.prompt.generation == gen_id
-            && self.prompt.model == self.model
+            && self.prompt.model == self.selection.model
             && self.prompt.workdir == wd
             && self.prompt.context.initial.as_deref() == init;
         if key_ok
@@ -1082,7 +1104,11 @@ impl EngineHarness<'_> {
         {
             return Ok(());
         }
-        let tools = self.tc.engine.offered_tools(&self.tc, &self.model).await;
+        let tools = self
+            .tc
+            .engine
+            .offered_tools(&self.tc, &self.selection.model)
+            .await;
         if key_ok && tools == self.prompt.tools.as_deref().unwrap_or(&self.s.offered) {
             return Ok(());
         }
@@ -1095,13 +1121,55 @@ impl EngineHarness<'_> {
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(
             gen_id,
-            self.model.clone(),
+            self.selection.model.clone(),
             wd.to_owned(),
             context,
             sys,
             tools,
             &self.tc.engine,
         )?;
+        Ok(())
+    }
+
+    async fn refresh_model(
+        &mut self,
+        proj: &Projection,
+        requires_image: bool,
+    ) -> Result<(), CoreError> {
+        let sid = proj
+            .session
+            .agent
+            .as_ref()
+            .unwrap_or(&self.base_agent.name)
+            .as_str();
+        let changed_agent = self.stable_id != sid;
+        if changed_agent {
+            self.stable_id = sid.to_owned();
+        }
+        let mut refresh = changed_agent
+            || self.projected_model != proj.session.model
+            || self.projected_role != proj.session.model_role;
+        if self.s.rounds > 0 {
+            refresh |= self.rebind(proj, false).await?;
+        }
+        if refresh || requires_image != self.selection.requires_image {
+            self.projected_model.clone_from(&proj.session.model);
+            self.projected_role.clone_from(&proj.session.model_role);
+            let gen_ = self.engine.generation_for_session(Some(self.session));
+            self.selection = self
+                .tc
+                .select_model(
+                    &gen_,
+                    self.explicit_model,
+                    self.explicit_route,
+                    proj,
+                    requires_image,
+                )
+                .await?;
+        }
+        if self.selection.revoked(&self.tc) {
+            return Err(CoreError::Invalid("model selector grant revoked".into()));
+        }
         Ok(())
     }
 
@@ -1119,10 +1187,13 @@ impl EngineHarness<'_> {
             Ok(None) => return Ok(false),
             Ok(Some(f)) if f.generation() != self.tc.binding.generation() => f,
             Ok(Some(f)) => {
-                let mut next = (*self.tc).clone();
-                next.binding = f;
-                self.tc = Arc::new(next);
-                return Ok(true);
+                let id = &self.stable_id;
+                let old = &self.tc.binding;
+                let changed = old.session_agent_model(id) != f.session_agent_model(id)
+                    || old.configured_agent_model(id) != f.configured_agent_model(id)
+                    || old.scope_defaults() != f.scope_defaults();
+                Arc::make_mut(&mut self.tc).binding = f;
+                return Ok(changed);
             }
             Err(error) => {
                 tracing::warn!(%session, %error, "round rebind failed; keeping the current runtime generation");
@@ -1319,69 +1390,6 @@ impl EngineHarness<'_> {
         }
         Err(CoreError::from(e))
     }
-
-    async fn open_fallback(
-        &mut self,
-        req: &mut CompletionRequest,
-    ) -> Result<(BatchEventStream, ModelRef), CoreError> {
-        if let Some(cm) = self.s.serving_model.clone() {
-            let r = messages::reasoning_for_model(&cm, req.reasoning);
-            return Ok((self.stream_model(req, &cm, r).await?, cm));
-        }
-        let cands = self.fallback_candidates(&req.model);
-        let (mut tried, mut last_fail) = (Vec::new(), None);
-        for (i, cand) in cands.iter().enumerate() {
-            tried.push(cand.clone());
-            let r = messages::reasoning_for_model(cand, req.reasoning);
-            match self.stream_model(req, cand, r).await {
-                Ok(st) => return Ok((st, cand.clone())),
-                Err(e) => {
-                    let Some(next) = cands.get(i + 1).filter(|_| can_advance(&e)) else {
-                        last_fail = Some((cand.clone(), e));
-                        break;
-                    };
-                    tracing::warn!(from = %cand, to = %next, error = %e, "pre-stream provider failure; advancing cross-model fallback chain");
-                }
-            }
-        }
-        let Some((mut failed, mut error)) = last_fail else {
-            return Err(ProviderError::UnknownModel(req.model.to_string()).into());
-        };
-        let Some(hooks) = self.engine.active_hook_dispatcher(self.session) else {
-            return Err(error.into());
-        };
-        while tried.len() < MODEL_FALLBACK_MAX_ATTEMPTS {
-            let root_session = self.root_session().await;
-            let Some(next) = hooks
-                .model_fallback(NativeModelFallbackInput {
-                    session: self.session,
-                    root_session,
-                    agent: Some(AgentName::new(self.stable_id.as_str())),
-                    message: self.message,
-                    model: failed.clone(),
-                    error_class: ModelFailureClass::of(&error).as_str().to_string(),
-                    error_message: sanitized_provider_error_summary(&error),
-                    attempt: u32::try_from(tried.len()).unwrap_or(u32::MAX),
-                    tried: tried.clone(),
-                })
-                .await
-            else {
-                break;
-            };
-            if tried.contains(&next) {
-                tracing::warn!(model = %next, "model.fallback chose a model already tried this round; giving up");
-                break;
-            }
-            tracing::warn!(from = %failed, to = %next, %error, "pre-stream provider failure; model.fallback hook chose the next model");
-            tried.push(next.clone());
-            let r = messages::reasoning_for_model(&next, req.reasoning);
-            match self.stream_model(req, &next, r).await {
-                Ok(st) => return Ok((st, next)),
-                Err(e) => (failed, error) = (next, e),
-            }
-        }
-        Err(error.into())
-    }
 }
 
 impl ToolGate for EngineHarness<'_> {
@@ -1450,34 +1458,9 @@ impl Harness for EngineHarness<'_> {
             if activation_hook_for(self.session).is_some_and(|h| !h.is_healthy()) {
                 return Err(CoreError::Cancelled);
             }
-            let sid = proj
-                .session
-                .agent
-                .as_ref()
-                .unwrap_or(&self.base_agent.name)
-                .as_str();
-            let changed_agent = self.stable_id != sid;
-            if changed_agent {
-                self.stable_id = sid.to_owned();
-            }
-            let mut refresh = changed_agent || self.projected_model != proj.session.model;
-            if self.s.rounds > 0 {
-                refresh |= self.rebind(proj, false).await?;
-            }
-            if refresh {
-                self.projected_model.clone_from(&proj.session.model);
-                let gen_ = self.engine.generation_for_session(Some(self.session));
-                (self.model, self.model_source) = self.engine.turn_model_with_source(
-                    &gen_,
-                    self.overlays.then_some(&self.binding),
-                    &self.stable_id,
-                    self.explicit_model,
-                    proj,
-                    self.base_agent,
-                );
-            }
-            self.s.parent_session = proj.session.parent;
+            let mut requires_image = false;
             for (blob, mime) in messages::attachment_blobs(proj) {
+                requires_image = true;
                 if !self.s.attachments.contains_key(&blob)
                     && let Some(bytes) = self.engine.store.file_blob(self.session, &blob).await?
                 {
@@ -1486,8 +1469,10 @@ impl Harness for EngineHarness<'_> {
                         .insert(blob, crate::engine::attachments::data_url(&mime, &bytes));
                 }
             }
+            self.refresh_model(proj, requires_image).await?;
+            self.s.parent_session = proj.session.parent;
             self.prepare_prompt(proj).await?;
-            let route = self.routes.resolve(&self.model);
+            let route = self.routes.resolve(&self.selection.model);
             let window = route
                 .as_deref()
                 .map(|r| rewrite_host::resolved_window(r, self.compact_max_context));
@@ -1501,14 +1486,14 @@ impl Harness for EngineHarness<'_> {
             };
             let transcript = rewrite_host::TurnTranscript {
                 agent: &self.agent,
-                model: &self.model,
+                model: &self.selection.model,
                 attachments: &self.s.attachments,
             };
             let models = rewrite_host::TurnModels {
                 engine: &self.engine,
                 depth: self.depth,
                 router: self.routes.router(),
-                resolved: Some((&self.model, route.as_deref())),
+                resolved: Some((&self.selection.model, route.as_deref())),
                 cancel: Some(&self.cancel),
                 errors: &errors,
             };
@@ -1517,7 +1502,7 @@ impl Harness for EngineHarness<'_> {
             let cx = RewriteCtx {
                 session: self.session,
                 message: self.message,
-                model: &self.model,
+                model: &self.selection.model,
                 projection: proj,
                 window,
                 overhead_tokens: self.prompt.overhead_tokens,
@@ -1562,9 +1547,9 @@ impl Harness for EngineHarness<'_> {
                 .engine
                 .effective_effort_with(
                     self.routes
-                        .resolve(&self.model)
+                        .resolve(&self.selection.model)
                         .and_then(|r| r.reasoning_default()),
-                    &self.model,
+                    &self.selection.model,
                     Some(&self.stable_id),
                     self.tc.agent.reasoning,
                     Some(&self.tc.binding),
@@ -1595,7 +1580,7 @@ impl Harness for EngineHarness<'_> {
                 .unwrap_or_else(|| std::mem::take(&mut self.s.offered));
             let window = self
                 .routes
-                .resolve(&self.model)
+                .resolve(&self.selection.model)
                 .as_deref()
                 .map(|route| rewrite_host::resolved_window(route, 0));
             let messages = if let Some(builder) = self.tc.modules.context.as_deref() {
@@ -1607,7 +1592,7 @@ impl Harness for EngineHarness<'_> {
                     prompt_rev: self.s.prompt_rev,
                     deadline: limit,
                     projection: view.projection,
-                    model: &self.model,
+                    model: &self.selection.model,
                     window,
                     overhead: self.prompt.overhead_tokens,
                     system: &self.prompt.system,
@@ -1641,7 +1626,7 @@ impl Harness for EngineHarness<'_> {
             let mut req = kernel::request::request_with_messages(
                 &self.prompt.system,
                 tools,
-                &self.model,
+                &self.selection.model,
                 messages,
                 effort,
             );
@@ -1680,6 +1665,13 @@ impl Harness for EngineHarness<'_> {
                     .unchanged_messages(req.messages.len())
                     .unwrap_or(0);
                 messages::validate_hook_history(&req.messages, start)?;
+                if req.model != self.selection.model
+                    && (self.explicit_route.is_some() || self.selection.protected)
+                {
+                    return Err(CoreError::Invalid(
+                        "chat.params changed a fixed model".into(),
+                    ));
+                }
             }
             let tracked = !self.s.request_edits.untracked && self.s.request_edits.tools.is_none();
             let same_prompt = tracked && req.system.as_deref() == Some(self.prompt.system.as_str());
@@ -1694,9 +1686,13 @@ impl Harness for EngineHarness<'_> {
             self.s.preview = preview
                 .filter(|_| tracked || readable(&self.tc, &req.tools))
                 .map(|sources| {
-                    let window = self.routes.resolve(&self.model).as_deref().map(|route| {
-                        rewrite_host::resolved_window(route, self.compact_max_context)
-                    });
+                    let window =
+                        self.routes
+                            .resolve(&self.selection.model)
+                            .as_deref()
+                            .map(|route| {
+                                rewrite_host::resolved_window(route, self.compact_max_context)
+                            });
                     let remaining = window.filter(|w| w.max_context != 0).map_or(16000, |w| {
                         (w.max_context as usize)
                             .saturating_sub(self.s.request_tokens.estimate(&req, w))
@@ -1942,6 +1938,7 @@ impl Harness for EngineHarness<'_> {
                 self.s.route_candidate = None;
             }
             self.s.serving_model = None;
+            self.s.used_fallback = false;
             self.s.reasoning_tokens = round.tokens.map(|t| t.reasoning);
             self.s.last_finish = Some(round.finish);
             self.s.output_tokens = round.tokens.map(|t| t.output);

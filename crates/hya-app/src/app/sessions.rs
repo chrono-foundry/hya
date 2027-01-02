@@ -208,6 +208,7 @@ impl Sessions<'_> {
             .engine
             .bind_scope_runtime(&scope, Path::new(&workdir))
             .await?;
+        let pin_agent_model = explicit.is_some();
         let (agent, model, model_role) =
             defaults.initial_model(self.engine, &binding, requested, explicit)?;
         drop(binding);
@@ -232,6 +233,7 @@ impl Sessions<'_> {
                     metadata: temp_chat.then(|| serde_json::json!({ TEMP_CHAT: true })),
                     ephemeral,
                     instructions: req.instructions,
+                    pin_agent_model,
                     model_role,
                     ..Default::default()
                 },

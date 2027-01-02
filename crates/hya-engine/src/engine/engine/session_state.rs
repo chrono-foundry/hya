@@ -53,6 +53,8 @@ pub struct SessionInit<'a> {
     pub interaction_starter: Option<&'a str>,
     pub instructions: Option<String>,
     pub model_role: Option<String>,
+    /// The user named this model explicitly when opening a root session.
+    pub pin_agent_model: bool,
 }
 
 macro_rules! emit_events {
@@ -246,6 +248,7 @@ impl SessionEngine {
             interaction_starter,
             instructions,
             model_role,
+            pin_agent_model,
         } = init;
         Self::validate_session_instructions(instructions.as_deref())?;
         let id = id.unwrap_or_default();
@@ -270,6 +273,11 @@ impl SessionEngine {
         }
         let roots =
             self.normalize_additional_roots(&workdir, &project_roots, &spec.additional_roots)?;
+        let pin = (is_root && pin_agent_model).then(|| Event::SessionAgentModelOverrideSet {
+            session: id,
+            agent: spec.agent.clone(),
+            model: Some(spec.model.clone()),
+        });
         let mut events = vec![Event::SessionCreated {
             session: id,
             parent: spec.parent,
@@ -279,7 +287,9 @@ impl SessionEngine {
             project,
             kind,
         }];
-        if let Some(role) = model_role {
+        if let Some(pin) = pin {
+            events.push(pin);
+        } else if let Some(role) = model_role {
             events.push(Event::SessionModelRoleRecorded { session: id, role });
         }
         if !roots.is_empty() {

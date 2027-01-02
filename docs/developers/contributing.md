@@ -36,6 +36,19 @@ is greater. Zero is valid. An invalid decision or a policy error ends the
 round with its original provider error. The engine alone waits, accounts
 for attempts and publishes [retry notices](../reference/configuration.md).
 
+Set `engine.with_model_selector(Arc::new(selector))` and
+`engine.with_fallback_policy(Arc::new(policy))` independently. Implement
+`ModelSelector::select(&ModelSelectionInput)` to return a `ModelSelection`
+from a role with two or more eligible candidates. The host reuses the
+selection until the inputs change. `FallbackPolicy::select(&FallbackInput)`
+runs after an eligible pre-stream failure, even when only one alternative
+remains. Return `FallbackDecision::Select(id)` from `available`, or
+`FallbackDecision::Stop` to keep the error and skip the fallback hook.
+Each `CandidateId` expires after that call. Use `SessionInit::model_role`
+to carry a resolved default's original role into `create_initialized`,
+or set `pin_agent_model` for a user's explicit root model. In a `DrivenTurn`,
+set `explicit_model` when the caller specified the agent's concrete model.
+
 Use `engine.with_context_builder(Arc::new(builder))` to supply a
 `hya_engine::modules::ContextBuilder`. Its `build(&ContextInput)` receives
 the system prompt, tool schemas, model, budget and ordered units of rendered

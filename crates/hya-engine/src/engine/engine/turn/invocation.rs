@@ -19,6 +19,7 @@ use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::FileCapture;
 use crate::engine::store_bridge::SessionStoreExt as _;
 use crate::engine::{TurnBinding, hooks::HookChain, runtime_registry::CompiledResourceView};
+use crate::modules::{ModuleBinding, ModuleCall, ModuleError};
 use crate::tool::blocking_mutation::track;
 use crate::tool::effects::{
     EffectClass, Exclusivity, ReportedEffects, ResourceKey, ToolCallEffects, WriteTracking,
@@ -33,6 +34,7 @@ type SpawnChild = fn(
     &TurnContext,
     TurnLease,
     AgentSpec,
+    bool,
     CancellationToken,
 ) -> JoinHandle<Result<FinishReason, CoreError>>;
 
@@ -67,6 +69,46 @@ impl TurnContext {
 
     pub(super) async fn validate(&self) -> Result<(), CoreError> {
         self.engine.validate_actor_claim(self.claim()).await
+    }
+
+    /// Run a pure decision with one deadline. Only execution failures may
+    /// use a local decision computed from the same input.
+    pub(super) async fn decide<T>(
+        &self,
+        slot: &str,
+        binding: Option<&ModuleBinding>,
+        select: impl Future<Output = Result<T, ModuleError>>,
+        builtin: impl FnOnce() -> T,
+    ) -> Result<T, CoreError> {
+        let call = binding.map(ModuleBinding::start);
+        let invalid = |error| CoreError::Invalid(format!("{slot} policy: {error}"));
+        let decision = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
+            error = ModuleCall::interrupted(call) => return Err(invalid(error)),
+            result = select => result,
+        };
+        let result = match decision {
+            Ok(selected) => selected,
+            Err(error)
+                if let Some(call) = call
+                    && call.binding.may_fallback(error, call.deadline) =>
+            {
+                let decision = builtin();
+                call.check().map_err(invalid)?;
+                self.emit_batch(vec![call.binding.notice(self.session, slot, error, true)])
+                    .await?;
+                decision
+            }
+            Err(error) => return Err(invalid(error)),
+        };
+        if let Some(call) = call {
+            call.check().map_err(invalid)?;
+        }
+        if self.cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(result)
     }
 
     /// The provider of the tool `name` that can take a call now, with its place

@@ -54,13 +54,15 @@ fn spawn_child(
     parent: &TurnContext,
     lease: TurnLease,
     spec: AgentSpec,
+    explicit_model: bool,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<FinishReason, CoreError>> {
     let engine = parent.engine.clone();
     let activation = TurnActivation::Bound(parent.binding.clone());
     tokio::spawn(deadline::inherit(async move {
         let child = lease.session();
-        let req = TurnRequestContext::new(cancel, &[], None, None, None).with_lease(lease);
+        let mut req = TurnRequestContext::new(cancel, &[], None, None, None).with_lease(lease);
+        req.explicit_model = explicit_model.then(|| spec.model.clone());
         engine
             .run_turn_with_external_dirs_and_claim(child, &spec, activation, req)
             .await
@@ -77,6 +79,8 @@ pub type DrivenTurnAdmission = Box<
 
 pub struct DrivenTurn {
     pub agent: AgentSpec,
+    /// The caller supplied this particular model, even if it matches a role default.
+    pub explicit_model: bool,
     pub binding: TurnBinding,
     pub resolved: Option<(Arc<[AgentDef]>, AgentResourcePolicy)>,
     pub claim: Option<ActorClaim>,
@@ -270,6 +274,7 @@ impl SessionEngine {
     ) -> Result<DrivenTurnEnd, CoreError> {
         let DrivenTurn {
             agent,
+            explicit_model,
             binding,
             resolved,
             claim,
@@ -300,6 +305,7 @@ impl SessionEngine {
                 }
             }
             let req = TurnRequestContext {
+                explicit_model: explicit_model.then(|| agent.model.clone()),
                 lease,
                 ..TurnRequestContext::new(cancel, &[], guidance, claim.as_ref(), route)
                     .with_admitted_prompt(admitted_prompt)
@@ -383,6 +389,7 @@ impl SessionEngine {
         }
         let turn_cancel = cancel.child_token();
         let req = TurnRequestContext {
+            explicit_model: explicit_model.then(|| agent.model.clone()),
             lease: Some(lease),
             ..TurnRequestContext::new(turn_cancel.clone(), &[], guidance, Some(&claim), route)
                 .with_admitted_prompt(admitted_prompt)
@@ -786,7 +793,7 @@ impl SessionEngine {
                 .await?;
             proj = self.store.read_projection_core(session).await?;
         }
-        let (cat_gen, is_uc) = (self.catalog_input_generation(), user_call.is_some());
+        let (mut cat_gen, is_uc) = (self.catalog_input_generation(), user_call.is_some());
         let (binding, resolved, root_sc_tools, mut sc_handle, overlays) = match activation {
             TurnActivation::Root => {
                 let b = tokio::select! {
@@ -945,48 +952,12 @@ impl SessionEngine {
                     .map_or(message, |m| m.id);
                 batch.events(session, turn, Some(message), &mut events);
             }
-            let (agent_attr, model_attr) = if is_uc {
-                drop(proj);
-                (None, None)
-            } else {
-                let m = self.requested_turn_model(
-                    &turn_gen,
-                    overlays.then_some(&binding),
-                    bound_agent.as_str(),
-                    explicit_model.as_ref(),
-                    &proj,
-                    &live_agent,
-                );
-                drop(proj);
-                (Some(bound_agent), Some(m))
-            };
-            let before = if self.visitor.is_some() {
-                Ok(None)
-            } else {
-                super::workspace::checkpoint(&binding, session, message, "before", &cancel).await
-            };
-            let guard = self.turn_gate.message_guard(session).await;
-            if cancel.is_cancelled() {
-                return Ok(FinishReason::Cancelled);
-            }
-            events.push(Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: agent_attr,
-                model: model_attr,
-            });
-            events.extend(before?);
-            let started = self.commit_events(actor_claim, session, events).await?;
-            drop(guard);
-            self.emit_committed(started).await;
-            let proj = self.store.read_projection_core(session).await?;
             let parent_session = proj.session.parent;
             let depth = match parent_session {
                 Some(p) => self.session_lineage(p).await?.1 + 1,
                 None => 0,
             };
-            let tc = Arc::new(TurnContext {
+            let mut tc = Arc::new(TurnContext {
                 modules,
                 engine: self.clone(),
                 steering: lease.steering(),
@@ -1004,23 +975,125 @@ impl SessionEngine {
                 cancel: cancel.clone(),
                 depth,
             });
+            enum Work {
+                User(UserCall),
+                Model(model_selection::TurnModel),
+            }
+            let (mut work, agent_attr) = if let Some(uc) = user_call {
+                (Work::User(uc), None)
+            } else {
+                let requires_image = messages::attachment_blobs(&proj).next().is_some();
+                let selected = tc
+                    .select_model(
+                        &turn_gen,
+                        explicit_model.as_ref(),
+                        explicit_route.as_ref(),
+                        &proj,
+                        requires_image,
+                    )
+                    .await?;
+                (Work::Model(selected), Some(bound_agent))
+            };
+            let before = if self.visitor.is_some() {
+                Ok(None)
+            } else {
+                super::workspace::checkpoint(&tc.binding, session, message, "before", &cancel).await
+            };
+            let guard = loop {
+                let guard = self.turn_gate.message_guard(session).await;
+                if cancel.is_cancelled() {
+                    return Ok(FinishReason::Cancelled);
+                }
+                let Work::Model(selected) = &mut work else {
+                    break guard;
+                };
+                if !selected.used_selector {
+                    break guard;
+                }
+                if selected.revoked(&tc) {
+                    return Err(CoreError::Invalid("model selector grant revoked".into()));
+                }
+                // A policy may have waited while the user changed their choice.
+                // Never hold the message lock over rebind or a second decision.
+                let fresh = self.store.read_projection_core(session).await?;
+                if fresh.session.agent != proj.session.agent {
+                    return Err(CoreError::Invalid(
+                        "agent changed during model selection".into(),
+                    ));
+                }
+                let images = messages::attachment_blobs(&fresh).next().is_some();
+                let overrides =
+                    proj.session.agent_model_overrides != fresh.session.agent_model_overrides;
+                if !overrides
+                    && proj.session.model == fresh.session.model
+                    && proj.session.model_role == fresh.session.model_role
+                    && selected.requires_image == images
+                {
+                    break guard;
+                }
+                drop(guard);
+                proj = fresh;
+                if overrides
+                    && let Some(binding) = self
+                        .rebind_round_catalog(
+                            &tc.binding,
+                            &mut cat_gen,
+                            &proj,
+                            turn_gen.provider_router().as_ref(),
+                            true,
+                        )
+                        .await?
+                {
+                    Arc::make_mut(&mut tc).binding = binding;
+                }
+                *selected = tc
+                    .select_model(
+                        &turn_gen,
+                        explicit_model.as_ref(),
+                        explicit_route.as_ref(),
+                        &proj,
+                        images,
+                    )
+                    .await?;
+            };
+            drop(proj);
+            let model_attr = match &work {
+                Work::User(_) => None,
+                Work::Model(selected) => Some(selected.model.clone()),
+            };
+            events.push(Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: agent_attr,
+                model: model_attr,
+            });
+            events.extend(before?);
+            let started = self.commit_events(actor_claim, session, events).await?;
+            drop(guard);
+            self.emit_committed(started).await;
+            let proj = self.store.read_projection_core(session).await?;
             tc.perm(activation_hook_for(session).as_ref())
                 .await?
                 .generation();
             let mut rounds = Box::pin(async {
-                if let Some(uc) = user_call {
-                    drop(proj);
-                    let gctx = GateCtx {
-                        tc: &tc,
-                        parent_session,
-                        offered: &[],
-                        own_call: true,
-                        preview: None,
-                    };
-                    return self.run_user_call(gctx, uc, step).await;
-                }
+                let selection = match work {
+                    Work::Model(selected) => selected,
+                    Work::User(uc) => {
+                        drop(proj);
+                        let gctx = GateCtx {
+                            tc: &tc,
+                            parent_session,
+                            offered: &[],
+                            own_call: true,
+                            preview: None,
+                        };
+                        return self.run_user_call(gctx, uc, step).await;
+                    }
+                };
 
                 let start = RoundStart {
+                    selection,
                     tc,
                     base_agent: &live_agent,
                     rebind: overlays.then_some((cat_gen, agent, root_sc_tools, sc_hooks)),
