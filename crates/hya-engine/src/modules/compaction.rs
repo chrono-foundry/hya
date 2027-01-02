@@ -216,6 +216,27 @@ pub enum FoldResult<'a> {
 }
 
 impl<'a> FoldMessage<'a> {
+    /// A completed row for testing a planner. Each entry in `steps` is the
+    /// index of the first part of a step. Part `i` has reference
+    /// `first_part + i`.
+    pub fn new(
+        message_ref: u64,
+        role: Role,
+        parts: &'a [PartProjection],
+        first_part: u64,
+        steps: &'a [usize],
+    ) -> Self {
+        Self {
+            message_ref,
+            role,
+            current: false,
+            parts,
+            first_part,
+            offset: 0,
+            steps,
+        }
+    }
+
     pub fn parts(&self) -> impl Iterator<Item = FoldPart<'a>> + '_ {
         let mut step = self.steps.partition_point(|&i| i < self.offset);
         self.parts.iter().enumerate().filter_map(move |(i, p)| {
@@ -400,7 +421,28 @@ impl BuiltinCompaction {
     }
 }
 
-impl FoldInput<'_> {
+impl<'a> FoldInput<'a> {
+    /// An empty fold for testing a planner. Set the public fields it reads.
+    pub fn new(trigger: FoldTrigger, model: &'a ModelRef) -> Self {
+        Self {
+            trigger,
+            model,
+            window: None,
+            pressure: None,
+            overhead_tokens: 0,
+            history: &[],
+            current_ref: None,
+            cuts: &[],
+            previous_summary: None,
+            todos: &[],
+            todo_offered: false,
+            file_facts: &[],
+            attempts: &[],
+            prior_users: &[],
+            prior_edits: &[],
+        }
+    }
+
     pub(crate) fn contains_file(&self, cut: FoldCut, fact: &FoldFile<'_>) -> bool {
         fact.message_ref < cut.kept_head
             || (fact

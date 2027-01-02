@@ -107,6 +107,10 @@ billing, marker formatting and journal writes. Manual compaction skips
 `rewrite` tool bypasses the chain and can only keep its own summary in
 the retained step. Its plan must use `None` or return `NoChange`.
 
+Test a policy without an engine. `FoldInput::new`, `FoldMessage::new` and
+`ContextMessage::new` build the inputs that carry private host state. Set the
+public fields your policy reads.
+
 A host implementing `hya_tool_api::tool::rewrite::ModelHost` receives owned
 system and user strings in `summarize_window`. Write usage into the supplied
 `&mut Option<TokenUsage>` as soon as the provider reports it. The engine

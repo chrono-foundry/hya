@@ -106,6 +106,30 @@ pub enum ContextPart<'a> {
 }
 
 impl<'a> ContextMessage<'a> {
+    /// A message of the active turn for testing a builder. Part `i` has result
+    /// reference `first_part + i`. `replay` selects the visible reasoning.
+    pub fn new(
+        origin: ContextOrigin,
+        raw: &'a Message,
+        first_part: u64,
+        replay: ReasoningReplayPolicy,
+    ) -> Self {
+        Self {
+            origin,
+            role: match raw {
+                Message::System { .. } => Role::System,
+                Message::User { .. } => Role::User,
+                Message::Assistant { .. } => Role::Assistant,
+            },
+            batch: 0,
+            raw,
+            replay,
+            turn: Some(0),
+            index: 1,
+            first_part,
+        }
+    }
+
     pub fn parts(&self) -> impl Iterator<Item = ContextPart<'a>> + '_ {
         let (system, parts): (_, &[Part]) = match self.raw {
             Message::System { content, .. } => (Some(ContextPart::Text(content.as_str())), &[]),
