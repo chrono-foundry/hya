@@ -509,7 +509,7 @@ struct HarnessState {
     /// The session's effort limits plus what this round's rejections have taught.
     efforts: EffortLimits,
     intent: Option<EffortIntent>,
-    /// When the preferences behind a choice were last read or confirmed.
+    /// When this round first read the preferences behind its choices.
     intent_read: Option<tokio::time::Instant>,
     decisions: Vec<(ModelRef, Option<ReasoningEffort>, Choice)>,
     active_choice: Option<Choice>,
@@ -706,7 +706,6 @@ impl EngineHarness<'_> {
                         "reasoning preferences changed during selection".into(),
                     ));
                 }
-                self.s.intent_read = Some(tokio::time::Instant::now());
             }
             if choice.used_policy
                 && self
