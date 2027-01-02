@@ -2009,11 +2009,13 @@ impl Harness for EngineHarness<'_> {
                 msgs.truncate(idx);
                 msgs.push(orig);
             }
-            if let Some(edits) = context_edits {
-                msgs = edits.restore(msgs);
+            match context_edits {
+                // These counts describe the composed request. The transcript
+                // keeps the counts of its own, restored messages.
+                Some(edits) => msgs = edits.restore(msgs),
+                None => self.s.transcript.reclaim_tokens(req_tokens),
             }
             self.s.transcript.reclaim_messages(msgs);
-            self.s.transcript.reclaim_tokens(req_tokens);
         }
         self.s.offered = req.tools;
     }
