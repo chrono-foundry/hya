@@ -219,10 +219,11 @@ pub(crate) fn summary(marker: &MessageProjection) -> Option<String> {
     extract_prior_summary(marker)
 }
 pub(crate) async fn pressure(ctx: &RewriteCtx<'_>) -> Pressure {
-    measure(ctx, ctx.projection, false, None)
-        .await
-        .unwrap()
-        .unwrap()
+    let w = ctx.window.unwrap();
+    Pressure {
+        used: measure(ctx, ctx.projection, w, false, None).await.unwrap(),
+        threshold: BuiltinCompaction::thresholds(w.max_context).compact_above,
+    }
 }
 pub(crate) fn recorded_usage(projection: &Projection) -> Option<u64> {
     recorded_pressure(projection, Some(10_000)).map(|p| p.used)

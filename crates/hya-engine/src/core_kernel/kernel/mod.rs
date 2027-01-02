@@ -7,7 +7,7 @@ mod recovery;
 pub mod request;
 #[cfg(test)]
 pub(crate) use rewrite::fixture as rewrite_fixture;
-mod rewrite;
+pub(crate) mod rewrite;
 pub mod round;
 pub mod round_retry;
 pub mod tools;

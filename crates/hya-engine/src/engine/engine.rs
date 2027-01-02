@@ -272,6 +272,12 @@ impl SessionEngine {
         self
     }
 
+    /// Replace automatic thresholds and the final fold independently of rewriters.
+    pub fn with_compaction(mut self, module: Arc<dyn crate::modules::Compaction>) -> Self {
+        Arc::make_mut(&mut self.modules).compaction = Some(module);
+        self
+    }
+
     /// Select the temporary base request independently of the chat.params chain.
     pub fn with_context_builder(
         mut self,

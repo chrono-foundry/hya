@@ -1,8 +1,12 @@
 //! Decision interfaces of the built-in engine. The host owns all execution.
+mod compaction;
 mod context;
 mod error;
 mod retry;
 
+pub use compaction::{
+    BuiltinCompaction, Compaction, CompactionDecision, CompactionInput, CompactionWindow,
+};
 pub use context::{
     ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,
     ContextOrigin, ContextPart, ContextPlan, ContextTransfer, ContextUnit, ResultLimit,
@@ -19,6 +23,7 @@ use std::sync::Arc;
 /// Fixed slots. An absent override takes the built-in path.
 #[derive(Clone, Default)]
 pub struct EngineModules {
+    pub compaction: Option<Arc<dyn Compaction>>,
     pub context: Option<Arc<dyn ContextBuilder>>,
     pub retry: Option<Arc<dyn RetryPolicy>>,
 }

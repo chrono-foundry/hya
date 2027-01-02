@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     core_kernel::CoreError,
+    modules::{BuiltinCompaction, Compaction, CompactionInput, CompactionWindow},
     tool::{
         TargetAction,
         rewrite::{Contracts, ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
@@ -73,31 +74,64 @@ pub async fn before_round(
     cx: RewriteCtx<'_>,
     exts: &[Arc<dyn Rewriter>],
 ) -> Result<bool, ToolError> {
-    run_rewrite(cx, exts, None, false).await
+    run_rewrite(cx, exts, None, false, None, None).await
 }
 pub async fn before_round_cached(
     cx: RewriteCtx<'_>,
     exts: &[Arc<dyn Rewriter>],
     transcript: &RenderedTranscriptCache,
 ) -> Result<bool, ToolError> {
-    run_rewrite(cx, exts, Some(transcript), false).await
+    run_rewrite(cx, exts, Some(transcript), false, None, None).await
 }
 pub async fn rewrite_now(
     cx: RewriteCtx<'_>,
     exts: &[Arc<dyn Rewriter>],
 ) -> Result<bool, ToolError> {
-    run_rewrite(cx, exts, None, true).await
+    run_rewrite(cx, exts, None, true, None, None).await
 }
-async fn run_rewrite(
+pub(crate) async fn run_rewrite(
     cx: RewriteCtx<'_>,
     exts: &[Arc<dyn Rewriter>],
     transcript: Option<&RenderedTranscriptCache>,
     force: bool,
+    module: Option<&dyn Compaction>,
+    physical_tokens: Option<u32>,
 ) -> Result<bool, ToolError> {
-    let mut pressure = measure(&cx, cx.projection, false, transcript).await?;
-    if force {
-        pressure = pressure.map(|p| Pressure { threshold: 0, ..p });
-    }
+    let mut checkpoint_at = None;
+    let mut pressure = if let Some(w) = cx.window.filter(|w| w.max_context > 0) {
+        let used = measure(&cx, cx.projection, w, false, transcript).await?;
+        let threshold = if force {
+            0
+        } else {
+            let decision = if let Some(module) = module {
+                let input = CompactionInput {
+                    model: cx.model,
+                    window: CompactionWindow {
+                        effective_tokens: w.max_context,
+                        physical_tokens: physical_tokens.filter(|&n| n != 0),
+                        accounting: cx.token_accounting,
+                        usage_reporting: w.usage_reporting,
+                        reasoning_replay: w.reasoning_replay,
+                        sends_tool_images: w.sends_tool_images,
+                    },
+                    used,
+                    overhead_tokens: cx.overhead_tokens,
+                };
+                module
+                    .decide(&input)
+                    .await
+                    .and_then(|d| d.validate(w.max_context))
+                    .map_err(|e| ToolError::Other(format!("compaction decide: {e}")))?
+            } else {
+                BuiltinCompaction::thresholds(w.max_context)
+            };
+            checkpoint_at = decision.checkpoint_at;
+            decision.compact_above
+        };
+        Some(Pressure { used, threshold })
+    } else {
+        None
+    };
     let fired = force || pressure.is_some_and(Pressure::over);
     let mut end = None;
     if fired && let Some(h) = cx.hooks {
@@ -128,8 +162,10 @@ async fn run_rewrite(
             let next = cx.log.projection(cx.session).await?;
             // An extension-state-only rewrite leaves the transcript, and so the
             // measured pressure, as it was. Only a changed one makes usage stale.
-            if next.session.messages != proj.session.messages {
-                pressure = measure(&cx, &next, true, None).await?;
+            if let (Some(p), Some(w)) = (&mut pressure, cx.window)
+                && next.session.messages != proj.session.messages
+            {
+                p.used = measure(&cx, &next, w, true, None).await?;
             }
             reread = Some(next);
         }
@@ -157,10 +193,10 @@ async fn run_rewrite(
     if tokens.is_some() || ext_changed {
         return Ok(true);
     }
-    let (false, true, Some(p), Some(w)) = (force, cx.todo_offered, pressure, cx.window) else {
+    let (true, Some(p), Some(at)) = (cx.todo_offered, pressure, checkpoint_at) else {
         return Ok(false);
     };
-    if p.used * 100 < u64::from(w.max_context) * 60 {
+    if p.used < at {
         return Ok(false);
     }
     let vis = compacted_messages(cx.projection);
@@ -184,12 +220,10 @@ fn new_marker_tokens(before: &Projection, after: &Projection) -> usize {
 async fn measure(
     cx: &RewriteCtx<'_>,
     proj: &Projection,
+    w: ModelWindow,
     stale: bool,
     transcript: Option<&RenderedTranscriptCache>,
-) -> Result<Option<Pressure>, ToolError> {
-    let Some(w) = cx.window.filter(|w| w.max_context > 0) else {
-        return Ok(None);
-    };
+) -> Result<u64, ToolError> {
     let rendered;
     let msgs = match transcript {
         Some(t) => t.messages(),
@@ -211,10 +245,7 @@ async fn measure(
     {
         used = used.max(last);
     }
-    Ok(Some(Pressure {
-        used,
-        threshold: u64::from(w.max_context) * 80 / 100,
-    }))
+    Ok(used)
 }
 fn last_round(proj: &Projection) -> Option<u64> {
     let messages = compacted_messages(proj);
@@ -231,7 +262,7 @@ fn last_round(proj: &Projection) -> Option<u64> {
 pub(super) fn recorded_pressure(proj: &Projection, max_context: Option<u32>) -> Option<Pressure> {
     Some(Pressure {
         used: last_round(proj)?,
-        threshold: u64::from(max_context.filter(|&w| w > 0)?) * 80 / 100,
+        threshold: BuiltinCompaction::thresholds(max_context.filter(|&w| w > 0)?).compact_above,
     })
 }
 fn plan_rewrite<'a>(
@@ -726,6 +757,8 @@ fn collect_tracked(contracts: Contracts<'_>, plan: &Plan<'_>) -> Tracked {
 
 #[cfg(test)]
 pub(crate) mod fixture;
+#[cfg(test)]
+mod thresholds;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1034,11 +1067,10 @@ mod tests {
                 ..context(session, a2, &model, &proj, &log, &transcript)
             };
             assert!(
-                measure(&cx, &proj, false, None)
+                measure(&cx, &proj, cx.window.unwrap(), false, None)
                     .await
                     .unwrap()
-                    .unwrap()
-                    .over()
+                    > 8_000
             );
             assert!(rewrite_now(cx, &[]).await.unwrap());
             let a3 = MessageId::new();
@@ -1049,9 +1081,11 @@ mod tests {
                 projection: &after,
                 ..cx
             };
-            let p = measure(&cx, &after, false, None).await.unwrap().unwrap();
+            let p = measure(&cx, &after, cx.window.unwrap(), false, None)
+                .await
+                .unwrap();
             assert!(
-                !p.over(),
+                p <= 8_000,
                 "stale pre-compaction usage floors pressure: {p:?}"
             );
             assert!(recorded_pressure(&after, Some(10_000)).is_none());
@@ -1109,9 +1143,11 @@ mod tests {
                 ..context(session, message, &model, &after, &log, &transcript)
             };
             assert!(recorded_pressure(&after, Some(10_000)).is_none());
-            let pressure = measure(&cx, &after, false, None).await.unwrap().unwrap();
+            let pressure = measure(&cx, &after, cx.window.unwrap(), false, None)
+                .await
+                .unwrap();
             assert!(
-                !pressure.over(),
+                pressure <= 8_000,
                 "pre-compaction usage survived: {pressure:?}"
             );
 
@@ -1123,14 +1159,13 @@ mod tests {
                 hya_domain::domain::FinishReason::Cancelled,
             ));
             let cancelled = log.snap();
-            let pressure = measure(&cx, &cancelled, false, None)
+            let pressure = measure(&cx, &cancelled, cx.window.unwrap(), false, None)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(
                 (
                     recorded_pressure(&cancelled, Some(10_000)).map(|p| p.used),
-                    pressure.over()
+                    pressure > 8_000
                 ),
                 (None, false),
                 "cancelled round revived stale usage: {pressure:?}"
@@ -1139,9 +1174,11 @@ mod tests {
             record_usage(5_000);
             let after = log.snap();
             let recorded = recorded_pressure(&after, Some(10_000)).unwrap();
-            let measured = measure(&cx, &after, false, None).await.unwrap().unwrap();
+            let measured = measure(&cx, &after, cx.window.unwrap(), false, None)
+                .await
+                .unwrap();
             assert_eq!(recorded.used, 5_000);
-            assert_eq!(measured.used, recorded.used);
+            assert_eq!(measured, recorded.used);
         }
     }
 

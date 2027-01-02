@@ -1531,9 +1531,16 @@ impl Harness for EngineHarness<'_> {
                 todo_offered,
                 contracts: &|name| Some(binding.resolve_tool(name)?.contract),
             };
-            kernel::before_round_cached(cx, self.binding.rewriters(), &self.s.transcript)
-                .await
-                .map_err(|e| errors.into_error(e))
+            kernel::rewrite::run_rewrite(
+                cx,
+                self.binding.rewriters(),
+                Some(&self.s.transcript),
+                false,
+                self.tc.modules.compaction.as_deref(),
+                route.as_ref().map(|r| r.capabilities().max_context),
+            )
+            .await
+            .map_err(|e| errors.into_error(e))
         })
     }
 
