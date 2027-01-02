@@ -651,10 +651,22 @@ async fn run_protocol_smoke(
         .into_iter()
         .chain(forwarded)
         .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)));
+    // Winsock cannot initialize without SystemRoot on Windows
+    // (WSAEPROVIDERFAILEDINIT, os error 10106), and GetTempPathW falls
+    // back to the Windows directory without TEMP/TMP, so a cleared
+    // provider child still needs the Windows system variables. The
+    // explicit envs above are applied after and win.
+    #[cfg(windows)]
+    let windows_env = ["SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)));
+    #[cfg(not(windows))]
+    let windows_env = std::iter::empty::<(&'static str, String)>();
     let mut child = tokio::process::Command::new(prog)
         .args(args)
         .current_dir(&root)
         .env_clear()
+        .envs(windows_env)
         .env("HYA_BUNDLE_ROOT", root.to_string_lossy().as_ref())
         .env("CLAUDE_PLUGIN_ROOT", root.to_string_lossy().as_ref())
         .env(

@@ -47,7 +47,11 @@ impl RestorePath {
 
     pub fn destination(&self) -> Result<PathBuf, String> {
         let target = resolve_path(self.path()).map_err(|_| "could not resolve file destination")?;
-        if self.pinned && target != self.path() {
+        // Compare spellings, not resolutions: a name recorded before the
+        // verbatim-prefix strip (or handed in verbatim) names the same
+        // destination; resolving the recorded name here would make the
+        // retarget check vacuous.
+        if self.pinned && target != crate::tool::path::strip_verbatim_prefix(self.path()) {
             return Err("file destination changed; file left unchanged".into());
         }
         Ok(target)

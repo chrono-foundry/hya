@@ -97,11 +97,13 @@ impl Drop for Job {
 
 static CHILD_GROUPS: StdMutex<BTreeSet<Pid>> = StdMutex::new(BTreeSet::new());
 
-pub struct GroupChild(
-    Child,
-    #[cfg(windows)] Option<Job>,
-    #[cfg(target_os = "macos")] AtomicBool,
-);
+/// Jobs by child pid, so `exit_with_child_cleanup` can terminate every
+/// tree even though `process::exit` runs no `GroupChild` drops.
+#[cfg(windows)]
+static CHILD_JOBS: StdMutex<std::collections::BTreeMap<Pid, Job>> =
+    StdMutex::new(std::collections::BTreeMap::new());
+
+pub struct GroupChild(Child, #[cfg(target_os = "macos")] AtomicBool);
 
 impl GroupChild {
     pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
@@ -127,11 +129,11 @@ impl GroupChild {
         };
         groups.insert(pid as Pid);
         #[cfg(windows)]
-        let job = Job::assign(pid);
+        if let Some(job) = Job::assign(pid) {
+            lock(&CHILD_JOBS).insert(pid, job);
+        }
         Ok(Self(
             child,
-            #[cfg(windows)]
-            job,
             #[cfg(target_os = "macos")]
             AtomicBool::new(false),
         ))
@@ -150,8 +152,10 @@ impl GroupChild {
         // tree), falling back to the child alone when no job was assigned.
         #[cfg(windows)]
         {
-            if let Some(job) = &self.1 {
-                job.terminate();
+            let job = self
+                .id()
+                .and_then(|pid| lock(&CHILD_JOBS).get(&pid).map(|job| job.terminate()));
+            if job.is_some() {
                 Ok(())
             } else {
                 self.0.start_kill()
@@ -190,6 +194,10 @@ impl GroupChild {
             let result = wait.as_mut().poll(cx);
             if let std::task::Poll::Ready(Ok(_)) = result {
                 groups.remove(&(pid as Pid));
+                // Closing the job also ends any descendants that outlived
+                // the child (kill-on-close), so drop it once reaped.
+                #[cfg(windows)]
+                lock(&CHILD_JOBS).remove(&(pid as Pid));
             }
             result
         })
@@ -203,6 +211,8 @@ impl Drop for GroupChild {
             let mut groups = lock(&CHILD_GROUPS);
             let _ = self.kill_group();
             groups.remove(&(pid as Pid));
+            #[cfg(windows)]
+            lock(&CHILD_JOBS).remove(&(pid as Pid));
         }
     }
 }
@@ -213,6 +223,10 @@ pub fn exit_with_child_cleanup(code: i32) -> ! {
     #[cfg(unix)]
     for &pgid in groups.iter() {
         let _ = kill_group(pgid);
+    }
+    #[cfg(windows)]
+    for job in lock(&CHILD_JOBS).values() {
+        job.terminate();
     }
     #[cfg(not(unix))]
     let _ = &groups;

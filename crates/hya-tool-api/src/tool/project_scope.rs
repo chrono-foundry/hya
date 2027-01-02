@@ -73,23 +73,11 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, Unresolved> {
     resolve(path, 40)
 }
 
-/// Windows `canonicalize` yields verbatim paths (`\\?\C:\…`) that never
-/// string-equal the plain paths users and watchers report. Canonical keys
-/// strip the prefix so every comparison site agrees on one spelling.
-#[cfg(windows)]
+/// Canonical keys strip the Windows verbatim prefix (see
+/// [`super::path::strip_verbatim_prefix`]) so every comparison site
+/// agrees on one spelling.
 fn strip_verbatim(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-#[cfg(not(windows))]
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    path
+    super::path::strip_verbatim_prefix(&path)
 }
 
 fn resolve(path: &Path, hops: usize) -> Result<PathBuf, Unresolved> {

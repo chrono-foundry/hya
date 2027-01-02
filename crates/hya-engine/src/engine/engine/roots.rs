@@ -122,10 +122,13 @@ impl SessionEngine {
 /// The stored session roots that still canonicalize to themselves. A root that was replaced by
 /// a symlink, moved, or deleted is left out; it is never followed.
 pub(super) fn intact_session_roots(stored: &[String]) -> impl Iterator<Item = PathBuf> + '_ {
-    stored
-        .iter()
-        .map(PathBuf::from)
-        .filter(|root| crate::tool::resolve_path(root).is_ok_and(|c| c == *root))
+    stored.iter().map(PathBuf::from).filter(|root| {
+        // resolve_path alone admits a deleted root (its parent-join
+        // fallback reproduces the stored string), so existence is gated
+        // on a real canonicalize succeeding.
+        std::fs::canonicalize(root).is_ok()
+            && crate::tool::resolve_path(root).is_ok_and(|c| c == *root)
+    })
 }
 
 fn extend_roots(merged: &mut Vec<PathBuf>, roots: &[String]) {

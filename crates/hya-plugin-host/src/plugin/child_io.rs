@@ -744,10 +744,12 @@ pub fn spawn_child<E: RpcError>(
     if clear_env {
         cmd.env_clear();
         // Winsock cannot initialize without SystemRoot on Windows
-        // (WSAEPROVIDERFAILEDINIT, os error 10106), so a cleared child
-        // that opens sockets still needs the Windows system variables.
+        // (WSAEPROVIDERFAILEDINIT, os error 10106), and GetTempPathW
+        // falls back to the Windows directory without TEMP/TMP, so a
+        // cleared child still needs the Windows system variables.
+        // Explicit env entries below override these.
         #[cfg(windows)]
-        for key in ["SystemRoot", "windir"] {
+        for key in ["SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE"] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
