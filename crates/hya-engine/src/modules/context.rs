@@ -37,8 +37,6 @@ impl ContextTransfer {
 
 pub struct ContextInput<'a> {
     pub transfer: Option<ContextTransfer>,
-    /// Absolute slot deadline, including any permitted local recovery.
-    pub deadline: Option<tokio::time::Instant>,
     pub model: &'a ModelRef,
     pub budget: ContextBudget,
     pub system: &'a str,

@@ -182,7 +182,6 @@ async fn exercise(f: &Fixture, catalog: PreparedCatalog, id: &str) {
     let table = refresh.bind(f.root, &Arc::default()).await.unwrap();
     let selected = table.continuation.as_ref().unwrap();
     let binding = selected.policy.binding().unwrap();
-    assert_eq!(binding.timeout, Duration::from_millis(1500));
     assert_eq!(binding.max_output_bytes, 1024);
     assert!(selected.answer_tail);
     configure_policy(f, id, "");

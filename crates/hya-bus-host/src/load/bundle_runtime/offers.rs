@@ -385,13 +385,16 @@ impl StreamEndpoint for Provider {
         request: StreamRequest,
     ) -> BoxFuture<'a, Result<StreamPeer, Error>> {
         Box::pin(async move {
-            let budget = accept_budget(&ctx)?;
             let accept = async {
                 let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
                 let loaded = self.load(&generation, &ctx).await?;
                 self.accept(&generation, &loaded, &ctx, spec, request).await
             };
-            tokio::time::timeout(budget, accept)
+            // A pinned engine decision may take as long as it needs.
+            if self.pin.is_some() {
+                return accept.await;
+            }
+            tokio::time::timeout(accept_budget(&ctx)?, accept)
                 .await
                 .unwrap_or(Err(Error::Deadline))
         })

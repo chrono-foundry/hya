@@ -5,7 +5,7 @@ use crate::core_kernel::{CoreError, kernel::effort_fallback::split_effort};
 use crate::engine::generation::{
     GenerationId, RuntimeGeneration, SessionGenerationInfo, publish_generation,
 };
-use crate::modules::{ModuleBinding, ModuleCall, ModuleError};
+use crate::modules::{ModuleBinding, ModuleError};
 use hya_domain::domain::{ActorClaim, AgentName, ModelRef, Projection, SessionId};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -39,8 +39,8 @@ impl SessionEngine {
             .map_err(CoreError::Invalid)
     }
 
-    /// Run a pure decision with one deadline. Only execution failures may
-    /// use a local decision computed from the same input.
+    /// Run a pure decision. Only execution failures may use a local decision
+    /// computed from the same input.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn decide_module<T>(
         &self,
@@ -52,37 +52,35 @@ impl SessionEngine {
         select: impl Future<Output = Result<T, ModuleError>>,
         builtin: impl FnOnce() -> T,
     ) -> Result<T, CoreError> {
-        let call = binding.map(ModuleBinding::start);
         let invalid = |error| CoreError::Invalid(format!("{slot} policy: {error}"));
-        if let Some(call) = call {
-            call.check().map_err(invalid)?;
+        if let Some(binding) = binding {
+            binding.check().map_err(invalid)?;
         }
         let decision = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(CoreError::Cancelled),
-            error = ModuleCall::interrupted(call) => return Err(invalid(error)),
+            error = ModuleBinding::interrupted(binding) => return Err(invalid(error)),
             result = select => result,
         };
         let result = match decision {
             Ok(selected) => selected,
             Err(error)
-                if let Some(call) = call
-                    && call.binding.may_fallback(error, call.deadline) =>
+                if let Some(binding) = binding
+                    && binding.may_fallback(error) =>
             {
                 let decision = builtin();
-                call.check().map_err(invalid)?;
                 self.emit_batch_for_actor(
                     claim,
                     session,
-                    vec![call.binding.notice(session, slot, error, true)],
+                    vec![binding.notice(session, slot, error, true)],
                 )
                 .await?;
                 decision
             }
             Err(error) => return Err(invalid(error)),
         };
-        if let Some(call) = call {
-            call.check().map_err(invalid)?;
+        if let Some(binding) = binding {
+            binding.check().map_err(invalid)?;
         }
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);

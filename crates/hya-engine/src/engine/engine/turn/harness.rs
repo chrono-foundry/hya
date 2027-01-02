@@ -1537,7 +1537,6 @@ impl EngineHarness<'_> {
         let policy = self.modules.retry.as_deref().unwrap_or(&BuiltinRetry);
         let preempt = self.sampling_preempt();
         let binding = policy.binding();
-        let deadline = binding.map(|b| b.deadline(remaining_budget));
         let mut decision = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return None,
@@ -1545,20 +1544,17 @@ impl EngineHarness<'_> {
             result = async {
                 let decide = policy.decide(&input);
                 match remaining_budget {
-                    Some(budget) => tokio::time::timeout(budget, decide).await.map_err(|_| ModuleError::Timeout)?,
+                    Some(budget) => tokio::time::timeout(budget, decide).await.map_err(|_| ModuleError::BudgetExhausted)?,
                     None => decide.await,
                 }
             } => result,
         };
-        if let (Err(error), Some(binding), Some(limit)) = (decision, binding, deadline)
-            && binding.may_fallback(error, limit)
+        if let (Err(error), Some(binding)) = (decision, binding)
+            && binding.may_fallback(error)
             && !self.cancel.is_cancelled()
             && remaining().is_none_or(|d| !d.is_zero())
         {
             decision = BuiltinRetry.decide(&input).await;
-            if !binding.may_fallback(error, limit) {
-                return None;
-            }
             let notice = binding.notice(self.session, "retry", error, decision.is_ok());
             if self.emit_batch(vec![notice]).await.is_err() {
                 return None;
@@ -1838,11 +1834,9 @@ impl Harness for EngineHarness<'_> {
             let messages = if let Some(builder) = self.tc.modules.context.as_deref() {
                 let preempt = self.sampling_preempt();
                 let binding = builder.binding();
-                let limit = binding.map(|b| b.deadline(deadline::current().map(|d| d.remaining())));
                 let request = ContextRequest {
                     builder,
                     prompt_rev: self.s.prompt_rev,
-                    deadline: limit,
                     projection: view.projection,
                     model: &self.selection.model,
                     window,
@@ -1856,10 +1850,10 @@ impl Harness for EngineHarness<'_> {
                     () = kernel::wait_preempt(preempt.as_ref()) => return Err(CoreError::Cancelled),
                     result = self.s.transcript.build_context(request) => result,
                 };
-                let (messages, edits) = match (result, binding.zip(limit)) {
+                let (messages, edits) = match (result, binding) {
                     (Ok(value), _) => value,
-                    (Err(error), Some((binding, limit)))
-                        if binding.may_fallback(error, limit) && !self.tc.cancel.is_cancelled() =>
+                    (Err(error), Some(binding))
+                        if binding.may_fallback(error) && !self.tc.cancel.is_cancelled() =>
                     {
                         // Preserve uses the same, still untouched transcript.
                         let notice = binding.notice(self.session, "context", error, true);

@@ -162,10 +162,6 @@ async fn contract_cases(f: &Fixture, refresh: &InstalledBundleRefresh, id: &str)
     let table = refresh.bind(f.root, &Arc::default()).await.unwrap();
     let retry = table.retry.as_ref().unwrap();
     assert!(!retry.binding().unwrap().fallback);
-    assert_eq!(
-        retry.binding().unwrap().timeout,
-        Duration::from_millis(1500)
-    );
     assert_eq!(retry.binding().unwrap().max_output_bytes, 1024);
     assert_eq!(
         retry.decide(&request(429)).await,
@@ -271,12 +267,6 @@ async fn js_retry_rejects_scoped_and_cancels_on_revocation() {
         .await
         .unwrap();
     contract_cases(&f, &refresh, PROCESS).await;
-    configure(&f, PROCESS, "timeout_ms = 25\non_failure = 'builtin'");
-    let short = refresh.bind(f.root, &Arc::default()).await.unwrap();
-    assert_eq!(
-        short.retry.as_ref().unwrap().decide(&request(506)).await,
-        Err(ModuleError::Timeout)
-    );
     configure(&f, PROCESS, "on_failure = 'builtin'");
     let table = refresh.bind(f.root, &Arc::default()).await.unwrap();
     let policy = table.retry.as_ref().unwrap();

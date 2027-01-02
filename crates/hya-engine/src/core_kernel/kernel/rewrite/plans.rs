@@ -442,16 +442,15 @@ async fn cancellation_after_report_before_eof_settles_once_without_a_marker() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_bound_fold_shares_one_clock_and_can_recover_only_before_the_first_summary() {
+async fn a_bound_fold_has_no_time_limit_and_can_recover_only_before_the_first_summary() {
     use crate::modules::FoldExchange;
     use std::time::Duration;
-    use tokio::time::{Instant, sleep};
     struct External(ModuleBinding, &'static str);
     impl Compaction for External {
         fn binding(&self) -> Option<&ModuleBinding> {
             Some(&self.0)
         }
-        fn open_plan(&self, _: Instant) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
+        fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
             Ok(Box::new(Exchange(self.1)))
         }
     }
@@ -462,7 +461,7 @@ async fn a_bound_fold_shares_one_clock_and_can_recover_only_before_the_first_sum
             input: &'a FoldInput<'_>,
         ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>> {
             Box::pin(async move {
-                sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_secs(3600)).await;
                 match self.0 {
                     "first" => Err(ModuleError::ExecutionFailed),
                     "bad" => Err(ModuleError::InvalidDecision),
@@ -471,25 +470,11 @@ async fn a_bound_fold_shares_one_clock_and_can_recover_only_before_the_first_sum
                 }
             })
         }
-        fn interrupted(&mut self) -> BoxFuture<'_, ModuleError> {
-            if self.0 == "early" {
-                Box::pin(async { ModuleError::Unavailable })
-            } else {
-                Box::pin(std::future::pending())
-            }
-        }
     }
-    for (mode, timeout, paid) in [
-        ("first", 200, 1),
-        ("bad", 200, 0),
-        ("early", 200, 0),
-        ("late", 200, 1),
-        ("deadline", 100, 1),
-    ] {
+    for (mode, paid) in [("first", 1), ("bad", 0), ("late", 1)] {
         let policy = External(
             ModuleBinding {
                 provider: "test/external".into(),
-                timeout: Duration::from_millis(timeout),
                 max_output_bytes: 1024,
                 fallback: true,
                 revoked: CancellationToken::new(),
@@ -509,18 +494,7 @@ async fn a_bound_fold_shares_one_clock_and_can_recover_only_before_the_first_sum
             models: Some(&summaries),
             ..context(s, m, &model, &proj, &log, &transcript)
         };
-        let start = Instant::now();
         let result = run_rewrite(cx, &[], None, true, Some(&policy), None, None).await;
-        if mode == "deadline" {
-            assert_eq!(start.elapsed(), Duration::from_millis(timeout));
-            assert!(
-                result
-                    .as_ref()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("deadline")
-            );
-        }
         let after = log.snap();
         assert_eq!(
             summaries.prompts.into_inner().unwrap().len() as u64,
@@ -546,4 +520,79 @@ async fn a_bound_fold_shares_one_clock_and_can_recover_only_before_the_first_sum
             "{mode}"
         );
     }
+}
+
+#[tokio::test]
+async fn losing_the_planner_during_a_host_summary_keeps_the_paid_usage() {
+    use crate::modules::FoldExchange;
+    struct External(ModuleBinding);
+    impl Compaction for External {
+        fn binding(&self) -> Option<&ModuleBinding> {
+            Some(&self.0)
+        }
+        fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
+            Ok(Box::new(Ask))
+        }
+    }
+    struct Ask;
+    impl FoldExchange for Ask {
+        fn plan<'a>(
+            &'a mut self,
+            input: &'a FoldInput<'_>,
+        ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>> {
+            assert!(input.attempts.is_empty());
+            Box::pin(async { Ok(request(input.cuts[0].cut_ref)) })
+        }
+    }
+    struct Revoking(CancellationToken);
+    impl ModelHost for Revoking {
+        fn compact_window<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: &'a [Message],
+        ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+            unreachable!()
+        }
+        fn summarize_window<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: String,
+            _: String,
+            reported: &'a mut Option<TokenUsage>,
+        ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+            Box::pin(async move {
+                self.0.cancel();
+                tokio::task::yield_now().await;
+                *reported = Some(TokenUsage {
+                    input: 131,
+                    output: 17,
+                    ..Default::default()
+                });
+                Ok(Some("summary".into()))
+            })
+        }
+    }
+    let revoked = CancellationToken::new();
+    let policy = External(ModuleBinding {
+        provider: "test/external".into(),
+        max_output_bytes: 1024,
+        fallback: true,
+        revoked: revoked.clone(),
+    });
+    let (s, model) = (SessionId::new(), ModelRef::new("p/m"));
+    let log = MemLog(Mutex::default());
+    let m = seed(s, &log);
+    let proj = log.snap();
+    let transcript = MemTranscript(model.clone());
+    let host = Revoking(revoked);
+    let cx = RewriteCtx {
+        models: Some(&host),
+        ..context(s, m, &model, &proj, &log, &transcript)
+    };
+    let result = run_rewrite(cx, &[], None, true, Some(&policy), None, None).await;
+    assert!(result.is_err());
+    let after = log.snap();
+    assert_eq!(after.session.messages, proj.session.messages);
+    let usage = after.session.usage.by_purpose[&UsagePurpose::Compaction];
+    assert_eq!((usage.input, usage.output), (131, 17));
 }

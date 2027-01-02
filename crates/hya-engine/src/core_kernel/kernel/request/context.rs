@@ -24,7 +24,6 @@ use std::{
 pub(crate) struct ContextRequest<'a> {
     pub prompt_rev: u64,
     pub builder: &'a dyn ContextBuilder,
-    pub deadline: Option<tokio::time::Instant>,
     pub projection: &'a Projection,
     pub model: &'a ModelRef,
     pub window: Option<ModelWindow>,
@@ -41,7 +40,6 @@ impl RenderedTranscriptCache {
         let ContextRequest {
             builder,
             prompt_rev,
-            deadline,
             projection,
             model,
             window,
@@ -193,7 +191,6 @@ impl RenderedTranscriptCache {
         });
         let input = ContextInput {
             transfer,
-            deadline,
             model,
             system,
             tools,
@@ -228,11 +225,8 @@ impl RenderedTranscriptCache {
                 (messages, Some(edits))
             }
         };
-        if binding.is_some_and(|b| b.revoked.is_cancelled()) {
-            return Err(ModuleError::Cancelled);
-        }
-        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-            return Err(ModuleError::Timeout);
+        if let Some(binding) = binding {
+            binding.check()?;
         }
         self.context_base = confirmed;
         Ok(view)

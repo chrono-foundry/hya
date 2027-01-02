@@ -19,7 +19,6 @@ use hya_engine::modules::{
 use prost::Message;
 use serde_json::Value;
 use std::borrow::Cow;
-use tokio::time::Instant;
 
 fn window(w: CompactionWindow) -> decide::Window {
     let accounting = match w.accounting {
@@ -65,7 +64,7 @@ impl Compaction for ExternalCompaction {
                 overhead_tokens: input.overhead_tokens as u64,
                 options_json: self.options.clone(),
             };
-            let response: DecideResponse = self.policy.call(request, None).await?;
+            let response: DecideResponse = self.policy.call(request).await?;
             Ok(CompactionDecision {
                 compact_above: response.compact_above.ok_or(ModuleError::InvalidDecision)?,
                 checkpoint_at: response.checkpoint_at,
@@ -73,10 +72,9 @@ impl Compaction for ExternalCompaction {
         })
     }
 
-    fn open_plan(&self, deadline: Instant) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
+    fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
         Ok(Box::new(Exchange {
             module: self,
-            deadline,
             stream: None,
         }))
     }
@@ -84,7 +82,6 @@ impl Compaction for ExternalCompaction {
 
 struct Exchange<'a> {
     module: &'a ExternalCompaction,
-    deadline: Instant,
     stream: Option<Items<'a>>,
 }
 
@@ -94,15 +91,6 @@ impl FoldExchange for Exchange<'_> {
         input: &'a FoldInput<'_>,
     ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>> {
         Box::pin(async move { self.next(input).await.map_err(failure) })
-    }
-
-    fn interrupted(&mut self) -> BoxFuture<'_, ModuleError> {
-        Box::pin(async move {
-            match &mut self.stream {
-                Some(io) => failure(io.interrupted().await),
-                None => ModuleError::InvalidDecision,
-            }
-        })
     }
 }
 
@@ -132,7 +120,6 @@ impl Exchange<'_> {
                 .open(
                     policy.root,
                     &policy.binding.revoked,
-                    self.deadline,
                     policy.binding.max_output_bytes,
                 )
                 .await?;

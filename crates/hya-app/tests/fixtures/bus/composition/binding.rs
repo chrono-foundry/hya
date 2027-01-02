@@ -112,7 +112,7 @@ async fn scenario(layout: Layout) {
             "{layout:?} {result:?}"
         );
     };
-    let next = layout.config("next") + "[engine.module_policy.retry]\ntimeout_ms = 2345\n";
+    let next = layout.config("next") + "[engine.module_policy.retry]\nmax_output_bytes = 2345\n";
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(run(root, "root"), run(child, "child"), async {
             source.entered.notified().await;
@@ -134,8 +134,14 @@ async fn scenario(layout: Layout) {
     };
     layout.check(&pinned);
     assert_eq!(
-        pinned.retry.as_ref().unwrap().binding().unwrap().timeout,
-        Duration::from_millis(1500)
+        pinned
+            .retry
+            .as_ref()
+            .unwrap()
+            .binding()
+            .unwrap()
+            .max_output_bytes,
+        1024
     );
 
     let current = || {
@@ -163,8 +169,14 @@ async fn scenario(layout: Layout) {
     };
     layout.check(&recent);
     assert_eq!(
-        recent.retry.as_ref().unwrap().binding().unwrap().timeout,
-        Duration::from_millis(2345)
+        recent
+            .retry
+            .as_ref()
+            .unwrap()
+            .binding()
+            .unwrap()
+            .max_output_bytes,
+        2345
     );
     for (s, expected) in [(root, "first root"), (other, "next other")] {
         engine.summarize_session(s).await.unwrap();

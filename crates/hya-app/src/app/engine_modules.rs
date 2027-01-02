@@ -14,7 +14,6 @@ use crate::engine::{
     hya_bus::Error,
     runtime_registry::{BoundOperation, BoundStream, RuntimeSnapshot},
 };
-use crate::plugin::monotonic_ns;
 use futures::future::BoxFuture;
 use hya_bus_host::load::engine_stream::items::Items;
 use hya_bus_host::load::process_bus::{
@@ -132,7 +131,7 @@ impl Grants {
                 Ok(Some(Arc::new(Unary {
                     operation,
                     root,
-                    binding: policy.binding(id, revoked, Duration::from_millis(1500), 1024),
+                    binding: policy.binding(id, revoked, 1024),
                 })))
             };
             match slot {
@@ -165,12 +164,7 @@ impl Grants {
                             policy: Unary {
                                 operation: decide,
                                 root,
-                                binding: policy.binding(
-                                    id,
-                                    revoked,
-                                    Duration::from_secs(120),
-                                    8 << 20,
-                                ),
+                                binding: policy.binding(id, revoked, 8 << 20),
                             },
                             plan,
                             options,
@@ -193,7 +187,7 @@ impl Grants {
                             cache_bytes: policy.cache_bytes.unwrap_or(64 << 20),
                             operation,
                             root,
-                            binding: policy.binding(id, revoked, Duration::from_secs(30), 8 << 20),
+                            binding: policy.binding(id, revoked, 8 << 20),
                         };
                         Arc::make_mut(&mut table).context = Some(Arc::new(rpc));
                     }
@@ -223,12 +217,7 @@ impl Grants {
                             round: Unary {
                                 operation: round,
                                 root,
-                                binding: policy.binding(
-                                    id,
-                                    revoked,
-                                    Duration::from_millis(1500),
-                                    1024,
-                                ),
+                                binding: policy.binding(id, revoked, 1024),
                             },
                             turn,
                         };
@@ -254,7 +243,7 @@ impl Grants {
                         let policy = Unary {
                             operation,
                             root,
-                            binding: policy.binding(id, revoked, Duration::from_secs(5), 1 << 20),
+                            binding: policy.binding(id, revoked, 1 << 20),
                         };
                         Arc::make_mut(&mut table).tools =
                             Some(Arc::new(Selector { policy, stream }));
@@ -328,13 +317,14 @@ fn failure(error: Error) -> ModuleError {
     // Never pass provider diagnostics to the engine. Only a definite runtime
     // failure permits local recomputation. Unknown grants and lost instances fail closed.
     match error {
-        Error::Provider(STATUS_INTERNAL | STATUS_ABORTED | STATUS_UNKNOWN) => {
-            ModuleError::ExecutionFailed
-        }
+        // The host sets no time limit, so an expired one is the bundle's own.
+        Error::Provider(
+            STATUS_INTERNAL | STATUS_ABORTED | STATUS_UNKNOWN | STATUS_DEADLINE_EXCEEDED,
+        )
+        | Error::Deadline => ModuleError::ExecutionFailed,
         Error::Provider(STATUS_CANCELLED) | Error::Cancelled | Error::Denied => {
             ModuleError::Cancelled
         }
-        Error::Provider(STATUS_DEADLINE_EXCEEDED) | Error::Deadline => ModuleError::Timeout,
         Error::Unavailable | Error::Missing => ModuleError::Unavailable,
         Error::Incompatible | Error::Unsupported => ModuleError::Incompatible,
         _ => ModuleError::InvalidDecision,
@@ -346,14 +336,10 @@ impl ModulePolicy {
         self,
         id: &str,
         revoked: CancellationToken,
-        timeout: Duration,
         max_output_bytes: usize,
     ) -> ModuleBinding {
         ModuleBinding {
             provider: id.to_owned(),
-            timeout: self
-                .timeout_ms
-                .map_or(timeout, |ms| Duration::from_millis(ms.get().into())),
             max_output_bytes: self.max_output_bytes.map_or(max_output_bytes, |v| v.get()),
             fallback: self.on_failure == OnFailure::Builtin,
             revoked,
@@ -362,47 +348,27 @@ impl ModulePolicy {
 }
 
 impl Unary {
-    fn check(&self, deadline: tokio::time::Instant) -> Result<(), ModuleError> {
-        if self.binding.revoked.is_cancelled() {
-            return Err(ModuleError::Cancelled);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(ModuleError::Timeout);
-        }
-        Ok(())
-    }
-
-    async fn call<T: Message + Default>(
-        &self,
-        request: impl Message,
-        remaining: Option<Duration>,
-    ) -> Result<T, ModuleError> {
-        self.call_on(&self.operation, request, remaining).await
+    async fn call<T: Message + Default>(&self, request: impl Message) -> Result<T, ModuleError> {
+        self.call_on(&self.operation, request).await
     }
 
     async fn call_on<T: Message + Default>(
         &self,
         operation: &BoundOperation,
         request: impl Message,
-        remaining: Option<Duration>,
     ) -> Result<T, ModuleError> {
-        let deadline = self.binding.deadline(remaining);
-        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let mono =
-            monotonic_ns().saturating_add(u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX));
-        self.check(deadline)?;
-        let payload = request.encode_to_vec();
-        let call = operation.invoke(self.root, self.binding.revoked.clone(), mono, payload);
-        let reply = tokio::time::timeout_at(deadline, call)
+        let reply = operation
+            .invoke(
+                self.root,
+                self.binding.revoked.clone(),
+                request.encode_to_vec(),
+            )
             .await
-            .map_err(|_| ModuleError::Timeout)?
             .map_err(failure)?;
         if reply.len() > self.binding.max_output_bytes {
             return Err(ModuleError::InvalidDecision);
         }
-        let result = T::decode(reply.as_slice()).map_err(|_| ModuleError::InvalidDecision)?;
-        self.check(deadline)?;
-        Ok(result)
+        T::decode(reply.as_slice()).map_err(|_| ModuleError::InvalidDecision)
     }
 }
 
@@ -440,7 +406,7 @@ impl RetryPolicy for Unary {
                 max_delay_ms: millis(input.max_delay),
                 remaining_budget_ms: input.remaining_budget.map(millis),
             };
-            let reply: RetryResponse = self.call(request, input.remaining_budget).await?;
+            let reply: RetryResponse = self.call(request).await?;
             match reply.decision.ok_or(ModuleError::InvalidDecision)? {
                 Decision::Stop(_) => Ok(RetryDecision::Stop),
                 Decision::RetryAfter(after) => {

@@ -125,7 +125,6 @@ async fn compare(f: &Fixture, refresh: &Arc<InstalledBundleRefresh>, id: &str) {
     let table = refresh.bind(f.root, &Arc::default()).await.unwrap();
     let bound = table.compaction.as_ref().unwrap().binding().unwrap();
     assert_eq!(bound.provider, id);
-    assert_eq!(bound.timeout, Duration::from_secs(120));
     assert_eq!(bound.max_output_bytes, 8 << 20);
     for trigger in [
         FoldTrigger::Automatic,

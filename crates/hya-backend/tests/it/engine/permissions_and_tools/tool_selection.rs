@@ -51,7 +51,6 @@ impl Selector {
     fn granted(mut self, revoked: CancellationToken) -> Arc<Self> {
         self.grant = Some(ModuleBinding {
             provider: "test/tools".into(),
-            timeout: Duration::from_secs(2),
             fallback: true,
             max_output_bytes: 4096,
             revoked,

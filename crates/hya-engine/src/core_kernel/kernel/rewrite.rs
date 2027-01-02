@@ -12,7 +12,7 @@ use crate::modules::compaction::MARKER_USER_CHARS;
 use crate::{
     modules::{
         BuiltinCompaction, Compaction, CompactionInput, CompactionWindow, ModuleBinding,
-        ModuleCall, ModuleError,
+        ModuleError,
     },
     tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
 };
@@ -110,7 +110,7 @@ pub(crate) async fn run_rewrite(
                     ModuleError::Cancelled => ToolError::Cancelled,
                     other => ToolError::Other(format!("compaction decide: {other}")),
                 };
-                let call = module.binding().map(ModuleBinding::start);
+                let call = module.binding();
                 let live = || {
                     if let Some(c) = call {
                         c.check()
@@ -123,15 +123,15 @@ pub(crate) async fn run_rewrite(
                 let result = tokio::select! {
                     biased;
                     () = super::round::wait_preempt(cancel) => return Err(ToolError::Cancelled),
-                    err = ModuleCall::interrupted(call) => return Err(problem(err)),
+                    err = ModuleBinding::interrupted(call) => return Err(problem(err)),
                     result = module.decide(&input) => result,
                 };
                 live()?;
                 match (result, call) {
                     (Ok(d), _) => d.validate(w.max_context).map_err(problem)?,
-                    (Err(e), Some(c)) if c.binding.may_fallback(e, c.deadline) => {
+                    (Err(e), Some(c)) if c.may_fallback(e) => {
                         let decision = BuiltinCompaction::thresholds(w.max_context);
-                        let notice = c.binding.notice(cx.session, "compaction", e, true);
+                        let notice = c.notice(cx.session, "compaction", e, true);
                         cx.log.append(cx.session, vec![notice]).await?;
                         live()?;
                         decision

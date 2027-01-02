@@ -66,7 +66,7 @@ impl ContinuationPolicy for ContinuationRpc {
                 requests_used: input.requests_used,
                 requests_left: input.requests_left,
             };
-            let reply: wire::RoundDecision = self.round.call(request, None).await?;
+            let reply: wire::RoundDecision = self.round.call(request).await?;
             match reply.action() {
                 wire::RoundAction::RoundFinish => Ok(RoundDecision::Finish),
                 wire::RoundAction::RequestCompletion => Ok(RoundDecision::RequestCompletion),
@@ -90,7 +90,7 @@ impl ContinuationPolicy for ContinuationRpc {
                 ignored: input.ignored,
                 allowed: input.allowed.iter().map(|&d| action(d) as i32).collect(),
             };
-            let reply: wire::TurnDecision = self.round.call_on(&self.turn, request, None).await?;
+            let reply: wire::TurnDecision = self.round.call_on(&self.turn, request).await?;
             input
                 .allowed
                 .iter()

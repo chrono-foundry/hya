@@ -169,14 +169,9 @@ impl<E: ?Sized> BoundOperation<E> {
         Ok(())
     }
 
-    fn context(
-        &self,
-        session: SessionId,
-        cancel: CancellationToken,
-        deadline_mono_ns: u64,
-    ) -> Result<CallContext, Error> {
+    fn context(&self, session: SessionId, cancel: CancellationToken) -> Result<CallContext, Error> {
         self.check_live()?;
-        let mut ctx = CallContext::new(session, "hya/engine", 0, deadline_mono_ns, cancel);
+        let mut ctx = CallContext::new(session, "hya/engine", 0, 0, cancel);
         ctx.call_chain = ctx.call_chain.enter_hop(
             self.instance,
             format!("{}/{}", self.spec.namespace, self.spec.operation),
@@ -190,10 +185,9 @@ impl BoundStream {
         &self,
         session: SessionId,
         cancel: CancellationToken,
-        deadline_mono_ns: u64,
         request: StreamRequest,
     ) -> Result<StreamPeer, Error> {
-        let ctx = self.context(session, cancel, deadline_mono_ns)?;
+        let ctx = self.context(session, cancel)?;
         self.endpoint
             .open_stream(ctx, Some(&self.spec), request)
             .await
@@ -206,13 +200,12 @@ impl BoundOperation {
         &self,
         session: SessionId,
         cancel: CancellationToken,
-        deadline_mono_ns: u64,
         body: crate::hya_bus::UnaryPayload<'_>,
     ) -> Result<Option<Vec<u8>>, Error> {
         if body.input_bytes.max(body.reply_bytes) > MAX_PAYLOAD {
             return Ok(None);
         }
-        let ctx = self.context(session, cancel.child_token(), deadline_mono_ns)?;
+        let ctx = self.context(session, cancel.child_token())?;
         let _cancel_on_drop = ctx.cancel.clone().drop_guard();
         let result = tokio::select! {
             biased;
@@ -223,18 +216,17 @@ impl BoundOperation {
         result.map(Self::pure_reply).transpose()
     }
 
-    /// The caller owns session admission, cancellation and the absolute deadline.
+    /// The caller owns session admission and cancellation. There is no time limit.
     pub async fn invoke(
         &self,
         session: SessionId,
         cancel: CancellationToken,
-        deadline_mono_ns: u64,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, Error> {
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::Limit);
         }
-        let ctx = self.context(session, cancel.child_token(), deadline_mono_ns)?;
+        let ctx = self.context(session, cancel.child_token())?;
         let _cancel_on_drop = ctx.cancel.clone().drop_guard();
         let reply = tokio::select! {
             biased;

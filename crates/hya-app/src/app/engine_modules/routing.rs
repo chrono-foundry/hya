@@ -60,7 +60,7 @@ impl ModelSelector for Unary {
                 default_id: input.default_id.0.to_vec(),
                 requires_image: input.requires_image,
             };
-            let reply: wire::ModelSelection = self.call(request, None).await?;
+            let reply: wire::ModelSelection = self.call(request).await?;
             Ok(ModelSelection {
                 candidate_id: candidate_id(reply.candidate_id)?,
             })
@@ -95,7 +95,7 @@ impl FallbackPolicy for Unary {
                 remaining_attempts: u32::try_from(input.remaining_attempts)
                     .map_err(|_| ModuleError::Incompatible)?,
             };
-            let reply: wire::FallbackDecision = self.call(request, None).await?;
+            let reply: wire::FallbackDecision = self.call(request).await?;
             match reply.decision.ok_or(ModuleError::InvalidDecision)? {
                 Decision::Stop(_) => Ok(FallbackDecision::Stop),
                 Decision::CandidateId(id) => Ok(FallbackDecision::Select(candidate_id(id)?)),

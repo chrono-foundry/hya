@@ -165,7 +165,6 @@ async fn serve(
                     send.close()?;
                     return Ok(());
                 }
-                b"delay" => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
                 _ => {}
             }
         }

@@ -1640,7 +1640,6 @@ mod tests {
         let peer = Peer(
             ModuleBinding {
                 provider: "test/context".into(),
-                timeout: std::time::Duration::from_secs(5),
                 max_output_bytes: 1024,
                 fallback: false,
                 revoked: Default::default(),
@@ -1676,7 +1675,6 @@ mod tests {
                 let decision = cache
                     .build_context(context::ContextRequest {
                         builder: &peer,
-                        deadline: None,
                         projection: &p,
                         model: &model,
                         window: Some(window),
@@ -1839,7 +1837,6 @@ mod tests {
             .build_context(context::ContextRequest {
                 builder: &Current,
                 prompt_rev: 0,
-                deadline: None,
                 projection: &p,
                 model: &model,
                 window: None,

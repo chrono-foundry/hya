@@ -24,7 +24,6 @@ pub use continuation::{
 };
 pub(crate) use ending::answer_tail;
 pub use ending::{Narration, classify_ending};
-pub(crate) use error::ModuleCall;
 pub use error::{ModuleBinding, ModuleError, engine_notice_summary};
 
 pub use reasoning::{

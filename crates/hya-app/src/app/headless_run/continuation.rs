@@ -173,7 +173,6 @@ impl Run {
         let policy = Arc::new(Policy {
             grant: ModuleBinding {
                 provider: "test/decision".into(),
-                timeout: Duration::from_secs(10),
                 max_output_bytes: 1024,
                 fallback: true,
                 revoked: CancellationToken::new(),

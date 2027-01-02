@@ -128,7 +128,6 @@ pub(crate) enum OnFailure {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ModulePolicy {
     pub on_failure: OnFailure,
-    pub timeout_ms: Option<NonZeroU32>,
     pub max_output_bytes: Option<NonZeroUsize>,
     pub cache_bytes: Option<usize>,
 }
@@ -886,7 +885,7 @@ profile = "work"
 [engine.modules]
 retry = "acme/one"
 [engine.module_policy.retry]
-timeout_ms = 11
+max_output_bytes = 100
 on_failure = "builtin"
 "#,
         )?;
@@ -911,14 +910,13 @@ on_failure = "error"
 [engine.modules]
 retry = "builtin"
 [engine.module_policy.retry]
-timeout_ms = 12
+max_output_bytes = 300
 "#,
         )?;
         let work = user_profile_config(&cfg, "work")?.engine;
         let slot = ModuleSlot::Retry;
         assert_eq!(work.modules[&slot], "acme/two");
         let policy = work.module_policy[&slot];
-        assert_eq!(policy.timeout_ms, NonZeroU32::new(11));
         assert_eq!(policy.max_output_bytes, NonZeroUsize::new(200));
         assert_eq!(policy.on_failure, OnFailure::Error);
         assert_eq!(
@@ -948,8 +946,8 @@ timeout_ms = 12
             r#"engine.modules.loop_driver = "acme/driver""#,
             r#"engine.modules.retry = "unqualified""#,
             r#"engine.module_policy.retry.on_failure = "other""#,
-            "engine.module_policy.retry.timeout_ms = 0",
-            "engine.module_policy.retry.max_output_bytes = -1",
+            "engine.module_policy.retry.timeout_ms = 1000",
+            "engine.module_policy.retry.max_output_bytes = 0",
             "engine.module_policy.retry.cache_bytes = 10",
             "engine.grants.by_id.acme = ['context']",
             "engine.grants.official.'acme/all' = ['everything']",

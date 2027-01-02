@@ -24,9 +24,6 @@ pub trait FoldExchange: Send {
         &'a mut self,
         input: &'a FoldInput<'_>,
     ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>>;
-
-    /// Fail on peer loss or unsolicited data while the host runs a summary.
-    fn interrupted(&mut self) -> BoxFuture<'_, ModuleError>;
 }
 
 pub trait Compaction: Send + Sync {
@@ -39,10 +36,7 @@ pub trait Compaction: Send + Sync {
         Ok(())
     }
 
-    fn open_plan(
-        &self,
-        _deadline: tokio::time::Instant,
-    ) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
+    fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
         Err(ModuleError::Incompatible)
     }
 

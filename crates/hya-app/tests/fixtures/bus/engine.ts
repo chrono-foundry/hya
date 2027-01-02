@@ -307,7 +307,6 @@ await bus.serve({
         continue;
       }
       if (data === btoa("early")) return await stream.end();
-      if (data === btoa("delay")) await Bun.sleep(200);
       if (data === btoa("wrong-seq")) {
         sendFrame({ jsonrpc: "2.0", method: "bus/stream_frame", params: { stream_id: stream.streamId, seq: 2, payload_base64: data } });
         return await stream.end();
@@ -411,7 +410,6 @@ await bus.serve({
       case 502: throw BusRpcError.fromBusStatus(7, "denied");
       case 503: throw BusRpcError.fromBusStatus(13, "private diagnostic");
       case 504: return reply(18, 4, 8, 225, 212, 3);
-      case 506: await Bun.sleep(500); return reply(18, 2, 8, 0);
       case 505:
         await Bun.write(MARKER, "started");
         await Bun.sleep(500);

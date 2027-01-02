@@ -7,12 +7,9 @@ use super::process_bus::{
     STATUS_INTERNAL, next_stream_id, process_record_bytes, process_stream_limits,
 };
 use crate::hya_bus::{Error, StreamRequest};
-use crate::plugin::{
-    BusStreamEvent, BusStreamFrame, BusStreamReceiver, BusStreamSender, monotonic_ns,
-};
+use crate::plugin::{BusStreamEvent, BusStreamFrame, BusStreamReceiver, BusStreamSender};
 use crate::runtime_registry::BoundStream;
 use hya_domain::domain::SessionId;
-use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 #[cfg(all(unix, feature = "native-v3"))]
@@ -31,16 +28,12 @@ pub const BATCH: usize = 8;
 struct Lifetime<'a> {
     binding: &'a BoundStream,
     revoked: &'a CancellationToken,
-    deadline: Instant,
 }
 
 impl Lifetime<'_> {
     fn check(&self) -> Result<(), Error> {
         if self.revoked.is_cancelled() {
             return Err(Error::Cancelled);
-        }
-        if Instant::now() >= self.deadline {
-            return Err(Error::Deadline);
         }
         self.binding.check_live()
     }
@@ -50,14 +43,14 @@ impl Lifetime<'_> {
         let output = tokio::select! {
             biased;
             () = self.revoked.cancelled() => return Err(Error::Cancelled),
-            result = tokio::time::timeout_at(self.deadline, io) => result.map_err(|_| Error::Deadline)?,
+            result = io => result,
         };
         self.check()?;
         output
     }
 }
 
-/// Both halves borrow the same instance and deadline. They may make progress
+/// Both halves borrow the same instance and grant. They may make progress
 /// independently, but neither can escape this operation or rebind by name.
 pub struct Records<'a> {
     pub writer: Writer<'a>,
@@ -104,34 +97,24 @@ impl BoundStream {
         &'a self,
         session: SessionId,
         revoked: &'a CancellationToken,
-        deadline: Instant,
         max_output_bytes: usize,
     ) -> Result<Records<'a>, Error> {
         let lifetime = Lifetime {
             binding: self,
             revoked,
-            deadline,
         };
         let stream_id = next_stream_id();
         let limits = process_stream_limits(None, 0);
         let target = RECORD_BYTES.min(process_record_bytes(&limits));
         let cancel = revoked.child_token();
         let guard = cancel.clone().drop_guard();
-        let mono = monotonic_ns().saturating_add(
-            u64::try_from(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_nanos(),
-            )
-            .unwrap_or(u64::MAX),
-        );
         let request = StreamRequest {
             stream_id,
             limits,
             metadata: Vec::new(),
         };
         let peer = lifetime
-            .run(self.open_peer(session, cancel, mono, request))
+            .run(self.open_peer(session, cancel, request))
             .await?;
         let (output, input, limit) = match *peer
             .downcast::<Provider>()

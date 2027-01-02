@@ -1,10 +1,12 @@
+use crate::tool::deadline;
+
 /// Module failures never carry provider bodies, prompts or bundle diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ModuleError {
     #[error("module unavailable")]
     Unavailable,
-    #[error("module deadline exceeded")]
-    Timeout,
+    #[error("run time budget exhausted")]
+    BudgetExhausted,
     #[error("module cancelled")]
     Cancelled,
     #[error("incompatible module")]
@@ -23,61 +25,43 @@ pub enum ModuleError {
 /// A selection change does not revoke a grant.
 pub struct ModuleBinding {
     pub provider: String,
-    pub timeout: std::time::Duration,
     pub max_output_bytes: usize,
     pub fallback: bool,
     pub revoked: tokio_util::sync::CancellationToken,
 }
 
-/// One budget across all exchanges in a single module decision.
-#[derive(Clone, Copy)]
-pub(crate) struct ModuleCall<'a> {
-    pub binding: &'a ModuleBinding,
-    pub deadline: tokio::time::Instant,
-}
-
-impl ModuleCall<'_> {
-    pub fn check(self) -> Result<(), ModuleError> {
-        if self.binding.revoked.is_cancelled() {
+impl ModuleBinding {
+    pub(crate) fn check(&self) -> Result<(), ModuleError> {
+        if self.revoked.is_cancelled() {
             Err(ModuleError::Cancelled)
-        } else if tokio::time::Instant::now() >= self.deadline {
-            Err(ModuleError::Timeout)
+        } else if deadline::current().is_some_and(|run| run.remaining().is_zero()) {
+            Err(ModuleError::BudgetExhausted)
         } else {
             Ok(())
         }
     }
 
-    pub async fn interrupted(call: Option<Self>) -> ModuleError {
-        let Some(call) = call else {
+    /// A decision may take as long as it needs. Only a revoked grant or the
+    /// end of the run's own time budget stops one from outside.
+    pub(crate) async fn interrupted(binding: Option<&Self>) -> ModuleError {
+        let Some(binding) = binding else {
             return std::future::pending().await;
+        };
+        let run_ends = async {
+            match deadline::current() {
+                Some(run) => tokio::time::sleep(run.remaining()).await,
+                None => std::future::pending().await,
+            }
         };
         tokio::select! {
             biased;
-            () = call.binding.revoked.cancelled() => ModuleError::Cancelled,
-            () = tokio::time::sleep_until(call.deadline) => ModuleError::Timeout,
-        }
-    }
-}
-
-impl ModuleBinding {
-    pub(crate) fn start(&self) -> ModuleCall<'_> {
-        ModuleCall {
-            binding: self,
-            deadline: self.deadline(crate::tool::deadline::current().map(|d| d.remaining())),
+            () = binding.revoked.cancelled() => ModuleError::Cancelled,
+            () = run_ends => ModuleError::BudgetExhausted,
         }
     }
 
-    /// Compute once at the start of the logical operation, including any
-    /// local recovery. Opening a stream or changing phases grants no extra time.
-    pub fn deadline(&self, remaining: Option<std::time::Duration>) -> tokio::time::Instant {
-        tokio::time::Instant::now() + remaining.map_or(self.timeout, |r| r.min(self.timeout))
-    }
-
-    pub(crate) fn may_fallback(&self, error: ModuleError, deadline: tokio::time::Instant) -> bool {
-        self.fallback
-            && error == ModuleError::ExecutionFailed
-            && !self.revoked.is_cancelled()
-            && tokio::time::Instant::now() < deadline
+    pub(crate) fn may_fallback(&self, error: ModuleError) -> bool {
+        self.fallback && error == ModuleError::ExecutionFailed && self.check().is_ok()
     }
 
     pub(crate) fn notice(
@@ -143,25 +127,31 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test(start_paused = true)]
-    async fn recovery_consumes_the_original_slot_and_turn_budget() {
+    async fn only_revocation_or_the_run_budget_interrupts_a_decision() {
         let binding = ModuleBinding {
             provider: "test/peer".into(),
-            timeout: Duration::from_secs(2),
             max_output_bytes: 1024,
             fallback: true,
             revoked: Default::default(),
         };
-        let slot = binding.deadline(None);
-        let turn = binding.deadline(Some(Duration::from_millis(600)));
-        tokio::time::advance(Duration::from_millis(599)).await;
-        assert!(binding.may_fallback(ModuleError::ExecutionFailed, turn));
-        assert!(!binding.may_fallback(ModuleError::InvalidDecision, turn));
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(!binding.may_fallback(ModuleError::ExecutionFailed, turn));
-        assert!(binding.may_fallback(ModuleError::ExecutionFailed, slot));
-        tokio::time::advance(Duration::from_millis(1400)).await;
-        assert!(!binding.may_fallback(ModuleError::ExecutionFailed, slot));
+        let day = Duration::from_secs(86_400);
+        let wait = tokio::time::timeout(day, ModuleBinding::interrupted(Some(&binding)));
+        assert!(wait.await.is_err());
+        assert!(binding.may_fallback(ModuleError::ExecutionFailed));
+        assert!(!binding.may_fallback(ModuleError::InvalidDecision));
+
+        let run = deadline::RunContext::new(Some(Duration::from_secs(5)));
+        run.scope(async {
+            assert!(binding.may_fallback(ModuleError::ExecutionFailed));
+            let error = ModuleBinding::interrupted(Some(&binding)).await;
+            assert_eq!(error, ModuleError::BudgetExhausted);
+            assert!(!binding.may_fallback(ModuleError::ExecutionFailed));
+        })
+        .await;
+
         binding.revoked.cancel();
-        assert!(!binding.may_fallback(ModuleError::ExecutionFailed, binding.deadline(None)));
+        let error = ModuleBinding::interrupted(Some(&binding)).await;
+        assert_eq!(error, ModuleError::Cancelled);
+        assert!(!binding.may_fallback(ModuleError::ExecutionFailed));
     }
 }

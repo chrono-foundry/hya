@@ -252,15 +252,9 @@ impl Streaming {
     async fn build_context(&self, input: &ContextInput<'_>) -> Result<ContextPlan, Error> {
         let binding = &self.binding;
         let transfer = input.transfer.as_ref().ok_or(Error::BadReply)?;
-        let deadline = input.deadline.ok_or(Error::Deadline)?;
         let records = self
             .operation
-            .open(
-                self.root,
-                &binding.revoked,
-                deadline,
-                binding.max_output_bytes,
-            )
+            .open(self.root, &binding.revoked, binding.max_output_bytes)
             .await?;
         let mut io = Items::new(records);
         send(

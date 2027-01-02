@@ -7,7 +7,7 @@ use super::{
 use crate::{
     modules::{
         BuiltinCompaction, Compaction, CompactionWindow, FoldAttempt, FoldCut, FoldDecision,
-        FoldExchange, FoldInput, FoldTrigger, ModuleBinding, ModuleCall, ModuleError,
+        FoldInput, FoldTrigger, ModuleBinding, ModuleError,
     },
     tool::rewrite::{ModelHost, Pressure, SessionLog, ToolError},
 };
@@ -72,7 +72,7 @@ impl FoldHost<'_> {
         }
     }
 
-    fn active(&self, call: Option<ModuleCall<'_>>) -> Result<(), ToolError> {
+    fn active(&self, call: Option<&ModuleBinding>) -> Result<(), ToolError> {
         if self.cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(ToolError::Cancelled);
         }
@@ -87,7 +87,7 @@ impl FoldHost<'_> {
     async fn check(
         &self,
         original: &Projection,
-        call: Option<ModuleCall<'_>>,
+        call: Option<&ModuleBinding>,
     ) -> Result<(), ToolError> {
         self.active(call)?;
         let live = self.log.projection(self.session).await?;
@@ -110,8 +110,7 @@ impl FoldHost<'_> {
         &self,
         system: String,
         user: String,
-        call: Option<ModuleCall<'_>>,
-        stream: &mut Option<Box<dyn FoldExchange + '_>>,
+        call: Option<&ModuleBinding>,
     ) -> Result<Option<String>, ToolError> {
         if let Some(limit) = self.window.and_then(|w| w.physical_tokens) {
             let accounting = TokenAccounting::default();
@@ -126,11 +125,11 @@ impl FoldHost<'_> {
         let price = models.model_cost(self.model);
         let mut tokens = None;
         self.active(call)?;
+        // The host bills this request. Losing the planner or its grant must not
+        // discard a paid summary, so check them once its usage is recorded.
         let text = tokio::select! {
             biased;
             () = super::super::round::wait_preempt(self.cancel) => Err(ToolError::Cancelled),
-            err = ModuleCall::interrupted(call) => Err(problem(err)),
-            Some(err) = futures::future::OptionFuture::from(stream.as_mut().map(|io| io.interrupted())) => Err(problem(err)),
             // Starting a request can have effects even before its first poll.
             result = async { models.summarize_window(self.model, system, user, &mut tokens).await } => result,
         };
@@ -166,17 +165,12 @@ impl FoldHost<'_> {
         &self,
         snapshot: &Snapshot<'_>,
     ) -> Result<Option<(u32, usize)>, ToolError> {
-        let call = self
-            .module
-            .and_then(Compaction::binding)
-            .map(ModuleBinding::start);
+        let call = self.module.and_then(Compaction::binding);
         self.active(call)?;
         let mut recovered = None;
         let result = self.apply(snapshot, call, &mut recovered).await;
         if let (Some(error), Some(call)) = (recovered, call) {
-            let notice = call
-                .binding
-                .notice(self.session, "compaction", error, result.is_ok());
+            let notice = call.notice(self.session, "compaction", error, result.is_ok());
             self.log.append(self.session, vec![notice]).await?;
         }
         result
@@ -185,14 +179,14 @@ impl FoldHost<'_> {
     async fn apply(
         &self,
         snapshot: &Snapshot<'_>,
-        call: Option<ModuleCall<'_>>,
+        call: Option<&ModuleBinding>,
         recovered: &mut Option<ModuleError>,
     ) -> Result<Option<(u32, usize)>, ToolError> {
         let mut attempts = Vec::new();
         let mut stream = self
             .module
-            .zip(call)
-            .map(|(m, c)| m.open_plan(c.deadline))
+            .filter(|_| call.is_some())
+            .map(Compaction::open_plan)
             .transpose()
             .map_err(problem)?;
         loop {
@@ -208,16 +202,13 @@ impl FoldHost<'_> {
                 let result = tokio::select! {
                     biased;
                     () = super::super::round::wait_preempt(self.cancel) => return Err(ToolError::Cancelled),
-                    err = ModuleCall::interrupted(call) => return Err(problem(err)),
+                    err = ModuleBinding::interrupted(call) => return Err(problem(err)),
                     result = plan => result,
                 };
                 self.active(call)?;
                 match result {
                     Ok(d) => d,
-                    Err(e)
-                        if attempts.is_empty()
-                            && call.is_some_and(|c| c.binding.may_fallback(e, c.deadline)) =>
-                    {
+                    Err(e) if attempts.is_empty() && call.is_some_and(|c| c.may_fallback(e)) => {
                         stream = None;
                         self.check(snapshot.projection, call).await?;
                         *recovered = Some(e);
@@ -255,7 +246,7 @@ impl FoldHost<'_> {
                         return Err(invalid());
                     }
                     self.check(snapshot.projection, call).await?;
-                    let text = self.summarize(system, user, call, &mut stream).await?;
+                    let text = self.summarize(system, user, call).await?;
                     attempts.push(FoldAttempt { cut_ref, text });
                 }
                 FoldDecision::Fold { cut_ref, content } => {

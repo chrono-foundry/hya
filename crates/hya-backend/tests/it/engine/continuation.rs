@@ -111,7 +111,6 @@ async fn setup(rounds: Vec<Vec<S>>, mode: Mode) -> Fixture {
             provider: "test/continuation".into(),
             max_output_bytes: 128,
             revoked: CancellationToken::new(),
-            timeout: Duration::from_secs(10),
             fallback: true,
         },
     });

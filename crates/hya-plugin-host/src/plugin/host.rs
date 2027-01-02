@@ -416,22 +416,9 @@ impl PluginConn {
             .await
     }
 
-    /// Ask this process to accept a bus stream. The stream ends with the
-    /// connection that accepted it.
-    pub async fn open_bus_stream(
-        &self,
-        params: BusStreamOpenParams,
-        record_bytes: usize,
-        timeout: Duration,
-    ) -> Result<BusStreamHandle, PluginError> {
-        let byte_window = params.initial_byte_credit;
-        self.open_bus_stream_scoped(params, None, record_bytes, byte_window, timeout)
-            .await
-    }
-
     /// Ask this process to accept a bus stream with a scoped `host_capability`
     /// token (kept alive for the full stream lifetime) and dual frame + byte
-    /// flow control.
+    /// flow control. The stream ends with the connection that accepted it.
     pub async fn open_bus_stream_scoped(
         &self,
         params: BusStreamOpenParams,

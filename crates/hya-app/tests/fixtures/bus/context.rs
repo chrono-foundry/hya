@@ -266,19 +266,10 @@ async fn process_context() {
 #[cfg(feature = "builtins")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_context_decisions_never_reach_hooks_or_the_model() {
-    for case in ["early end", "timeout", "cancel", "revoke"] {
+    for case in ["early end", "cancel", "revoke"] {
         let f = Fixture::build_without_direct_load().await;
         let (refresh, _) = install(&f, &process(&f, "pure")).await;
-        configure_context(
-            &f,
-            PROCESS,
-            if case == "timeout" {
-                "timeout_ms = 100\non_failure = 'builtin'"
-            } else {
-                "on_failure = 'builtin'"
-            },
-            "by_id",
-        );
+        configure_context(&f, PROCESS, "on_failure = 'builtin'", "by_id");
         let provider = Arc::new(FakeProvider::scripted(FakeStep::text_round("unexpected")));
         let observer = Arc::new(Observe::default());
         let engine = host(&f, &refresh, provider.clone(), &observer);

@@ -25,12 +25,9 @@ impl Compaction for Timed {
     fn check_live(&self) -> Result<(), ModuleError> {
         self.inner.check_live()
     }
-    fn open_plan(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
+    fn open_plan(&self) -> Result<Box<dyn FoldExchange + '_>, ModuleError> {
         Ok(Box::new(Exchange {
-            inner: self.inner.open_plan(deadline)?,
+            inner: self.inner.open_plan()?,
             times: &self.times,
         }))
     }
@@ -71,9 +68,6 @@ impl FoldExchange for Exchange<'_> {
                 .push(start.elapsed().as_nanos());
             Ok(d)
         })
-    }
-    fn interrupted(&mut self) -> BoxFuture<'_, ModuleError> {
-        self.inner.interrupted()
     }
 }
 

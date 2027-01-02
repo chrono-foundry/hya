@@ -387,7 +387,6 @@ retry = "acme/retry"
 
 [engine.module_policy.retry]
 on_failure = "builtin"
-timeout_ms = 1500
 max_output_bytes = 1024
 ```
 
@@ -395,18 +394,18 @@ Omit a slot to inherit its implementation. Set it to `"builtin"` to restore Hya'
 
 Hya checks every selection at startup. A missing, disabled, scoped or incompatible provider fails validation. The first operation that needs a module binds all slots for the root session and its children. Edit your settings to change the selection for sessions that have yet to use a module. Existing bindings survive `/reload` and upgrades until the root session closes. Archiving and reopening the root makes a fresh selection. Disabling a provider revokes access immediately on publication and cancels calls in flight. A lost instance cannot be replaced within its binding.
 
-| Slot | Input and decision | Default timeout | Default output limit |
-| --- | --- | ---: | ---: |
-| `compaction` | Automatic pressure thresholds and a plan for folding earlier history. Requires the `history` grant. | 120000 ms | 8388608 bytes |
-| `context` | The authorized model view, including system, tool schemas, rendered history and attachments. Preserve or compose a temporary request. Requires the `context` grant. | 30000 ms | 8388608 bytes |
-| `continuation` | Decide whether to ask for another answer step or continue a headless run. Optional `answer_tail` grant. | 1500 ms | 1024 bytes |
-| `model` | Choose one of two or more eligible models in a role for this turn. | 1500 ms | 1024 bytes |
-| `fallback` | Choose an eligible untried model after an opening failure, or stop switching. | 1500 ms | 1024 bytes |
-| `reasoning` | Select an authorized default for the actual model or leave the field out. | 1500 ms | 1024 bytes |
-| `tools` | Narrow optional tool declarations before building the request. | 5000 ms | 1048576 bytes |
-| `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1500 ms | 1024 bytes |
+| Slot | Input and decision | Default output limit |
+| --- | --- | ---: |
+| `compaction` | Automatic pressure thresholds and a plan for folding earlier history. Requires the `history` grant. | 8388608 bytes |
+| `context` | The authorized model view, including system, tool schemas, rendered history and attachments. Preserve or compose a temporary request. Requires the `context` grant. | 8388608 bytes |
+| `continuation` | Decide whether to ask for another answer step or continue a headless run. Optional `answer_tail` grant. | 1024 bytes |
+| `model` | Choose one of two or more eligible models in a role for this turn. | 1024 bytes |
+| `fallback` | Choose an eligible untried model after an opening failure, or stop switching. | 1024 bytes |
+| `reasoning` | Select an authorized default for the actual model or leave the field out. | 1024 bytes |
+| `tools` | Narrow optional tool declarations before building the request. | 1048576 bytes |
+| `retry` | An eligible model failure, retry counts and time limits. Stop or wait before another attempt. | 1024 bytes |
 
-Each slot accepts a positive `timeout_ms` and `max_output_bytes`. Turn time and transport limits still apply. The retry delay itself runs under the turn deadline. The default `on_failure = "error"` ends the operation on failure. A failed retry policy preserves the original model error. With `"builtin"`, Hya can recompute a failed decision once on the same input while time and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
+Each slot accepts a positive `max_output_bytes`. Transport limits still apply. A module has no time limit: a decision may take as long as it needs. You can cancel the turn at any time, and the end of a [`--time-budget`](../advanced/automation.md) run stops a pending decision. The default `on_failure = "error"` ends the operation on failure. A failed retry policy preserves the original model error. With `"builtin"`, Hya can recompute a failed decision once on the same input while the run budget and authorization remain. The TUI, ACP and `hya exec` report the slot, bundle, failure and outcome using the `hya/engine` `module_fallback` event with fields `slot`, `provider`, `reason` and `success`. Cancellation, denial, invalid output, limits and lost instances cannot trigger this recovery. An explicit stop is a successful decision.
 
 #### Continuation
 
@@ -518,7 +517,7 @@ The planner can see visible text, tool inputs and results, the previous summary,
 
 The bundle defines the options. Hya merges its user file (here `bundles/acme/extractive.toml`), inline settings and the user-selected profile when binding. Only the `compaction` table is passed to the two operations. Use non-sensitive values. File and environment placeholders in these options stay literal. Project settings have no effect. The official rewriter's `keep_recent` setting remains independent.
 
-Hya checks the threshold before running rewriters. If pressure remains high, the planner selects a prefix to fold. Manual compaction tries the rewriters first and skips the threshold. The same provider handles both decisions. The plan timeout and output limit cover the entire exchange, including up to two summary requests. With `on_failure = "builtin"`, only an execution failure before the first summary request can cause the host to run the built-in planner. See [compaction](../guide/context-and-memory.md#automatic-compaction-at-80) for the default behavior.
+Hya checks the threshold before running rewriters. If pressure remains high, the planner selects a prefix to fold. Manual compaction tries the rewriters first and skips the threshold. The same provider handles both decisions. The output limit covers the entire exchange, including up to two summary requests. With `on_failure = "builtin"`, only an execution failure before the first summary request can cause the host to run the built-in planner. See [compaction](../guide/context-and-memory.md#automatic-compaction-at-80) for the default behavior.
 
 #### Access to conversation content
 

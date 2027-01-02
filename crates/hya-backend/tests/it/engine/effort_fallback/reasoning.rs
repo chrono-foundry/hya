@@ -395,7 +395,6 @@ impl hya_backend::engine::NativeHook for ChangeModel {
 fn grant() -> ModuleBinding {
     ModuleBinding {
         provider: "acme/thinking".into(),
-        timeout: Duration::from_secs(5),
         max_output_bytes: 1024,
         fallback: true,
         revoked: CancellationToken::new(),

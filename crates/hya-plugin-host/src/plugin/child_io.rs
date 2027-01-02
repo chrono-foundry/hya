@@ -970,7 +970,7 @@ impl<E: RpcError> StdioTransport<E> {
         JsonRpcRequest::new(self.next_id.fetch_add(1, Ordering::SeqCst), method, params)
     }
 
-    async fn send_request(
+    pub(crate) async fn send_request(
         &self,
         request: &JsonRpcRequest,
         req_lim: usize,
@@ -1009,25 +1009,6 @@ impl<E: RpcError> StdioTransport<E> {
         rep_limit: usize,
         wait: bool,
     ) -> Result<Value, E> {
-        self.call_prepared(
-            self.prepare_request(method, params),
-            timeout,
-            req_limit,
-            rep_limit,
-            wait,
-        )
-        .await
-    }
-
-    pub(crate) async fn call_prepared(
-        &self,
-        request: JsonRpcRequest,
-        timeout: Duration,
-        req_limit: usize,
-        rep_limit: usize,
-        wait: bool,
-    ) -> Result<Value, E> {
-        let method = request.method.as_str();
         let _p = if wait {
             let tok = self.closer.token.clone();
             Some(tokio::select! {
@@ -1043,14 +1024,17 @@ impl<E: RpcError> StdioTransport<E> {
                 .try_acquire(method)
                 .map_err(|_| E::overloaded())?
         };
-        tokio::time::timeout(timeout, self.send_request(&request, req_limit, rep_limit))
-            .await
-            .unwrap_or_else(|_| {
-                if matches!(method, rpc::METHOD_INITIALIZE | rpc::METHOD_SHUTDOWN) {
-                    self.closer.close(codec::FrameError::Closed.into());
-                }
-                Err(E::timeout(method))
-            })
+        tokio::time::timeout(
+            timeout,
+            self.request_once(method, params, req_limit, rep_limit),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            if matches!(method, rpc::METHOD_INITIALIZE | rpc::METHOD_SHUTDOWN) {
+                self.closer.close(codec::FrameError::Closed.into());
+            }
+            Err(E::timeout(method))
+        })
     }
 
     pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), E> {

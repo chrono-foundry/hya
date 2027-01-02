@@ -44,7 +44,7 @@ impl ReasoningPolicy for Unary {
                 allowed: labels(input.allowed),
                 allow_omit: input.allow_omit,
             };
-            let reply: wire::ReasoningDecision = self.call(request, None).await?;
+            let reply: wire::ReasoningDecision = self.call(request).await?;
             match reply.decision {
                 Some(Decision::UseEffort(label)) => input
                     .allowed

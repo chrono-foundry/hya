@@ -1,6 +1,6 @@
 //! One logical selection. Unary is required. Only a pre-dispatch size
 //! check may select the optional stream on this same pinned instance.
-use super::{Error, Items, Selector, failure, monotonic_ns, wire::tools as wire};
+use super::{Error, Items, Selector, failure, wire::tools as wire};
 use crate::engine::hya_bus::UnaryPayload;
 use futures::future::BoxFuture;
 use hya_engine::modules::{
@@ -11,7 +11,6 @@ use prost::{
     Message,
     encoding::{WireType, encode_key, encode_varint, encoded_len_varint},
 };
-use tokio::time::Instant;
 
 // Keep the potentially large descriptions borrowed. The small field
 // headers and names share one allocation, irrespective of candidate count.
@@ -121,43 +120,28 @@ impl Selector {
     async fn decide(&self, input: &ToolSelectionInput<'_>) -> Result<ToolSelection, ModuleError> {
         let policy = &self.policy;
         let binding = &policy.binding;
-        let deadline = binding.deadline(None);
-        policy.check(deadline)?;
         let request = Request::new(input);
-        let budget = deadline.saturating_duration_since(Instant::now());
-        let mono =
-            monotonic_ns().saturating_add(u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX));
         let encode = || request.encode();
         let body = UnaryPayload {
             input_bytes: request.size,
             reply_bytes: request.reply,
             encode: &encode,
         };
-        let attempt =
-            policy
-                .operation
-                .invoke_if_fits(policy.root, binding.revoked.clone(), mono, body);
-        let result = tokio::time::timeout_at(deadline, attempt)
+        let result = policy
+            .operation
+            .invoke_if_fits(policy.root, binding.revoked.clone(), body)
             .await
-            .map_err(|_| ModuleError::Timeout)?
             .map_err(failure)?;
         if let Some(reply) = result {
             if reply.len() > binding.max_output_bytes {
                 return Err(ModuleError::InvalidDecision);
             }
-            let decision = decode(&reply)?;
-            policy.check(deadline)?;
-            return Ok(decision);
+            return decode(&reply);
         }
         let stream = self.stream.as_ref().ok_or(ModuleError::StreamRequired)?;
         let mut io = Items::new(
             stream
-                .open(
-                    policy.root,
-                    &binding.revoked,
-                    deadline,
-                    binding.max_output_bytes,
-                )
+                .open(policy.root, &binding.revoked, binding.max_output_bytes)
                 .await
                 .map_err(failure)?,
         );
@@ -175,7 +159,6 @@ impl Selector {
         }
         let decision = decode(body)?;
         io.finish().await.map_err(failure)?;
-        policy.check(deadline)?;
         Ok(decision)
     }
 }

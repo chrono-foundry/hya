@@ -2,7 +2,6 @@ use super::*;
 use crate::engine::hya_bus::{Error, Spec};
 use crate::engine::runtime_registry::BoundStream;
 use hya_bus_host::load::engine_stream::BATCH;
-use tokio::time::Instant;
 
 fn exact() -> Spec {
     Spec {
@@ -15,11 +14,8 @@ fn exact() -> Spec {
 }
 
 async fn duplex(f: &Fixture, binding: &BoundStream, bytes: usize, seed: u8) -> Result<(), Error> {
-    let start = Instant::now();
     let cancel = CancellationToken::new();
-    let mut stream = binding
-        .open(f.root, &cancel, start + Duration::from_secs(20), bytes)
-        .await?;
+    let mut stream = binding.open(f.root, &cancel, bytes).await?;
     let cap = stream.writer.record_bytes();
     assert!(cap <= 65536);
     let n = bytes.div_ceil(cap);
@@ -73,12 +69,7 @@ async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
         let stream = publication.bind_pure_stream(id, &wrong_echo)?;
         assert_eq!(
             stream
-                .open(
-                    f.root,
-                    &CancellationToken::new(),
-                    Instant::now() + Duration::from_secs(3),
-                    64
-                )
+                .open(f.root, &CancellationToken::new(), 64)
                 .await
                 .err(),
             Some(Error::BadReply)
@@ -99,9 +90,8 @@ async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
     )?;
 
     let cancel = CancellationToken::new();
-    let deadline = Instant::now() + Duration::from_secs(3);
     for (request, result) in [("wrong-seq", Err(Error::BadReply)), ("early", Ok(None))] {
-        let mut stream = binding.open(f.root, &cancel, deadline, 64).await?;
+        let mut stream = binding.open(f.root, &cancel, 64).await?;
         stream
             .writer
             .send(std::iter::once(request.as_bytes().to_vec()))
@@ -109,15 +99,10 @@ async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
         assert_eq!(stream.reader.recv().await, result);
     }
     let policy: crate::app::config::ModulePolicy =
-        toml::from_str("timeout_ms=80\nmax_output_bytes=7\non_failure='builtin'")?;
-    let limits = policy.binding(id, cancel.clone(), Duration::from_secs(30), 8 << 20);
+        toml::from_str("max_output_bytes=7\non_failure='builtin'")?;
+    let limits = policy.binding(id, cancel.clone(), 8 << 20);
     let mut stream = binding
-        .open(
-            f.root,
-            &limits.revoked,
-            limits.deadline(None),
-            limits.max_output_bytes,
-        )
+        .open(f.root, &limits.revoked, limits.max_output_bytes)
         .await?;
     stream
         .writer
@@ -127,21 +112,7 @@ async fn records(f: &Fixture, id: &str) -> anyhow::Result<()> {
     assert_eq!(stream.reader.recv().await, Err(Error::Limit));
     drop(stream);
 
-    let mut stream = binding
-        .open(
-            f.root,
-            &cancel,
-            limits.deadline(None),
-            limits.max_output_bytes,
-        )
-        .await?;
-    stream
-        .writer
-        .send(std::iter::once(b"delay".to_vec()))
-        .await?;
-    assert_eq!(stream.reader.recv().await, Err(Error::Deadline));
-    drop(stream);
-    let mut stream = binding.open(f.root, &cancel, deadline, 64).await?;
+    let mut stream = binding.open(f.root, &cancel, 64).await?;
     let (reply, ()) = tokio::join!(stream.reader.recv(), async {
         tokio::task::yield_now().await;
         cancel.cancel();
@@ -191,14 +162,7 @@ async fn pinned_native_streams_survive_provider_rotation_and_release_the_old_gen
     let publication = runtime.active_snapshot();
     let binding = publication.bind_pure_stream(NATIVE, &exact())?;
     let token = CancellationToken::new();
-    let mut active = binding
-        .open(
-            f.root,
-            &token,
-            Instant::now() + Duration::from_secs(10),
-            300,
-        )
-        .await?;
+    let mut active = binding.open(f.root, &token, 300).await?;
     active
         .writer
         .send(std::iter::once(b"first".to_vec()))
@@ -248,8 +212,7 @@ async fn process_rotation_keeps_each_connection_and_its_negotiated_byte_window()
         .active_snapshot()
         .bind_pure_stream(PROCESS, &exact())?;
     let cancel = CancellationToken::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut active = pinned.open(f.root, &cancel, deadline, 32).await?;
+    let mut active = pinned.open(f.root, &cancel, 32).await?;
     assert_eq!(active.writer.record_bytes(), 4096);
     registry.uninstall(PROCESS).await?;
     install_host_peer(&registry, &process(&f, "pure"), 3).await;
@@ -266,7 +229,7 @@ async fn process_rotation_keeps_each_connection_and_its_negotiated_byte_window()
     assert_eq!(active.reader.recv().await?, None);
     drop(active);
     for (binding, size) in [(&pinned, 4096), (&new, 65536)] {
-        let stream = binding.open(f.root, &cancel, deadline, 32).await?;
+        let stream = binding.open(f.root, &cancel, 32).await?;
         assert_eq!(stream.writer.record_bytes(), size);
         drop(stream);
         duplex(&f, binding, 65537, 239).await?;
@@ -278,11 +241,8 @@ async fn framed(f: &Fixture, binding: &BoundStream) -> anyhow::Result<()> {
     use hya_bus_host::load::engine_stream::items::Items;
 
     let token = CancellationToken::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
     let body = "𐐷语言".repeat(1_700_003);
-    let raw = binding
-        .open(f.root, &token, deadline, body.len() + 66_000)
-        .await?;
+    let raw = binding.open(f.root, &token, body.len() + 66_000).await?;
     let cap = raw.writer.record_bytes();
     let padding = vec![7; cap - 10 - 5 - 5 - 2];
     let mut exchange = Items::new(raw);
@@ -307,12 +267,12 @@ async fn framed(f: &Fixture, binding: &BoundStream) -> anyhow::Result<()> {
         (vec![1, 5, 0, 0, 0, 3], Error::BadReply),
         (vec![0, 0, 0, 0, 0], Error::BadReply),
     ] {
-        let mut raw = binding.open(f.root, &token, deadline, 64).await?;
+        let mut raw = binding.open(f.root, &token, 64).await?;
         raw.writer.send(std::iter::once(invalid)).await?;
         raw.writer.end().await?;
         assert_eq!(Items::new(raw).read().await, Err(error));
     }
-    let raw = binding.open(f.root, &token, deadline, 64).await?;
+    let raw = binding.open(f.root, &token, 64).await?;
     let mut exchange = Items::new(raw);
     exchange.bytes(1, b"one").await?;
     exchange.bytes(2, b"two").await?;

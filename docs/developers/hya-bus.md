@@ -280,7 +280,7 @@ Reasoning, tool data, system messages, hook text and earlier steps stay out.
   ignored prompts, or one in the final window.
 
 The host delivers ready job notices once at the waiting point and rechecks
-them before honoring an early finish. A wait consumes no policy timeout.
+them before honoring an early finish.
 A new choice after a wait uses the same turn end. Hya sends no RPC for a
 forced action. A zero, unknown or disallowed action fails validation.
 A driver error preserves the committed turn. Explicit user stop still
@@ -322,7 +322,7 @@ selector's result and run the hooks again.
 
 For a streaming decision, expose the exact contract at the matching point. In Rust use `MountBuilder::exclusive(point, handle).contract(spec).pure_mode().with_streams()` and implement `CapabilityProvider.OpenStream` (112 revision 2). If a service owns the workers, declare it, add `.needs_start()`, hand off both conduit IDs and the stream ID to a running worker, then accept with the exact spec. In a process bundle use `streams: true` in the manifest and `supports_stream: true` in the pure mount returned by initialization. Check the exact spec and call `stream.accept()` before waiting for data. No callback token, session, cursor or opening metadata is supplied.
 
-Use lossless ordered DATA records with flags zero. Each direction starts at sequence 1. Native workers use the accepted stream ID and local conduit session number 1. ProcessBus uses `payload_base64` and numbers the end frame after the last data frame. Respect both byte and record credit. Hya targets 64 KiB or the peer's smaller record or initial byte limit. A slow reader stops the writer. The initial handshake allows at most 30 seconds and consumes the same deadline as all subsequent I/O.
+Use lossless ordered DATA records with flags zero. Each direction starts at sequence 1. Native workers use the accepted stream ID and local conduit session number 1. ProcessBus uses `payload_base64` and numbers the end frame after the last data frame. Respect both byte and record credit. Hya targets 64 KiB or the peer's smaller record or initial byte limit. A slow reader stops the writer. The host sets no time limit for the handshake or the decision. It ends a call early only when the user cancels, the grant is revoked or the run's time budget ends.
 
 An item starts with the nonzero field number of the operation's protobuf `oneof` (one byte), followed by the body size (four bytes, unsigned little endian). For a message field the body is that message encoded as protobuf. A bytes field carries its raw bytes. Omit the outer protobuf key and length. For example, field 3 with an empty body is `03 00 00 00 00`. The protocol permits multiple items per record and arbitrary splits inside headers and bodies. Decode text and messages only after receiving the declared number of bytes. Flush the last partial record at each phase boundary. Count headers and bodies against the output limit across all phases.
 
@@ -342,7 +342,7 @@ The request follows `proto/hya/engine/context.proto`. Use the generated field ta
 
 Each build opens a new stream. The first build in a turn, child or steering segment sends a full snapshot with `keep = 0`, no `base` and a complete prompt group. On later builds, `base` is an opaque 16-byte target from a previously acknowledged call in this scope. Take the matching snapshot when reading `begin`, keep its first `keep` bodies and append the new suffix. Reuse the prompt group unless replaced. Discard old references and layout even for an empty suffix.
 
-If the named snapshot is missing, finish reading the suffix first. Send and flush `need_base(target)` before any output. The host supplies the prompt group if omitted, then exactly the first `keep` bodies and `repair_end`. A peer cannot choose the range. Sending another item before the repair or requesting a second repair is invalid. A timeout, revocation, invalid plan or missing EOF discards the candidate. A valid decision with `retained = false` forces a full upload next time.
+If the named snapshot is missing, finish reading the suffix first. Send and flush `need_base(target)` before any output. The host supplies the prompt group if omitted, then exactly the first `keep` bodies and `repair_end`. A peer cannot choose the range. Sending another item before the repair or requesting a second repair is invalid. A cancellation, revocation, invalid plan or missing EOF discards the candidate. A valid decision with `retained = false` forces a full upload next time.
 
 The SDK keeps only immutable bodies and prompt groups, subject to [the configured budget](../reference/configuration.md#context-builder). Rust charges allocated capacities and JS counts UTF-16 strings plus object allowances. Identifiers stay inside the transport. Never log, persist or expose them through a lookup API.
 

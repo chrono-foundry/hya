@@ -96,7 +96,7 @@ async fn hya_bus_pure_binding_keeps_the_exact_native_instance_across_rotation() 
     wrong.schema_sha256[0] ^= 1;
     assert!(publication.bind_pure(id, &wrong).is_err());
     let selected = publication.bind_pure(id, &exact).unwrap();
-    let invoke = || selected.invoke(f.root, CancellationToken::new(), 0, b" trim ".to_vec());
+    let invoke = || selected.invoke(f.root, CancellationToken::new(), b" trim ".to_vec());
     assert_eq!(invoke().await.unwrap(), b"trim");
 
     registry.uninstall(id).await.unwrap();
@@ -107,16 +107,11 @@ async fn hya_bus_pure_binding_keeps_the_exact_native_instance_across_rotation() 
     assert_eq!(invoke().await.unwrap(), b"trim");
     let cancel = CancellationToken::new();
     cancel.cancel();
-    assert!(
-        selected
-            .invoke(f.root, cancel, 0, Vec::new())
-            .await
-            .is_err()
-    );
+    assert!(selected.invoke(f.root, cancel, Vec::new()).await.is_err());
     let marker = f._dir.path().join("callback");
     let payload = format!("slow:{}", marker.display()).into_bytes();
     let cancel = CancellationToken::new();
-    let call = selected.invoke(f.root, cancel.clone(), 0, payload);
+    let call = selected.invoke(f.root, cancel.clone(), payload);
     let (result, ()) = tokio::join!(call, async {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !marker.is_dir() {
@@ -141,7 +136,7 @@ async fn hya_bus_pure_binding_keeps_the_exact_native_instance_across_rotation() 
     assert!(marker.join("drained").is_dir());
     let next = runtime.active_snapshot().bind_pure(id, &exact).unwrap();
     assert_eq!(
-        next.invoke(f.root, CancellationToken::new(), 0, b" now ".to_vec())
+        next.invoke(f.root, CancellationToken::new(), b" now ".to_vec())
             .await
             .unwrap(),
         b"now"
