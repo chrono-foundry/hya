@@ -2,6 +2,7 @@ use super::*;
 use crate::engine::hya_bus::{Error, Spec};
 use crate::engine::runtime_registry::BoundStream;
 use hya_bus_host::load::engine_stream::BATCH;
+use hya_bus_host::load::process_bus::STATUS_INTERNAL;
 
 fn exact() -> Spec {
     Spec {
@@ -263,12 +264,15 @@ async fn framed(f: &Fixture, binding: &BoundStream) -> anyhow::Result<()> {
 
     for (invalid, error) in [
         (vec![1, 255, 255, 255, 255], Error::Limit),
+        (vec![], Error::Provider(STATUS_INTERNAL)),
         (vec![1, 0], Error::BadReply),
         (vec![1, 5, 0, 0, 0, 3], Error::BadReply),
         (vec![0, 0, 0, 0, 0], Error::BadReply),
     ] {
         let mut raw = binding.open(f.root, &token, 64).await?;
-        raw.writer.send(std::iter::once(invalid)).await?;
+        if !invalid.is_empty() {
+            raw.writer.send(std::iter::once(invalid)).await?;
+        }
         raw.writer.end().await?;
         assert_eq!(Items::new(raw).read().await, Err(error));
     }

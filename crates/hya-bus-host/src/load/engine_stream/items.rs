@@ -2,6 +2,7 @@
 //! body size. DATA records can end anywhere, including inside this header.
 use super::{BATCH, Records};
 use crate::hya_bus::Error;
+use crate::load::process_bus::STATUS_INTERNAL;
 
 const HEADER: usize = 5;
 
@@ -147,7 +148,12 @@ impl<'a> Items<'a> {
         let mut filled = 0;
         while filled < HEADER {
             if !self.refill().await? {
-                return Err(Error::BadReply);
+                return Err(if filled == 0 {
+                    // A Native worker that fails can only drop its stream.
+                    Error::Provider(STATUS_INTERNAL)
+                } else {
+                    Error::BadReply
+                });
             }
             let n = (self.received.len() - self.offset).min(HEADER - filled);
             header[filled..filled + n]

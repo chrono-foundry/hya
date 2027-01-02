@@ -264,7 +264,7 @@ async fn process_context() {
 #[cfg(feature = "builtins")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_context_decisions_never_reach_hooks_or_the_model() {
-    for case in ["early end", "cancel", "revoke"] {
+    for case in ["cancel", "revoke"] {
         let f = Fixture::build_without_direct_load().await;
         let (refresh, _) = install(&f, &process(&f, "pure")).await;
         configure_context(&f, PROCESS, "on_failure = 'builtin'", "by_id");
@@ -272,28 +272,22 @@ async fn lost_context_decisions_never_reach_hooks_or_the_model() {
         let observer = Arc::new(Observe::default());
         let engine = host(&f, &refresh, provider.clone(), &observer);
         let s = session(&f, &engine, None).await;
-        let prompt = match case {
-            "early end" => case,
-            _ => "block",
-        };
-        engine.admit_user_prompt(s, prompt.into()).await.unwrap();
+        engine.admit_user_prompt(s, "block".into()).await.unwrap();
         let token = CancellationToken::new();
         let agent = crate::fixtures::agent("build", "fake", f._dir.path().into());
         let (result, ()) = tokio::join!(engine.run_turn(s, &agent, token.clone()), async {
-            if matches!(case, "cancel" | "revoke") {
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    while !f._dir.path().join("started").exists() {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .unwrap();
-                if case == "cancel" {
-                    token.cancel();
-                } else {
-                    configure_context(&f, PROCESS, "", "official");
-                    refresh.refresh_module_grants().await;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !f._dir.path().join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
+            })
+            .await
+            .unwrap();
+            if case == "cancel" {
+                token.cancel();
+            } else {
+                configure_context(&f, PROCESS, "", "official");
+                refresh.refresh_module_grants().await;
             }
         });
         assert!(
@@ -309,6 +303,29 @@ async fn lost_context_decisions_never_reach_hooks_or_the_model() {
                 .any(|e| matches!(&e.event, Event::Extension {kind,..} if kind=="module_fallback"))
         );
     }
+}
+
+#[cfg(feature = "builtins")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_stream_that_ends_without_a_plan_falls_back() {
+    let f = Fixture::build_without_direct_load().await;
+    let (refresh, _) = install(&f, &process(&f, "pure")).await;
+    configure_context(&f, PROCESS, "on_failure = 'builtin'", "by_id");
+    let provider = Arc::new(FakeProvider::scripted(FakeStep::text_round("ok")));
+    let engine = host(
+        &f,
+        &refresh,
+        provider.clone(),
+        &Arc::new(Observe::default()),
+    );
+    let s = session(&f, &engine, None).await;
+    let result = turn(&f, &engine, s, "early end").await;
+    assert!(matches!(result, Ok(FinishReason::Stop)), "{result:?}");
+    assert_eq!(provider.requests().len(), 1);
+    let events = engine.replay(s).await.unwrap();
+    let fallback =
+        |e: &&Event| matches!(e, Event::Extension { kind, .. } if kind == "module_fallback");
+    assert_eq!(events.iter().map(|e| &e.event).filter(fallback).count(), 1);
 }
 
 #[cfg(feature = "builtins")]
