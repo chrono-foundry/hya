@@ -266,6 +266,18 @@ impl SessionEngine {
         with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
         with_token_accounting(token_accounting: TokenAccounting); with_round_retry_waits(round_retry_waits: &'static [Duration]);
     }
+    /// Replace both continuation decisions without granting access to answer text.
+    pub fn with_continuation_policy(
+        mut self,
+        policy: Arc<dyn crate::modules::ContinuationPolicy>,
+    ) -> Self {
+        Arc::make_mut(&mut self.modules).continuation = Some(crate::modules::Continuation {
+            policy,
+            answer_tail: false,
+        });
+        self
+    }
+
     /// Select optional tools after visibility and model filtering.
     pub fn with_tool_selector(mut self, selector: Arc<dyn crate::modules::ToolSelector>) -> Self {
         Arc::make_mut(&mut self.modules).tools = Some(selector);

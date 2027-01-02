@@ -61,6 +61,7 @@ use std::{
     sync::Arc,
 };
 
+mod continuation;
 mod routing;
 
 const ACCOUNT_FAILOVER_MAX_ATTEMPTS: usize = 8;
@@ -332,7 +333,7 @@ impl SessionEngine {
             h.recorded_digests.clone_from(&h.prompt.digests);
             h.s.total_tokens = None;
             h.s.tool_state.done = false;
-            h.s.empty_turns = 0;
+            h.s.completions = 0;
             h.s.retries = 0;
             h.s.serving_model = None;
             h.s.active_account_attempt = None;
@@ -481,7 +482,7 @@ struct HarnessState {
     serving_model: Option<ModelRef>,
     used_fallback: bool,
     reasoning_tokens: Option<u64>,
-    empty_turns: usize,
+    completions: usize,
     output_tokens: Option<u64>,
     last_finish: Option<FinishReason>,
     total_tokens: Option<TokenUsage>,
@@ -605,6 +606,9 @@ impl EngineHarness<'_> {
         account_selector: Option<String>,
         skip_transient_retry: bool,
     ) -> Result<BatchEventStream, ProviderError> {
+        if self.s.completions != 0 && self.continuation_revoked() {
+            return Err(ProviderError::Encode("continuation grant revoked".into()));
+        }
         if self
             .tc
             .modules
@@ -2195,7 +2199,7 @@ impl Harness for EngineHarness<'_> {
             self.s.last_finish = Some(round.finish);
             self.s.output_tokens = round.tokens.map(|t| t.output);
             if !round.tool_calls.is_empty() {
-                self.s.empty_turns = 0;
+                self.s.completions = 0;
             }
             if let Some(t) = round.tokens {
                 self.s
@@ -2215,38 +2219,7 @@ impl Harness for EngineHarness<'_> {
     }
 
     fn before_end<'a>(&'a mut self) -> BoxFuture<'a, Result<bool, CoreError>> {
-        Box::pin(async move {
-            let proj = self.engine.store.read_projection_core(self.session).await?;
-            let parts = proj
-                .session
-                .messages
-                .iter()
-                .find(|r| r.id == self.message)
-                .and_then(|r| r.parts.get(r.last_step_start.unwrap_or(0)..))
-                .unwrap_or_default();
-            if parts
-                .iter()
-                .any(|p| matches!(p, PartProjection::Text { text, .. } if !text.trim().is_empty()))
-            {
-                self.s.empty_turns = 0;
-                return Ok(false);
-            }
-            let has_r = parts.iter().any(
-                |p| matches!(p, PartProjection::Reasoning { text, .. } if !text.trim().is_empty()),
-            ) || self.s.reasoning_tokens.is_some_and(|n| n > 0);
-            if (!has_r && self.s.last_finish != Some(FinishReason::Length))
-                || self.s.empty_turns >= kernel::EMPTY_TURN_NOTICES
-                || self.cancel.is_cancelled()
-                || deadline::current().is_some_and(|d| d.stage() >= Stage::Final)
-            {
-                return Ok(false);
-            }
-            self.s.empty_turns += 1;
-            let todo = kernel::tools::is_offered(self.offered_tools(), kernel::tools::TODO);
-            let evs = kernel::empty_turn_events(self.session, parts, self.s.output_tokens, todo);
-            self.emit_batch(evs).await?;
-            Ok(true)
-        })
+        Box::pin(self.complete_round())
     }
 
     fn done(&self) -> bool {

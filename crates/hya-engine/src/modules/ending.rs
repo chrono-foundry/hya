@@ -206,6 +206,60 @@ fn last_sentence(p: &str) -> Option<&str> {
     })
 }
 
+/// Only ordinary progress language from one visible text part can be
+/// disclosed. Reject the whole step before taking a suffix. A denylist of
+/// secret formats would still admit arbitrary identifiers and tool output.
+pub(crate) fn answer_tail(parts: &[PartProjection]) -> Option<&str> {
+    let mut visible = None;
+    for part in parts {
+        match part {
+            PartProjection::Text { text, .. } if visible.is_none() => visible = Some(text.trim()),
+            PartProjection::Reasoning { .. } => {}
+            _ => return None,
+        }
+    }
+    let text = visible.filter(|s| !s.is_empty())?;
+    const EN: &str = "I I'll We The It Next Now Let This Done All Tests Checking \
+        we a an the it and then that this now next let me will can to of for is are was have \
+        has been first last again still in on with by from here all start begin continue run \
+        check review verify finish complete running checking working finished completed done \
+        passed failed task work step steps test tests checks changes results build remaining \
+        final answer progress ready more need time part fix";
+    const ZH: &str = "接下来 现在 然后 让我 我们 我 会 再 先 来 继续 检查 运行 测试 验证 构建 \
+        完成 工作 任务 步骤 下一步 正在 已经 已 全部 通过 失败 结果 修改 的 了";
+    for word in text.split([' ', ',', '.', '!', '?', '。', '，', '！', '？', '、']) {
+        if word.is_empty() {
+            continue;
+        }
+        if word.is_ascii() {
+            if !EN.split_ascii_whitespace().any(|w| w == word) {
+                return None;
+            }
+        } else {
+            let mut rest = word;
+            while !rest.is_empty() {
+                rest = ZH
+                    .split_ascii_whitespace()
+                    .find_map(|w| rest.strip_prefix(w))?;
+            }
+        }
+    }
+    // A dotted pair can be a filename even if both words are allowed.
+    if text
+        .split('.')
+        .skip(1)
+        .any(|s| !s.is_empty() && !s.starts_with(' '))
+    {
+        return None;
+    }
+    Some(
+        &text[text
+            .char_indices()
+            .nth_back(QUOTE_CHARS - 1)
+            .map_or(0, |(i, _)| i)..],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +279,43 @@ mod tests {
         assert_eq!(
             malformed_tool_markup("```xml\n</invoke>\n```\nAll good."),
             None
+        );
+    }
+
+    #[test]
+    fn answer_tail_checks_the_whole_step_before_limiting_unicode() {
+        let text = |s: &str| PartProjection::Text {
+            id: hya_domain::domain::PartId::new(),
+            text: s.into(),
+        };
+        let long = "我会继续检查。".repeat(40);
+        let parts = [text(&long)];
+        let tail = answer_tail(&parts).unwrap_or_default();
+        assert_eq!(tail.chars().count(), 200);
+        assert!(long.ends_with(tail));
+        for secret in [
+            "<invoke>",
+            "work.test",
+            "/work",
+            "Bearer xyz",
+            "opaqueID",
+            "ssh:",
+            "{\"a\":2}",
+            "test_key",
+            "token",
+            "password",
+            "口令",
+            "<summary>",
+        ] {
+            assert_eq!(answer_tail(&[text(&format!("{secret} {long}"))]), None);
+        }
+        assert_eq!(
+            answer_tail(&[text("Now let me check."), text("Done.")]),
+            None
+        );
+        assert_eq!(
+            answer_tail(&[text("Now let me check.")]),
+            Some("Now let me check.")
         );
     }
 

@@ -1,6 +1,7 @@
 //! Decision interfaces of the built-in engine. The host owns all execution.
 pub(crate) mod compaction;
 mod context;
+mod continuation;
 mod ending;
 mod error;
 mod reasoning;
@@ -17,6 +18,11 @@ pub use context::{
     ContextBudget, ContextBuilder, ContextInput, ContextItem, ContextKind, ContextMessage,
     ContextOrigin, ContextPart, ContextPlan, ContextTransfer, ContextUnit, ResultLimit,
 };
+pub use continuation::{
+    Continuation, ContinuationPolicy, EndBudget, EndContext, EndSignal, RoundDecision,
+    RoundEndInput, TurnDecision, TurnEndInput,
+};
+pub(crate) use ending::answer_tail;
 pub use ending::{Narration, classify_ending};
 pub(crate) use error::ModuleCall;
 pub use error::{ModuleBinding, ModuleError, engine_notice_summary};
@@ -50,6 +56,7 @@ pub struct EngineModules {
     pub model: Option<Arc<dyn ModelSelector>>,
     pub fallback: Option<Arc<dyn FallbackPolicy>>,
     pub tools: Option<Arc<dyn ToolSelector>>,
+    pub continuation: Option<Continuation>,
 }
 
 /// The host resolves all selected implementations in a single publication.
