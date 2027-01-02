@@ -137,10 +137,8 @@ async fn exercise(f: &Fixture, refresh: &Arc<InstalledBundleRefresh>, id: &str) 
         let lines = list(2);
         assert_eq!(lines[0], "lime");
         assert_eq!(lines[2], "pear");
-        assert!(lines[4].starts_with(&format!(
-            "[hya] Reference material from {id} (reported sources ["
-        )));
-        assert!(lines[4].ends_with("combined") && lines[5].ends_with("local"));
+        let note = |text| format!("[hya] Reference material from {id}:\n{text}");
+        assert_eq!(&lines[4..6], [note("combined"), note("local")]);
         assert_eq!(lines[6], "find lime");
         assert_eq!(list(3), [a, "one", b, "two", "find lime", "three", "plain"]);
         assert!(list(4)[0].ends_with("media received"));

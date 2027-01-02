@@ -332,13 +332,8 @@ fn validate(
                 for source in &sources {
                     index(*source)?;
                 }
-                let attribution = if sources.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (reported sources {sources:?})")
-                };
                 order.push(Placement::Reference(format!(
-                    "[hya] Reference material from {identity}{attribution}:\n{text}"
+                    "[hya] Reference material from {identity}:\n{text}"
                 )));
             }
         }
