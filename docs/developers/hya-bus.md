@@ -779,7 +779,7 @@ JS `mode: process` bundles speak full bidirectional `ProcessBus` v2 over stdio J
 <div id="bus-js-stream" data-tab="Streaming">
 
 - **Refuse (`streamOpen`):** Throw or reject before accepting. A `BusRpcError` sets the error reply (`data.bus_status` preserves `1..16`; `-32601` means unsupported).
-- **Accept (`streamOpen`):** Call `stream.accept()`, use the stream, or return. Accept explicitly before slow work, because the host waits a limited time.
+- **Accept (`streamOpen`):** Call `stream.accept()`, use the stream, or return. Accept explicitly before slow work, because the host waits a limited time unless the stream carries an [engine decision](#pure-decision-streams).
 - **End:** `for await (const frame of stream)` ends when the peer has sent its last frame. `await stream.end()` ends only the bundle's own direction, and `stream.close()` ends both.
 
 <details class="guide-detail">
