@@ -562,6 +562,10 @@ async fn explicit_provider_wins_even_with_competing_contracts_and_after_upgrade(
     );
 }
 
+#[cfg(feature = "builtins")]
+#[path = "composition/mod.rs"]
+mod composition;
+
 #[path = "record_streams.rs"]
 mod record_streams;
 
