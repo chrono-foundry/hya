@@ -356,3 +356,42 @@ async fn child_and_root_folds_survive_reopen_fork_and_undo_without_the_planner()
         [FoldTrigger::Manual, FoldTrigger::Manual]
     );
 }
+
+#[tokio::test]
+async fn a_user_cancel_ends_a_manual_compaction_whose_planner_never_answers() {
+    struct Silent(tokio::sync::Notify);
+    impl Compaction for Silent {
+        fn plan<'a>(
+            &'a self,
+            _: &'a FoldInput<'_>,
+        ) -> BoxFuture<'a, Result<FoldDecision, ModuleError>> {
+            self.0.notify_one();
+            Box::pin(std::future::pending())
+        }
+    }
+    let planner = Arc::new(Silent(Default::default()));
+    let engine = session::engine().await.with_compaction(planner.clone());
+    let s = hya_domain::domain::SessionId::new();
+    let mut events = vec![Event::SessionCreated {
+        session: s,
+        parent: None,
+        agent: "main".into(),
+        model: ModelRef::new("p/m"),
+        workdir: "/w".into(),
+        project: None,
+        kind: Default::default(),
+    }];
+    super::seed_two_turns_with(s, |e| events.push(e));
+    crate::tool::rewrite::SessionLog::append(&super::StoredLog(&engine), s, events)
+        .await
+        .unwrap();
+    let (result, ()) = tokio::join!(engine.summarize_session(s), async {
+        planner.0.notified().await;
+        assert!(engine.cancel_user_turn(s));
+    });
+    assert!(
+        matches!(result, Err(crate::core_kernel::CoreError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(!engine.turn_active(s));
+}

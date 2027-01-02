@@ -8,10 +8,11 @@ use hya_domain::domain::{AgentName, MessageId, ModelRef, Role, SessionId};
 
 impl SessionEngine {
     pub async fn summarize_session(&self, session: SessionId) -> Result<MessageId, CoreError> {
-        let _lease = self
+        let lease = self
             .begin_turn(session, &tokio_util::sync::CancellationToken::new())
             .await?
             .ok_or(CoreError::Cancelled)?;
+        let cancel = lease.bind_cancel(&tokio_util::sync::CancellationToken::new());
         let proj = self.store.read_projection_shared(session).await?;
         if proj.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".into()));
@@ -45,7 +46,7 @@ impl SessionEngine {
             TurnLog {
                 engine: self,
                 actor_claim: None,
-                cancel: None,
+                cancel: Some(&cancel),
                 errors: &errors,
             },
             TurnModels {
@@ -53,7 +54,7 @@ impl SessionEngine {
                 depth,
                 router: router.as_ref(),
                 resolved: Some((&model, route.as_deref())),
-                cancel: None,
+                cancel: Some(&cancel),
                 errors: &errors,
             },
         );
@@ -105,7 +106,7 @@ impl SessionEngine {
                 true,
                 modules.compaction.as_ref(),
                 route.as_deref().map(|r| r.capabilities().max_context),
-                None,
+                Some(&cancel),
             ),
         )
         .await;
