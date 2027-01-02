@@ -445,9 +445,31 @@ impl ChatParamsHook for PluginHostAdapter {
                         extra: Cow::Borrowed(&req.headers),
                     },
                 };
-                let Some(pm::ChatParamsOutcomeWire::Continue { patch }) =
+                let mut guarded_tools = None;
+                let outcome = if scope == eh::ChatParamsScope::FullHistory && state.restrict_tools()
+                {
+                    let Some(mut raw): Option<Value> =
+                        enrich(c, HookName::ChatParams, &params).await
+                    else {
+                        continue;
+                    };
+                    let key = if raw.get("patch").is_some() {
+                        "patch"
+                    } else {
+                        "request"
+                    };
+                    if let Some(map) = raw.get_mut(key).and_then(Value::as_object_mut) {
+                        guarded_tools = state.take_tool_patch(map);
+                    }
+                    serde_json::from_value(raw)
+                        .map_err(
+                            |e| tracing::warn!(plugin=%c.id(),"invalid chat.params outcome: {e}"),
+                        )
+                        .ok()
+                } else {
                     enrich(c, HookName::ChatParams, &params).await
-                else {
+                };
+                let Some(pm::ChatParamsOutcomeWire::Continue { patch }) = outcome else {
                     continue;
                 };
                 if scope == eh::ChatParamsScope::LastMessage
@@ -476,7 +498,7 @@ impl ChatParamsHook for PluginHostAdapter {
                     state.replace_messages(scope, m);
                 }
                 if scope == eh::ChatParamsScope::FullHistory
-                    && let Some(t) = patch.tools
+                    && let Some(t) = guarded_tools.or(patch.tools)
                 {
                     state.replace_tools(t);
                 }

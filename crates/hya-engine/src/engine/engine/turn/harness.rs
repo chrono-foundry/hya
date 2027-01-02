@@ -1873,6 +1873,7 @@ impl Harness for EngineHarness<'_> {
                             || self.modules.reasoning.is_some()
                             || self.child.is_some()
                             || intent.protected,
+                        None,
                     )
                     .await;
                 let start = self

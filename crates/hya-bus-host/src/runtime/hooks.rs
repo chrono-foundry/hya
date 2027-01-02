@@ -1025,16 +1025,18 @@ impl HookChain {
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
     ) {
-        self.chat_params_with_edits(ctx, req, false).await;
+        self.chat_params_with_edits(ctx, req, false, None).await;
     }
     pub async fn chat_params_with_edits(
         &self,
         ctx: ChatParamsContext,
         req: &mut crate::provider::CompletionRequest,
         protect_effort: bool,
+        required_tools: Option<&[hya_domain::domain::ToolName]>,
     ) -> chat_params::ChatParamsEdits {
         let mut st = ChatParamsState::new(req);
         st.protect_effort = protect_effort;
+        st.required_tools = required_tools;
         for &idx in self.subscribed(HookPoint::ChatParams) {
             let e = &self.entries[idx];
             if let Some(h) = e
@@ -1062,6 +1064,13 @@ impl HookChain {
                 {
                     warn_id(e.hook.id(), "chat.params", &err);
                 }
+            }
+            if std::mem::take(&mut st.ignored_tools) {
+                tracing::warn!(
+                    hook_id = e.hook.id(),
+                    point = "chat.params",
+                    "ignored a tool patch that changed a declaration, order or required tool"
+                );
             }
             if std::mem::take(&mut st.ignored_effort) {
                 tracing::warn!(
@@ -1913,6 +1922,61 @@ mod tests {
         assert_eq!(state.request().temperature, Some(0.25));
         assert_eq!(state.request().system.as_deref(), Some("kept"));
         assert!(state.ignored_effort);
+    }
+
+    #[test]
+    fn protected_tools_can_only_shrink_and_a_bad_patch_keeps_other_fields() {
+        let schema = |n: &str| crate::fixtures::object_tool(n, n);
+        let original = vec![schema("read"), schema("todo"), schema("glob")];
+        let mut req = crate::provider::CompletionRequest {
+            tools: original.clone(),
+            model: ModelRef::new("test/model"),
+            system: None,
+            messages: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            reasoning: None,
+            headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let required = [original[1].name.clone()];
+        let mut state = ChatParamsState::new(&mut req);
+        state.required_tools = Some(&required);
+        let keep = &original[1..];
+        state.replace_tools(keep.to_vec());
+        let mut changed = keep.to_vec();
+        changed[1].input_schema = json!({"type":"number"});
+        for invalid in [
+            original.clone(),
+            vec![schema("glob")],
+            vec![schema("glob"), schema("todo")],
+            vec![schema("todo"), schema("glob"), schema("glob")],
+            changed,
+        ] {
+            state.replace_tools(invalid);
+            assert!(std::mem::take(&mut state.ignored_tools));
+            assert_eq!(state.request().tools, keep);
+        }
+        for value in [json!([{"bad":true}]), json!(original)] {
+            state
+                .apply_patch(
+                    ChatParamsScope::FullHistory,
+                    json!({"system":"ok","tools":value}),
+                )
+                .unwrap();
+            assert_eq!(state.request().tools, keep);
+            assert_eq!(state.request().system.as_deref(), Some("ok"));
+            assert!(std::mem::take(&mut state.ignored_tools));
+        }
+        state
+            .apply_patch(
+                ChatParamsScope::FullHistory,
+                json!({"tools":[schema("todo")]}),
+            )
+            .unwrap();
+        assert_eq!(state.request().tools, [schema("todo")]);
+        assert_eq!(state.finish().tools.unwrap(), original);
     }
 
     #[test]

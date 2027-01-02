@@ -2,7 +2,9 @@ pub use crate::bundle::ChatParamsScope;
 use crate::provider::{CompletionRequest, ReasoningEffort};
 use crate::tool::host_runtime::HostError;
 use futures::future::BoxFuture;
-use hya_domain::domain::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
+use hya_domain::domain::{
+    AgentName, Message, MessageId, ModelRef, SessionId, ToolName, ToolSchema,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -28,6 +30,8 @@ pub struct ChatParamsState<'a> {
     edits: ChatParamsEdits,
     pub(super) protect_effort: bool,
     pub(super) ignored_effort: bool,
+    pub(super) required_tools: Option<&'a [ToolName]>,
+    pub(super) ignored_tools: bool,
 }
 #[derive(Default)]
 pub struct ChatParamsEdits {
@@ -64,6 +68,8 @@ impl<'a> ChatParamsState<'a> {
             edits: ChatParamsEdits::default(),
             protect_effort: false,
             ignored_effort: false,
+            required_tools: None,
+            ignored_tools: false,
         }
     }
     pub fn request(&self) -> &CompletionRequest {
@@ -88,9 +94,37 @@ impl<'a> ChatParamsState<'a> {
         }
     }
     pub fn replace_tools(&mut self, repl: Vec<ToolSchema>) {
+        if let Some(required) = self.required_tools {
+            if !valid_tool_reduction(&self.request.tools, &repl, required) {
+                self.ignored_tools = true;
+                return;
+            }
+            if repl.len() == self.request.tools.len() {
+                return;
+            }
+        }
         self.edits
             .tools
             .get_or_insert(std::mem::replace(&mut self.request.tools, repl));
+    }
+    pub(crate) fn restrict_tools(&self) -> bool {
+        self.required_tools.is_some()
+    }
+
+    /// Decode tools separately so a malformed declaration cannot discard
+    /// independent fields (including the hook's system prompt).
+    pub(crate) fn take_tool_patch(
+        &mut self,
+        fields: &mut Map<String, Value>,
+    ) -> Option<Vec<ToolSchema>> {
+        let value = fields.remove("tools")?;
+        match serde_json::from_value(value) {
+            Ok(tools) => Some(tools),
+            Err(_) => {
+                self.ignored_tools = true;
+                None
+            }
+        }
     }
     /// Filter before decoding, so an invalid protected field cannot discard
     /// independent edits from the same hook.
@@ -229,8 +263,12 @@ impl<'a> ChatParamsState<'a> {
             reasoning,
             headers: take(&mut p, "extra")?,
         };
-        let (messages, tools): (Option<Vec<Message>>, Option<Vec<ToolSchema>>) =
-            (take(&mut p, "messages")?, take(&mut p, "tools")?);
+        let messages: Option<Vec<Message>> = take(&mut p, "messages")?;
+        let tools = if self.restrict_tools() {
+            self.take_tool_patch(&mut p)
+        } else {
+            take(&mut p, "tools")?
+        };
         if scope == ChatParamsScope::LastMessage && messages.as_ref().is_some_and(|m| m.len() > 1) {
             return Err(HostError::InvalidInput(
                 "last_message patch exceeds one message".into(),
@@ -246,6 +284,24 @@ impl<'a> ChatParamsState<'a> {
         Ok(())
     }
 }
+/// The writable view can only shrink. Compare whole declarations so a
+/// matching name cannot smuggle in a different schema or description.
+pub fn valid_tool_reduction(
+    before: &[ToolSchema],
+    after: &[ToolSchema],
+    required: &[ToolName],
+) -> bool {
+    let mut rest = after;
+    for declaration in before {
+        if rest.first() == Some(declaration) {
+            rest = &rest[1..];
+        } else if required.contains(&declaration.name) {
+            return false;
+        }
+    }
+    rest.is_empty()
+}
+
 fn same_slice<T: Serialize>(v: Option<&Value>, orig: &[T]) -> bool {
     v.and_then(Value::as_array).is_some_and(|xs| {
         xs.len() == orig.len() && xs.iter().zip(orig).all(|(a, b)| *a == json!(b))
