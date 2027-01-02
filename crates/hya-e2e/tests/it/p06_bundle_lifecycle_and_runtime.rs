@@ -813,8 +813,19 @@ for line in sys.stdin:
     );
     write_and_install(&env, tmp.path(), "fallback.hyabundle", &fallback_source);
     let before = env.fake.request_count();
+    // An explicit model is fixed, even when it matches the server default.
+    let fixed = env.create_session_with_model("fake/model").await.unwrap();
+    let rejected = env.prompt(fixed, "keep my model").await.unwrap();
+    assert!(
+        rejected
+            .error_message
+            .contains("chat.params changed a fixed model"),
+        "{rejected:?}"
+    );
+    assert_eq!(env.fake.request_count(), before);
+
     env.fake.push_scripts([text_step("RECOVERED")]);
-    let s_fb = env.create_session().await.unwrap();
+    let s_fb = env.create_session_with_model("").await.unwrap();
     let turn = env.prompt(s_fb, "route me").await.unwrap();
     assert!(turn.error_message.is_empty(), "{}", turn.error_message);
     assert!(

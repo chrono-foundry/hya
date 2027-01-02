@@ -20,7 +20,6 @@ use axum::{Json, Router};
 use hya_api::v2 as pb;
 use hya_backend::bundle::BundleSource;
 use hya_backend::bundle_tooling::write_public_package;
-use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
 
 struct TempDir(PathBuf);
@@ -239,22 +238,6 @@ async fn start_jev_stub(stub: Arc<Mutex<JevStub>>) -> SocketAddr {
     addr
 }
 
-async fn create_session_with_model(env: &E2eEnv, model: &str) -> SessionId {
-    let resp = env
-        .client
-        .create_session(&pb::CreateSessionRequest {
-            agent: "hya-bare".into(),
-            model: model.to_string(),
-            workdir: Some(env.backend.workdir_str()),
-            ..Default::default()
-        })
-        .await
-        .expect("create session");
-    resp.session
-        .and_then(|s| s.id.parse().ok())
-        .expect("session id")
-}
-
 async fn extra_jev_router_model_fallback_and_token_summary() {
     const JEV_KEY: &str = "e2e-jev-key";
     let tmp = TempDir::new("extra-bun-bundles");
@@ -288,14 +271,10 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
         text_step("J2"),
         text_step("J3"),
     ]);
-    let s1 = env.create_session().await.unwrap();
-    assert!(
-        env.prompt(s1, "JEV_FIRST_PROMPT redesign")
-            .await
-            .unwrap()
-            .error_message
-            .is_empty()
-    );
+    // Leave model selection to the router for each of these chains.
+    let s1 = env.create_session_with_model("").await.unwrap();
+    let first = env.prompt(s1, "JEV_FIRST_PROMPT redesign").await.unwrap();
+    assert!(first.error_message.is_empty(), "{first:?}");
     {
         let st = stub.lock().unwrap();
         assert_eq!(st.requests.len(), 1);
@@ -313,13 +292,13 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     assert_eq!(stub.lock().unwrap().requests.len(), 1);
 
     // New chain classifies fresh (`easy`).
-    let s2 = env.create_session().await.unwrap();
+    let s2 = env.create_session_with_model("").await.unwrap();
     env.prompt(s2, "what is 2+2").await.unwrap();
     assert_eq!(stub.lock().unwrap().requests.len(), 2);
 
     // Jev HTTP 500 falls back to `default_tier` (`tier-easy`).
     stub.lock().unwrap().fail_status = Some(500);
-    let s3 = env.create_session().await.unwrap();
+    let s3 = env.create_session_with_model("").await.unwrap();
     assert!(
         env.prompt(s3, "jev is down")
             .await
@@ -353,13 +332,19 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
 
     let before_fb = env.fake.request_count();
     env.fake.push_scripts([text_step("RECOVERED_ON_FALLBACK")]);
-    let s_fb_ok = create_session_with_model(&env, "ghost/unrouted").await;
+    let s_fb_ok = env
+        .create_session_with_model("ghost/unrouted")
+        .await
+        .unwrap();
     let turn_ok = env.prompt(s_fb_ok, "route me").await.unwrap();
     assert!(turn_ok.error_message.is_empty());
     assert_eq!(turn_ok.state, pb::TurnState::Finished as i32);
     assert_eq!(env.fake.request_count(), before_fb + 1);
 
-    let s_fb_fail = create_session_with_model(&env, "ghost/no-chain").await;
+    let s_fb_fail = env
+        .create_session_with_model("ghost/no-chain")
+        .await
+        .unwrap();
     let turn_fail = env.prompt(s_fb_fail, "no chain").await.unwrap();
     assert_eq!(turn_fail.state, pb::TurnState::Failed as i32);
     assert_eq!(env.fake.request_count(), before_fb + 1);

@@ -504,6 +504,7 @@ pub trait EnvExt {
     fn exec_command(&self, db_name: &str) -> tokio::process::Command;
     async fn create_session(&self) -> Result<SessionId, E2eError>;
     async fn create_session_with_agent(&self, agent: &str) -> Result<SessionId, E2eError>;
+    async fn create_session_with_model(&self, model: &str) -> Result<SessionId, E2eError>;
     async fn create_child_session(
         &self,
         parent: SessionId,
@@ -564,14 +565,17 @@ impl EnvExt for E2eEnv {
         self.create_session_with_agent("hya-bare").await
     }
     async fn create_session_with_agent(&self, agent: &str) -> Result<SessionId, E2eError> {
-        create_session_for(self, agent, String::new()).await
+        create_session_for(self, agent, "fake/model", String::new()).await
+    }
+    async fn create_session_with_model(&self, model: &str) -> Result<SessionId, E2eError> {
+        create_session_for(self, "hya-bare", model, String::new()).await
     }
     async fn create_child_session(
         &self,
         parent: SessionId,
         agent: &str,
     ) -> Result<SessionId, E2eError> {
-        create_session_for(self, agent, parent.to_string()).await
+        create_session_for(self, agent, "fake/model", parent.to_string()).await
     }
     async fn prompt(
         &self,
@@ -724,13 +728,14 @@ impl EnvExt for E2eEnv {
 async fn create_session_for(
     env: &E2eEnv,
     agent: &str,
+    model: &str,
     parent: String,
 ) -> Result<SessionId, E2eError> {
     let resp = env
         .client
         .create_session(&pb::CreateSessionRequest {
             agent: agent.into(),
-            model: "fake/model".into(),
+            model: model.into(),
             workdir: Some(env.backend.workdir_str()),
             parent,
             ..Default::default()

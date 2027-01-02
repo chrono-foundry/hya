@@ -569,8 +569,13 @@ A reply of `{"outcome":"grant","directory":"docs"}` lets Hya reuse the grant for
 
 ### Scoped `chat.params` Patches
 
-An explicit user model or route cannot be changed by a hook. Hya protects
-declared route levels, user choices and delegated calls throughout the hook
+A hook cannot change an explicit user model or route. When creating a session
+through `hya.v2`, leave `CreateSessionRequest.model` empty to use the server
+default and allow routing hooks. Supplying that same model by name pins it.
+If `chat.params` changes a pinned model, the turn fails before the provider
+receives the request.
+
+Hya protects declared route levels, user choices and delegated calls throughout the hook
 chain. The same restriction applies to every call with a
 [reasoning policy](hya-bus.md#reasoning), including built-in recovery.
 Hya ignores attempts to set or clear `reasoning_effort` or change it with a
