@@ -41,7 +41,8 @@ use crate::engine::prompt::{
     PromptEnv, discover_context_files_async, render_environment_and_context, today,
 };
 use crate::modules::{
-    BuiltinRetry, ModuleError, RetryDecision, RetryFailure, RetryInput, RetryPolicy as _,
+    BuiltinRetry, ModuleBinding, ModuleError, RetryDecision, RetryFailure, RetryInput,
+    RetryPolicy as _,
 };
 use crate::provider::{
     CompletionRequest, ProviderError, ReasoningEffort, RequestBodyCache,
@@ -1553,6 +1554,7 @@ impl EngineHarness<'_> {
             biased;
             () = self.cancel.cancelled() => return None,
             () = kernel::wait_preempt(preempt.as_ref()) => return None,
+            error = ModuleBinding::interrupted(binding) => Err(error),
             result = async {
                 let decide = policy.decide(&input);
                 match remaining_budget {
@@ -1861,6 +1863,7 @@ impl Harness for EngineHarness<'_> {
                     biased;
                     () = self.tc.cancel.cancelled() => return Err(CoreError::Cancelled),
                     () = kernel::wait_preempt(preempt.as_ref()) => return Err(CoreError::Cancelled),
+                    error = ModuleBinding::interrupted(binding) => Err(error),
                     result = self.s.transcript.build_context(request) => result,
                 };
                 let (messages, edits) = match (result, binding) {

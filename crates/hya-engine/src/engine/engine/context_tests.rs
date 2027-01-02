@@ -395,3 +395,56 @@ async fn history_hook_can_replace_the_current_input_but_cannot_forge_a_tool_batc
         assert!(serialized.contains("original") && !serialized.contains("replacement"));
     }
 }
+
+struct Hung(crate::modules::ModuleBinding, tokio::sync::Notify);
+impl ContextBuilder for Hung {
+    fn binding(&self) -> Option<&crate::modules::ModuleBinding> {
+        Some(&self.0)
+    }
+    fn build<'a>(
+        &'a self,
+        _: &'a ContextInput<'_>,
+    ) -> BoxFuture<'a, Result<ContextPlan, ModuleError>> {
+        self.1.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn revoking_a_grant_ends_a_context_decision_that_never_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider::scripted(FakeStep::text_round("unexpected")));
+    let builder = Arc::new(Hung(
+        crate::modules::ModuleBinding {
+            provider: "test/context".into(),
+            max_output_bytes: 1024,
+            fallback: true,
+            revoked: CancellationToken::new(),
+        },
+        Default::default(),
+    ));
+    let engine = engine(provider.clone())
+        .await
+        .with_context_builder(builder.clone());
+    let agent = fixtures::agent("resident", "fake", dir.path().to_path_buf());
+    let s = engine
+        .create(fixtures::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            dir.path().to_string_lossy(),
+        ))
+        .await
+        .unwrap();
+    engine.admit_user_prompt(s, "go".into()).await.unwrap();
+    let (result, ()) = tokio::join!(
+        engine.run_turn(s, &agent, CancellationToken::new()),
+        async {
+            builder.1.notified().await;
+            builder.0.revoked.cancel();
+        }
+    );
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("module cancelled"), "{error}");
+    assert!(provider.requests().is_empty());
+}
