@@ -8,7 +8,7 @@ use std::time::Instant;
 
 struct Timed {
     inner: Arc<dyn ContextBuilder>,
-    calls: Mutex<Vec<u128>>,
+    calls: Mutex<Vec<(u128, usize)>>,
 }
 
 impl ContextBuilder for Timed {
@@ -22,13 +22,17 @@ impl ContextBuilder for Timed {
         Box::pin(async move {
             let start = Instant::now();
             let plan = self.inner.build(input).await?;
-            self.calls.lock().unwrap().push(start.elapsed().as_micros());
+            let us = start.elapsed().as_micros();
+            let transfer = input.transfer.as_ref().unwrap();
+            self.calls.lock().unwrap().push((us, transfer.keep));
             Ok(plan)
         })
     }
 }
 
 struct Script {
+    store: hya_store::store::SessionStore,
+    replace_every: usize,
     rounds: usize,
     initial: usize,
     delta: String,
@@ -70,6 +74,30 @@ impl Provider for Script {
             assert_eq!(lines[round].len(), self.delta.len());
         }
         let last = round + 1 == self.rounds;
+        if let Some(edits) = round.checked_div(self.replace_every) {
+            let edited = edits % 2 == 1;
+            assert!(lines[0].starts_with(if edited { 'y' } else { 'x' }));
+            if !last && (round + 1).is_multiple_of(self.replace_every) {
+                let Message::User { id, parts } = &view.request().messages[0] else {
+                    panic!("expected first prompt");
+                };
+                let Part::Text { id: part, .. } = parts[0] else {
+                    panic!("expected prompt text")
+                };
+                self.store
+                    .append_event(
+                        s,
+                        &Event::TextReplace {
+                            session: s,
+                            message: *id,
+                            part,
+                            text: (if edited { "x" } else { "y" }).repeat(self.initial),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
         let mut steps = vec![FakeStep::Text(if last {
             "done".into()
         } else {
@@ -117,10 +145,14 @@ async fn context_profile() {
     if mode != "builtin" {
         configure_context(&f, id, fields.next().unwrap_or(""), "by_id");
     }
+    let replace_every =
+        std::env::var("HYA_CONTEXT_REPLACE_EVERY").map_or(0, |v| v.parse().unwrap());
     let mut cases = Vec::new();
     for _ in 0..parallel {
         let first = Arc::new(Mutex::new(Vec::new()));
         let provider = Arc::new(Script {
+            store: f.store.clone(),
+            replace_every,
             rounds,
             initial,
             delta: "z".repeat(delta),
@@ -177,10 +209,11 @@ async fn context_profile() {
         assert_eq!((tools, usage), (rounds - 1, rounds));
         let first = first.lock().unwrap();
         assert_eq!(first.len(), rounds);
-        let times = timed
+        let calls = timed
             .map(|t| t.calls.lock().unwrap().clone())
             .unwrap_or_default();
-        assert_eq!(times.len(), if mode == "builtin" { 0 } else { rounds });
+        assert_eq!(calls.len(), if mode == "builtin" { 0 } else { rounds });
+        let (times, prefix): (Vec<_>, Vec<_>) = calls.into_iter().unzip();
         let since_start = first
             .iter()
             .map(|t| t.duration_since(start).as_micros())
@@ -188,7 +221,7 @@ async fn context_profile() {
         println!(
             "context_profile {}",
             json!({"mode":mode,"initial":initial,"delta":delta,"parallel":parallel,"tools":tools,
-            "usage":usage,"elapsed_us":elapsed,"build_us":times,"first_us":since_start})
+            "usage":usage,"elapsed_us":elapsed,"build_us":times,"first_us":since_start,"prefix":prefix})
         );
     }
 }
