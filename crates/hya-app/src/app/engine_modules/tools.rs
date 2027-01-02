@@ -129,13 +129,15 @@ impl Selector {
         };
         let result = policy
             .operation
-            .invoke_if_fits(policy.root, binding.revoked.clone(), body)
+            .invoke_if_fits(
+                policy.root,
+                binding.revoked.clone(),
+                binding.max_output_bytes,
+                body,
+            )
             .await
             .map_err(failure)?;
         if let Some(reply) = result {
-            if reply.len() > binding.max_output_bytes {
-                return Err(ModuleError::InvalidDecision);
-            }
             return decode(&reply);
         }
         let stream = self.stream.as_ref().ok_or(ModuleError::StreamRequired)?;

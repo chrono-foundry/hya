@@ -91,6 +91,8 @@ pub struct CallContext {
     pub session: SessionId,
     pub cancel: CancellationToken,
     pub deadline_mono_ns: u64,
+    /// The caller refuses a longer reply payload.
+    pub max_reply_bytes: usize,
     pub caller: String,
     /// Host-local identity of the calling instance for call-chain cycle detection.
     pub caller_instance: u64,
@@ -117,6 +119,7 @@ impl CallContext {
             session,
             cancel,
             deadline_mono_ns,
+            max_reply_bytes: MAX_PAYLOAD,
             caller: caller.into(),
             caller_instance,
             call_chain: CallChain::new(),

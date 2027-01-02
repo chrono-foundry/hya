@@ -200,12 +200,15 @@ impl BoundOperation {
         &self,
         session: SessionId,
         cancel: CancellationToken,
+        max_reply_bytes: usize,
         body: crate::hya_bus::UnaryPayload<'_>,
     ) -> Result<Option<Vec<u8>>, Error> {
         if body.input_bytes.max(body.reply_bytes) > MAX_PAYLOAD {
             return Ok(None);
         }
-        let ctx = self.context(session, cancel.child_token())?;
+        let mut ctx = self.context(session, cancel.child_token())?;
+        let max = max_reply_bytes.min(MAX_PAYLOAD);
+        ctx.max_reply_bytes = max;
         let _cancel_on_drop = ctx.cancel.clone().drop_guard();
         let result = tokio::select! {
             biased;
@@ -213,7 +216,7 @@ impl BoundOperation {
             result=self.endpoint.execute_if_fits(ctx,&self.spec,body)=>result?,
         };
         self.check_live()?;
-        result.map(Self::pure_reply).transpose()
+        result.map(|r| Self::pure_reply(r, max)).transpose()
     }
 
     /// The caller owns session admission and cancellation. There is no time limit.
@@ -221,12 +224,15 @@ impl BoundOperation {
         &self,
         session: SessionId,
         cancel: CancellationToken,
+        max_reply_bytes: usize,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, Error> {
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::Limit);
         }
-        let ctx = self.context(session, cancel.child_token())?;
+        let mut ctx = self.context(session, cancel.child_token())?;
+        let max = max_reply_bytes.min(MAX_PAYLOAD);
+        ctx.max_reply_bytes = max;
         let _cancel_on_drop = ctx.cancel.clone().drop_guard();
         let reply = tokio::select! {
             biased;
@@ -234,14 +240,14 @@ impl BoundOperation {
             result = self.endpoint.execute(ctx, Some(&self.spec), payload) => result?,
         };
         self.check_live()?;
-        Self::pure_reply(reply)
+        Self::pure_reply(reply, max)
     }
 
-    fn pure_reply(reply: crate::hya_bus::Reply) -> Result<Vec<u8>, Error> {
+    fn pure_reply(reply: crate::hya_bus::Reply, max: usize) -> Result<Vec<u8>, Error> {
         if !reply.events.is_empty() {
             return Err(Error::PureEvents);
         }
-        if reply.payload.len() > MAX_PAYLOAD {
+        if reply.payload.len() > max {
             return Err(Error::Limit);
         }
         Ok(reply.payload)

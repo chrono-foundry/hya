@@ -481,7 +481,7 @@ impl ProcessEndpoint {
 }
 
 impl PureProcess {
-    fn reply(&self, raw: Value) -> Result<Reply, Error> {
+    fn reply(&self, raw: Value, max_bytes: usize) -> Result<Reply, Error> {
         if self.0.is_closed() {
             return Err(Error::Unavailable);
         }
@@ -489,8 +489,11 @@ impl PureProcess {
         if reply.payload.is_some() {
             return Err(Error::BadReply);
         }
-        let payload =
-            decode_payload(&None, reply.payload_base64.as_deref()).map_err(|_| Error::BadReply)?;
+        let encoded = reply.payload_base64.as_deref();
+        if encoded.is_some_and(|b| b.len() > max_bytes.div_ceil(3) * 4) {
+            return Err(Error::Limit);
+        }
+        let payload = decode_payload(&None, encoded).map_err(|_| Error::BadReply)?;
         Ok(Reply {
             payload,
             events: Vec::new(),
@@ -517,7 +520,7 @@ impl Endpoint for PureProcess {
                 })
                 .await
                 .map_err(|e| plugin_error_to_bus(e, false))?
-                .map(|raw| self.reply(raw))
+                .map(|raw| self.reply(raw, ctx.max_reply_bytes))
                 .transpose()
         })
     }
@@ -544,7 +547,7 @@ impl Endpoint for PureProcess {
                 .bus_invoke(params)
                 .await
                 .map_err(|e| plugin_error_to_bus(e, false))?;
-            self.reply(raw)
+            self.reply(raw, ctx.max_reply_bytes)
         })
     }
 }

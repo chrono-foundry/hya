@@ -361,13 +361,11 @@ impl Unary {
             .invoke(
                 self.root,
                 self.binding.revoked.clone(),
+                self.binding.max_output_bytes,
                 request.encode_to_vec(),
             )
             .await
             .map_err(failure)?;
-        if reply.len() > self.binding.max_output_bytes {
-            return Err(ModuleError::InvalidDecision);
-        }
         T::decode(reply.as_slice()).map_err(|_| ModuleError::InvalidDecision)
     }
 }
