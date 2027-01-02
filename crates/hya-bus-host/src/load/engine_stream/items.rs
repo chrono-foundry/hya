@@ -6,6 +6,15 @@ use crate::load::process_bus::STATUS_INTERNAL;
 
 const HEADER: usize = 5;
 
+/// The peer ended or answered when neither was due. A Native worker that fails
+/// can only drop its stream, so a bare end counts as an execution failure.
+fn early_end(record: Option<Vec<u8>>) -> Error {
+    match record {
+        None => Error::Provider(STATUS_INTERNAL),
+        Some(_) => Error::BadReply,
+    }
+}
+
 /// One exchange. A phase boundary flushes any partial record without closing
 /// the request direction, so a provider can ask for a follow-up.
 pub struct Items<'a> {
@@ -114,7 +123,7 @@ impl<'a> Items<'a> {
         tokio::select! {
             biased;
             sent = records.writer.send(frames) => sent,
-            early = records.reader.recv() => { early?; Err(Error::BadReply) }
+            early = records.reader.recv() => Err(early_end(early?)),
         }
     }
 
@@ -149,8 +158,7 @@ impl<'a> Items<'a> {
         while filled < HEADER {
             if !self.refill().await? {
                 return Err(if filled == 0 {
-                    // A Native worker that fails can only drop its stream.
-                    Error::Provider(STATUS_INTERNAL)
+                    early_end(None)
                 } else {
                     Error::BadReply
                 });
@@ -196,8 +204,7 @@ impl<'a> Items<'a> {
             return Err(Error::BadReply);
         }
         if let Some(early) = self.records.reader.recv().now_or_never() {
-            early?;
-            return Err(Error::BadReply);
+            return Err(early_end(early?));
         }
         Ok(())
     }

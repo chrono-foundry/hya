@@ -276,6 +276,18 @@ async fn framed(f: &Fixture, binding: &BoundStream) -> anyhow::Result<()> {
         raw.writer.end().await?;
         assert_eq!(Items::new(raw).read().await, Err(error));
     }
+
+    // A peer that leaves before the host sends more input has failed too.
+    let mut raw = binding.open(f.root, &token, 64).await?;
+    raw.writer.end().await?;
+    let mut io = Items::new(raw);
+    let error = loop {
+        if let Err(error) = io.resume_upload() {
+            break error;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(error, Error::Provider(STATUS_INTERNAL));
     let raw = binding.open(f.root, &token, 64).await?;
     let mut exchange = Items::new(raw);
     exchange.bytes(1, b"one").await?;
