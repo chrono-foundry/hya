@@ -163,6 +163,31 @@ pub(super) enum TurnActivation {
     },
 }
 
+impl super::lead::HeadlessLead<'_> {
+    pub async fn run_turn(&mut self, agent: &AgentSpec) -> Result<FinishReason, CoreError> {
+        self.engine
+            .ensure_external_turn_allowed(self.session)
+            .await?;
+        let mut request = TurnRequestContext::new(self.cancel.clone(), &[], None, None, None);
+        let lease = self
+            .next
+            .take()
+            .ok_or_else(|| CoreError::Invalid("headless turn needs a prompt".into()))?;
+        request.lease = Some(lease);
+        request.admitted_prompt = self.prompt.take();
+        request.step = self.step.take();
+        request.ran_known_tool = Some(&mut self.known_tool);
+        self.engine
+            .run_turn_with_external_dirs_and_claim(
+                self.session,
+                agent,
+                TurnActivation::Root,
+                request,
+            )
+            .await
+    }
+}
+
 impl SessionEngine {
     pub async fn run_turn(
         &self,
@@ -172,30 +197,6 @@ impl SessionEngine {
     ) -> Result<FinishReason, CoreError> {
         self.ensure_external_turn_allowed(s).await?;
         let req = TurnRequestContext::new(c, &[], None, None, None);
-        self.run_turn_with_external_dirs_and_claim(s, agent, TurnActivation::Root, req)
-            .await
-    }
-
-    pub async fn run_headless_lead_turn(
-        &self,
-        s: SessionId,
-        agent: &AgentSpec,
-        c: CancellationToken,
-        admitted: Option<AdmittedTurn>,
-        ran_known_tool: &mut bool,
-    ) -> Result<FinishReason, CoreError> {
-        self.ensure_external_turn_allowed(s).await?;
-        let mut req = TurnRequestContext::new(c, &[], None, None, None);
-        if let Some(AdmittedTurn {
-            lease,
-            prompt,
-            step,
-        }) = admitted
-        {
-            req = req.with_admitted_prompt(Some(prompt)).with_lease(lease);
-            req.step = step;
-        }
-        req.ran_known_tool = Some(ran_known_tool);
         self.run_turn_with_external_dirs_and_claim(s, agent, TurnActivation::Root, req)
             .await
     }

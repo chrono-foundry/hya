@@ -39,6 +39,8 @@ pub(super) struct ActiveTurn {
 #[derive(Default)]
 pub(super) struct GateState {
     pub(super) active: HashMap<SessionId, ActiveTurn>,
+    // A headless driver remains cancellable while no turn owns the session.
+    pub(super) headless: HashMap<SessionId, (TurnId, CancellationToken)>,
     outcomes: HashMap<SessionId, (u64, watch::Sender<Option<TurnOutcome>>)>,
     pub(super) draining: Option<FinishCause>,
     /// When each session's latest turn or bundle activity ended, for recent
@@ -170,8 +172,21 @@ impl TurnGate {
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, s: SessionId) -> Result<TurnLease, CoreError> {
+        self.try_next(s, None)
+    }
+
+    pub(super) fn try_next(
+        self: &Arc<Self>,
+        s: SessionId,
+        lead: Option<TurnId>,
+    ) -> Result<TurnLease, CoreError> {
         let mut st = lock(&self.state);
         if st.draining.is_some() {
+            return Err(CoreError::Cancelled);
+        }
+        if let Some(expected) = lead
+            && !matches!(st.headless.get(&s), Some((id,c)) if *id==expected && !c.is_cancelled())
+        {
             return Err(CoreError::Cancelled);
         }
         if st.active.contains_key(&s) {
@@ -207,7 +222,17 @@ impl TurnGate {
                 _bundle_work: self.bundle_sessions.start(s, true),
             },
         );
+        // A different turn supersedes a decision based on the old answer.
+        let previous = if lead.is_none() {
+            st.headless.remove(&s)
+        } else {
+            None
+        };
         self.bus.publish_activity(SessionActivity::Turn(s, true));
+        drop(st);
+        if let Some((_, cancel)) = previous {
+            cancel.cancel();
+        }
         let hold = TurnHold {
             gate: Arc::clone(self),
             session: s,
@@ -262,37 +287,70 @@ impl TurnGate {
         Some(m.lock_owned().await)
     }
 
+    pub(super) fn stop_lead(&self, s: SessionId) -> bool {
+        let lead = lock(&self.state).headless.remove(&s);
+        if let Some((_, cancel)) = lead {
+            cancel.cancel();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn cancel_where(
         &self,
         s: SessionId,
         cause: FinishCause,
         pred: impl FnOnce(&ActiveTurn) -> bool,
     ) -> bool {
-        let tok = {
+        self.cancel_matching(s, cause, |turn| turn.is_some_and(pred))
+    }
+
+    pub(super) fn cancel_matching(
+        &self,
+        s: SessionId,
+        cause: FinishCause,
+        pred: impl FnOnce(Option<&ActiveTurn>) -> bool,
+    ) -> bool {
+        // Snapshot both under one lock so cancelling the old turn cannot
+        // cancel a new driver that starts just after it releases the session.
+        let (active, lead) = {
             let mut st = lock(&self.state);
-            let Some(t) = st.active.get_mut(&s).filter(|t| pred(t)) else {
+            if !pred(st.active.get(&s)) {
                 return false;
-            };
-            t.cause.get_or_insert(cause);
-            t.cancel.clone()
+            }
+            let active = st.active.get_mut(&s).map(|t| {
+                t.cause.get_or_insert(cause);
+                t.cancel.clone()
+            });
+            (active, st.headless.remove(&s))
         };
-        tok.cancel();
-        true
+        if let Some(tok) = &active {
+            tok.cancel();
+        }
+        if let Some((_, cancel)) = &lead {
+            cancel.cancel();
+        }
+        active.is_some() || lead.is_some()
     }
 
     pub(super) fn begin_drain(&self, cause: FinishCause) -> Vec<SessionId> {
-        let (sessions, tokens): (Vec<_>, Vec<_>) = {
+        let (sessions, tokens, leads) = {
             let mut st = lock(&self.state);
             st.draining.get_or_insert(cause);
-            st.active
+            let (sessions, tokens): (Vec<_>, Vec<_>) = st
+                .active
                 .iter_mut()
                 .map(|(&s, t)| {
                     t.cause.get_or_insert(cause);
                     (s, t.cancel.clone())
                 })
-                .unzip()
+                .unzip();
+            (sessions, tokens, std::mem::take(&mut st.headless))
         };
         tokens.iter().for_each(CancellationToken::cancel);
+        for (_, token) in leads.into_values() {
+            token.cancel();
+        }
         self.released.notify_waiters();
         sessions
     }

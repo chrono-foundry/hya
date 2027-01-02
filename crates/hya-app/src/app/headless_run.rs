@@ -117,20 +117,14 @@ async fn run_lead(
     gate: &[PathBuf],
 ) -> Result<FinishReason, CoreError> {
     let (mut ignored, mut notices, mut last_notice) = (0u32, 0u32, None::<MessageId>);
-    let (mut initial_prompt, mut completion_checked, mut ran_known_tool) =
-        (Some(initial_prompt), false, false);
+    let mut lead = engine.headless_lead(initial_prompt, &cancel);
+    let cancel = lead.cancellation().clone();
+    let mut completion_checked = false;
     let run_deadline = crate::tool::deadline::current();
     let deadline = run_deadline.as_deref();
     loop {
-        let finish = engine
-            .run_headless_lead_turn(
-                session,
-                agent,
-                cancel.clone(),
-                initial_prompt.take(),
-                &mut ran_known_tool,
-            )
-            .await?;
+        let finish = lead.run_turn(agent).await?;
+        let ran_known_tool = lead.known_tool_requested();
         let stage = deadline.map_or(Stage::Normal, RunDeadline::stage);
         if !matches!(finish, FinishReason::Stop | FinishReason::Length) || stage == Stage::Over {
             return Ok(finish);
@@ -138,6 +132,9 @@ async fn run_lead(
         let mut work = engine
             .headless_run_lines(session, HeadlessRunPhase::TurnEnded { finish })
             .await;
+        if cancel.is_cancelled() {
+            return Ok(finish);
+        }
         work.extend(missing_deliverables(gate));
         let proj = engine.read_projection_shared(session).await?;
         let assistant = proj
@@ -164,7 +161,7 @@ async fn run_lead(
             && narr.is_none()
             && let Some(n) = await_root_jobs(engine.job_hub(), session, deadline, &cancel).await
         {
-            engine.inject_system_message(session, n).await?;
+            lead.follow_up(n).await?;
             ignored = 0;
             last_notice = None;
             continue;
@@ -187,11 +184,7 @@ async fn run_lead(
                 && !cancel.is_cancelled()
             {
                 completion_checked = true;
-                engine
-                    .inject_system_message(
-                        session,
-                        crate::core_kernel::kernel::COMPLETION_CHECK.into(),
-                    )
+                lead.follow_up(crate::core_kernel::kernel::COMPLETION_CHECK.into())
                     .await?;
                 ignored = 0;
                 last_notice = None;
@@ -218,7 +211,7 @@ async fn run_lead(
             else {
                 return Ok(finish);
             };
-            engine.inject_system_message(session, n).await?;
+            lead.follow_up(n).await?;
             ignored = 0;
             last_notice = None;
             continue;
@@ -227,7 +220,7 @@ async fn run_lead(
         let time = deadline.and_then(|d| d.take_notice(session).map(|s| d.notice(s, None)));
         let msg = format_notice(time.as_deref(), &work, narr.as_ref());
         drop(proj);
-        last_notice = Some(engine.inject_system_message(session, msg).await?);
+        last_notice = Some(lead.follow_up(msg).await?);
     }
 }
 
@@ -323,13 +316,85 @@ fn called_any_tool(proj: &Projection, since: MessageId) -> bool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn lead_emits_only_turn_ended_for_each_completed_turn() -> anyhow::Result<()> {
+    async fn offline() -> anyhow::Result<(tempfile::TempDir, SessionEngine, SessionId, AgentSpec)> {
         use crate::engine::{BARE_AGENT_ID, EventBus, RuntimeRegistry};
         use crate::permission::{PermissionPlane, PermissionPolicy};
         use crate::tool::ToolRegistry;
-        use crate::tool::host_runtime::{HookPoint, HostError, NativeHeadlessRunInput, NativeHook};
         use hya_store::store::SessionStore;
+        use std::sync::Arc;
+        let (router, model) = crate::app::offline_router(None);
+        let engine = SessionEngine::new(
+            SessionStore::connect_memory().await?,
+            Arc::new(router),
+            Arc::new(RuntimeRegistry::new(
+                ToolRegistry::default(),
+                crate::app::builtin_agent_catalog()?,
+            )),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        );
+        let dir = tempfile::tempdir()?;
+        let agent = crate::fixtures::agent(BARE_AGENT_ID, model, dir.path().into());
+        let session = engine
+            .create(crate::fixtures::project(
+                None,
+                agent.name.clone(),
+                agent.model.clone(),
+                dir.path().to_string_lossy(),
+            ))
+            .await?;
+        Ok((dir, engine, session, agent))
+    }
+
+    #[tokio::test]
+    async fn a_stopped_or_superseded_driver_cannot_commit_a_follow_up() -> anyhow::Result<()> {
+        for mode in ["stop", "archive", "drain", "replace", "cancel"] {
+            let (_dir, engine, session, agent) = offline().await?;
+            let cancel = CancellationToken::new();
+            let first = engine
+                .admit_turn::<CoreError>(session, TurnStart::Always, &cancel, async {
+                    engine
+                        .admit_user_prompt(session, "hello".into())
+                        .await
+                        .map(Some)
+                })
+                .await?
+                .unwrap();
+            let mut lead = engine.headless_lead(first, &cancel);
+            assert_eq!(lead.run_turn(&agent).await?, FinishReason::Stop);
+            assert!(!engine.turn_active(session));
+            match mode {
+                "stop" => assert!(engine.stop_user_turn(session).await),
+                "archive" => {
+                    engine.archive_session(session).await?;
+                    engine.unarchive_session(session).await?;
+                }
+                "drain" => {
+                    engine.begin_drain(hya_domain::domain::FinishCause::Shutdown);
+                }
+                "replace" => {
+                    drop(engine.try_begin_turn(session)?);
+                }
+                _ => cancel.cancel(),
+            }
+            assert!(lead.cancellation().is_cancelled(), "{mode}");
+            let before = engine.replay(session).await?;
+            assert!(
+                matches!(
+                    lead.follow_up("stale".into()).await,
+                    Err(CoreError::Cancelled)
+                ),
+                "{mode}"
+            );
+            assert_eq!(engine.replay(session).await?, before);
+            assert!(!engine.turn_active(session));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lead_emits_only_turn_ended_for_each_completed_turn() -> anyhow::Result<()> {
+        use crate::tool::host_runtime::{HookPoint, HostError, NativeHeadlessRunInput, NativeHook};
         use std::sync::{Arc, Mutex};
 
         #[derive(Default)]
@@ -358,28 +423,8 @@ mod tests {
         }
 
         let observer = Arc::new(Observer::default());
-        let (router, model) = crate::app::offline_router(None);
-        let engine = SessionEngine::new(
-            SessionStore::connect_memory().await?,
-            Arc::new(router),
-            Arc::new(RuntimeRegistry::new(
-                ToolRegistry::default(),
-                crate::app::builtin_agent_catalog()?,
-            )),
-            PermissionPlane::new(PermissionPolicy::default()).0,
-            EventBus::default(),
-        )
-        .with_hooks(observer.clone());
-        let dir = tempfile::tempdir()?;
-        let agent = crate::fixtures::agent(BARE_AGENT_ID, model, dir.path().into());
-        let session = engine
-            .create(crate::fixtures::project(
-                None,
-                agent.name.clone(),
-                agent.model.clone(),
-                dir.path().to_string_lossy(),
-            ))
-            .await?;
+        let (_dir, engine, session, agent) = offline().await?;
+        let engine = engine.with_hooks(observer.clone());
         let finish = run_headless_lead(
             &engine,
             session,

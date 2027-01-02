@@ -38,8 +38,8 @@ pub use {
     engine::{
         AdmittedTurn, AgentSpec, BACKGROUND_WORK_KEY, BundleActivityGuard, BundleRefresh,
         CatalogScopeCacheConfig, DepthAdmissionMetrics, DrivenTurnEnd, FencedSidecars, ForkAt,
-        ForkError, ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome, RevertTarget,
-        RuntimeCatalogRefresh, ServiceLease, SessionEngine, SessionGrantChange,
+        ForkError, HeadlessLead, ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome,
+        RevertTarget, RuntimeCatalogRefresh, ServiceLease, SessionEngine, SessionGrantChange,
         SessionGrantChangeKind, SessionScopeWorkLease, SideCallOptions, SteerOutcome,
         StepApprovalBatch, StoreHostAdapter, StreamGovernorPolicy, TurnLease, TurnOutcome,
         TurnOutcomeWatch, fork_cut,

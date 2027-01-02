@@ -443,6 +443,7 @@ impl SessionEngine {
         deleted: bool,
     ) {
         for &r in removed {
+            self.turn_gate.stop_lead(r);
             self.executions.forget_session(r);
             self.runtime.set_session_sources(r, Vec::new());
             self.fenced_sidecars.close_session(r).await;

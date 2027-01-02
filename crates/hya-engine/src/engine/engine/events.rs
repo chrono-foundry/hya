@@ -178,6 +178,7 @@ impl SessionEngine {
     }
     fn apply_session_event(&self, env: &Envelope) {
         if let Event::SessionArchived { session, .. } = &env.event {
+            self.turn_gate.stop_lead(*session);
             self.turn_gate.bundle_sessions.close_modules(*session);
         }
         if let Event::SessionPermissionModeSet { session, mode } = &env.event {

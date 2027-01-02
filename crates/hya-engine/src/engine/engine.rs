@@ -16,6 +16,7 @@ mod handle;
 mod hook_captures;
 mod host_runtime;
 mod hya_bus;
+mod lead;
 mod lineage;
 mod locks;
 mod observers;
@@ -97,6 +98,7 @@ pub use {
     crate::engine::catalog_scope::RuntimeCatalogRefresh,
     admission::AdmittedTurn,
     host_runtime::{BACKGROUND_WORK_KEY, StoreHostAdapter},
+    lead::HeadlessLead,
     permission_state::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig},
     scope_work::SessionScopeWorkLease,
