@@ -13,7 +13,7 @@ use ModuleError::InvalidDecision;
 use hya_domain::domain::{
     Message, MessageId, ModelRef, Part, PartId, Projection, Role, ToolPartState, ToolSchema,
     context::{ReasoningReplayPolicy, current_turn_start},
-    context_tokens::TokenAccounting,
+    context_tokens::{TokenAccounting, TokenAccountingMode},
 };
 use serde_json::Value;
 use std::{
@@ -49,7 +49,8 @@ impl RenderedTranscriptCache {
         } = request;
         let replay = window.map_or(ReasoningReplayPolicy::None, |w| w.reasoning_replay);
         let images = window.is_some_and(|w| w.sends_tool_images);
-        let accounting = TokenAccounting::default().with_tool_images(images);
+        let accounting =
+            TokenAccounting::new(TokenAccountingMode::Estimate).with_tool_images(images);
         let scores = score_prefixes(
             &mut self.token_prefixes,
             &self.messages,

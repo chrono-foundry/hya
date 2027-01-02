@@ -3802,6 +3802,82 @@ mod tests {
         serial_steps(Some(&signed), 10);
     }
 
+    #[tokio::test]
+    async fn a_context_builder_sees_reported_reasoning_once() {
+        struct Sum(std::sync::Mutex<usize>);
+        impl crate::modules::ContextBuilder for Sum {
+            fn binding(&self) -> Option<&crate::modules::ModuleBinding> {
+                None
+            }
+            fn build<'a>(
+                &'a self,
+                input: &'a crate::modules::ContextInput<'_>,
+            ) -> futures::future::BoxFuture<
+                'a,
+                Result<crate::modules::ContextPlan, crate::modules::ModuleError>,
+            > {
+                *self.0.lock().unwrap() = input.units.iter().map(|u| u.estimated_tokens).sum();
+                Box::pin(async { Ok(crate::modules::ContextPlan::Preserve) })
+            }
+        }
+        let model = ModelRef::new("p/m");
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        for (role, text) in [
+            (Role::User, "go"),
+            (Role::Assistant, "reply"),
+            (Role::User, "more"),
+        ] {
+            let (message, part) = (MessageId::new(), PartId::new());
+            for event in [
+                crate::events::started(session, message, role),
+                crate::events::text_start(session, message, part),
+                crate::events::text_delta(session, message, part, text.into()),
+            ] {
+                apply_ev(&mut proj, event);
+            }
+        }
+        let mut cache = RenderedTranscriptCache::default();
+        cache.update(&"build".into(), &proj, &model, &AttachmentData::new(), None);
+        let Message::Assistant { parts, tokens, .. } = &mut cache.messages[1] else {
+            panic!("expected the reply")
+        };
+        parts[0] = P::Reasoning {
+            id: PartId::new(),
+            text: String::new(),
+            provider_data: Some(
+                json!({"type": "reasoning", "encrypted_content": "e1".repeat(400), "summary": []}),
+            ),
+        };
+        *tokens = Some(TokenUsage {
+            reasoning: 7,
+            ..Default::default()
+        });
+        let replay = ReasoningReplayPolicy::ProviderData;
+        let expected =
+            TokenAccounting::default().estimate_with_reasoning_policy(&cache.messages, replay);
+        let builder = Sum(Default::default());
+        cache
+            .build_context(context::ContextRequest {
+                builder: &builder,
+                prompt_rev: 0,
+                projection: &proj,
+                model: &model,
+                window: Some(ModelWindow {
+                    max_context: 100_000,
+                    usage_reporting: true,
+                    reasoning_replay: replay,
+                    sends_tool_images: false,
+                }),
+                overhead: 0,
+                system: "",
+                tools: &[],
+            })
+            .await
+            .unwrap();
+        assert_eq!(*builder.0.lock().unwrap(), expected);
+    }
+
     #[test]
     fn provider_data_uses_only_the_last_batch_usage() {
         let model = ModelRef::new("p/m");
